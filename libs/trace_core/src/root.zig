@@ -3798,7 +3798,8 @@ const ResponseUsage = struct {
 /// Input, cached input, output, reasoning output and total counters.
 const UsageTuple = [5]?i64;
 
-/// The usage tuples that make two snapshots exact repeats.
+/// The usage a snapshot reports; two snapshots with equal keys report the same
+/// usage, so the later one is a re-report of the first.
 const SnapshotKey = struct {
     has_total: bool,
     has_last: bool,
@@ -3817,9 +3818,20 @@ const SnapshotKey = struct {
             .last = lastUsageTuple(event),
         };
     }
+
+    /// No total and no last usage: the snapshot asserts no counter at all.
+    fn usageLess(self: SnapshotKey) bool {
+        if (!self.has_total and !self.has_last) return true;
+        for (self.total, self.last) |total, last| {
+            if (total != null or last != null) return false;
+        }
+        return true;
+    }
 };
 
 const RecordCoverage = std.AutoHashMapUnmanaged(UsageTuple, usize);
+/// Whether the first snapshot with a key was dropped.
+const SnapshotDecisions = std.AutoHashMapUnmanaged(SnapshotKey, bool);
 
 fn lastUsageTuple(event: TokenEventRecord) UsageTuple {
     return .{
@@ -3831,21 +3843,65 @@ fn lastUsageTuple(event: TokenEventRecord) UsageTuple {
 
 /// After the whole rollout is parsed, drops each cumulative token_count row
 /// whose usage per-request records already carry; line position never decides.
-/// A snapshot is dropped when (a) its last usage equals the usage of a usable
-/// record not yet matched (one record per snapshot, before or after it), (b) it
-/// exactly repeats the immediately preceding snapshot and that one was dropped,
-/// or (c) it marks context size after compaction (zero last usage with a
-/// positive last total) in a rollout with records. Every other snapshot stays,
-/// so usage no record covers is kept, and a rollout without records is unchanged.
-/// Allocation happens before any row moves, so failure leaves the rows intact.
+/// In a rollout with records, in line order:
+/// 1. A usage-less snapshot (no total and no last counter) is kept and changes
+///    no state.
+/// 2. A snapshot whose key an earlier snapshot had re-reports that usage. It
+///    takes the first occurrence's decision and consumes no record, whatever
+///    rows lie between them.
+/// 3. Otherwise a compaction marker (zero last usage with a positive last
+///    total) is dropped.
+/// 4. Otherwise a snapshot whose last usage equals the usage of a usable record
+///    not yet matched (one record per snapshot, before or after it) consumes
+///    that record and is dropped.
+/// 5. Otherwise it is kept, so usage no record covers stays.
+/// A rollout without records is unchanged. Every decision, and so every
+/// allocation, precedes the first moved row, so failure leaves the rows intact.
 fn suppressCoveredSnapshots(
     allocator: std.mem.Allocator,
     events: *std.ArrayList(TokenEventRecord),
 ) !void {
     var coverage: RecordCoverage = .empty;
     defer coverage.deinit(allocator);
+    if (try countRecords(allocator, events.items, &coverage) == 0) return;
+    const drops = try allocator.alloc(bool, events.items.len);
+    defer allocator.free(drops);
+    var decisions: SnapshotDecisions = .empty;
+    defer decisions.deinit(allocator);
+    for (events.items, drops) |event, *drop| {
+        drop.* = false;
+        if (event.usage_model != null) continue;
+        const key = SnapshotKey.of(event);
+        if (key.usageLess()) continue;
+        const first = try decisions.getOrPut(allocator, key);
+        if (first.found_existing) {
+            drop.* = first.value_ptr.*;
+            continue;
+        }
+        drop.* = isCompactionMarker(key) or consumeCoverage(&coverage, key.last);
+        first.value_ptr.* = drop.*;
+    }
+    var kept: usize = 0;
+    for (events.items, drops) |event, drop| {
+        if (drop) {
+            var dropped = event;
+            dropped.deinit(allocator);
+        } else {
+            events.items[kept] = event;
+            kept += 1;
+        }
+    }
+    events.shrinkRetainingCapacity(kept);
+}
+
+/// Counts the per-request rows and adds each usable one's usage to `coverage`.
+fn countRecords(
+    allocator: std.mem.Allocator,
+    events: []const TokenEventRecord,
+    coverage: *RecordCoverage,
+) !usize {
     var records: usize = 0;
-    for (events.items) |event| {
+    for (events) |event| {
         if (event.usage_model == null) continue;
         records += 1;
         if (!std.mem.eql(u8, event.quantity_state orelse "", "usable")) continue;
@@ -3857,32 +3913,7 @@ fn suppressCoveredSnapshots(
         const entry = try coverage.getOrPut(allocator, usage);
         entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
     }
-    if (records == 0) return;
-    var kept: usize = 0;
-    var previous: ?SnapshotKey = null;
-    var previous_dropped = false;
-    for (events.items) |event| {
-        if (event.usage_model != null) {
-            events.items[kept] = event;
-            kept += 1;
-            continue;
-        }
-        const key = SnapshotKey.of(event);
-        const repeat = previous_dropped and std.meta.eql(previous, @as(?SnapshotKey, key));
-        // Short-circuit order matters: a repeat or marker consumes no record, so
-        // records stay available for the snapshots that report them.
-        const drop = repeat or isCompactionMarker(key) or consumeCoverage(&coverage, key.last);
-        previous = key;
-        previous_dropped = drop;
-        if (drop) {
-            var dropped = event;
-            dropped.deinit(allocator);
-        } else {
-            events.items[kept] = event;
-            kept += 1;
-        }
-    }
-    events.shrinkRetainingCapacity(kept);
+    return records;
 }
 
 fn isCompactionMarker(key: SnapshotKey) bool {
@@ -6262,6 +6293,91 @@ test "Codex snapshot coverage consumes one record per snapshot" {
     try expectTokenOrdinals(records ++ first ++ codex_identical_first_repeat ++ second, &.{
         2, 3,
     });
+}
+
+/// One token_count line; usage tuples are (input, cached, output, reasoning, total).
+fn snapshotLine(comptime ordinal: u32, comptime total: [5]u32, comptime last: [5]u32) []const u8 {
+    return std.fmt.comptimePrint(
+        "{{\"type\":\"event_msg\",\"ordinal\":{d},\"payload\":{{\"type\":\"token_count\"," ++
+            "\"info\":{{\"total_token_usage\":{s},\"last_token_usage\":{s}}}}}}}\n",
+        .{ ordinal, comptime usageJson(total), comptime usageJson(last) },
+    );
+}
+
+fn recordLine(comptime ordinal: u32, comptime usage: [5]u32) []const u8 {
+    return std.fmt.comptimePrint(
+        "{{\"type\":\"token_usage_record\",\"ordinal\":{d},\"payload\":{{\"thread_id\":\"s\"," ++
+            "\"response_id\":\"r{d}\",\"usage\":{s}}}}}\n",
+        .{ ordinal, ordinal, comptime usageJson(usage) },
+    );
+}
+
+fn usageJson(comptime usage: [5]u32) []const u8 {
+    return std.fmt.comptimePrint(
+        "{{\"input_tokens\":{d},\"cached_input_tokens\":{d},\"output_tokens\":{d}," ++
+            "\"reasoning_output_tokens\":{d},\"total_tokens\":{d}}}",
+        .{ usage[0], usage[1], usage[2], usage[3], usage[4] },
+    );
+}
+
+const rereport_meta = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"s\"}}\n";
+/// A token_count that asserts no usage (rate limits only).
+const rereport_usage_less_line =
+    \\{"type":"event_msg","ordinal":4,"payload":{"type":"token_count","info":null,"rate_limits":{"primary":{"used_percent":1.5}}}}
+    \\
+;
+const rereport_compacted_line =
+    \\{"type":"compacted","ordinal":4,"payload":{"message":""}}
+    \\
+;
+const rereport_usage = [5]u32{ 20, 5, 3, 1, 23 };
+const rereport_other = [5]u32{ 15, 0, 4, 0, 19 };
+const rereport_both = [5]u32{ 35, 5, 7, 1, 42 };
+/// Record 2 and its own snapshot 3, which it covers.
+const rereport_covered = rereport_meta ++ recordLine(2, rereport_usage) ++
+    snapshotLine(3, rereport_usage, rereport_usage);
+/// Re-reports of snapshot 3 at ordinals 5 and 6.
+const rereport_covered_5 = snapshotLine(5, rereport_usage, rereport_usage);
+const rereport_covered_6 = snapshotLine(6, rereport_usage, rereport_usage);
+const rereport_marker_5 = snapshotLine(5, rereport_usage, .{ 0, 0, 0, 0, 9 });
+/// An uncovered snapshot at ordinal 4 and its re-report at ordinal 6.
+const rereport_uncovered_4 = snapshotLine(4, rereport_both, rereport_other);
+const rereport_uncovered_6 = snapshotLine(6, rereport_both, rereport_other);
+
+test "Codex re-report after a usage-less snapshot is still dropped" {
+    // The usage-less snapshot 4 is kept; re-report 5 of covered snapshot 3 is
+    // dropped, so only record 2 counts the response.
+    try expectTokenOrdinals(
+        rereport_covered ++ rereport_usage_less_line ++ rereport_covered_5,
+        &.{ 2, 4 },
+    );
+}
+
+test "Codex re-report after a compaction marker is still dropped" {
+    try expectTokenOrdinals(
+        rereport_covered ++ rereport_compacted_line ++ rereport_marker_5 ++ rereport_covered_6,
+        &.{2},
+    );
+}
+
+test "Codex re-reports after another snapshot copy their first report decision" {
+    // Re-report 5 copies dropped snapshot 3; re-report 6 copies kept snapshot 4.
+    try expectTokenOrdinals(
+        rereport_covered ++ rereport_uncovered_4 ++ rereport_covered_5 ++ rereport_uncovered_6,
+        &.{ 2, 4, 6 },
+    );
+}
+
+/// Snapshot 2 is uncovered and 4 re-reports it; record 3 has its own snapshot 5.
+const rereport_kept_trace = rereport_meta ++
+    snapshotLine(2, rereport_other, rereport_other) ++
+    recordLine(3, rereport_usage) ++
+    snapshotLine(4, rereport_other, rereport_other) ++
+    snapshotLine(5, rereport_both, rereport_usage);
+
+test "Codex re-reports of a kept snapshot stay kept and consume no record" {
+    // 4 stays kept like 2, and record 3 remains for its own snapshot 5.
+    try expectTokenOrdinals(rereport_kept_trace, &.{ 2, 3, 4 });
 }
 
 /// One record precedes every turn; another names turn t1 while t2 is current.
