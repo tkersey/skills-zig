@@ -295,6 +295,26 @@ adapters expose this field as null, and so does a session that a streaming linea
 run scoped by `--path` or `--session-id` leaves unparsed outside the selection's
 lineage closure.
 
+Codex CLI 0.166 and later writes a `token_usage_record` for each model response,
+including compaction requests that `token_count` totals omit. Each record yields
+one per-request `token_events` row under the Claude Code request contract below:
+`usage_model = "per-request"`, `usage_finality = "final"`, base and `last_*`
+counters equal, null `total_*` counters, and `cache_creation_input_tokens` from
+`cache_write_input_tokens`. `request_key` is `<thread_id>:<response_id>`, null
+when either is missing. `request_record` is `here` when the record's `thread_id`
+is the rollout's primary session, `elsewhere` when it names another thread (a
+copied record), `unplaced` when the rollout has no session identity, and null
+without a `thread_id`; the record's `session_id` names the root conversation and
+is not authorship. Input includes cached and cache-write tokens; a record is
+`usable` when input, output and total are present with total = input + output,
+cached + cache-write <= input and reasoning <= output, `invalid` when a counter is
+malformed or those relations fail, and `missing` without a core counter or a
+`usage` object (then `has_last_usage` is false). From a rollout's first record on, `token_count` events emit no
+`token_events` row: they repeat usage the records carry, or mark context size
+after compaction. Earlier `token_count` rows remain cumulative, so a resumed
+older rollout keeps its prior usage. Turn and session token fields still come
+from `token_count`.
+
 Worker edges preserve recorded control parents, successful spawn results, and
 started-worker events. Declarations and failed spawns do not establish workers.
 Copied prefix events do not spawn new children. When a result provides only a
@@ -470,8 +490,8 @@ only assistant requests with usage and may be partial when other requests omit
 it; turn counts do not prove request-level usage completeness. Totals remain
 null when no usage was observed. Standalone compaction/summary usage remains raw
 and is excluded from them.
-The lineage-aware `token-usage.json` definition requires Codex cumulative
-counters. Requests for Pi cumulative token events fail with
+The lineage-aware `token-usage.json` definition requires Codex token events.
+Requests for Pi cumulative token events fail with
 `PiCumulativeTokenEventsUnavailable`; the definition does not establish Pi
 corpus totals, deduplicate copied fork history, or measure Pi billing. Do not
 present physical Pi session/turn sums as those quantities.

@@ -200,6 +200,22 @@ then
 fi
 grep -Fq '"code":"PiCumulativeTokenEventsUnavailable"' <<<"$pi_usage_error"
 
+codex_usage="$cache_dir/codex-usage.jsonl"
+cat >"$codex_usage" <<'JSONL'
+{"type":"session_meta","timestamp":"2026-11-28T00:00:00Z","payload":{"id":"thread-a","session_id":"root-a"}}
+{"type":"event_msg","timestamp":"2026-11-28T00:00:01Z","payload":{"type":"task_started","turn_id":"turn-1"}}
+{"type":"event_msg","ordinal":2,"timestamp":"2026-11-28T00:00:02Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":12},"last_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":12}}}}
+{"type":"token_usage_record","ordinal":3,"timestamp":"2026-11-28T00:00:03Z","payload":{"thread_id":"thread-a","turn_id":"turn-1","session_id":"root-a","response_id":"resp-1","usage":{"input_tokens":40,"cached_input_tokens":30,"cache_write_input_tokens":5,"output_tokens":7,"reasoning_output_tokens":3,"total_tokens":47}}}
+{"type":"event_msg","ordinal":4,"timestamp":"2026-11-28T00:00:04Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":50,"cached_input_tokens":30,"output_tokens":9,"reasoning_output_tokens":3,"total_tokens":59},"last_token_usage":{"input_tokens":40,"cached_input_tokens":30,"output_tokens":7,"reasoning_output_tokens":3,"total_tokens":47}}}}
+JSONL
+codex_tokens=$("$binary" query --path "$codex_usage" \
+  --spec '{"dataset":"token_events","select":["usage_model","request_key","request_record","usage_finality","quantity_state","total_tokens","cache_creation_input_tokens","total_total_tokens"],"format":"json"}')
+jq -e 'length == 2 and .[0].usage_model == null and .[0].total_total_tokens == 12 and
+  .[1] == {"usage_model":"per-request","request_key":"thread-a:resp-1",
+    "request_record":"here","usage_finality":"final","quantity_state":"usable",
+    "total_tokens":47,"cache_creation_input_tokens":5,"total_total_tokens":null}' \
+  <<<"$codex_tokens" >/dev/null
+
 claude_fixtures=apps/seq/src/v1/fixtures/claude
 "$binary" capabilities --format json |
   jq -e '.source_adapters | any(.[]; . == "claude-code-transcript-jsonl/v1")' >/dev/null

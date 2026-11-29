@@ -6,7 +6,7 @@ pub const QuantityState = enum {
     unsupported,
     invalid,
 
-    fn combine(self: QuantityState, other: QuantityState) QuantityState {
+    pub fn combine(self: QuantityState, other: QuantityState) QuantityState {
         return if (@backingInt(other) > @backingInt(self)) other else self;
     }
 };
@@ -65,11 +65,15 @@ const counter_fields = [_][]const u8{
     "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens",
 };
 
-fn counter(object: std.json.ObjectMap, key: []const u8) union(enum) {
+/// One provider counter: absent (missing or null), invalid (negative, fractional,
+/// out of range, or not a number), or a nonnegative integer value.
+pub const Counter = union(enum) {
     absent,
     invalid,
     value: i64,
-} {
+};
+
+pub fn counter(object: std.json.ObjectMap, key: []const u8) Counter {
     const raw = object.get(key) orelse return .absent;
     return switch (raw) {
         .null => .absent,
