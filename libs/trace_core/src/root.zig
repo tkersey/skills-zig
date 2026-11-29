@@ -1048,7 +1048,10 @@ pub fn parseSessionTraceReaderWithVisitorMetrics(
     switch (trace.source) {
         .pi => try pi_parser.finish(io, source_mtime_ns),
         .claude => try claude.finish(io, source_mtime_ns),
-        .codex, .none => try finalizeTrace(io, allocator, &trace, source_mtime_ns, options),
+        .codex, .none => {
+            try suppressCoveredSnapshots(allocator, &trace.token_events);
+            try finalizeTrace(io, allocator, &trace, source_mtime_ns, options);
+        },
     }
     return trace;
 }
@@ -2058,9 +2061,6 @@ const TraceParser = struct {
     current_turn_index: ?usize = null,
     synthetic_turns: i64 = 0,
     saw_task_started: bool = false,
-    /// Set by this rollout's first token_usage_record. Per-request records then
-    /// carry its usage, so later cumulative token_count events emit no token_events.
-    saw_usage_record: bool = false,
     seen_messages: MessageDigestMap,
     tool_lookup: ToolLookup,
 
@@ -2291,9 +2291,6 @@ const TraceParser = struct {
         const idx = try self.ensure(record, stringField(payload, "turn_id"));
         applyTokenCount(&self.trace.turns.items[idx], &self.trace.session, payload);
         if (!self.options.include_token_events) return;
-        // Once per-request records begin, a snapshot repeats usage they already
-        // carry, or marks context size after compaction; it is not new usage.
-        if (self.saw_usage_record) return;
         var event = try tokenEvent(
             self.allocator,
             occurrence_index orelse return error.TokenEventOccurrenceMissing,
@@ -2307,27 +2304,37 @@ const TraceParser = struct {
     }
 
     /// A token_usage_record is the final usage of one model response. It yields
-    /// one per-request token event and leaves turn and session counters, which
-    /// token_count maintains, unchanged.
+    /// one per-request token event and changes no turn, turn cursor or session
+    /// counter; token_count maintains the counters.
     fn usageRecord(
         self: *TraceParser,
         record: ParsedRecord,
         payload: std.json.ObjectMap,
         occurrence_index: ?usize,
     ) !void {
-        const idx = try self.ensure(record, stringField(payload, "turn_id"));
-        self.saw_usage_record = true;
         if (!self.options.include_token_events) return;
         var event = try usageRecordEvent(
             self.allocator,
             occurrence_index orelse return error.TokenEventOccurrenceMissing,
-            self.trace.turns.items[idx].turn_index,
+            self.namedTurnIndex(stringField(payload, "turn_id")),
             self.trace.session,
             payload,
         );
         errdefer event.deinit(self.allocator);
         event.persisted_ordinal = record.ordinal();
         try self.trace.token_events.append(self.allocator, event);
+    }
+
+    /// Read-only turn attribution: the turn with this id, else the current turn,
+    /// else none. Unlike `ensure`, it never moves the cursor or creates a turn.
+    fn namedTurnIndex(self: *const TraceParser, turn_id: ?[]const u8) ?i64 {
+        if (turn_id) |id| {
+            for (self.trace.turns.items) |turn| {
+                if (std.mem.eql(u8, turn.turn_id, id)) return turn.turn_index;
+            }
+        }
+        const current = self.current_turn_index orelse return null;
+        return self.trace.turns.items[current].turn_index;
     }
 
     fn applyLegacy(self: *TraceParser, record: ParsedRecord) !void {
@@ -3679,7 +3686,7 @@ fn tokenUsage(payload: std.json.ObjectMap) ?std.json.ObjectMap {
 fn usageRecordEvent(
     allocator: std.mem.Allocator,
     occurrence_index: usize,
-    turn_index: i64,
+    turn_index: ?i64,
     session: SessionRecord,
     payload: std.json.ObjectMap,
 ) !TokenEventRecord {
@@ -3787,6 +3794,111 @@ const ResponseUsage = struct {
         event.cache_creation_input_tokens = self.cache_write;
     }
 };
+
+/// Input, cached input, output, reasoning output and total counters.
+const UsageTuple = [5]?i64;
+
+/// The usage tuples that make two snapshots exact repeats.
+const SnapshotKey = struct {
+    has_total: bool,
+    has_last: bool,
+    total: UsageTuple,
+    last: UsageTuple,
+
+    fn of(event: TokenEventRecord) SnapshotKey {
+        return .{
+            .has_total = event.has_total_usage,
+            .has_last = event.has_last_usage,
+            .total = .{
+                event.total_input_tokens,  event.total_cached_input_tokens,
+                event.total_output_tokens, event.total_reasoning_output_tokens,
+                event.total_total_tokens,
+            },
+            .last = lastUsageTuple(event),
+        };
+    }
+};
+
+const RecordCoverage = std.AutoHashMapUnmanaged(UsageTuple, usize);
+
+fn lastUsageTuple(event: TokenEventRecord) UsageTuple {
+    return .{
+        event.last_input_tokens,  event.last_cached_input_tokens,
+        event.last_output_tokens, event.last_reasoning_output_tokens,
+        event.last_total_tokens,
+    };
+}
+
+/// After the whole rollout is parsed, drops each cumulative token_count row
+/// whose usage per-request records already carry; line position never decides.
+/// A snapshot is dropped when (a) its last usage equals the usage of a usable
+/// record not yet matched (one record per snapshot, before or after it), (b) it
+/// exactly repeats the immediately preceding snapshot and that one was dropped,
+/// or (c) it marks context size after compaction (zero last usage with a
+/// positive last total) in a rollout with records. Every other snapshot stays,
+/// so usage no record covers is kept, and a rollout without records is unchanged.
+/// Allocation happens before any row moves, so failure leaves the rows intact.
+fn suppressCoveredSnapshots(
+    allocator: std.mem.Allocator,
+    events: *std.ArrayList(TokenEventRecord),
+) !void {
+    var coverage: RecordCoverage = .empty;
+    defer coverage.deinit(allocator);
+    var records: usize = 0;
+    for (events.items) |event| {
+        if (event.usage_model == null) continue;
+        records += 1;
+        if (!std.mem.eql(u8, event.quantity_state orelse "", "usable")) continue;
+        const usage: UsageTuple = .{
+            event.input_tokens,  event.cached_input_tokens,
+            event.output_tokens, event.reasoning_output_tokens,
+            event.total_tokens,
+        };
+        const entry = try coverage.getOrPut(allocator, usage);
+        entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
+    }
+    if (records == 0) return;
+    var kept: usize = 0;
+    var previous: ?SnapshotKey = null;
+    var previous_dropped = false;
+    for (events.items) |event| {
+        if (event.usage_model != null) {
+            events.items[kept] = event;
+            kept += 1;
+            continue;
+        }
+        const key = SnapshotKey.of(event);
+        const repeat = previous_dropped and std.meta.eql(previous, @as(?SnapshotKey, key));
+        // Short-circuit order matters: a repeat or marker consumes no record, so
+        // records stay available for the snapshots that report them.
+        const drop = repeat or isCompactionMarker(key) or consumeCoverage(&coverage, key.last);
+        previous = key;
+        previous_dropped = drop;
+        if (drop) {
+            var dropped = event;
+            dropped.deinit(allocator);
+        } else {
+            events.items[kept] = event;
+            kept += 1;
+        }
+    }
+    events.shrinkRetainingCapacity(kept);
+}
+
+fn isCompactionMarker(key: SnapshotKey) bool {
+    for (key.last[0..4]) |value| {
+        if (!std.meta.eql(value, @as(?i64, 0))) return false;
+    }
+    const total = key.last[4] orelse return false;
+    return total > 0;
+}
+
+fn consumeCoverage(coverage: *RecordCoverage, usage: UsageTuple) bool {
+    const remaining = coverage.getPtr(usage) orelse return false;
+    if (remaining.* == 0) return false;
+    remaining.* -= 1;
+    return true;
+}
 
 test "cumulative token snapshots become per-turn deltas" {
     var session_tokens: ?i64 = null;
@@ -5999,7 +6111,7 @@ fn parseCodexUsage(
     );
 }
 
-test "Codex usage records emit per-request rows and supersede later snapshots" {
+test "Codex usage records emit per-request rows and supersede covered snapshots" {
     var trace = try parseCodexUsage(std.testing.allocator, codex_usage_record_trace, true);
     defer trace.deinit(std.testing.allocator);
     const events = trace.token_events.items;
@@ -6060,6 +6172,156 @@ test "Codex usage records leave turn and session counters to token_count" {
         const rows: usize = if (include_token_events) 3 else 0;
         try std.testing.expectEqual(rows, trace.token_events.items.len);
     }
+}
+
+/// Ordinal 3 precedes the record that covers it. Ordinal 6 is covered and 7
+/// repeats it. Ordinal 8 is usage no record covers (an older writer continuing
+/// the rollout) and 9 repeats it. Ordinal 11 is the compaction marker.
+const codex_coverage_trace =
+    \\{"type":"session_meta","payload":{"id":"s"}}
+    \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}
+    \\{"type":"event_msg","ordinal":3,"payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":12},"last_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":12}}}}
+    \\{"type":"token_usage_record","ordinal":4,"payload":{"thread_id":"s","turn_id":"t1","response_id":"a","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":12}}}
+    \\{"type":"token_usage_record","ordinal":5,"payload":{"thread_id":"s","turn_id":"t1","response_id":"b","usage":{"input_tokens":20,"cached_input_tokens":5,"output_tokens":3,"reasoning_output_tokens":1,"total_tokens":23}}}
+    \\{"type":"event_msg","ordinal":6,"payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":30,"cached_input_tokens":5,"output_tokens":5,"reasoning_output_tokens":1,"total_tokens":35},"last_token_usage":{"input_tokens":20,"cached_input_tokens":5,"output_tokens":3,"reasoning_output_tokens":1,"total_tokens":23}}}}
+    \\{"type":"event_msg","ordinal":7,"payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":30,"cached_input_tokens":5,"output_tokens":5,"reasoning_output_tokens":1,"total_tokens":35},"last_token_usage":{"input_tokens":20,"cached_input_tokens":5,"output_tokens":3,"reasoning_output_tokens":1,"total_tokens":23}}}}
+    \\{"type":"event_msg","ordinal":8,"payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":45,"cached_input_tokens":5,"output_tokens":9,"reasoning_output_tokens":1,"total_tokens":54},"last_token_usage":{"input_tokens":15,"cached_input_tokens":0,"output_tokens":4,"reasoning_output_tokens":0,"total_tokens":19}}}}
+    \\{"type":"event_msg","ordinal":9,"payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":45,"cached_input_tokens":5,"output_tokens":9,"reasoning_output_tokens":1,"total_tokens":54},"last_token_usage":{"input_tokens":15,"cached_input_tokens":0,"output_tokens":4,"reasoning_output_tokens":0,"total_tokens":19}}}}
+    \\{"type":"compacted","ordinal":10,"payload":{"message":""}}
+    \\{"type":"event_msg","ordinal":11,"payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":45,"cached_input_tokens":5,"output_tokens":9,"reasoning_output_tokens":1,"total_tokens":54},"last_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":7}}}}
+    \\
+;
+
+/// The same snapshots without records: Seq 1.7.0 keeps every row, markers too.
+const codex_no_record_trace =
+    \\{"type":"session_meta","payload":{"id":"s"}}
+    \\{"type":"event_msg","ordinal":2,"payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20,"cached_input_tokens":5,"output_tokens":3,"reasoning_output_tokens":1,"total_tokens":23},"last_token_usage":{"input_tokens":20,"cached_input_tokens":5,"output_tokens":3,"reasoning_output_tokens":1,"total_tokens":23}}}}
+    \\{"type":"event_msg","ordinal":3,"payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20,"cached_input_tokens":5,"output_tokens":3,"reasoning_output_tokens":1,"total_tokens":23},"last_token_usage":{"input_tokens":20,"cached_input_tokens":5,"output_tokens":3,"reasoning_output_tokens":1,"total_tokens":23}}}}
+    \\{"type":"compacted","ordinal":4,"payload":{"message":""}}
+    \\{"type":"event_msg","ordinal":5,"payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20,"cached_input_tokens":5,"output_tokens":3,"reasoning_output_tokens":1,"total_tokens":23},"last_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":7}}}}
+    \\
+;
+
+/// Two records with identical usage.
+const codex_identical_records =
+    \\{"type":"session_meta","payload":{"id":"s"}}
+    \\{"type":"token_usage_record","ordinal":2,"payload":{"thread_id":"s","response_id":"one","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":12}}}
+    \\{"type":"token_usage_record","ordinal":3,"payload":{"thread_id":"s","response_id":"two","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":12}}}
+    \\
+;
+
+/// Snapshots reporting that usage after one, two and three responses.
+const codex_identical_first_snapshot =
+    \\{"type":"event_msg","ordinal":4,"payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":12},"last_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":12}}}}
+    \\
+;
+const codex_identical_first_repeat =
+    \\{"type":"event_msg","ordinal":9,"payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":12},"last_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":12}}}}
+    \\
+;
+const codex_identical_second_snapshot =
+    \\{"type":"event_msg","ordinal":5,"payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20,"cached_input_tokens":0,"output_tokens":4,"reasoning_output_tokens":0,"total_tokens":24},"last_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":12}}}}
+    \\
+;
+const codex_surplus_snapshot_line =
+    \\{"type":"event_msg","ordinal":6,"payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":30,"cached_input_tokens":0,"output_tokens":6,"reasoning_output_tokens":0,"total_tokens":36},"last_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":12}}}}
+    \\
+;
+
+fn expectTokenOrdinals(source: []const u8, expected: []const u64) !void {
+    var trace = try parseCodexUsage(std.testing.allocator, source, true);
+    defer trace.deinit(std.testing.allocator);
+    var ordinals: [16]u64 = undefined;
+    const events = trace.token_events.items;
+    try std.testing.expect(events.len <= ordinals.len);
+    for (events, ordinals[0..events.len]) |event, *ordinal| {
+        ordinal.* = event.persisted_ordinal orelse return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqualSlices(u64, expected, ordinals[0..events.len]);
+}
+
+test "Codex snapshots are dropped by record coverage, not by position" {
+    // 3 and 6 are covered, 7 repeats a dropped snapshot, 11 is a marker; the
+    // uncovered continuation 8 and its repeat 9 remain cumulative rows.
+    try expectTokenOrdinals(codex_coverage_trace, &.{ 4, 5, 8, 9 });
+    // Without records every snapshot remains, including the marker.
+    try expectTokenOrdinals(codex_no_record_trace, &.{ 2, 3, 5 });
+}
+
+test "Codex snapshot coverage consumes one record per snapshot" {
+    const records = codex_identical_records;
+    const first = codex_identical_first_snapshot;
+    const second = codex_identical_second_snapshot;
+    try expectTokenOrdinals(records ++ first ++ second, &.{ 2, 3 });
+    // Two records cover two of three snapshots of the same usage.
+    try expectTokenOrdinals(records ++ first ++ second ++ codex_surplus_snapshot_line, &.{
+        2, 3, 6,
+    });
+    // A repeat of a dropped snapshot consumes no record, so the next snapshot
+    // still finds the second record.
+    try expectTokenOrdinals(records ++ first ++ codex_identical_first_repeat ++ second, &.{
+        2, 3,
+    });
+}
+
+/// One record precedes every turn; another names turn t1 while t2 is current.
+const codex_record_turn_trace =
+    \\{"type":"session_meta","payload":{"id":"s"}}
+    \\{"type":"token_usage_record","payload":{"thread_id":"s","turn_id":"t1","response_id":"early","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}
+    \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}
+    \\{"type":"event_msg","payload":{"type":"agent_message","message":"one"}}
+    \\{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}
+    \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}
+    \\{"type":"token_usage_record","payload":{"thread_id":"s","turn_id":"t1","response_id":"late","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}
+    \\{"type":"event_msg","payload":{"type":"agent_message","message":"two"}}
+    \\{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5,"cached_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":0,"total_tokens":6}}}}
+    \\{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t2"}}
+    \\
+;
+
+test "Codex usage records never change turn structure" {
+    const bare = try withoutUsageRecords(std.testing.allocator, codex_record_turn_trace);
+    defer std.testing.allocator.free(bare);
+    for ([_]bool{ true, false }) |include_token_events| {
+        var trace = try parseCodexUsage(
+            std.testing.allocator,
+            codex_record_turn_trace,
+            include_token_events,
+        );
+        defer trace.deinit(std.testing.allocator);
+        var expected = try parseCodexUsage(std.testing.allocator, bare, include_token_events);
+        defer expected.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 2), expected.turns.items.len);
+        try std.testing.expectEqual(expected.turns.items.len, trace.turns.items.len);
+        for (expected.turns.items, trace.turns.items) |want, got| {
+            try std.testing.expectEqualStrings(want.turn_id, got.turn_id);
+            try std.testing.expectEqual(want.turn_index, got.turn_index);
+            try std.testing.expectEqual(want.status, got.status);
+            try std.testing.expectEqualStrings(want.final_answer.?, got.final_answer.?);
+            try std.testing.expectEqual(want.total_tokens, got.total_tokens);
+        }
+        if (!include_token_events) continue;
+        const events = trace.token_events.items;
+        try std.testing.expectEqual(@as(usize, 3), events.len);
+        try std.testing.expect(events[0].turn_index == null);
+        try std.testing.expectEqual(@as(?i64, 1), events[1].turn_index);
+        // The source event keeps its position in the current turn.
+        const late = trace.occurrences.items[events[1].occurrence_index];
+        try std.testing.expectEqual(@as(?i64, 2), late.turn_index);
+    }
+}
+
+fn withoutUsageRecords(allocator: std.mem.Allocator, source: []const u8) ![]u8 {
+    var kept: std.ArrayList(u8) = .empty;
+    errdefer kept.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.indexOf(u8, line, "\"token_usage_record\"") != null) continue;
+        try kept.appendSlice(allocator, line);
+        try kept.append(allocator, '\n');
+    }
+    return kept.toOwnedSlice(allocator);
 }
 
 const codex_usage_identity_trace =

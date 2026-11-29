@@ -309,11 +309,18 @@ is not authorship. Input includes cached and cache-write tokens; a record is
 `usable` when input, output and total are present with total = input + output,
 cached + cache-write <= input and reasoning <= output, `invalid` when a counter is
 malformed or those relations fail, and `missing` without a core counter or a
-`usage` object (then `has_last_usage` is false). From a rollout's first record on, `token_count` events emit no
-`token_events` row: they repeat usage the records carry, or mark context size
-after compaction. Earlier `token_count` rows remain cumulative, so a resumed
-older rollout keeps its prior usage. Turn and session token fields still come
-from `token_count`.
+`usage` object (then `has_last_usage` is false). A record's `turn_index` is the
+turn its `turn_id` names, else the current turn, else null; records never create
+a turn or move the current one. After the whole rollout is read, a `token_count`
+row is dropped only when records cover it: its last usage equals the usage of a
+usable record that no other snapshot has matched (one record per snapshot,
+before or after it), it exactly repeats the preceding `token_count` and that one
+was dropped, or it marks context size after compaction (zero last usage with a
+positive last total) in a rollout with records. Every other `token_count` row
+stays cumulative, so usage no record covers, such as responses before records
+began or an older writer continuing the rollout, is kept, and a rollout without
+records yields the same rows as before. Turn and session token fields still come
+from every `token_count`.
 
 Worker edges preserve recorded control parents, successful spawn results, and
 started-worker events. Declarations and failed spawns do not establish workers.
