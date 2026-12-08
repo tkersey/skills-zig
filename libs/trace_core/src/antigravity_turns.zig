@@ -13,6 +13,7 @@ pub const State = enum {
     idle,
     awaiting_model,
     awaiting_tools,
+    errored,
     completed,
 };
 
@@ -196,6 +197,10 @@ pub const Machine = struct {
             try self.markAwaitingTools(pos, tool_call_count, content);
             return pos;
         }
+        if (std.mem.eql(u8, status, "RUNNING")) {
+            try self.markAwaitingModel(pos, content);
+            return pos;
+        }
         try self.completeDone(pos, line_number, timestamp, content);
         return pos;
     }
@@ -226,6 +231,9 @@ pub const Machine = struct {
             try self.setCompletedTime(turn, timestamp);
         }
         self.summary_status_reason = "antigravity_error";
+        self.state = .errored;
+        self.pending_tools = 0;
+        self.in_flight_tool = false;
         return pos;
     }
 
@@ -267,8 +275,10 @@ pub const Machine = struct {
     }
 
     fn ensureOpenTurn(self: *Machine, step_index: i64, timestamp: ?[]const u8) !usize {
-        if (self.current_turn) |pos| {
-            if (self.state != .completed) return pos;
+        if (self.pending_opener == null) {
+            if (self.current_turn) |pos| {
+                if (self.state != .completed) return pos;
+            }
         }
         if (self.pending_opener) |*opener| {
             defer self.clearPendingOpener();
@@ -391,6 +401,7 @@ pub const Machine = struct {
     fn markAwaitingTools(self: *Machine, pos: usize, count: usize, content: ?[]const u8) !void {
         if (!self.summary) {
             const turn = &self.trace.turns.items[pos];
+            turn.status = .ongoing;
             turn.tool_count = std.math.add(
                 i64,
                 turn.tool_count,
@@ -398,17 +409,43 @@ pub const Machine = struct {
             ) catch turn.tool_count;
             freeOpt(self.allocator, turn.@"error");
             turn.@"error" = null;
-            if (content) |raw| {
-                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-                if (trimmed.len > 0) {
-                    const preview = try core.previewAlloc(self.allocator, trimmed);
-                    freeOpt(self.allocator, turn.assistant_preview);
-                    turn.assistant_preview = preview;
-                }
-            }
+            freeOpt(self.allocator, turn.aborted_reason);
+            turn.aborted_reason = null;
+            try self.updateInterimPreview(turn, content);
         }
+        self.summary_status_reason = null;
         self.pending_tools = count;
         self.state = .awaiting_tools;
+    }
+
+    fn markAwaitingModel(self: *Machine, pos: usize, content: ?[]const u8) !void {
+        if (!self.summary) {
+            const turn = &self.trace.turns.items[pos];
+            turn.status = .ongoing;
+            freeOpt(self.allocator, turn.@"error");
+            turn.@"error" = null;
+            freeOpt(self.allocator, turn.aborted_reason);
+            turn.aborted_reason = null;
+            try self.updateInterimPreview(turn, content);
+        }
+        self.summary_status_reason = null;
+        self.pending_tools = 0;
+        self.state = .awaiting_model;
+    }
+
+    fn updateInterimPreview(
+        self: *Machine,
+        turn: *core.TurnRecord,
+        content: ?[]const u8,
+    ) !void {
+        if (content) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len > 0) {
+                const preview = try core.previewAlloc(self.allocator, trimmed);
+                freeOpt(self.allocator, turn.assistant_preview);
+                turn.assistant_preview = preview;
+            }
+        }
     }
 
     fn completeDone(
@@ -529,4 +566,181 @@ test "antigravity turn machine handles tool loops, mid-turn system messages, and
     try std.testing.expectEqual(core.TurnStatus.complete, trace.turns.items[0].status);
     try std.testing.expectEqual(@as(?i64, 5000), trace.turns.items[0].duration_ms);
     try std.testing.expect(!trace.session.is_ongoing);
+}
+
+test "antigravity turn machine preserves ERROR_MESSAGE at EOF, across turns, and allows retry" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var err_eof = core.CanonicalSessionTrace{
+        .session = try core.SessionRecord.init(allocator, "err.jsonl"),
+    };
+    defer err_eof.deinit(allocator);
+    var m1 = Machine.init(allocator, &err_eof, .{ .as_of_ns = 10 * std.time.ns_per_s }, false);
+    defer m1.deinit();
+    _ = try m1.onUserInput(0, "2026-12-07T10:00:00Z", "hi");
+    _ = try m1.onErrorMessage(1, "2026-12-07T10:00:01Z", "upstream failure");
+    try m1.finish(io, 10 * std.time.ns_per_s);
+    try std.testing.expectEqual(core.TurnStatus.@"error", err_eof.turns.items[0].status);
+    try std.testing.expectEqualStrings("antigravity_error", err_eof.turns.items[0].status_reason.?);
+    try std.testing.expectEqualStrings("antigravity_error", err_eof.session.status_reason.?);
+    try std.testing.expect(!err_eof.session.is_ongoing);
+
+    var err_next = core.CanonicalSessionTrace{
+        .session = try core.SessionRecord.init(allocator, "err2.jsonl"),
+    };
+    defer err_next.deinit(allocator);
+    var m2 = Machine.init(allocator, &err_next, .{ .as_of_ns = 10 * std.time.ns_per_s }, false);
+    defer m2.deinit();
+    _ = try m2.onUserInput(0, "2026-12-07T10:00:00Z", "first");
+    _ = try m2.onErrorMessage(1, "2026-12-07T10:00:01Z", "boom");
+    _ = try m2.onUserInput(2, "2026-12-07T10:00:02Z", "second");
+    _ = try m2.onErrorMessage(3, "2026-12-07T10:00:03Z", "transient");
+    _ = try m2.onPlannerResponse(
+        4,
+        5,
+        "2026-12-07T10:00:04Z",
+        "DONE",
+        "gemini",
+        "recovered",
+        null,
+        0,
+        .{},
+    );
+    try m2.finish(io, 10 * std.time.ns_per_s);
+    try std.testing.expectEqual(core.TurnStatus.@"error", err_next.turns.items[0].status);
+    try std.testing.expectEqualStrings(
+        "antigravity_error",
+        err_next.turns.items[0].status_reason.?,
+    );
+    try std.testing.expectEqual(core.TurnStatus.complete, err_next.turns.items[1].status);
+    try std.testing.expect(err_next.turns.items[1].@"error" == null);
+}
+
+test "antigravity turn machine treats RUNNING planner response without tool calls as ongoing" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var running = core.CanonicalSessionTrace{
+        .session = try core.SessionRecord.init(allocator, "run.jsonl"),
+    };
+    defer running.deinit(allocator);
+    var m = Machine.init(allocator, &running, .{ .as_of_ns = 10 * std.time.ns_per_s }, false);
+    defer m.deinit();
+    _ = try m.onUserInput(0, "2026-12-07T10:00:00Z", "stream");
+    _ = try m.onPlannerResponse(
+        1,
+        2,
+        "2026-12-07T10:00:01Z",
+        "RUNNING",
+        "gemini",
+        "thinking...",
+        null,
+        0,
+        .{},
+    );
+    try m.finish(io, 10 * std.time.ns_per_s);
+    try std.testing.expectEqual(core.TurnStatus.ongoing, running.turns.items[0].status);
+    try std.testing.expectEqualStrings(
+        "fresh_ongoing_turn",
+        running.turns.items[0].status_reason.?,
+    );
+    try std.testing.expect(running.session.is_ongoing);
+}
+
+const GeneratedStepOutcome = struct {
+    last_was_error: bool,
+    last_was_running: bool,
+};
+
+fn stepGeneratedTurn(
+    m: *Machine,
+    random: std.Random,
+    s: usize,
+    prev: GeneratedStepOutcome,
+) !GeneratedStepOutcome {
+    const step: i64 = @intCast(s);
+    switch (random.uintLessThan(u8, 6)) {
+        0 => {
+            _ = try m.onUserInput(step, "2026-12-07T10:00:00Z", "u");
+            return .{ .last_was_error = false, .last_was_running = false };
+        },
+        1 => {
+            _ = try m.onErrorMessage(step, "2026-12-07T10:00:01Z", "err");
+            return .{ .last_was_error = true, .last_was_running = false };
+        },
+        2 => {
+            _ = try m.onPlannerResponse(
+                step,
+                s + 1,
+                "2026-12-07T10:00:02Z",
+                "RUNNING",
+                "g",
+                "...",
+                null,
+                0,
+                .{},
+            );
+            return .{ .last_was_error = false, .last_was_running = true };
+        },
+        3 => {
+            _ = try m.onPlannerResponse(
+                step,
+                s + 1,
+                "2026-12-07T10:00:02Z",
+                "DONE",
+                "g",
+                "ok",
+                null,
+                0,
+                .{},
+            );
+            return .{ .last_was_error = false, .last_was_running = false };
+        },
+        4 => {
+            _ = try m.onPlannerResponse(
+                step,
+                s + 1,
+                "2026-12-07T10:00:02Z",
+                "DONE",
+                "g",
+                "",
+                null,
+                1,
+                .{},
+            );
+            return .{ .last_was_error = false, .last_was_running = false };
+        },
+        else => {
+            _ = m.onGeneric("DONE");
+            return prev;
+        },
+    }
+}
+
+test "antigravity turn machine satisfies error and running laws across generated sequences" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var prng = std.Random.DefaultPrng.init(0x7051_a911);
+    const random = prng.random();
+    for (0..64) |_| {
+        var trace = core.CanonicalSessionTrace{
+            .session = try core.SessionRecord.init(allocator, "gen.jsonl"),
+        };
+        defer trace.deinit(allocator);
+        var m = Machine.init(allocator, &trace, .{ .as_of_ns = 10 * std.time.ns_per_s }, false);
+        defer m.deinit();
+        var outcome = GeneratedStepOutcome{ .last_was_error = false, .last_was_running = false };
+        const steps = 1 + random.uintLessThan(usize, 14);
+        for (0..steps) |s| outcome = try stepGeneratedTurn(&m, random, s, outcome);
+        try m.finish(io, 10 * std.time.ns_per_s);
+        if (outcome.last_was_error) {
+            const last_turn = trace.turns.items[trace.turns.items.len - 1];
+            try std.testing.expectEqual(core.TurnStatus.@"error", last_turn.status);
+            try std.testing.expectEqualStrings("antigravity_error", trace.session.status_reason.?);
+            try std.testing.expect(!trace.session.is_ongoing);
+        }
+        if (outcome.last_was_running) {
+            try std.testing.expect(trace.session.is_ongoing);
+            try std.testing.expectEqualStrings("fresh_ongoing_turn", trace.session.status_reason.?);
+        }
+    }
 }

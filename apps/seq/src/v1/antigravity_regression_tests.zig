@@ -371,3 +371,128 @@ test "antigravity zst compressed transcript parses session identity and token us
     const zst_tok = zst_parsed.parsed.?.trace.token_events.items[0].total_tokens.?;
     try testing.expectEqual(@as(i64, 12), zst_tok);
 }
+
+test "resolveSessionRepoMatch enforces max_input_bytes on plain and zst files" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+    try testing.expectError(
+        error.ObservationInputByteBoundExceeded,
+        trace_adapter.resolveSessionRepoMatch(
+            testing.io,
+            tmp.dir,
+            allocator,
+            root_rel,
+            .{ .max_input_bytes = 32 },
+            "/Users/tk/work dir/repo",
+        ),
+    );
+    const zst_rel = "brain/" ++ zst_id ++ "/.system_generated/logs/transcript_full.jsonl.zst";
+    try writeFixtureFile(tmp.dir, zst_rel, fx_zst);
+    try testing.expectError(
+        error.ObservationInputByteBoundExceeded,
+        trace_adapter.resolveSessionRepoMatch(
+            testing.io,
+            tmp.dir,
+            allocator,
+            zst_rel,
+            .{ .max_input_bytes = 32 },
+            "/Users/tk/work dir/repo",
+        ),
+    );
+}
+
+test "pruned collection prunes antigravity noise when root targets conversation subdirs" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+    const conv = "brain/" ++ root_id;
+    const sys = conv ++ "/.system_generated";
+    const logs = sys ++ "/logs";
+    try writeFixtureFile(tmp.dir, logs ++ "/chunks/chunk-0.jsonl", "{}\n");
+    try writeFixtureFile(tmp.dir, sys ++ "/steps/step-0.jsonl", "{}\n");
+    try writeFixtureFile(tmp.dir, sys ++ "/subagents/noise.jsonl", "{}\n");
+    try writeFixtureFile(tmp.dir, conv ++ "/scratch/s.jsonl", "{}\n");
+
+    for ([_][]const u8{ conv, sys, logs }) |nested_root| {
+        var paths = try antigravity_native.collectPrunedJsonlPaths(
+            allocator,
+            testing.io,
+            tmp.dir,
+            nested_root,
+            true,
+            false,
+            1024,
+            4096,
+        );
+        defer native.freePaths(allocator, &paths);
+        try testing.expectEqual(@as(usize, 1), paths.items.len);
+        try testing.expectEqualStrings(root_rel, paths.items[0]);
+    }
+}
+
+test "parent-only observation binds parent-read child sidecars into corpus digest and bytes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+
+    var before = try trace_adapter.parseRelationsFileSelected(
+        testing.io,
+        tmp.dir,
+        allocator,
+        &.{ .sessions, .session_edges },
+        root_rel,
+        .{},
+        null,
+    );
+    defer before.parsed.?.deinit(allocator);
+    const digest_before = before.parsed.?.corpus_digest;
+    const mtime_before = before.parsed.?.antigravity_child_sidecars_mtime_digest.?;
+    const bytes_before = before.parsed.?.metrics.bytes_read;
+    try testing.expect(bytes_before > fx_root.len);
+    try testing.expectEqualStrings(
+        "IDLE",
+        before.parsed.?.trace.graph_edges.items[0].worker_status.?,
+    );
+
+    try writeFixtureFile(
+        tmp.dir,
+        root_sidecar_rel,
+        "{\"conversationId\":\"" ++ worker_id ++
+            "\",\"subagentDescriptor\":{\"typeName\":\"research\",\"role\":\"Auditor\"}," ++
+            "\"state\":\"RUNNING\",\"spawnStepIndex\":1," ++
+            "\"workspaceUris\":[\"file:///Users/tk/work%20dir/repo\"]}\n",
+    );
+    var after = try trace_adapter.parseRelationsFileSelected(
+        testing.io,
+        tmp.dir,
+        allocator,
+        &.{ .sessions, .session_edges },
+        root_rel,
+        .{},
+        null,
+    );
+    defer after.parsed.?.deinit(allocator);
+    try testing.expectEqualStrings(
+        "RUNNING",
+        after.parsed.?.trace.graph_edges.items[0].worker_status.?,
+    );
+    try testing.expect(!std.mem.eql(u8, &digest_before, &after.parsed.?.corpus_digest));
+    try testing.expect(after.parsed.?.antigravity_child_sidecars_mtime_digest != null);
+
+    try tmp.dir.deleteFile(testing.io, root_sidecar_rel);
+    var deleted = try trace_adapter.parseRelationsFileSelected(
+        testing.io,
+        tmp.dir,
+        allocator,
+        &.{ .sessions, .session_edges },
+        root_rel,
+        .{},
+        null,
+    );
+    defer deleted.parsed.?.deinit(allocator);
+    try testing.expect(deleted.parsed.?.trace.graph_edges.items[0].worker_status == null);
+    try testing.expect(!std.mem.eql(u8, &digest_before, &deleted.parsed.?.corpus_digest));
+    const mtime_deleted = deleted.parsed.?.antigravity_child_sidecars_mtime_digest.?;
+    try testing.expect(!std.mem.eql(u8, &mtime_before, &mtime_deleted));
+}

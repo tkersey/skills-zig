@@ -5,6 +5,7 @@ pub const SessionInput = trace_core.SessionInput;
 pub const SessionRecord = trace_core.SessionRecord;
 pub const Admission = trace_core.Admission;
 pub const Trace = trace_core.CanonicalSessionTrace;
+pub const codex_adapter_id = "codex-rollout-jsonl/v1";
 pub const claude_adapter_id = trace_core.claude_parser.adapter_id;
 pub const antigravity_adapter_id = trace_core.antigravity_parser.adapter_id;
 pub const AntigravityLimitations = trace_core.antigravity_parser.Limitations;
@@ -196,6 +197,7 @@ pub const ParsedTrace = struct {
     sidecar_mtime_ns: ?i128 = null,
     antigravity_subagent_mtime_ns: ?i128 = null,
     antigravity_annotation_mtime_ns: ?i128 = null,
+    antigravity_child_sidecars_mtime_digest: ?[71]u8 = null,
 
     pub fn deinit(self: *ParsedTrace, allocator: std.mem.Allocator) void {
         self.trace.deinit(allocator);
@@ -208,7 +210,7 @@ pub fn adapterId(trace: *const trace_core.CanonicalSessionTrace) ?[]const u8 {
         .pi => "pi-session-jsonl/v1",
         .claude => trace_core.claude_parser.adapter_id,
         .antigravity => trace_core.antigravity_parser.adapter_id,
-        .codex => "codex-rollout-jsonl/v1",
+        .codex => codex_adapter_id,
         .none => null,
     };
 }
@@ -468,6 +470,10 @@ fn parseSelectedRelations(
             null,
         .antigravity_annotation_mtime_ns = if (trace.antigravity_discovery) |d|
             d.annotation_mtime_ns
+        else
+            null,
+        .antigravity_child_sidecars_mtime_digest = if (trace.antigravity_discovery) |d|
+            d.child_sidecars_mtime_digest
         else
             null,
     };
@@ -876,6 +882,10 @@ fn parseSelectedReader(
             d.annotation_mtime_ns
         else
             null,
+        .antigravity_child_sidecars_mtime_digest = if (trace.antigravity_discovery) |d|
+            d.child_sidecars_mtime_digest
+        else
+            null,
     };
 }
 
@@ -1173,9 +1183,13 @@ pub fn resolveSessionRepoMatch(
     const file = try openTraceFile(io, dir, path);
     defer file.close(io);
     const stat = try file.stat(io);
+    if (!SessionInput.isCompressed(path) and stat.size > options.max_input_bytes) {
+        return error.ObservationInputByteBoundExceeded;
+    }
     var raw = file.reader(io, &.{});
     var input = try SessionInput.init(allocator, path, &raw.interface, options.max_input_bytes);
     defer input.deinit(allocator);
+    var bounded = input.reader().limited(.limited(options.max_input_bytes +| 1), &.{});
     var parse_options = trace_core.TraceParseOptions{
         .ongoing_threshold_secs = options.ongoing_threshold_secs,
         .as_of_ns = options.as_of_ns,
@@ -1194,7 +1208,7 @@ pub fn resolveSessionRepoMatch(
         io,
         allocator,
         path,
-        input.reader(),
+        &bounded.interface,
         stat.mtime.nanoseconds,
         parse_options,
         {},
@@ -1202,10 +1216,17 @@ pub fn resolveSessionRepoMatch(
         &metrics,
     ) catch |err| return input.sourceError(err);
     defer trace.deinit(allocator);
+    if (metrics.bytes_read > options.max_input_bytes) {
+        return error.ObservationInputByteBoundExceeded;
+    }
+    const total_bytes = metrics.bytes_read +| trace.claude_discovery_bytes +|
+        trace.antigravity_discovery_bytes;
+    if (total_bytes > options.max_input_bytes) {
+        return error.ObservationInputByteBoundExceeded;
+    }
     return .{
         .repo_matches = pathMatchesRepo(trace.session.cwd, repo),
-        .bytes_read = metrics.bytes_read +| trace.claude_discovery_bytes +|
-            trace.antigravity_discovery_bytes,
+        .bytes_read = total_bytes,
         .source = trace.source,
         .is_external_worker = trace.session.is_external_worker,
         .cwd_missing = trace.session.cwd == null,
@@ -2174,6 +2195,13 @@ const CorpusHasher = struct {
             self.hasher.update(&.{ sub_state, @intFromBool(missing), ann_state });
             self.hasher.update(&facts.subagent_digest);
             self.hasher.update(&facts.annotation_digest);
+            if (facts.child_sidecars_count > 0) {
+                var count_buf: [8]u8 = undefined;
+                std.mem.writeInt(u64, &count_buf, @intCast(facts.child_sidecars_count), .big);
+                self.hasher.update("\x00antigravity-child-sidecars\x00");
+                self.hasher.update(&count_buf);
+                self.hasher.update(&facts.child_sidecars_digest);
+            }
         }
     }
 

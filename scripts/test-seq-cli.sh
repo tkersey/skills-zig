@@ -460,7 +460,9 @@ jq -e --arg root "$agy_root_id" --arg worker "$agy_worker_id" --arg sub "$agy_su
   length == 3 and
   (map(.session_id) | sort) == [$root, $worker, $sub] and
   all(.[]; .originator == "antigravity" and .cwd == "/Users/tk/work dir/repo") and
-  (map(select(.session_id == $root))[0].thread_name == "Audit \"seq\" adapter")' \
+  (map(select(.session_id == $root))[0].thread_name == "Audit \"seq\" adapter") and
+  (map(select(.session_id == $root))[0].spawned_worker_count == 1) and
+  (map(select(.session_id == $worker))[0].spawned_worker_count == 1)' \
   <<<"$agy_sessions" >/dev/null
 agy_root_path="$agy_app/brain/$agy_root_id/.system_generated/logs/transcript_full.jsonl"
 agy_msgs=$(agy_env query --path "$agy_root_path" \
@@ -524,6 +526,16 @@ agy_repo_obs=$(agy_env observe --definition "$cache_dir/agy-repo-exclusion.json"
 jq -e '.corpus.sessions == 3 and
   (.limitations | index("antigravity_root_cwd_unavailable: 1") != null)' \
   <<<"$agy_repo_obs" >/dev/null
+
+agy_corrupt_id=a0000000-0000-4000-8000-000000000098
+mkdir -p "$agy_app/brain/$agy_corrupt_id/.system_generated/logs"
+printf '{not-valid-json\n' \
+  >"$agy_app/brain/$agy_corrupt_id/.system_generated/logs/transcript_full.jsonl"
+agy_corrupt_obs=$(agy_env observe --definition "$claude_definitions/session-exclusion.json" \
+  --projection rows --source antigravity --param exclude_session_id=none --format json)
+jq -e '.corpus.adapter == "antigravity-transcript-jsonl/v1" and
+  .corpus.sessions == 5 and .corpus.parser_warning_count == 1' <<<"$agy_corrupt_obs" >/dev/null
+rm -rf -- "$agy_app/brain/$agy_corrupt_id"
 
 sym_base="$cache_dir/sym-def-test"
 mkdir -p "$sym_base/real/skills/pkg/definitions/seq" "$sym_base/home/.agents" "$sym_base/home/.claude" \

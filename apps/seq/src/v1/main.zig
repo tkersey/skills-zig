@@ -1690,10 +1690,12 @@ const DiscoveredSessions = struct {
     ) !void {
         const repo = graph.args.selectors.repo orelse return;
         const bound = graph.plans.definition_plan.bounds.max_input_bytes;
+        var resolved_bytes: usize = 0;
         for (self.items) |*item| {
             if (item.identity.source != .antigravity) continue;
             if (!item.identity.repo_matches or item.identity.cwd_known) continue;
-            var options = graph.args.traceOptions(bound);
+            const remaining = bound -| resolved_bytes;
+            var options = graph.args.traceOptions(remaining);
             options.admission = admission;
             if (item.identity.claude_discovery) |*facts| options.claude_discovery = facts;
             if (item.identity.antigravity_discovery) |*facts| options.antigravity_discovery = facts;
@@ -1705,6 +1707,7 @@ const DiscoveredSessions = struct {
                 options,
                 repo,
             );
+            try reserveInputBytes(&resolved_bytes, resolved.bytes_read, bound);
             item.identity.repo_matches = resolved.repo_matches;
             item.identity.cwd_known = true;
             if (resolved.source == .antigravity and
@@ -2069,6 +2072,7 @@ const StreamingGraphState = struct {
                 .claude = parsed.sidecar_mtime_ns,
                 .agy_subagent = parsed.antigravity_subagent_mtime_ns,
                 .agy_annotation = parsed.antigravity_annotation_mtime_ns,
+                .agy_child_sidecars_mtime = parsed.antigravity_child_sidecars_mtime_digest,
             },
         });
         try self.appendPartition(parsed, task, reducer);
@@ -2607,7 +2611,12 @@ const PhysicalMetrics = struct {
         const weak = self.weak_adapter orelse return;
         const strong = self.adapter orelse return;
         if (std.mem.eql(u8, strong, weak)) return;
-        if (std.mem.eql(u8, strong, seq.trace_adapter.claude_adapter_id)) return;
+        if (std.mem.eql(u8, weak, seq.trace_adapter.codex_adapter_id) and
+            (std.mem.eql(u8, strong, seq.trace_adapter.claude_adapter_id) or
+                std.mem.eql(u8, strong, seq.trace_adapter.antigravity_adapter_id)))
+        {
+            return;
+        }
         return error.MixedPhysicalSourceAdapters;
     }
 };
@@ -2865,6 +2874,7 @@ fn admitTraceSession(
             .claude = parsed.sidecar_mtime_ns,
             .agy_subagent = parsed.antigravity_subagent_mtime_ns,
             .agy_annotation = parsed.antigravity_annotation_mtime_ns,
+            .agy_child_sidecars_mtime = parsed.antigravity_child_sidecars_mtime_digest,
         },
     );
 }
@@ -3287,6 +3297,7 @@ const SidecarMtimes = struct {
     claude: ?i128 = null,
     agy_subagent: ?i128 = null,
     agy_annotation: ?i128 = null,
+    agy_child_sidecars_mtime: ?[71]u8 = null,
 };
 
 const SourceMetadataHasher = struct {
@@ -3323,6 +3334,10 @@ const SourceMetadataHasher = struct {
             std.mem.writeInt(i128, &modified, sidecar, .big);
             self.hasher.update("\x00agy-annotation\x00");
             self.hasher.update(&modified);
+        }
+        if (sidecars.agy_child_sidecars_mtime) |digest_bytes| {
+            self.hasher.update("\x00agy-child-sidecars\x00");
+            self.hasher.update(&digest_bytes);
         }
     }
 
@@ -3941,6 +3956,12 @@ test "source metadata identity binds the modification time independently of byte
     agy_ann.add("/session.jsonl", 10, .{ .agy_annotation = 12 });
     try std.testing.expect(!std.mem.eql(u8, &first.digest(), &agy_ann.digest()));
     try std.testing.expect(!std.mem.eql(u8, &agy_sub.digest(), &agy_ann.digest()));
+    var agy_child = SourceMetadataHasher{};
+    agy_child.add("/session.jsonl", 10, .{
+        .agy_child_sidecars_mtime = "sha256:".* ++ @as([64]u8, @splat('a')),
+    });
+    try std.testing.expect(!std.mem.eql(u8, &first.digest(), &agy_child.digest()));
+    try std.testing.expect(!std.mem.eql(u8, &agy_ann.digest(), &agy_child.digest()));
 }
 
 fn testObservation(selectors: seq.native.Options) ObserveArgs {

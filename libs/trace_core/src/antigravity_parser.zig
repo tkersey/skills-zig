@@ -152,6 +152,7 @@ pub const AntigravityParser = struct {
         try self.applyDerivedCwd();
         try self.backfillMetadata();
         self.trace.session.token_usage_observation_count = self.token_observation_count;
+        self.trace.session.spawned_worker_count = @intCast(self.tools.spawned.items.len);
         if (!self.summary) {
             try self.emitTokenEvents();
             try self.emitEdges(io, layout);
@@ -248,7 +249,7 @@ pub const AntigravityParser = struct {
             has_text,
             true,
         );
-        self.token_observation_count += 1;
+        if (quantity.present) self.token_observation_count += 1;
         if (!self.summary and self.options.include_token_events) {
             try self.recordTokenRow(occ_idx, ctx.step_index, ctx.status, model, quantity);
         }
@@ -419,7 +420,9 @@ pub const AntigravityParser = struct {
             try replaceOpt(self.allocator, &self.trace.session.thread_name, title);
         }
         if (facts.parent_cycle) self.trace.session.lineage_conflict = true;
-        if (self.sender_parent != null and facts.subagent_state != .parsed) {
+        if (facts.subagent_state == .unreadable or
+            (self.sender_parent != null and facts.subagent_state != .parsed))
+        {
             self.trace.session.lineage_conflict = true;
             self.trace.antigravity_limitations.worker_parent_unread = true;
             return;
@@ -546,20 +549,22 @@ pub const AntigravityParser = struct {
             }
             try self.trace.graph_edges.append(self.allocator, child_edge);
         }
-        const dir = self.options.sidecar_dir orelse std.Io.Dir.cwd();
+        var child_map: std.StringHashMapUnmanaged(discovery_mod.ChildSidecarRead) = .empty;
+        defer {
+            var it = child_map.valueIterator();
+            while (it.next()) |val| val.deinit(self.allocator);
+            child_map.deinit(self.allocator);
+        }
+        if (layout.brain_base != null and session.session_id != null and
+            self.tools.spawned.items.len > 0)
+        {
+            try self.loadChildSidecars(io, layout.brain_base.?, session.session_id.?, &child_map);
+        }
         for (self.tools.spawned.items) |child| {
-            var sidecar: ?discovery_mod.SubagentInfo = null;
-            defer if (sidecar) |*info| info.deinit(self.allocator);
-            if (layout.brain_base != null and session.session_id != null) {
-                sidecar = try discovery_mod.readChildSidecarForParent(
-                    io,
-                    dir,
-                    self.allocator,
-                    layout.brain_base.?,
-                    session.session_id.?,
-                    child.conversation_id,
-                );
-            }
+            const sidecar = if (child_map.get(child.conversation_id)) |entry|
+                entry.info
+            else
+                null;
             var edge = core.SessionGraphEdge{};
             errdefer edge.deinit(self.allocator);
             edge.parent_session_id = try dupOpt(self.allocator, session.session_id);
@@ -581,9 +586,52 @@ pub const AntigravityParser = struct {
                 if (sidecar) |s| s.state else null,
             );
             try self.trace.graph_edges.append(self.allocator, edge);
-            session.spawned_worker_count += 1;
             if (child.turn_pos) |pos| self.trace.turns.items[pos].spawned_worker_count += 1;
         }
+    }
+
+    fn loadChildSidecars(
+        self: *AntigravityParser,
+        io: std.Io,
+        brain_base: []const u8,
+        parent_id: []const u8,
+        child_map: *std.StringHashMapUnmanaged(discovery_mod.ChildSidecarRead),
+    ) !void {
+        var unique_ids: std.ArrayList([]const u8) = .empty;
+        defer unique_ids.deinit(self.allocator);
+        for (self.tools.spawned.items) |child| {
+            if (child_map.contains(child.conversation_id)) continue;
+            try child_map.put(self.allocator, child.conversation_id, .{});
+            try unique_ids.append(self.allocator, child.conversation_id);
+        }
+        std.mem.sort([]const u8, unique_ids.items, {}, lessThanSlice);
+        const dir = self.options.sidecar_dir orelse std.Io.Dir.cwd();
+        var content_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var mtime_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var total_bytes: usize = 0;
+        for (unique_ids.items) |cid| {
+            var read = try discovery_mod.readChildSidecarForParent(
+                io,
+                dir,
+                self.allocator,
+                brain_base,
+                parent_id,
+                cid,
+            );
+            errdefer read.deinit(self.allocator);
+            hashChildSidecar(&content_hasher, &mtime_hasher, cid, read);
+            total_bytes +|= read.bytes_len;
+            child_map.getPtr(cid).?.* = read;
+        }
+        if (self.trace.antigravity_discovery == null) {
+            self.trace.antigravity_discovery = .{};
+        }
+        const facts = &self.trace.antigravity_discovery.?;
+        facts.child_sidecars_count = unique_ids.items.len;
+        facts.child_sidecars_digest = discovery_mod.digestOfSha256(&content_hasher);
+        facts.child_sidecars_mtime_digest = discovery_mod.digestOfSha256(&mtime_hasher);
+        facts.child_sidecars_bytes = total_bytes;
+        self.trace.antigravity_discovery_bytes +|= total_bytes;
     }
 
     fn warn(self: *AntigravityParser, line: usize, description: []const u8) !void {
@@ -596,6 +644,35 @@ pub const AntigravityParser = struct {
         try self.trace.warnings.append(self.allocator, warning);
     }
 };
+
+fn lessThanSlice(_: void, left: []const u8, right: []const u8) bool {
+    return std.mem.order(u8, left, right) == .lt;
+}
+
+fn hashChildSidecar(
+    content_hasher: *std.crypto.hash.sha2.Sha256,
+    mtime_hasher: *std.crypto.hash.sha2.Sha256,
+    child_id: []const u8,
+    read: discovery_mod.ChildSidecarRead,
+) void {
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, @intCast(child_id.len), .big);
+    const state_byte = [_]u8{@intFromEnum(read.state)};
+    content_hasher.update(&len_buf);
+    content_hasher.update(child_id);
+    content_hasher.update(&state_byte);
+    content_hasher.update(&read.digest);
+
+    mtime_hasher.update(&len_buf);
+    mtime_hasher.update(child_id);
+    mtime_hasher.update(&state_byte);
+    var mtime_buf: [17]u8 = @splat(0);
+    if (read.mtime_ns) |ns| {
+        mtime_buf[0] = 1;
+        std.mem.writeInt(i128, mtime_buf[1..17], ns, .big);
+    }
+    mtime_hasher.update(&mtime_buf);
+}
 
 fn applyTimestamp(
     allocator: std.mem.Allocator,
@@ -785,18 +862,36 @@ test "antigravity sidecars resolve nested workers, tier-2 cwd, annotations, and 
     );
 }
 
+fn generateSpawnPairAlloc(allocator: std.mem.Allocator, step: usize) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"step_index\":{d},\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+            "\"status\":\"DONE\",\"created_at\":\"2026-12-07T10:00:{d:0>2}Z\"," ++
+            "\"model\":\"gemini-3\",\"input_tokens\":4,\"cache_read_tokens\":1," ++
+            "\"output_tokens\":2,\"content\":\"\"," ++
+            "\"tool_calls\":[{{\"name\":\"invoke_subagent\"," ++
+            "\"args\":{{\"TypeName\":\"research\",\"Role\":\"Helper\"}}}}]}}\n" ++
+            "{{\"step_index\":{d},\"source\":\"MODEL\",\"type\":\"GENERIC\"," ++
+            "\"status\":\"DONE\",\"created_at\":\"2026-12-07T10:00:{d:0>2}Z\"," ++
+            "\"content\":\"{{\\\"conversationId\\\":" ++
+            "\\\"60000000-0000-4000-8000-0000000000{d:0>2}\\\"}}\"}}\n",
+        .{ step, step % 60, step + 100, step % 60, step % 99 },
+    );
+}
+
 fn generateSequenceLineAlloc(
     allocator: std.mem.Allocator,
     random: std.Random,
     step: usize,
 ) ![]u8 {
-    return switch (random.uintLessThan(u8, 6)) {
+    const sec = step % 60;
+    return switch (random.uintLessThan(u8, 9)) {
         0 => std.fmt.allocPrint(
             allocator,
             "{{\"step_index\":{d},\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
                 "\"status\":\"DONE\",\"created_at\":\"2026-12-07T10:00:{d:0>2}Z\"," ++
                 "\"content\":\"<USER_REQUEST>u{d}</USER_REQUEST>\"}}\n",
-            .{ step, step % 60, step },
+            .{ step, sec, step },
         ),
         1 => std.fmt.allocPrint(
             allocator,
@@ -804,50 +899,73 @@ fn generateSequenceLineAlloc(
                 "\"status\":\"DONE\",\"created_at\":\"2026-12-07T10:00:{d:0>2}Z\"," ++
                 "\"model\":\"gemini-3\",\"input_tokens\":{d},\"cache_read_tokens\":{d}," ++
                 "\"output_tokens\":{d},\"thinking\":\"HIDE\",\"content\":\"ans{d}\"}}\n",
-            .{ step, step % 60, step + 1, step * 2, step + 3, step },
+            .{ step, sec, step + 1, step * 2, step + 3, step },
         ),
         2 => std.fmt.allocPrint(
             allocator,
             "{{\"step_index\":{d},\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
                 "\"status\":\"CANCELED\",\"created_at\":\"2026-12-07T10:00:{d:0>2}Z\"," ++
-                "\"model\":\"gemini-3\",\"input_tokens\":5,\"cache_read_tokens\":2," ++
-                "\"output_tokens\":1,\"content\":\"\"}}\n",
-            .{ step, step % 60 },
+                "\"model\":\"gemini-3\",\"content\":\"\"}}\n",
+            .{ step, sec },
         ),
         3 => std.fmt.allocPrint(
             allocator,
             "{{\"step_index\":{d},\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\"," ++
                 "\"status\":\"DONE\",\"created_at\":\"2026-12-07T10:00:{d:0>2}Z\"," ++
                 "\"input_tokens\":3,\"cache_read_tokens\":1,\"output_tokens\":1}}\n",
-            .{ step, step % 60 },
+            .{ step, sec },
         ),
         4 => std.fmt.allocPrint(
             allocator,
             "{{\"step_index\":{d},\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
                 "\"status\":\"DONE\",\"created_at\":\"2026-12-07T10:00:{d:0>2}Z\"," ++
                 "\"content\":\"note\"}}\n",
-            .{ step, step % 60 },
+            .{ step, sec },
         ),
-        else => std.fmt.allocPrint(
+        5 => std.fmt.allocPrint(
             allocator,
             "{{\"step_index\":{d},\"source\":\"SYSTEM\",\"type\":\"ERROR_MESSAGE\"," ++
                 "\"status\":\"DONE\",\"created_at\":\"2026-12-07T10:00:{d:0>2}Z\"," ++
                 "\"error\":\"boom\"}}\n",
-            .{ step, step % 60 },
+            .{ step, sec },
+        ),
+        6 => std.fmt.allocPrint(
+            allocator,
+            "{{\"step_index\":{d},\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+                "\"status\":\"RUNNING\",\"created_at\":\"2026-12-07T10:00:{d:0>2}Z\"," ++
+                "\"model\":\"gemini-3\",\"input_tokens\":2,\"cache_read_tokens\":0," ++
+                "\"output_tokens\":1,\"content\":\"partial\"}}\n",
+            .{ step, sec },
+        ),
+        7 => generateSpawnPairAlloc(allocator, step),
+        else => std.fmt.allocPrint(
+            allocator,
+            "{{\"step_index\":{d},\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+                "\"status\":\"ERROR\",\"created_at\":\"2026-12-07T10:00:{d:0>2}Z\"," ++
+                "\"model\":\"gemini-3\",\"error\":\"api_fail\"}}\n",
+            .{ step, sec },
         ),
     };
 }
 
+fn countUsageObservations(events: []const core.TokenEventRecord) usize {
+    var count: usize = 0;
+    for (events) |event| {
+        if (event.has_last_usage) count += 1;
+    }
+    return count;
+}
+
 test "antigravity summary oracle matches full parse across generated step sequences" {
     const allocator = std.testing.allocator;
-    var prng = std.Random.DefaultPrng.init(0xa971_9a01);
+    var prng = std.Random.DefaultPrng.init(0xa971_9a02);
     const random = prng.random();
     const path = "/brain/40000000-0000-4000-8000-000000000004/" ++
         ".system_generated/logs/transcript_full.jsonl";
-    for (0..32) |_| {
+    for (0..64) |_| {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(allocator);
-        const steps = 1 + random.uintLessThan(usize, 12);
+        const steps = 1 + random.uintLessThan(usize, 14);
         for (0..steps) |step| {
             const line = try generateSequenceLineAlloc(allocator, random, step);
             defer allocator.free(line);
@@ -873,14 +991,74 @@ test "antigravity summary oracle matches full parse across generated step sequen
         try std.testing.expectEqual(full.session.total_tokens, summary.session.total_tokens);
         try std.testing.expectEqual(full.session.is_ongoing, summary.session.is_ongoing);
         try std.testing.expectEqual(
+            full.session.spawned_worker_count,
+            summary.session.spawned_worker_count,
+        );
+        try std.testing.expectEqualStrings(
+            full.session.status_reason orelse "",
+            summary.session.status_reason orelse "",
+        );
+        try std.testing.expectEqual(
             full.session.token_usage_observation_count,
             summary.session.token_usage_observation_count,
         );
         try std.testing.expectEqual(
             @as(usize, @intCast(full.session.token_usage_observation_count)),
-            full.token_events.items.len,
+            countUsageObservations(full.token_events.items),
         );
     }
+}
+
+test "antigravity malformed canonical transcript keeps antigravity source and warnings" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const bad_id = "51000000-0000-4000-8000-000000000051";
+    const bad_path = "/brain/" ++ bad_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    var malformed = try core.parseSessionTraceBytes(
+        io,
+        allocator,
+        bad_path,
+        "{not-json\n",
+        0,
+        .{},
+    );
+    defer malformed.deinit(allocator);
+    try std.testing.expectEqual(core.TraceSource.antigravity, malformed.source);
+    try std.testing.expect(malformed.source_unparsed);
+    try std.testing.expectEqualStrings(bad_id, malformed.session.session_id.?);
+    try std.testing.expectEqual(@as(usize, 1), malformed.warnings.items.len);
+}
+
+test "antigravity unreadable sibling-discovered sidecar sets lineage conflict" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p_id = "52000000-0000-4000-8000-000000000052";
+    const c_id = "53000000-0000-4000-8000-000000000053";
+    try tmp.dir.createDirPath(io, "brain/" ++ p_id ++ "/.system_generated/subagents");
+    try tmp.dir.createDirPath(io, "brain/" ++ c_id ++ "/.system_generated/logs");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p_id ++ "/.system_generated/subagents/" ++ c_id ++ ".json",
+        .data = "{broken-sidecar",
+    });
+    const child_log = "brain/" ++ c_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = child_log,
+        .data =
+        \\{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-07T10:00:00Z","content":"no sender here"}
+        \\{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-07T10:00:01Z","model":"gemini-3","input_tokens":5,"cache_read_tokens":0,"output_tokens":2,"content":"ok"}
+        \\
+        ,
+    });
+    var child = try core.parseSessionTrace(io, tmp.dir, allocator, child_log, .{
+        .include_token_events = true,
+        .as_of_ns = 0,
+    });
+    defer child.deinit(allocator);
+    try std.testing.expect(child.session.lineage_conflict);
+    try std.testing.expect(child.antigravity_limitations.worker_parent_unread);
+    try std.testing.expectEqualStrings("unplaced", child.token_events.items[0].request_record.?);
 }
 
 test "antigravity empty canonical transcript and compact warnings are classified cleanly" {

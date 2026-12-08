@@ -1300,7 +1300,7 @@ fn dispatchParsedLine(
 }
 
 fn resolveFinalSource(trace: *CanonicalSessionTrace, state: *const SourceState) !TraceSource {
-    if (state.decided == null and !state.saw_line and
+    if (state.decided == null and !state.saw_record and
         antigravity_parser.PathIdentity.read(trace.session.path).canonical_layout)
     {
         trace.source_unparsed = true;

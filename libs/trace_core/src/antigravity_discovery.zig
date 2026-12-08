@@ -1,4 +1,5 @@
 const std = @import("std");
+const jsonl_stream = @import("jsonl_core");
 const claude_parser = @import("claude_parser.zig");
 const core = @import("root.zig");
 
@@ -13,8 +14,15 @@ const freeOpt = claude_parser.freeOpt;
 pub const sidecar_bytes_max: usize = 64 * 1024;
 pub const parent_probe_max: usize = 4096;
 pub const ancestry_depth_max: usize = 64;
-pub const parent_header_probe_max: usize = 16 * 1024;
+pub const parent_header_line_max: usize = 16 * 1024 * 1024;
 pub const empty_digest: [71]u8 = "sha256:".* ++ @as([64]u8, @splat('0'));
+
+const transcript_variants = [_][]const u8{
+    "transcript_full.jsonl",
+    "transcript_full.jsonl.zst",
+    "transcript.jsonl",
+    "transcript.jsonl.zst",
+};
 
 pub const SidecarState = enum(u8) {
     absent = 0,
@@ -91,6 +99,19 @@ pub const SubagentInfo = struct {
     }
 };
 
+pub const ChildSidecarRead = struct {
+    info: ?SubagentInfo = null,
+    state: SidecarState = .absent,
+    digest: [71]u8 = empty_digest,
+    mtime_ns: ?i128 = null,
+    bytes_len: usize = 0,
+
+    pub fn deinit(self: *ChildSidecarRead, allocator: std.mem.Allocator) void {
+        if (self.info) |*info| info.deinit(allocator);
+        self.* = undefined;
+    }
+};
+
 pub const Discovery = struct {
     subagent_state: SidecarState = .absent,
     subagent_digest: [71]u8 = empty_digest,
@@ -109,9 +130,13 @@ pub const Discovery = struct {
     annotation_mtime_ns: ?i128 = null,
     annotation_bytes: usize = 0,
     title: ?[]u8 = null,
+    child_sidecars_count: usize = 0,
+    child_sidecars_digest: [71]u8 = empty_digest,
+    child_sidecars_mtime_digest: ?[71]u8 = null,
+    child_sidecars_bytes: usize = 0,
 
     pub fn totalBytes(self: Discovery) usize {
-        return self.subagent_bytes +| self.annotation_bytes;
+        return self.subagent_bytes +| self.annotation_bytes +| self.child_sidecars_bytes;
     }
 
     pub fn clone(self: Discovery, allocator: std.mem.Allocator) !Discovery {
@@ -126,6 +151,10 @@ pub const Discovery = struct {
             .annotation_digest = self.annotation_digest,
             .annotation_mtime_ns = self.annotation_mtime_ns,
             .annotation_bytes = self.annotation_bytes,
+            .child_sidecars_count = self.child_sidecars_count,
+            .child_sidecars_digest = self.child_sidecars_digest,
+            .child_sidecars_mtime_digest = self.child_sidecars_mtime_digest,
+            .child_sidecars_bytes = self.child_sidecars_bytes,
         };
         errdefer copy.deinit(allocator);
         copy.parent_id = try dupOpt(allocator, self.parent_id);
@@ -308,7 +337,12 @@ fn readBoundedFile(
         .limited(sidecar_bytes_max + 1),
     ) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            else => return .{ .state = .unreadable, .mtime_ns = stat.mtime.nanoseconds },
+            else => {
+                if (reader.err) |io_err| {
+                    if (io_err == error.Canceled) return error.Canceled;
+                }
+                return .{ .state = .unreadable, .mtime_ns = stat.mtime.nanoseconds };
+            },
         };
     if (bytes.len > sidecar_bytes_max) {
         allocator.free(bytes);
@@ -361,7 +395,7 @@ pub fn readChildSidecarForParent(
     brain_base: []const u8,
     parent_id: []const u8,
     child_id: []const u8,
-) !?SubagentInfo {
+) !ChildSidecarRead {
     const file_name = try std.fmt.allocPrint(allocator, "{s}.json", .{child_id});
     defer allocator.free(file_name);
     const sidecar_path = try std.fs.path.join(
@@ -371,13 +405,24 @@ pub fn readChildSidecarForParent(
     defer allocator.free(sidecar_path);
     var raw = try readBoundedFile(io, dir, allocator, sidecar_path);
     defer raw.deinit(allocator);
-    if (raw.state != .parsed) return null;
-    var info = (try parseSubagentSidecarAlloc(allocator, raw.bytes.?)) orelse return null;
+    var out = ChildSidecarRead{
+        .state = raw.state,
+        .digest = raw.digest,
+        .mtime_ns = raw.mtime_ns,
+        .bytes_len = if (raw.bytes) |b| b.len else 0,
+    };
+    if (raw.state != .parsed) return out;
+    var info = (try parseSubagentSidecarAlloc(allocator, raw.bytes.?)) orelse {
+        out.state = .unreadable;
+        return out;
+    };
     if (!std.mem.eql(u8, info.conversation_id, child_id)) {
         info.deinit(allocator);
-        return null;
+        out.state = .unreadable;
+        return out;
     }
-    return info;
+    out.info = info;
+    return out;
 }
 
 pub fn readDiscovery(
@@ -491,7 +536,10 @@ fn probeSiblingParents(
     var probed: usize = 0;
     var matched_parent: ?[]u8 = null;
     defer freeOpt(allocator, matched_parent);
-    while (iter.next(io) catch return) |entry| {
+    while (iter.next(io) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return,
+    }) |entry| {
         if (entry.kind != .directory or !claude_parser.isUuid(entry.name)) continue;
         if (std.mem.eql(u8, entry.name, child_id)) continue;
         probed += 1;
@@ -501,7 +549,11 @@ fn probeSiblingParents(
             &.{ entry.name, ".system_generated", "subagents", file_name },
         );
         defer allocator.free(rel);
-        const st = brain_dir.statFile(io, rel, .{ .follow_symlinks = false }) catch continue;
+        const st = brain_dir.statFile(io, rel, .{ .follow_symlinks = false }) catch |err|
+            switch (err) {
+                error.Canceled => return err,
+                else => continue,
+            };
         if (st.kind != .file) continue;
         if (matched_parent != null) {
             result.parent_cycle = true;
@@ -528,7 +580,8 @@ fn resolveRootSession(
         for (visited.items) |item| allocator.free(item);
         visited.deinit(allocator);
     }
-    try visited.append(allocator, try allocator.dupe(u8, child_id));
+    try visited.ensureUnusedCapacity(allocator, 1);
+    visited.appendAssumeCapacity(try allocator.dupe(u8, child_id));
     var current = try allocator.dupe(u8, parent_id);
     defer allocator.free(current);
     for (0..ancestry_depth_max) |_| {
@@ -538,7 +591,8 @@ fn resolveRootSession(
                 return;
             }
         }
-        try visited.append(allocator, try allocator.dupe(u8, current));
+        try visited.ensureUnusedCapacity(allocator, 1);
+        visited.appendAssumeCapacity(try allocator.dupe(u8, current));
         const next_parent = (try peekTranscriptSenderAlloc(
             io,
             dir,
@@ -547,17 +601,19 @@ fn resolveRootSession(
             current,
         )) orelse break;
         defer allocator.free(next_parent);
-        var verified = (try readChildSidecarForParent(
+        var verified = try readChildSidecarForParent(
             io,
             dir,
             allocator,
             brain_base,
             next_parent,
             current,
-        )) orelse break;
-        verified.deinit(allocator);
+        );
+        defer verified.deinit(allocator);
+        if (verified.info == null) break;
+        const next_copy = try allocator.dupe(u8, next_parent);
         allocator.free(current);
-        current = try allocator.dupe(u8, next_parent);
+        current = next_copy;
     } else {
         result.parent_cycle = true;
         return;
@@ -572,8 +628,7 @@ fn peekTranscriptSenderAlloc(
     brain_base: []const u8,
     conv_id: []const u8,
 ) !?[]u8 {
-    const names = [_][]const u8{ "transcript_full.jsonl", "transcript.jsonl" };
-    for (names) |name| {
+    for (transcript_variants) |name| {
         const log_path = try std.fs.path.join(
             allocator,
             &.{ brain_base, conv_id, ".system_generated", "logs", name },
@@ -583,28 +638,69 @@ fn peekTranscriptSenderAlloc(
             std.Io.Dir.openFileAbsolute(io, log_path, .{})
         else
             dir.openFile(io, log_path, .{});
-        const file = opened catch continue;
+        const file = opened catch |err| switch (err) {
+            error.Canceled => return err,
+            else => continue,
+        };
         defer file.close(io);
-        var buf: [parent_header_probe_max]u8 = undefined;
-        var reader = file.reader(io, &buf);
-        const line = (reader.interface.takeDelimiter('\n') catch continue) orelse continue;
-        const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (trimmed.len == 0) continue;
-        var parsed = std.json.parseFromSlice(
-            std.json.Value,
-            allocator,
-            trimmed,
-            .{},
-        ) catch continue;
-        defer parsed.deinit();
-        const obj = valueObject(parsed.value) orelse continue;
-        if (!claude_parser.eql(stringField(obj, "type"), "SYSTEM_MESSAGE")) return null;
-        const content = stringField(obj, "content") orelse return null;
-        const sender = @import("antigravity_turns.zig").extractSystemMessageSender(content) orelse
-            return null;
-        return try allocator.dupe(u8, sender);
+        return try readFirstLineSenderAlloc(io, allocator, log_path, file);
     }
     return null;
+}
+
+fn readFirstLineSenderAlloc(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    log_path: []const u8,
+    file: std.Io.File,
+) !?[]u8 {
+    var raw = file.reader(io, &.{});
+    var input = try core.SessionInput.init(
+        allocator,
+        log_path,
+        &raw.interface,
+        parent_header_line_max,
+    );
+    defer input.deinit(allocator);
+    var bounded = input.reader().limited(.limited(parent_header_line_max +| 1), &.{});
+    var lines = try jsonl_stream.Stream.init(allocator, &bounded.interface, .{
+        .max_line_bytes = parent_header_line_max,
+    });
+    defer lines.deinit();
+    var blank_lines: usize = 0;
+    while (blank_lines < 64) : (blank_lines += 1) {
+        const next = lines.next() catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                if (raw.err) |io_err| if (io_err == error.Canceled) return error.Canceled;
+                return null;
+            },
+        };
+        const record = next orelse return null;
+        const trimmed = std.mem.trim(u8, record.bytes, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        return parseSenderFromLineAlloc(allocator, trimmed);
+    }
+    return null;
+}
+
+fn parseSenderFromLineAlloc(allocator: std.mem.Allocator, trimmed: []const u8) !?[]u8 {
+    var parsed = std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        trimmed,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    defer parsed.deinit();
+    const obj = valueObject(parsed.value) orelse return null;
+    if (!claude_parser.eql(stringField(obj, "type"), "SYSTEM_MESSAGE")) return null;
+    const content = stringField(obj, "content") orelse return null;
+    const sender = @import("antigravity_turns.zig").extractSystemMessageSender(content) orelse
+        return null;
+    return try allocator.dupe(u8, sender);
 }
 
 pub fn parentTranscriptPresent(
@@ -616,13 +712,7 @@ pub fn parentTranscriptPresent(
     admission: ?*const core.Admission,
 ) !bool {
     const brain_base = layout.brain_base orelse return false;
-    const candidates = [_][]const u8{
-        "transcript_full.jsonl",
-        "transcript_full.jsonl.zst",
-        "transcript.jsonl",
-        "transcript.jsonl.zst",
-    };
-    for (candidates) |name| {
+    for (transcript_variants) |name| {
         const p = try std.fs.path.join(
             allocator,
             &.{ brain_base, parent_id, ".system_generated", "logs", name },
@@ -634,10 +724,23 @@ pub fn parentTranscriptPresent(
         const st = (if (std.fs.path.isAbsolute(p))
             std.Io.Dir.cwd().statFile(io, p, .{ .follow_symlinks = false })
         else
-            dir.statFile(io, p, .{ .follow_symlinks = false })) catch continue;
+            dir.statFile(io, p, .{ .follow_symlinks = false })) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => continue,
+        };
         if (st.kind == .file) return true;
     }
     return false;
+}
+
+pub fn digestOfSha256(hasher: *std.crypto.hash.sha2.Sha256) [71]u8 {
+    var raw: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hasher.final(&raw);
+    const hex = std.fmt.bytesToHex(raw, .lower);
+    var encoded: [71]u8 = undefined;
+    @memcpy(encoded[0..7], "sha256:");
+    @memcpy(encoded[7..], &hex);
+    return encoded;
 }
 
 fn digestOf(bytes: []const u8) [71]u8 {
@@ -676,4 +779,129 @@ test "antigravity path identity, file URI decoder, and pbtxt title parser" {
     )).?;
     defer allocator.free(title);
     try std.testing.expectEqualStrings("Audit \"seq\"\nline2", title);
+}
+
+fn writeZstdSingleFrameAlloc(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const block: u24 = @as(u24, @intCast(payload.len)) * 8 + 1;
+    try out.appendSlice(allocator, "\x28\xb5\x2f\xfd");
+    try out.appendSlice(allocator, &[_]u8{
+        0x20,
+        @intCast(payload.len),
+        @truncate(block),
+        @truncate(block >> 8),
+        @truncate(block >> 16),
+    });
+    try out.appendSlice(allocator, payload);
+    return out.toOwnedSlice(allocator);
+}
+
+fn setupAncestryFixture(io: std.Io, dir: std.Io.Dir, allocator: std.mem.Allocator) !void {
+    const r_id = "60000000-0000-4000-8000-000000000001";
+    const m1_id = "60000000-0000-4000-8000-000000000002";
+    const g1_id = "60000000-0000-4000-8000-000000000003";
+    const m2_id = "60000000-0000-4000-8000-000000000004";
+    const g2_id = "60000000-0000-4000-8000-000000000005";
+    for ([_][]const u8{ r_id, m1_id, g1_id, m2_id, g2_id }) |cid| {
+        const logs = try std.fmt.allocPrint(allocator, "brain/{s}/.system_generated/logs", .{cid});
+        defer allocator.free(logs);
+        try dir.createDirPath(io, logs);
+        const subs = try std.fmt.allocPrint(
+            allocator,
+            "brain/{s}/.system_generated/subagents",
+            .{cid},
+        );
+        defer allocator.free(subs);
+        try dir.createDirPath(io, subs);
+    }
+    const pairs = [_][2][]const u8{
+        .{ r_id, m1_id },
+        .{ m1_id, g1_id },
+        .{ r_id, m2_id },
+        .{ m2_id, g2_id },
+    };
+    for (pairs) |pair| {
+        const sub = try std.fmt.allocPrint(
+            allocator,
+            "brain/{s}/.system_generated/subagents/{s}.json",
+            .{ pair[0], pair[1] },
+        );
+        defer allocator.free(sub);
+        const data = try std.fmt.allocPrint(
+            allocator,
+            "{{\"conversationId\":\"{s}\",\"state\":\"FINISHED\"}}\n",
+            .{pair[1]},
+        );
+        defer allocator.free(data);
+        try dir.writeFile(io, .{ .sub_path = sub, .data = data });
+    }
+    const m1_line = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"sender=" ++ r_id ++ " go\"}\n";
+    const zst_bytes = try writeZstdSingleFrameAlloc(allocator, m1_line);
+    defer allocator.free(zst_bytes);
+    try dir.writeFile(io, .{
+        .sub_path = "brain/" ++ m1_id ++ "/.system_generated/logs/transcript_full.jsonl.zst",
+        .data = zst_bytes,
+    });
+    const pad = try allocator.alloc(u8, 20 * 1024);
+    defer allocator.free(pad);
+    @memset(pad, 'x');
+    const big_line = try std.fmt.allocPrint(
+        allocator,
+        "{{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+            "\"status\":\"DONE\",\"content\":\"sender={s} {s}\"}}\n",
+        .{ r_id, pad },
+    );
+    defer allocator.free(big_line);
+    try dir.writeFile(io, .{
+        .sub_path = "brain/" ++ m2_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = big_line,
+    });
+}
+
+test "antigravity ancestry walk handles .zst and >16 KiB intermediate worker headers" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try setupAncestryFixture(io, tmp.dir, allocator);
+    const r_id = "60000000-0000-4000-8000-000000000001";
+    const m1_id = "60000000-0000-4000-8000-000000000002";
+    const g1_id = "60000000-0000-4000-8000-000000000003";
+    const m2_id = "60000000-0000-4000-8000-000000000004";
+    const g2_id = "60000000-0000-4000-8000-000000000005";
+    const layout1 = PathIdentity.read(
+        "brain/" ++ g1_id ++ "/.system_generated/logs/transcript_full.jsonl",
+    );
+    var d1 = try readDiscovery(io, tmp.dir, allocator, layout1, m1_id, false);
+    defer d1.deinit(allocator);
+    try std.testing.expectEqualStrings(r_id, d1.root_session_id.?);
+    const layout2 = PathIdentity.read(
+        "brain/" ++ g2_id ++ "/.system_generated/logs/transcript_full.jsonl",
+    );
+    var d2 = try readDiscovery(io, tmp.dir, allocator, layout2, m2_id, false);
+    defer d2.deinit(allocator);
+    try std.testing.expectEqualStrings(r_id, d2.root_session_id.?);
+}
+
+fn exerciseAncestryOom(allocator: std.mem.Allocator, dir: std.Io.Dir) !void {
+    const g1_id = "60000000-0000-4000-8000-000000000003";
+    const m1_id = "60000000-0000-4000-8000-000000000002";
+    const layout = PathIdentity.read(
+        "brain/" ++ g1_id ++ "/.system_generated/logs/transcript_full.jsonl",
+    );
+    var d = try readDiscovery(std.testing.io, dir, allocator, layout, m1_id, false);
+    defer d.deinit(allocator);
+}
+
+test "antigravity ancestry walk propagates OOM and leaks no memory" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try setupAncestryFixture(std.testing.io, tmp.dir, std.testing.allocator);
+    try @import("test_support").checkAllAllocationFailures(
+        std.testing.allocator,
+        exerciseAncestryOom,
+        .{tmp.dir},
+    );
 }

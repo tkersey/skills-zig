@@ -176,18 +176,32 @@ fn nameInList(name: []const u8, list: []const []const u8) bool {
     return false;
 }
 
+fn hasPathComponent(path: []const u8, needle: []const u8) bool {
+    var iter = std.mem.tokenizeAny(u8, path, "/\\");
+    while (iter.next()) |component| {
+        if (std.mem.eql(u8, component, needle)) return true;
+    }
+    return false;
+}
+
 pub fn shouldPruneDirectory(
     name: []const u8,
+    root: []const u8,
     rel_parent: []const u8,
     agy_root: bool,
     has_brain: bool,
 ) bool {
     if (nameInList(name, &system_generated_pruned)) {
-        return agy_root or std.mem.indexOf(u8, rel_parent, ".system_generated") != null;
+        return agy_root or
+            hasPathComponent(rel_parent, ".system_generated") or
+            hasPathComponent(root, ".system_generated");
     }
     if (std.mem.eql(u8, name, "scratch")) {
-        return agy_root or
-            (rel_parent.len > 0 and isUuid(std.fs.path.basename(rel_parent)));
+        const parent_base = if (rel_parent.len > 0)
+            std.fs.path.basename(rel_parent)
+        else
+            std.fs.path.basename(root);
+        return agy_root or isUuid(parent_base);
     }
     if (nameInList(name, &app_root_pruned)) {
         return agy_root or (rel_parent.len == 0 and has_brain);
@@ -307,7 +321,7 @@ fn visitDirectory(
         visited.* += 1;
         if (visited.* > entry_visit_max) return error.SessionTraversalBoundExceeded;
         if (entry.kind == .directory) {
-            if (shouldPruneDirectory(entry.name, rel_dir, agy_root, has_brain)) continue;
+            if (shouldPruneDirectory(entry.name, root, rel_dir, agy_root, has_brain)) continue;
             const child = if (rel_dir.len == 0)
                 try allocator.dupe(u8, entry.name)
             else
@@ -385,7 +399,7 @@ pub fn discoverAntigravityIdentity(
     reads: ?*native.DiscoveryReads,
 ) !?trace_adapter.SessionIdentity {
     return probeAntigravityIdentity(allocator, io, dir, path, reads) catch |err| switch (err) {
-        error.OutOfMemory, error.ObservationMetricOverflow => return err,
+        error.OutOfMemory, error.ObservationMetricOverflow, error.Canceled => return err,
         else => return null,
     };
 }
@@ -491,7 +505,7 @@ fn collectFamilyBfs(
         for (queue.items) |item| allocator.free(item.id);
         queue.deinit(allocator);
     }
-    try enqueueFamilyId(allocator, &visited, &queue, start_id, 0);
+    try enqueueFamilyId(allocator, &visited, &queue, start_id, 0, candidate_max);
     var head: usize = 0;
     while (head < queue.items.len) {
         const cur = queue.items[head];
@@ -505,7 +519,16 @@ fn collectFamilyBfs(
             try paths.append(allocator, p);
         }
         if (cur.depth >= family_depth_max) continue;
-        try enqueueSubagentChildren(allocator, io, dir, brain_base, cur, &visited, &queue);
+        try enqueueSubagentChildren(
+            allocator,
+            io,
+            dir,
+            brain_base,
+            cur,
+            &visited,
+            &queue,
+            candidate_max,
+        );
     }
     std.mem.sort([]u8, paths.items, {}, lessThanPath);
     return paths;
@@ -517,8 +540,10 @@ fn enqueueFamilyId(
     queue: *std.ArrayList(QueueNode),
     id: []const u8,
     depth: usize,
+    candidate_max: usize,
 ) !void {
     if (visited.contains(id)) return;
+    if (visited.count() >= candidate_max *| 4) return error.SessionCandidateBoundExceeded;
     const key = try allocator.dupe(u8, id);
     errdefer allocator.free(key);
     try visited.put(allocator, key, {});
@@ -535,6 +560,7 @@ fn enqueueSubagentChildren(
     cur: QueueNode,
     visited: *std.StringHashMapUnmanaged(void),
     queue: *std.ArrayList(QueueNode),
+    candidate_max: usize,
 ) !void {
     const sub_dir = try std.fs.path.join(
         allocator,
@@ -554,7 +580,7 @@ fn enqueueSubagentChildren(
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
         const stem = entry.name[0 .. entry.name.len - ".json".len];
         if (!isUuid(stem)) continue;
-        try enqueueFamilyId(allocator, visited, queue, stem, cur.depth + 1);
+        try enqueueFamilyId(allocator, visited, queue, stem, cur.depth + 1, candidate_max);
     }
 }
 
