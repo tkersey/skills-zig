@@ -1364,13 +1364,17 @@ fn readMaterializedGraphPaths(
             return error.GraphObservationOpenCodeUnsupported;
         }
         const input_bound = graph.plans.definition_plan.bounds.max_input_bytes;
+        const read_bound = if (selectors.repo != null)
+            input_bound
+        else
+            input_bound -| metrics.corpus_bytes;
         var selected = try seq.trace_adapter.parseRelationsFileSelected(
             graph.io,
             graph.dir,
             graph.allocator,
             rows.relations.items,
             path,
-            graph.traceOptions(input_bound -| metrics.corpus_bytes),
+            graph.traceOptions(read_bound),
             session_selection,
         );
         defer if (selected.parsed) |*parsed| parsed.deinit(graph.allocator);
@@ -1690,22 +1694,9 @@ const DiscoveredSessions = struct {
     ) !void {
         const repo = graph.args.selectors.repo orelse return;
         const bound = graph.plans.definition_plan.bounds.max_input_bytes;
-        const in_scope = try connectedSelectionMask(
-            graph.allocator,
-            self.items,
-            &self.indices,
-            graph.args.selectors.session_id,
-            graph.args.selectors.path,
-            paths,
-        );
-        defer graph.allocator.free(in_scope);
-        for (self.items, 0..) |*item, index| {
+        for (self.items) |*item| {
             if (item.identity.source != .antigravity) continue;
             if (!item.identity.repo_matches or item.identity.cwd_known) continue;
-            if (!in_scope[index]) {
-                item.identity.repo_matches = false;
-                continue;
-            }
             var options = graph.args.traceOptions(bound);
             options.admission = admission;
             if (item.identity.claude_discovery) |*facts| options.claude_discovery = facts;
@@ -2310,82 +2301,6 @@ fn requireDiscoveredSession(discovered: *const DiscoveredSessions, wanted: []con
     return error.SessionNotFound;
 }
 
-fn dsuFind(parent: []usize, start: usize) usize {
-    var cur = start;
-    for (0..parent.len) |_| {
-        if (parent[cur] == cur) break;
-        cur = parent[cur];
-    }
-    var node = start;
-    for (0..parent.len) |_| {
-        const next = parent[node];
-        if (next == cur) break;
-        parent[node] = cur;
-        node = next;
-    }
-    return cur;
-}
-
-fn dsuUnion(parent: []usize, a: usize, b: usize) void {
-    const ra = dsuFind(parent, a);
-    const rb = dsuFind(parent, b);
-    if (ra != rb) parent[rb] = ra;
-}
-
-fn matchesSelectionSeed(
-    session: DiscoveredSession,
-    selected_session_id: ?[]const u8,
-    selected_path: ?[]const u8,
-    paths: []const []const u8,
-) bool {
-    const id_matches = if (selected_session_id) |wanted|
-        if (session.identity.session_id) |actual| std.mem.eql(u8, wanted, actual) else false
-    else
-        false;
-    const path_matches = if (selected_path) |wanted|
-        std.mem.eql(u8, wanted, paths[session.path_index])
-    else
-        false;
-    return id_matches or path_matches;
-}
-
-fn connectedSelectionMask(
-    allocator: std.mem.Allocator,
-    sessions: []const DiscoveredSession,
-    indices: *const std.StringHashMap(usize),
-    selected_session_id: ?[]const u8,
-    selected_path: ?[]const u8,
-    paths: []const []const u8,
-) ![]bool {
-    const mask = try allocator.alloc(bool, sessions.len);
-    errdefer allocator.free(mask);
-    if (selected_session_id == null and selected_path == null) {
-        @memset(mask, true);
-        return mask;
-    }
-    const parent = try allocator.alloc(usize, sessions.len);
-    defer allocator.free(parent);
-    for (parent, 0..) |*slot, idx| slot.* = idx;
-    for (sessions, 0..) |session, idx| {
-        if (session.identity.parent_session_id) |pid| {
-            if (indices.get(pid)) |pidx| dsuUnion(parent, idx, pidx);
-        }
-        if (session.identity.control_parent_session_id) |cpid| {
-            if (indices.get(cpid)) |pidx| dsuUnion(parent, idx, pidx);
-        }
-    }
-    const seed_roots = try allocator.alloc(bool, sessions.len);
-    defer allocator.free(seed_roots);
-    @memset(seed_roots, false);
-    for (sessions, 0..) |session, idx| {
-        if (matchesSelectionSeed(session, selected_session_id, selected_path, paths)) {
-            seed_roots[dsuFind(parent, idx)] = true;
-        }
-    }
-    for (0..sessions.len) |idx| mask[idx] = seed_roots[dsuFind(parent, idx)];
-    return mask;
-}
-
 fn sessionSelectionClosure(
     allocator: std.mem.Allocator,
     sessions: []const DiscoveredSession,
@@ -2878,7 +2793,11 @@ fn feedTraceFile(
     metrics: *PhysicalMetrics,
     admission: *const seq.trace_adapter.Admission,
 ) !seq.execution.Feed {
-    var options = args.traceOptions(bounds.max_input_bytes -| metrics.corpus_bytes);
+    const read_bound = if (args.selectors.repo != null)
+        bounds.max_input_bytes
+    else
+        bounds.max_input_bytes -| metrics.corpus_bytes;
+    var options = args.traceOptions(read_bound);
     options.admission = admission;
     const selected = try seq.trace_adapter.parseFileSelected(
         io,
@@ -5079,14 +4998,14 @@ const phase0_lineage_repo_bound_def =
     \\ "projections":{"rows":{"relation":"out","schema":"test-rows/v1",
     \\   "fields":["session_id"],"renderers":["json"]}},
     \\ "bounds":{"max_rows":10,"max_output_bytes":4096,"max_fold_states":4,
-    \\   "max_input_bytes":600,"max_graph_depth":8,"max_graph_nodes":16}}
+    \\   "max_input_bytes":1100,"max_graph_depth":8,"max_graph_nodes":16}}
 ;
 
 fn writeAntigravityRepoBoundFixture(
     allocator: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
-    in_id: []const u8,
+    in_ids: []const []const u8,
 ) !void {
     try dir.writeFile(io, .{ .sub_path = "def.json", .data = phase0_lineage_repo_bound_def });
     const rejected = [_][]const u8{
@@ -5113,15 +5032,17 @@ fn writeAntigravityRepoBoundFixture(
         "\"content\":\"Created the following subagent:\\n{\\\"conversationId\\\":" ++
         "\\\"90000000-0000-4000-8000-000000000098\\\"," ++
         "\\\"workspaceUris\\\":[\\\"file:///repo-b\\\"]}\"}\n";
-    const in_dir = try std.fs.path.join(
-        allocator,
-        &.{ "corpus/brain", in_id, ".system_generated", "logs" },
-    );
-    defer allocator.free(in_dir);
-    try dir.createDirPath(io, in_dir);
-    const in_path = try std.fs.path.join(allocator, &.{ in_dir, "transcript_full.jsonl" });
-    defer allocator.free(in_path);
-    try dir.writeFile(io, .{ .sub_path = in_path, .data = matching });
+    for (in_ids) |in_id| {
+        const in_dir = try std.fs.path.join(
+            allocator,
+            &.{ "corpus/brain", in_id, ".system_generated", "logs" },
+        );
+        defer allocator.free(in_dir);
+        try dir.createDirPath(io, in_dir);
+        const in_path = try std.fs.path.join(allocator, &.{ in_dir, "transcript_full.jsonl" });
+        defer allocator.free(in_path);
+        try dir.writeFile(io, .{ .sub_path = in_path, .data = matching });
+    }
     for (rejected) |id| {
         const d = try std.fs.path.join(
             allocator,
@@ -5135,13 +5056,14 @@ fn writeAntigravityRepoBoundFixture(
     }
 }
 
-test "streaming --repo does not charge rejected Antigravity roots against max_input_bytes" {
+test "streaming and materialized --repo preserve roots and exclude rejected bytes from bound" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const in_id = "90000000-0000-4000-8000-000000000011";
-    try writeAntigravityRepoBoundFixture(allocator, io, tmp.dir, in_id);
+    const in_id_2 = "90000000-0000-4000-8000-000000000015";
+    try writeAntigravityRepoBoundFixture(allocator, io, tmp.dir, &.{ in_id, in_id_2 });
     const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(root);
     var env = std.process.Environ.Map.init(allocator);
@@ -5173,8 +5095,17 @@ test "streaming --repo does not charge rejected Antigravity roots against max_in
         schedule,
     );
     defer streamed.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 1), streamed.result.row_count);
-    try std.testing.expectEqualStrings(in_id, streamed.result.rows().row(0)[0].string);
+    try std.testing.expectEqual(@as(usize, 2), streamed.result.row_count);
+    var materialized = try executeGraphObservation(
+        io,
+        tmp.dir,
+        allocator,
+        &args,
+        &plans,
+        &bindings,
+    );
+    defer materialized.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), materialized.result.row_count);
     var scoped_args = args;
     scoped_args.selectors.session_id = in_id;
     var scoped = try executeStreamingGraphObservation(
@@ -5188,5 +5119,9 @@ test "streaming --repo does not charge rejected Antigravity roots against max_in
     );
     defer scoped.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), scoped.result.row_count);
-    try std.testing.expect(scoped.discovery_files_opened < streamed.discovery_files_opened);
+    try std.testing.expectEqualStrings(in_id, scoped.result.rows().row(0)[0].string);
+    try std.testing.expectEqualStrings(
+        &streamed.source_metadata_digest,
+        &scoped.source_metadata_digest,
+    );
 }

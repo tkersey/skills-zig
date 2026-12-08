@@ -2242,7 +2242,7 @@ fn collectAntigravityDefaultPaths(
             dir,
             brain,
             false,
-            true,
+            .antigravity,
             session_candidate_max,
             session_entry_visit_max,
             &visited,
@@ -2461,7 +2461,7 @@ fn resolveTargets(
     var paths = if (source == .antigravity and options.root == null)
         try collectAntigravityDefaultRootPaths(allocator, io, dir, options)
     else
-        try collectTargetJsonlPaths(allocator, io, dir, root, options, source == .antigravity);
+        try collectTargetJsonlPaths(allocator, io, dir, root, options, source);
     errdefer freePaths(allocator, &paths);
     if (facts.claude_candidates) {
         try excludeClaudeWorkflowJournals(allocator, io, dir, &paths, options.discovery_reads);
@@ -3038,10 +3038,16 @@ fn collectJsonlPaths(
         dir,
         root,
         require_existing,
-        false,
+        .none,
         session_candidate_max,
         session_entry_visit_max,
     );
+}
+
+fn resolvePruneMode(source: Source, options: Options) antigravity_native.PruneMode {
+    if (source == .antigravity) return .antigravity;
+    if (options.root != null and options.source == null) return .auto;
+    return .none;
 }
 
 fn collectTargetJsonlPaths(
@@ -3050,7 +3056,7 @@ fn collectTargetJsonlPaths(
     dir: std.Io.Dir,
     root: []const u8,
     options: Options,
-    agy_root: bool,
+    source: Source,
 ) !std.ArrayList([]u8) {
     return antigravity_native.collectPrunedJsonlPaths(
         allocator,
@@ -3058,7 +3064,7 @@ fn collectTargetJsonlPaths(
         dir,
         root,
         options.root != null,
-        agy_root,
+        resolvePruneMode(source, options),
         session_candidate_max,
         session_entry_visit_max,
     );

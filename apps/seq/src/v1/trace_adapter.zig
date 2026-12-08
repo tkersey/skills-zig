@@ -2229,6 +2229,9 @@ const CorpusHasher = struct {
                 @intFromBool(missing),
                 ann_state,
                 @intFromBool(facts.parent_cycle),
+                @intFromBool(facts.sibling_probe_unreadable),
+                @intFromBool(facts.sibling_ambiguous),
+                @intFromBool(facts.ancestor_unreadable),
             });
             self.hasher.update(&facts.subagent_digest);
             self.hasher.update(&facts.annotation_digest);

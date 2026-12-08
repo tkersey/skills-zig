@@ -80,21 +80,49 @@ pub const CommandOutput = struct {
     output_text: []const u8,
 };
 
+fn skipCommandBanner(body: []const u8) []const u8 {
+    const trunc_prefix = "The tool's output was truncated";
+    if (!std.mem.startsWith(u8, body, trunc_prefix)) return body;
+    const window = body[0..@min(body.len, 512)];
+    const marker = "truncated:\n";
+    if (std.mem.indexOf(u8, window, marker)) |idx| {
+        return body[idx + marker.len ..];
+    }
+    const marker_crlf = "truncated:\r\n";
+    if (std.mem.indexOf(u8, window, marker_crlf)) |idx| {
+        return body[idx + marker_crlf.len ..];
+    }
+    return body;
+}
+
 pub fn unwrapCommandOutput(body: []const u8) CommandOutput {
-    var exit_code: ?i64 = null;
+    const cmd_slice = skipCommandBanner(body);
     const prefix = "Command exited with code ";
-    if (std.mem.startsWith(u8, body, prefix)) {
-        const after = body[prefix.len..];
-        const end = std.mem.indexOfAny(u8, after, ".\r\n") orelse after.len;
-        exit_code = std.fmt.parseInt(i64, after[0..end], 10) catch null;
+    if (!std.mem.startsWith(u8, cmd_slice, prefix)) {
+        return .{ .exit_code = null, .output_text = body };
     }
-    const marker_two = "\n\nCommand output:\n";
-    if (std.mem.indexOf(u8, body, marker_two)) |idx| {
-        return .{ .exit_code = exit_code, .output_text = body[idx + marker_two.len ..] };
+    const header_end = std.mem.indexOfScalar(u8, cmd_slice, '\n') orelse cmd_slice.len;
+    const after = cmd_slice[prefix.len..header_end];
+    const code_end = std.mem.indexOfAny(u8, after, ".\r\n") orelse after.len;
+    const exit_code = std.fmt.parseInt(i64, after[0..code_end], 10) catch null;
+    if (header_end >= cmd_slice.len) {
+        return .{ .exit_code = exit_code, .output_text = body };
     }
-    const marker_one = "\nCommand output:\n";
-    if (std.mem.indexOf(u8, body, marker_one)) |idx| {
-        return .{ .exit_code = exit_code, .output_text = body[idx + marker_one.len ..] };
+    var rest = cmd_slice[header_end + 1 ..];
+    if (std.mem.startsWith(u8, rest, "\r\n")) {
+        rest = rest[2..];
+    } else if (std.mem.startsWith(u8, rest, "\n")) {
+        rest = rest[1..];
+    }
+    const label = "Command output:";
+    if (std.mem.startsWith(u8, rest, label)) {
+        const after_label = rest[label.len..];
+        if (std.mem.startsWith(u8, after_label, "\r\n")) {
+            return .{ .exit_code = exit_code, .output_text = after_label[2..] };
+        }
+        if (std.mem.startsWith(u8, after_label, "\n")) {
+            return .{ .exit_code = exit_code, .output_text = after_label[1..] };
+        }
     }
     return .{ .exit_code = exit_code, .output_text = body };
 }
@@ -603,4 +631,18 @@ test "antigravity tool envelope and command output unwrappers extract timing and
         spawn.conversation_id,
     );
     try std.testing.expectEqualStrings("file:///Users/tk/workspace/repo", spawn.workspace_uri.?);
+}
+
+test "unwrapCommandOutput handles truncation banner and preserves literal stdout markers" {
+    const truncated = "The tool's output was truncated. Full output saved to /tmp/out.txt.\n" ++
+        "Here is the beginning, truncated:\n" ++
+        "Command exited with code 7.\n\nCommand output:\nreal stdout\n";
+    const parsed = unwrapCommandOutput(truncated);
+    try std.testing.expectEqual(@as(?i64, 7), parsed.exit_code);
+    try std.testing.expectEqualStrings("real stdout\n", parsed.output_text);
+
+    const literal = "some log\n\nCommand output:\nkept body\n";
+    const kept = unwrapCommandOutput(literal);
+    try std.testing.expect(kept.exit_code == null);
+    try std.testing.expectEqualStrings(literal, kept.output_text);
 }

@@ -92,6 +92,8 @@ pub const AntigravityParser = struct {
         line_number: usize,
         line: []const u8,
     ) !void {
+        const is_first_record = !self.first_record_seen and self.trace.warnings.items.len == 0;
+        self.first_record_seen = true;
         const raw_step = integerField(root, "step_index");
         const source = stringField(root, "source");
         const rec_type = stringField(root, "type") orelse "UNKNOWN";
@@ -110,16 +112,21 @@ pub const AntigravityParser = struct {
         };
         if (ctx.step_index == null) {
             try self.warn(line_number, "Antigravity record missing or negative step_index");
-            _ = try self.appendOccurrence(ctx, null, rec_type, null, null, true, false, false);
+            _ = try self.appendOccurrence(ctx, null, rec_type, null, null, true, false);
             return;
         }
         if (source == null or !isAntigravitySource(source.?)) {
             try self.warn(line_number, "Unknown Antigravity record source");
-            _ = try self.appendOccurrence(ctx, null, rec_type, null, null, true, false, false);
+            _ = try self.appendOccurrence(ctx, null, rec_type, null, null, true, false);
             return;
         }
         try self.checkTruncatedFields(root, line_number);
-        try self.captureFirstLineHints(ctx.step_index.?, ctx.rec_type, ctx.content);
+        try self.captureFirstLineHints(
+            is_first_record,
+            ctx.step_index.?,
+            ctx.rec_type,
+            ctx.content,
+        );
         try applyTimestamp(self.allocator, &self.trace.session, ctx.created_at);
         try self.dispatchRecord(ctx);
     }
@@ -152,7 +159,6 @@ pub const AntigravityParser = struct {
             null,
             null,
             true,
-            false,
             false,
         );
     }
@@ -197,17 +203,17 @@ pub const AntigravityParser = struct {
 
     fn captureFirstLineHints(
         self: *AntigravityParser,
+        is_first_record: bool,
         step_index: i64,
         rec_type: []const u8,
         content: ?[]const u8,
     ) !void {
-        if (self.first_record_seen) return;
-        self.first_record_seen = true;
+        if (!is_first_record or step_index != 0) return;
         if (std.mem.eql(u8, rec_type, "USER_INPUT")) {
             self.first_line_is_user_input = true;
             return;
         }
-        if (step_index == 0 and std.mem.eql(u8, rec_type, "SYSTEM_MESSAGE")) {
+        if (std.mem.eql(u8, rec_type, "SYSTEM_MESSAGE")) {
             if (content) |text| {
                 if (turns_mod.extractSystemMessageSender(text)) |sender| {
                     self.sender_parent = try self.allocator.dupe(u8, sender);
@@ -228,7 +234,6 @@ pub const AntigravityParser = struct {
             ctx.content,
             false,
             visible,
-            false,
         );
     }
 
@@ -280,7 +285,6 @@ pub const AntigravityParser = struct {
             if (has_text) ctx.content else null,
             !has_text,
             has_text,
-            true,
         );
         if (quantity.present) self.token_observation_count += 1;
         if (!self.summary and self.options.include_token_events) {
@@ -297,7 +301,6 @@ pub const AntigravityParser = struct {
             null,
             null,
             true,
-            false,
             false,
         );
         try self.tools.finalizeNext(
@@ -326,7 +329,6 @@ pub const AntigravityParser = struct {
             ctx.content,
             true,
             false,
-            false,
         );
         if (turn_pos == null) self.turns.setPendingOpenerOccurrence(occ_idx);
     }
@@ -343,7 +345,6 @@ pub const AntigravityParser = struct {
             "system",
             null,
             true,
-            false,
             false,
         );
         if (quantity.present) {
@@ -370,7 +371,6 @@ pub const AntigravityParser = struct {
             ctx.err_text,
             true,
             false,
-            false,
         );
     }
 
@@ -383,7 +383,6 @@ pub const AntigravityParser = struct {
         text: ?[]const u8,
         private: bool,
         message_visible: bool,
-        redact_thinking: bool,
     ) !?usize {
         if (self.summary or !self.options.include_occurrences) return null;
         const ordinal = self.trace.occurrences.items.len;
@@ -412,7 +411,7 @@ pub const AntigravityParser = struct {
             occ.message_id = try self.allocator.dupe(u8, occ.native_id.?);
         }
         if (self.options.include_occurrence_payloads) {
-            occ.payload_json = if (redact_thinking)
+            occ.payload_json = if (ctx.root.contains("thinking"))
                 try payloadJsonWithoutThinkingAlloc(self.allocator, ctx.root)
             else
                 try std.json.Stringify.valueAlloc(
@@ -478,9 +477,15 @@ pub const AntigravityParser = struct {
         if (facts.title) |title| {
             try replaceOpt(self.allocator, &self.trace.session.thread_name, title);
         }
-        if (facts.parent_cycle) self.trace.session.lineage_conflict = true;
+        if (facts.parent_cycle or facts.ancestor_unreadable or facts.sibling_probe_unreadable) {
+            self.trace.session.lineage_conflict = true;
+        }
+        if (facts.ancestor_unreadable or facts.sibling_probe_unreadable) {
+            self.trace.antigravity_limitations.worker_parent_unread = true;
+        }
         if (layout.canonical_layout and
             (facts.subagent_state == .unreadable or
+                facts.sibling_ambiguous or
                 (self.sender_parent != null and facts.subagent_state != .parsed)))
         {
             self.trace.session.is_external_worker = true;
@@ -497,13 +502,11 @@ pub const AntigravityParser = struct {
             }
             return;
         };
-        try self.applyWorkerParentLineage(io, dir, layout, facts, parent_id);
+        try self.applyWorkerParentLineage(layout, facts, parent_id);
     }
 
     fn applyWorkerParentLineage(
         self: *AntigravityParser,
-        io: std.Io,
-        dir: std.Io.Dir,
         layout: PathIdentity,
         facts: discovery_mod.Discovery,
         parent_id: []const u8,
@@ -519,8 +522,6 @@ pub const AntigravityParser = struct {
         }
         if (self.options.admission != null) {
             const present = try discovery_mod.parentTranscriptPresent(
-                io,
-                dir,
                 self.allocator,
                 layout,
                 parent_id,
@@ -757,12 +758,13 @@ fn cachedDiscoveryMatches(
     sender_parent: ?[]const u8,
     first_line_is_user_input: bool,
 ) bool {
+    if (!given.queried) return false;
+    if (given.queried_first_line_is_user_input != first_line_is_user_input) return false;
     if (sender_parent) |expected| {
-        const actual = given.parent_id orelse return false;
-        return given.subagent_state == .parsed and std.mem.eql(u8, actual, expected);
+        const actual = given.queried_sender_parent orelse return false;
+        return std.mem.eql(u8, actual, expected);
     }
-    if (first_line_is_user_input and given.parent_id != null) return false;
-    return true;
+    return given.queried_sender_parent == null;
 }
 
 fn hashChildSidecar(
@@ -1344,4 +1346,144 @@ test "parser reconciles stale cached discovery when body sender_parent differs" 
     try std.testing.expectEqualStrings(p_id, trace.session.control_parent_session_id.?);
     try std.testing.expectEqualStrings("/repo-fresh", trace.session.cwd.?);
     try std.testing.expect(trace.antigravity_discovery_bytes > 0);
+}
+
+test "parser preserves direct parent on broken ancestor and redacts fallback thinking" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const r_id = "80000000-0000-4000-8000-000000000051";
+    const m_id = "80000000-0000-4000-8000-000000000052";
+    const g_id = "80000000-0000-4000-8000-000000000053";
+    try tmp.dir.createDirPath(io, "brain/" ++ m_id ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "brain/" ++ m_id ++ "/.system_generated/subagents");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ m_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+            "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ r_id ++ " content=go\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ m_id ++ "/.system_generated/subagents/" ++ g_id ++ ".json",
+        .data = "{\"conversationId\":\"" ++ g_id ++
+            "\",\"workspaceUris\":[\"file:///repo-tier1\"]}\n",
+    });
+    const g_body =
+        "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ m_id ++ " content=sub\"}\n" ++
+        "{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\"," ++
+        "\"thinking\":\"SECRET_THOUGHT\",\"content\":\"bad\"}\n";
+    const g_path = "brain/" ++ g_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    var trace = try core.parseSessionTraceBytes(io, allocator, g_path, g_body, 0, .{
+        .sidecar_dir = tmp.dir,
+        .include_occurrences = true,
+        .include_occurrence_payloads = true,
+    });
+    defer trace.deinit(allocator);
+    try std.testing.expectEqualStrings(m_id, trace.session.control_parent_session_id.?);
+    try std.testing.expectEqualStrings("/repo-tier1", trace.session.cwd.?);
+    try std.testing.expect(trace.session.root_session_id == null);
+    try std.testing.expect(trace.session.lineage_conflict);
+    try std.testing.expect(trace.antigravity_limitations.worker_parent_unread);
+    try std.testing.expectEqual(@as(usize, 1), trace.graph_edges.items.len);
+    const payload = trace.occurrences.items[1].payload_json.?;
+    try std.testing.expect(std.mem.indexOf(u8, payload, "SECRET_THOUGHT") == null);
+}
+
+test "parser reuses orphan discovery cache and keeps sibling probe on nonzero USER_INPUT" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p_id = "80000000-0000-4000-8000-000000000061";
+    const c_id = "80000000-0000-4000-8000-000000000062";
+    const w_id = "80000000-0000-4000-8000-000000000063";
+    try tmp.dir.createDirPath(io, "annotations");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "annotations/" ++ c_id ++ ".pbtxt",
+        .data = "title: \"Orphan\"\n",
+    });
+    const c_path = "brain/" ++ c_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    const c_body =
+        "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ p_id ++ " content=sub\"}\n";
+    var cached = try discovery_mod.readDiscovery(
+        io,
+        tmp.dir,
+        allocator,
+        PathIdentity.read(c_path),
+        p_id,
+        false,
+        null,
+    );
+    defer cached.deinit(allocator);
+    var orphan = try core.parseSessionTraceBytes(io, allocator, c_path, c_body, 0, .{
+        .sidecar_dir = tmp.dir,
+        .antigravity_discovery = &cached,
+    });
+    defer orphan.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), orphan.antigravity_discovery_bytes);
+
+    try tmp.dir.createDirPath(io, "brain/" ++ p_id ++ "/.system_generated/subagents");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p_id ++ "/.system_generated/subagents/" ++ w_id ++ ".json",
+        .data = "{\"conversationId\":\"" ++ w_id ++ "\"}\n",
+    });
+    const w_path = "brain/" ++ w_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    const w_body =
+        "{\"step_index\":3,\"source\":\"USER_EXPLICIT\"," ++
+        "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"later\"}\n";
+    var linked = try core.parseSessionTraceBytes(io, allocator, w_path, w_body, 0, .{
+        .sidecar_dir = tmp.dir,
+    });
+    defer linked.deinit(allocator);
+    try std.testing.expectEqualStrings(p_id, linked.session.control_parent_session_id.?);
+}
+
+test "parser distinguishes speculative sibling unreadability from ambiguous worker conflict" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p1 = "80000000-0000-4000-8000-000000000071";
+    const p2 = "80000000-0000-4000-8000-000000000072";
+    const c_id = "80000000-0000-4000-8000-000000000073";
+    const c_path = "brain/" ++ c_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    const body =
+        "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"no sender\"}\n";
+    const probe_fail = discovery_mod.Discovery{
+        .queried = true,
+        .sibling_probe_unreadable = true,
+    };
+    var spec = try core.parseSessionTraceBytes(io, allocator, c_path, body, 0, .{
+        .sidecar_dir = tmp.dir,
+        .antigravity_discovery = &probe_fail,
+    });
+    defer spec.deinit(allocator);
+    try std.testing.expect(!spec.session.is_external_worker);
+    try std.testing.expect(spec.session.parent_relation == null);
+    try std.testing.expect(spec.session.lineage_conflict);
+    try std.testing.expect(spec.antigravity_limitations.worker_parent_unread);
+    try std.testing.expect(spec.session.root_session_id == null);
+
+    try tmp.dir.createDirPath(io, "brain/" ++ p1 ++ "/.system_generated/subagents");
+    try tmp.dir.createDirPath(io, "brain/" ++ p2 ++ "/.system_generated/subagents");
+    const sc = "{\"conversationId\":\"" ++ c_id ++ "\"}\n";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p1 ++ "/.system_generated/subagents/" ++ c_id ++ ".json",
+        .data = sc,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p2 ++ "/.system_generated/subagents/" ++ c_id ++ ".json",
+        .data = sc,
+    });
+    var amb = try core.parseSessionTraceBytes(io, allocator, c_path, body, 0, .{
+        .sidecar_dir = tmp.dir,
+    });
+    defer amb.deinit(allocator);
+    try std.testing.expect(amb.session.is_external_worker);
+    try std.testing.expectEqualStrings("subagent", amb.session.parent_relation.?);
+    try std.testing.expect(amb.session.lineage_conflict);
+    try std.testing.expect(amb.antigravity_limitations.worker_parent_unread);
 }

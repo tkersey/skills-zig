@@ -1,6 +1,7 @@
 const std = @import("std");
 const jsonl_stream = @import("jsonl_core");
 pub const SessionInput = @import("session_input.zig").SessionInput;
+pub const antigravity_discovery = @import("antigravity_discovery.zig");
 pub const antigravity_parser = @import("antigravity_parser.zig");
 pub const claude_parser = @import("claude_parser.zig");
 pub const iso_time = @import("iso_time.zig");

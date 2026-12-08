@@ -20,11 +20,24 @@ pub const State = enum {
 pub fn extractUserRequest(content: []const u8) []const u8 {
     const open_tag = "<USER_REQUEST>";
     const close_tag = "</USER_REQUEST>";
-    if (std.mem.indexOf(u8, content, open_tag)) |open_idx| {
-        const after_open = open_idx + open_tag.len;
-        if (std.mem.indexOfPos(u8, content, after_open, close_tag)) |close_idx| {
-            return std.mem.trim(u8, content[after_open..close_idx], " \t\r\n");
+    const skill_open = "<SKILL>";
+    const skill_close = "</SKILL>";
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, content, cursor, open_tag)) |open_idx| {
+        if (std.mem.indexOfPos(u8, content, cursor, skill_open)) |s_open| {
+            if (s_open < open_idx) {
+                const search_end = s_open + skill_open.len;
+                if (std.mem.indexOfPos(u8, content, search_end, skill_close)) |s_close| {
+                    cursor = s_close + skill_close.len;
+                    continue;
+                }
+            }
         }
+        const after_open = open_idx + open_tag.len;
+        if (std.mem.lastIndexOf(u8, content[after_open..], close_tag)) |rel_close| {
+            return std.mem.trim(u8, content[after_open .. after_open + rel_close], " \t\r\n");
+        }
+        break;
     }
     return std.mem.trim(u8, content, " \t\r\n");
 }
@@ -217,7 +230,7 @@ pub const Machine = struct {
     }
 
     pub fn onGeneric(self: *Machine, status: []const u8) ?usize {
-        if (self.state == .idle or self.state == .completed) return null;
+        if (self.state == .idle or self.state == .completed or self.state == .errored) return null;
         if (std.mem.eql(u8, status, "RUNNING")) self.in_flight_tool = true;
         if (self.pending_tools > 0) {
             self.pending_tools -= 1;
@@ -821,4 +834,24 @@ test "planner ERROR stays recoverable in same turn and retry clears stale comple
     try std.testing.expectEqual(@as(usize, 1), trace.turns.items.len);
     try std.testing.expect(trace.turns.items[0].completed_at == null);
     try std.testing.expect(trace.turns.items[0].duration_ms == null);
+}
+
+test "extractUserRequest skips USER_REQUEST inside SKILL block and onGeneric keeps errored turn" {
+    const wrapped = "<SKILL>Mention <USER_REQUEST>doc</USER_REQUEST></SKILL>\n" ++
+        "<USER_REQUEST>real prompt</USER_REQUEST>";
+    try std.testing.expectEqualStrings("real prompt", extractUserRequest(wrapped));
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var trace = core.CanonicalSessionTrace{
+        .session = try core.SessionRecord.init(allocator, "err-generic.jsonl"),
+    };
+    defer trace.deinit(allocator);
+    var m = Machine.init(allocator, &trace, .{ .as_of_ns = 10 * std.time.ns_per_s }, false);
+    defer m.deinit();
+    _ = try m.onUserInput(0, "2026-12-07T10:00:00Z", "go");
+    _ = try m.onErrorMessage(1, "2026-12-07T10:00:01Z", "boom");
+    try std.testing.expect(m.onGeneric("RUNNING") == null);
+    try m.finish(io, 10 * std.time.ns_per_s);
+    try std.testing.expectEqual(core.TurnStatus.@"error", trace.turns.items[0].status);
 }

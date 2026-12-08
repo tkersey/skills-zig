@@ -169,7 +169,7 @@ test "pruned collection excludes antigravity noise while keeping claude subagent
         tmp.dir,
         ".",
         true,
-        false,
+        .auto,
         1024,
         4096,
     );
@@ -192,7 +192,7 @@ test "pruned collection excludes antigravity noise while keeping claude subagent
         claude_tmp.dir,
         ".",
         true,
-        false,
+        .auto,
         1024,
         4096,
     );
@@ -421,7 +421,7 @@ test "pruned collection prunes antigravity noise when root targets conversation 
             tmp.dir,
             nested_root,
             true,
-            false,
+            .auto,
             1024,
             4096,
         );
@@ -678,4 +678,137 @@ test "direct Antigravity probe admits worker parent and detects standalone ambig
         .{ .source = .antigravity, .session_id = worker_id, .environment = &env },
         true,
     ));
+}
+
+test "antigravity logs allowlist rejects stray jsonl and avoids pre-dedup candidate_max blowup" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id1 = "a0000000-0000-4000-8000-000000000091";
+    const id2 = "a0000000-0000-4000-8000-000000000092";
+    try writeFixtureFile(
+        tmp.dir,
+        "brain/" ++ id1 ++ "/.system_generated/logs/transcript_full.jsonl",
+        fx_root,
+    );
+    try writeFixtureFile(
+        tmp.dir,
+        "brain/" ++ id1 ++ "/.system_generated/logs/transcript.jsonl",
+        fx_root,
+    );
+    try writeFixtureFile(
+        tmp.dir,
+        "brain/" ++ id1 ++ "/.system_generated/logs/debug.jsonl",
+        "{\"debug\":true}\n",
+    );
+    try writeFixtureFile(
+        tmp.dir,
+        "brain/" ++ id2 ++ "/.system_generated/logs/transcript_full.jsonl",
+        fx_root,
+    );
+    try writeFixtureFile(
+        tmp.dir,
+        "brain/" ++ id2 ++ "/.system_generated/logs/transcript.jsonl",
+        fx_root,
+    );
+    var paths = try antigravity_native.collectPrunedJsonlPaths(
+        allocator,
+        testing.io,
+        tmp.dir,
+        "brain",
+        true,
+        .antigravity,
+        2,
+        100,
+    );
+    defer native.freePaths(allocator, &paths);
+    try testing.expectEqual(@as(usize, 2), paths.items.len);
+}
+
+test "antigravity familyPathsAlloc keeps live parent when upstream cycle clears root_session_id" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a_id = "a0000000-0000-4000-8000-000000000093";
+    const b_id = "a0000000-0000-4000-8000-000000000094";
+    const c_id = "a0000000-0000-4000-8000-000000000095";
+    const a_line = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ b_id ++ " content=a\"}\n";
+    const b_line = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ a_id ++ " content=b\"}\n";
+    const c_line = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ b_id ++ " content=c\"}\n";
+    try writeFixtureFile(
+        tmp.dir,
+        "brain/" ++ a_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        a_line,
+    );
+    try writeFixtureFile(
+        tmp.dir,
+        "brain/" ++ b_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        b_line,
+    );
+    const c_path = "brain/" ++ c_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    try writeFixtureFile(tmp.dir, c_path, c_line);
+    try writeFixtureFile(
+        tmp.dir,
+        "brain/" ++ a_id ++ "/.system_generated/subagents/" ++ b_id ++ ".json",
+        "{\"conversationId\":\"" ++ b_id ++ "\"}\n",
+    );
+    try writeFixtureFile(
+        tmp.dir,
+        "brain/" ++ b_id ++ "/.system_generated/subagents/" ++ a_id ++ ".json",
+        "{\"conversationId\":\"" ++ a_id ++ "\"}\n",
+    );
+    try writeFixtureFile(
+        tmp.dir,
+        "brain/" ++ b_id ++ "/.system_generated/subagents/" ++ c_id ++ ".json",
+        "{\"conversationId\":\"" ++ c_id ++ "\"}\n",
+    );
+    var reads = native.DiscoveryReads{};
+    var fam = (try antigravity_native.familyPathsAlloc(
+        allocator,
+        testing.io,
+        tmp.dir,
+        c_path,
+        &reads,
+        16,
+        256,
+    )).?;
+    defer native.freePaths(allocator, &fam);
+    try testing.expectEqual(@as(usize, 3), fam.items.len);
+}
+
+test "pruning preserves non-Antigravity sources and prunes nested appDataDir roots" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "a0000000-0000-4000-8000-000000000096";
+    try writeFixtureFile(tmp.dir, "codex_root/" ++ id ++ "/scratch/session.jsonl", "{}\n");
+    try writeFixtureFile(tmp.dir, "codex_root/brain/rollout.jsonl", "{}\n");
+    try writeFixtureFile(tmp.dir, "codex_root/history.jsonl", "{}\n");
+    var codex_paths = try native.resolveTargetPaths(
+        allocator,
+        testing.io,
+        tmp.dir,
+        .{ .root = "codex_root", .source = .codex },
+        false,
+    );
+    defer native.freePaths(allocator, &codex_paths);
+    try testing.expectEqual(@as(usize, 3), codex_paths.items.len);
+
+    try writeFixtureFile(
+        tmp.dir,
+        "gemini_backup/antigravity-cli/brain/" ++ id ++
+            "/.system_generated/logs/transcript_full.jsonl",
+        fx_root,
+    );
+    try writeFixtureFile(tmp.dir, "gemini_backup/antigravity-cli/history.jsonl", "bad\n");
+    try writeFixtureFile(tmp.dir, "gemini_backup/antigravity-cli/conversations/c.jsonl", "bad\n");
+    var nested = try native.resolveTargetPaths(
+        allocator,
+        testing.io,
+        tmp.dir,
+        .{ .root = "gemini_backup" },
+        false,
+    );
+    defer native.freePaths(allocator, &nested);
+    try testing.expectEqual(@as(usize, 1), nested.items.len);
 }
