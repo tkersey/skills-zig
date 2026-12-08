@@ -17,9 +17,31 @@ pub const State = enum {
     completed,
 };
 
+fn findClosingUserRequest(content: []const u8, after_open: usize) ?usize {
+    const close_tag = "</USER_REQUEST>";
+    const skill_open = "<SKILL>";
+    const skill_close = "</SKILL>";
+    var scan: usize = after_open;
+    var last_close: ?usize = null;
+    while (std.mem.indexOfPos(u8, content, scan, close_tag)) |close_idx| {
+        if (std.mem.indexOfPos(u8, content, scan, skill_open)) |s_open| {
+            if (s_open < close_idx) {
+                const search_end = s_open + skill_open.len;
+                if (std.mem.indexOfPos(u8, content, search_end, skill_close)) |s_close| {
+                    scan = s_close + skill_close.len;
+                    continue;
+                }
+                if (last_close != null) break;
+            }
+        }
+        last_close = close_idx;
+        scan = close_idx + close_tag.len;
+    }
+    return last_close;
+}
+
 pub fn extractUserRequest(content: []const u8) []const u8 {
     const open_tag = "<USER_REQUEST>";
-    const close_tag = "</USER_REQUEST>";
     const skill_open = "<SKILL>";
     const skill_close = "</SKILL>";
     var cursor: usize = 0;
@@ -34,8 +56,8 @@ pub fn extractUserRequest(content: []const u8) []const u8 {
             }
         }
         const after_open = open_idx + open_tag.len;
-        if (std.mem.lastIndexOf(u8, content[after_open..], close_tag)) |rel_close| {
-            return std.mem.trim(u8, content[after_open .. after_open + rel_close], " \t\r\n");
+        if (findClosingUserRequest(content, after_open)) |close_idx| {
+            return std.mem.trim(u8, content[after_open..close_idx], " \t\r\n");
         }
         break;
     }
@@ -840,6 +862,22 @@ test "extractUserRequest skips USER_REQUEST inside SKILL block and onGeneric kee
     const wrapped = "<SKILL>Mention <USER_REQUEST>doc</USER_REQUEST></SKILL>\n" ++
         "<USER_REQUEST>real prompt</USER_REQUEST>";
     try std.testing.expectEqualStrings("real prompt", extractUserRequest(wrapped));
+
+    const trailing_skill = "<USER_REQUEST>\n  build seq  \n</USER_REQUEST>\n" ++
+        "<SKILL>Strip <USER_REQUEST> and </USER_REQUEST> tags</SKILL>";
+    try std.testing.expectEqualStrings("build seq", extractUserRequest(trailing_skill));
+
+    const embedded_skill = "<USER_REQUEST>Handle <SKILL>foo</SKILL> safely</USER_REQUEST>";
+    try std.testing.expectEqualStrings(
+        "Handle <SKILL>foo</SKILL> safely",
+        extractUserRequest(embedded_skill),
+    );
+
+    const quoted_close = "<USER_REQUEST>fix </USER_REQUEST> tag</USER_REQUEST>";
+    try std.testing.expectEqualStrings("fix </USER_REQUEST> tag", extractUserRequest(quoted_close));
+
+    const unclosed_trailing = "<USER_REQUEST>hi</USER_REQUEST>\n<SKILL>cut </USER_REQUEST>";
+    try std.testing.expectEqualStrings("hi", extractUserRequest(unclosed_trailing));
 
     const allocator = std.testing.allocator;
     const io = std.testing.io;

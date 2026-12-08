@@ -222,6 +222,14 @@ fn brainDirHasUuidEntry(
     return false;
 }
 
+fn probePrunedMarkerDir(io: std.Io, handle: std.Io.Dir, name: []const u8) !bool {
+    const kind = statPathKindNoSymlink(io, handle, name) catch |err| switch (err) {
+        error.AccessDenied => return false,
+        else => return err,
+    };
+    return kind == .directory;
+}
+
 fn isAntigravityAppDir(
     io: std.Io,
     handle: std.Io.Dir,
@@ -233,8 +241,8 @@ fn isAntigravityAppDir(
     const kind = (try statPathKindNoSymlink(io, handle, "brain")) orelse return false;
     if (kind != .directory) return false;
     if (prune_mode == .antigravity) return true;
-    if (try dirExists(io, handle, "annotations")) return true;
-    if (try dirExists(io, handle, "conversations")) return true;
+    if (try probePrunedMarkerDir(io, handle, "annotations")) return true;
+    if (try probePrunedMarkerDir(io, handle, "conversations")) return true;
     return try brainDirHasUuidEntry(io, handle, visited, entry_visit_max);
 }
 
@@ -596,6 +604,11 @@ fn collectFallbackFamilySeedsAlloc(
         allocator.free(cur);
         next_parent = next_copy;
     }
+    if (hops == family_depth_max) {
+        if (next_parent) |rem| {
+            if (!containsId(seeds.items, rem)) return error.SessionTraversalBoundExceeded;
+        }
+    }
     return seeds;
 }
 
@@ -798,10 +811,23 @@ fn collectFamilyBfs(
         .entry_visit_max = entry_visit_max,
     };
     defer state.deinit();
-    for (seeds) |seed| {
-        try enqueueFamilyId(allocator, &state.visited, &state.queue, seed, 0, candidate_max);
+    var idx = seeds.len;
+    while (idx > 0) {
+        idx -= 1;
+        const seed = seeds[idx];
+        if (state.visited.contains(seed)) continue;
+        const seed_depth = (seeds.len - 1) - idx;
+        if (seed_depth > family_depth_max) return error.SessionTraversalBoundExceeded;
+        try enqueueFamilyId(
+            allocator,
+            &state.visited,
+            &state.queue,
+            seed,
+            seed_depth,
+            candidate_max,
+        );
+        try state.drain(&paths);
     }
-    try state.drain(&paths);
     if (!state.visited.contains(selected_id)) {
         try enqueueFamilyId(
             allocator,
@@ -1102,5 +1128,125 @@ test "familyPathsAlloc fails closed when descendant depth exceeds family_depth_m
     try std.testing.expectError(
         error.SessionTraversalBoundExceeded,
         familyPathsAlloc(allocator, io, tmp.dir, root_log, &reads, 256, 4096),
+    );
+}
+
+test "collectPrunedJsonlPaths skips chmod 000 annotations and conversations under auto root" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "b0000000-0000-4000-8000-000000000001";
+    const log_dir = "app/brain/" ++ id ++ "/.system_generated/logs";
+    try tmp.dir.createDirPath(io, log_dir);
+    try tmp.dir.createDirPath(io, "app/annotations");
+    try tmp.dir.createDirPath(io, "app/conversations");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = log_dir ++ "/transcript_full.jsonl",
+        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+            "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"ok\"}\n",
+    });
+    var ann = try tmp.dir.openDir(io, "app/annotations", .{});
+    defer ann.close(io);
+    var conv = try tmp.dir.openDir(io, "app/conversations", .{});
+    defer conv.close(io);
+    try ann.setPermissions(io, .fromMode(0o000));
+    defer ann.setPermissions(io, .fromMode(0o700)) catch |err| {
+        std.debug.panic("restore annotations permissions: {t}", .{err});
+    };
+    try conv.setPermissions(io, .fromMode(0o000));
+    defer conv.setPermissions(io, .fromMode(0o700)) catch |err| {
+        std.debug.panic("restore conversations permissions: {t}", .{err});
+    };
+    const root = try tmp.dir.realPathFileAlloc(io, "app", allocator);
+    defer allocator.free(root);
+    var paths = try collectPrunedJsonlPaths(allocator, io, tmp.dir, root, true, .auto, 64, 4096);
+    defer native.freePaths(allocator, &paths);
+    try std.testing.expectEqual(@as(usize, 1), paths.items.len);
+}
+
+fn writeLinearWorkerChain(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    ids: []const [36]u8,
+) !void {
+    for (ids, 0..) |id, idx| {
+        const log_dir = try std.fs.path.join(
+            allocator,
+            &.{ "brain", &id, ".system_generated", "logs" },
+        );
+        defer allocator.free(log_dir);
+        try dir.createDirPath(io, log_dir);
+        const log_path = try std.fs.path.join(allocator, &.{ log_dir, "transcript_full.jsonl" });
+        defer allocator.free(log_path);
+        const log_body = if (idx == 0)
+            try allocator.dupe(
+                u8,
+                "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+                    "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"root\"}\n",
+            )
+        else
+            try std.fmt.allocPrint(
+                allocator,
+                "{{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+                    "\"status\":\"DONE\",\"content\":\"[Message] sender={s} content=go\"}}\n",
+                .{&ids[idx - 1]},
+            );
+        defer allocator.free(log_body);
+        try dir.writeFile(io, .{ .sub_path = log_path, .data = log_body });
+        if (idx + 1 == ids.len) continue;
+        const sub_dir = try std.fs.path.join(
+            allocator,
+            &.{ "brain", &id, ".system_generated", "subagents" },
+        );
+        defer allocator.free(sub_dir);
+        try dir.createDirPath(io, sub_dir);
+        const sidecar = try std.fmt.allocPrint(
+            allocator,
+            "{s}/{s}.json",
+            .{ sub_dir, &ids[idx + 1] },
+        );
+        defer allocator.free(sidecar);
+        const body = try std.fmt.allocPrint(
+            allocator,
+            "{{\"conversationId\":\"{s}\"}}\n",
+            .{&ids[idx + 1]},
+        );
+        defer allocator.free(body);
+        try dir.writeFile(io, .{ .sub_path = sidecar, .data = body });
+    }
+}
+
+test "familyPathsAlloc fails closed on fallback leaf and midpoint queries over family_depth_max" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ids: [family_depth_max + 3][36]u8 = undefined;
+    for (&ids, 0..) |*slot, idx| {
+        _ = try std.fmt.bufPrint(slot, "c0000000-0000-4000-8000-{d:0>12}", .{idx + 1});
+    }
+    try writeLinearWorkerChain(allocator, io, tmp.dir, &ids);
+    const leaf_log = try std.fs.path.join(
+        allocator,
+        &.{ "brain", &ids[ids.len - 1], ".system_generated", "logs", "transcript_full.jsonl" },
+    );
+    defer allocator.free(leaf_log);
+    const mid_id = &ids[family_depth_max / 2];
+    const mid_log = try std.fs.path.join(
+        allocator,
+        &.{ "brain", mid_id, ".system_generated", "logs", "transcript_full.jsonl" },
+    );
+    defer allocator.free(mid_log);
+    var leaf_reads = native.DiscoveryReads{};
+    try std.testing.expectError(
+        error.SessionTraversalBoundExceeded,
+        familyPathsAlloc(allocator, io, tmp.dir, leaf_log, &leaf_reads, 256, 4096),
+    );
+    var mid_reads = native.DiscoveryReads{};
+    try std.testing.expectError(
+        error.SessionTraversalBoundExceeded,
+        familyPathsAlloc(allocator, io, tmp.dir, mid_log, &mid_reads, 256, 4096),
     );
 }

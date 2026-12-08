@@ -5075,7 +5075,7 @@ test "streaming and materialized --repo preserve roots and exclude rejected byte
     defer allocator.free(corpus_root);
     var args = testObservation(.{ .root = corpus_root, .repo = "/repo-a", .environment = &env });
     args.projection = "rows";
-    const bindings = definition_core.parameters.Bindings{
+    const bindings: definition_core.parameters.Bindings = .{
         .items = &.{},
         .values_digest = @splat('0'),
     };
@@ -5096,7 +5096,7 @@ test "streaming and materialized --repo preserve roots and exclude rejected byte
     );
     defer streamed.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), streamed.result.row_count);
-    var materialized = try executeGraphObservation(
+    var materialized = try executeMaterializedGraphObservation(
         io,
         tmp.dir,
         allocator,
@@ -5106,6 +5106,8 @@ test "streaming and materialized --repo preserve roots and exclude rejected byte
     );
     defer materialized.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), materialized.result.row_count);
+    try std.testing.expectEqual(@as(usize, 2), materialized.corpus_files);
+    try std.testing.expect(materialized.discovery_files_opened >= 3);
     var scoped_args = args;
     scoped_args.selectors.session_id = in_id;
     var scoped = try executeStreamingGraphObservation(
@@ -5120,8 +5122,6 @@ test "streaming and materialized --repo preserve roots and exclude rejected byte
     defer scoped.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), scoped.result.row_count);
     try std.testing.expectEqualStrings(in_id, scoped.result.rows().row(0)[0].string);
-    try std.testing.expectEqualStrings(
-        &streamed.source_metadata_digest,
-        &scoped.source_metadata_digest,
-    );
+    const d1 = &streamed.source_metadata_digest;
+    try std.testing.expectEqualStrings(d1, &scoped.source_metadata_digest);
 }
