@@ -1,6 +1,7 @@
 const std = @import("std");
 const definition_core = @import("definition_core");
 const trace_core = @import("trace_core");
+const antigravity_native = @import("antigravity_native.zig");
 const execution = @import("execution.zig");
 const native_plan = @import("plan.zig");
 const opencode_adapter = @import("opencode_adapter.zig");
@@ -47,45 +48,46 @@ pub const Command = enum {
 pub fn help(command: Command) []const u8 {
     return switch (command) {
         .sessions =>
-        \\usage: seq sessions [--source codex|claude-code|pi | --root <dir>] [--repo <dir>]
-        \\  [--contains <text>] [--since <time>] [--until <time>]
+        \\usage: seq sessions [--source codex|claude-code|antigravity|pi | --root <dir>]
+        \\  [--repo <dir>] [--contains <text>] [--since <time>] [--until <time>]
         \\  [--last <duration>] [--limit <rows>] [--format json]
         \\
         ,
         .turns =>
-        \\usage: seq turns [--source codex|claude-code|pi | --root <dir>] [--session-id <id> | --path <file>]
-        \\  [--contains <text>] [--status <status>] [--since <time>]
-        \\  [--until <time>] [--last <duration>] [--limit <rows>]
+        \\usage: seq turns [--source codex|claude-code|antigravity|pi | --root <dir>]
+        \\  [--session-id <id> | --path <file>] [--contains <text>] [--status <status>]
+        \\  [--since <time>] [--until <time>] [--last <duration>] [--limit <rows>]
         \\  [--format json]
         \\
         ,
         .session_detail =>
-        \\usage: seq session-detail [--source codex|claude-code|pi | --root <dir>]
+        \\usage: seq session-detail [--source codex|claude-code|antigravity|pi | --root <dir>]
         \\  [--session-id <id> | --path <file>] [--format json]
         \\
         ,
         .tool_lifecycle =>
-        \\usage: seq tool-lifecycle [--source codex|claude-code|pi | --root <dir>]
+        \\usage: seq tool-lifecycle [--source codex|claude-code|antigravity|pi | --root <dir>]
         \\  [--session-id <id> | --path <file>] [--limit <rows>]
         \\  [--format json]
         \\
         ,
         .session_graph =>
-        \\usage: seq session-graph [--source codex|claude-code|pi | --root <dir>]
+        \\usage: seq session-graph [--source codex|claude-code|antigravity|pi | --root <dir>]
         \\  [--session-id <id> | --path <file>] [--limit <rows>]
         \\  [--format json|dot]
         \\
         ,
         .tail =>
-        \\usage: seq tail --once [--source codex|claude-code|pi | --root <dir>]
+        \\usage: seq tail --once [--source codex|claude-code|antigravity|pi | --root <dir>]
         \\  [--current | --session-id <id> | --path <file>]
         \\  [--limit <rows>] [--format json]
         \\
         ,
         .find_session =>
         \\usage: seq find-session (--prompt <text> | --session-id <id>)
-        \\  [--source codex|claude-code|pi | --root <dir>] [--since <time>] [--until <time>]
-        \\  [--last <duration>] [--limit <rows>] [--format json]
+        \\  [--source codex|claude-code|antigravity|pi | --root <dir>]
+        \\  [--since <time>] [--until <time>] [--last <duration>]
+        \\  [--limit <rows>] [--format json]
         \\
         ,
         .datasets =>
@@ -97,14 +99,16 @@ pub fn help(command: Command) []const u8 {
         \\
         ,
         .query =>
-        \\usage: seq query --spec <json|@file> [--source codex|claude-code|pi | --root <dir>]
+        \\usage: seq query --spec <json|@file>
+        \\  [--source codex|claude-code|antigravity|pi | --root <dir>]
         \\  [--session-id <id> | --path <file>] [--repo <dir>]
         \\  [--since <time>] [--until <time>] [--last <duration>]
         \\  [--format json]
         \\
         ,
         .index =>
-        \\usage: seq index [build|refresh|status] [--source codex|claude-code|pi | --root <dir>]
+        \\usage: seq index [build|refresh|status]
+        \\  [--source codex|claude-code|antigravity|pi | --root <dir>]
         \\  [--format json]
         \\
         ,
@@ -127,11 +131,13 @@ const Format = enum {
 pub const Source = enum {
     codex,
     claude_code,
+    antigravity,
     pi,
 
     pub fn parse(raw: []const u8) !Source {
         if (std.mem.eql(u8, raw, "codex")) return .codex;
         if (std.mem.eql(u8, raw, "claude-code")) return .claude_code;
+        if (std.mem.eql(u8, raw, "antigravity")) return .antigravity;
         if (std.mem.eql(u8, raw, "pi")) return .pi;
         return error.UnsupportedSourceSelector;
     }
@@ -743,6 +749,11 @@ const GraphEdgeView = struct {
     worker: []const u8,
     call: ?[]const u8,
     claude: bool = true,
+    antigravity: bool = false,
+
+    fn reconciled(self: GraphEdgeView) bool {
+        return self.claude or self.antigravity;
+    }
 };
 
 fn runSessionGraph(
@@ -766,7 +777,7 @@ fn runSessionGraph(
     var edges: std.ArrayList(GraphEdgeView) = .empty;
     var corpus = GraphCorpus{};
     for (paths.items) |path| {
-        if (!corpus.claude and edges.items.len >= options.limit) break;
+        if (!corpus.reconciled() and edges.items.len >= options.limit) break;
         if (opencode_adapter.recognizes(path)) continue;
         var trace = trace_core.parseSessionTrace(
             io,
@@ -786,26 +797,37 @@ fn runSessionGraph(
                 .worker = try arena.dupe(u8, worker),
                 .call = if (edge.call_id) |call| try arena.dupe(u8, call) else null,
                 .claude = trace.source == .claude,
+                .antigravity = trace.source == .antigravity,
             });
         }
     }
-    const claude_graph = corpus.claude and !corpus.other;
-    const graph_name = if (claude_graph) "claude_sessions" else "codex_sessions";
-    try writer.print("digraph {s} {{\n", .{graph_name});
+    try writer.print("digraph {s} {{\n", .{corpus.graphName()});
     try writeReconciledEdges(arena, writer, edges.items, options.limit);
     try writer.writeAll("}\n");
 }
 
 const GraphCorpus = struct {
     claude: bool = false,
+    antigravity: bool = false,
     other: bool = false,
 
     fn note(self: *GraphCorpus, source: trace_core.TraceSource) void {
         switch (source) {
             .claude => self.claude = true,
+            .antigravity => self.antigravity = true,
             .codex, .pi => self.other = true,
             .none => {},
         }
+    }
+
+    fn reconciled(self: GraphCorpus) bool {
+        return self.claude or self.antigravity;
+    }
+
+    fn graphName(self: GraphCorpus) []const u8 {
+        if (self.claude and !self.antigravity and !self.other) return "claude_sessions";
+        if (self.antigravity and !self.claude and !self.other) return "antigravity_sessions";
+        return "codex_sessions";
     }
 };
 
@@ -821,8 +843,13 @@ fn writeReconciledEdges(
     limit: usize,
 ) !void {
     var workers: std.StringHashMapUnmanaged(WorkerAssertion) = .empty;
+    var agy_called_pairs: std.StringHashMapUnmanaged(void) = .empty;
     for (edges) |edge| {
-        if (!edge.claude) continue;
+        if (!edge.reconciled()) continue;
+        if (edge.antigravity and edge.call != null) {
+            const pair = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ edge.parent, edge.worker });
+            try agy_called_pairs.put(arena, pair, {});
+        }
         const entry = try workers.getOrPut(arena, edge.worker);
         if (!entry.found_existing) {
             entry.value_ptr.* = .{ .parent = edge.parent };
@@ -836,10 +863,14 @@ fn writeReconciledEdges(
     var count: usize = 0;
     for (edges) |edge| {
         if (count == limit) break;
-        if (!edge.claude) {
+        if (!edge.reconciled()) {
             try writeGraphEdge(writer, edge, false);
             count += 1;
             continue;
+        }
+        if (edge.antigravity and edge.call == null) {
+            const pair = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ edge.parent, edge.worker });
+            if (agy_called_pairs.contains(pair)) continue;
         }
         const key = try std.fmt.allocPrint(arena, "{s}\x00{s}\x00{c}{s}", .{
             edge.parent,
@@ -870,15 +901,101 @@ fn runTail(
     options: Options,
 ) !void {
     if (!options.once) return error.TailFollowRequiresExplicitRuntime;
-    return runRelation(
+    if (options.format != .json) return error.UnsupportedNativeFormat;
+    var admitted: trace_core.Admission = .{};
+    defer admitted.deinit(allocator);
+    var paths = try resolveAdmittedTargets(allocator, io, dir, options, true, &admitted);
+    defer freePaths(allocator, &paths);
+    const path = paths.items[0];
+    try writer.writeByte('[');
+    var first = true;
+    var remaining = options.limit;
+    if (opencode_adapter.recognizes(path)) {
+        try writeOpenCodeTailRows(
+            io,
+            dir,
+            allocator,
+            writer,
+            options,
+            path,
+            &first,
+            &remaining,
+        );
+    } else {
+        const trace_options = traceOptions(.source_events, &admitted);
+        var trace = trace_core.parseSessionTrace(
+            io,
+            dir,
+            allocator,
+            path,
+            trace_options,
+        ) catch |err|
+            return sourceFailure(options, path, err);
+        defer trace.deinit(allocator);
+        try rejectTraceWarnings(&trace, options);
+        _ = try trace_adapter.writeRelationRowsJsonSelected(
+            writer,
+            &trace,
+            .source_events,
+            &first,
+            .{ .remaining = &remaining, .tail_limit = options.limit },
+        );
+    }
+    try writer.writeAll("]\n");
+}
+
+fn writeOpenCodeTailRows(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    options: Options,
+    path: []const u8,
+    first: *bool,
+    remaining: *usize,
+) !void {
+    if (!try openCodePathPasses(options, path)) return;
+    var compilation = try compileTailAllFieldsQuery(allocator, remaining.*);
+    defer compilation.deinit(allocator);
+    const output_cells = try std.math.mul(
+        usize,
+        compilation.program.max_rows,
+        compilation.program.output_field_indices.len,
+    );
+    if (output_cells > 4_000_000) return error.PhysicalQueryOutputBoundExceeded;
+    const output = try allocator.alloc(execution.Value, output_cells);
+    defer allocator.free(output);
+    var runner = try execution.Runner.initOwnedAllocBounded(
         allocator,
-        writer,
+        &compilation.program,
+        output,
+        query_output_bytes_max,
+    );
+    defer runner.deinit();
+    const metrics = try opencode_adapter.feedFileSelected(
         io,
         dir,
-        .source_events,
-        options,
-        true,
+        allocator,
+        &compilation.program,
+        &runner,
+        path,
+        256 * 1024 * 1024,
+        .{},
     );
+    try rejectSourceWarnings(
+        options,
+        path,
+        metrics.warnings,
+        "Malformed OpenCode prompt-history records",
+    );
+    const result = try runner.finish();
+    const count = try writeOpenCodeQueryRowsReversed(
+        writer,
+        compilation.output_names,
+        result.rows(),
+        first,
+    );
+    remaining.* -|= count;
 }
 
 fn runFindSession(
@@ -1820,6 +1937,66 @@ fn writeOpenCodeQueryRows(
     return count;
 }
 
+fn writeOpenCodeQueryRowsReversed(
+    writer: *std.Io.Writer,
+    names: []const []const u8,
+    rows: execution.Rows,
+    first: *bool,
+) !usize {
+    const count = try rows.count();
+    var idx = count;
+    while (idx > 0) {
+        idx -= 1;
+        if (!first.*) try writer.writeByte(',');
+        first.* = false;
+        const row = rows.row(idx);
+        try writer.writeByte('{');
+        for (names, row, 0..) |name, value, field_index| {
+            if (field_index != 0) try writer.writeByte(',');
+            try definition_core.canonical_json.writeCanonicalString(writer, name);
+            try writer.writeByte(':');
+            try writeQueryValue(writer, value);
+        }
+        try writer.writeByte('}');
+    }
+    return count;
+}
+
+fn compileTailAllFieldsQuery(
+    allocator: std.mem.Allocator,
+    limit: usize,
+) !QueryCompilation {
+    var demand = Demand{ .relation = .source_events };
+    var output_names: std.ArrayList([]const u8) = .empty;
+    defer output_names.deinit(allocator);
+    var output_fields: std.ArrayList(u16) = .empty;
+    defer output_fields.deinit(allocator);
+    for (physical.Relation.source_events.fields()) |field| {
+        try output_names.append(allocator, field.name);
+        try output_fields.append(allocator, try demand.add(field.name));
+    }
+    var predicates: std.ArrayList(execution.RuntimePredicate) = .empty;
+    defer predicates.deinit(allocator);
+    var sort_keys: std.ArrayList(execution.RuntimeSortKey) = .empty;
+    defer sort_keys.deinit(allocator);
+    try sort_keys.append(allocator, .{
+        .field_index = try demand.add("line_number"),
+        .direction = .descending,
+        .nulls = .last,
+    });
+    return finishQueryCompilation(
+        allocator,
+        .source_events,
+        &demand,
+        &output_names,
+        &output_fields,
+        &predicates,
+        &sort_keys,
+        limit,
+        .json,
+    );
+}
+
 fn compileAllFieldsQuery(
     allocator: std.mem.Allocator,
     relation: physical.Relation,
@@ -1959,17 +2136,22 @@ const CurrentSession = struct {
             .id = environmentValue(environment, "CLAUDE_CODE_SESSION_ID"),
             .family = .claude_code,
         };
+        const antigravity = CurrentSession{
+            .id = environmentValue(environment, "ANTIGRAVITY_CONVERSATION_ID"),
+            .family = .antigravity,
+        };
         if (requested) |source| {
             const selected = switch (source) {
                 .codex => codex,
                 .pi => pi,
                 .claude_code => claude,
+                .antigravity => antigravity,
             };
             if (!selected.present()) return error.CurrentSessionUnavailable;
             return selected;
         }
         var found: ?CurrentSession = null;
-        for ([_]CurrentSession{ codex, pi, claude }) |candidate| {
+        for ([_]CurrentSession{ codex, pi, claude, antigravity }) |candidate| {
             if (!candidate.present()) continue;
             if (found != null) return error.AmbiguousCurrentSessionSource;
             found = candidate;
@@ -2000,7 +2182,21 @@ pub fn resolveSourceRootAlloc(
         .codex => resolveRootAlloc(allocator, options.environment, null, io, dir),
         .pi => resolvePiRootAlloc(allocator, options.environment, io, dir),
         .claude_code => resolveClaudeRootAlloc(allocator, options.environment, io, dir),
+        .antigravity => resolveAntigravityDisplayRootAlloc(allocator, options.environment, io, dir),
     };
+}
+
+fn resolveAntigravityDisplayRootAlloc(
+    allocator: std.mem.Allocator,
+    environment: ?*const std.process.Environ.Map,
+    io: std.Io,
+    dir: std.Io.Dir,
+) ![]u8 {
+    const roots = try antigravity_native.resolveRootsAlloc(allocator, environment, io, dir);
+    const display = roots.display_root;
+    for (roots.brain_roots) |p| allocator.free(p);
+    allocator.free(roots.brain_roots);
+    return display;
 }
 
 fn resolveClaudeRootAlloc(
@@ -2026,7 +2222,72 @@ const RootFacts = struct {
     live_codex_root: bool,
     live_claude_root: bool,
     claude_candidates: bool,
+    live_antigravity_root: bool,
+    antigravity_candidates: bool,
 };
+
+fn collectAntigravityDefaultPaths(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    brain_roots: []const []const u8,
+) !std.ArrayList([]u8) {
+    var paths: std.ArrayList([]u8) = .empty;
+    errdefer freePaths(allocator, &paths);
+    var visited: usize = 0;
+    for (brain_roots) |brain| {
+        try antigravity_native.collectPrunedJsonlPathsInto(
+            allocator,
+            io,
+            dir,
+            brain,
+            false,
+            true,
+            session_candidate_max,
+            session_entry_visit_max,
+            &visited,
+            &paths,
+        );
+    }
+    std.mem.sort([]u8, paths.items, {}, lessThanPath);
+    try antigravity_native.dedupTranscriptVariants(allocator, &paths);
+    return paths;
+}
+
+fn probeDirectAntigravityTargets(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    options: Options,
+    wanted: []const u8,
+    admitted: ?*trace_core.Admission,
+) !?std.ArrayList([]u8) {
+    var roots = try antigravity_native.resolveRootsAlloc(allocator, options.environment, io, dir);
+    defer roots.deinit(allocator);
+    const direct = (try antigravity_native.probeDirectSessionAlloc(
+        allocator,
+        io,
+        dir,
+        roots.brain_roots,
+        wanted,
+    )) orelse return null;
+    var single: std.ArrayList([]u8) = .empty;
+    errdefer freePaths(allocator, &single);
+    try single.append(allocator, direct);
+    if (admitted) |set| set.* = try trace_core.Admission.initAlloc(allocator, single.items);
+    return single;
+}
+
+fn collectAntigravityDefaultRootPaths(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    options: Options,
+) !std.ArrayList([]u8) {
+    var roots = try antigravity_native.resolveRootsAlloc(allocator, options.environment, io, dir);
+    defer roots.deinit(allocator);
+    return collectAntigravityDefaultPaths(allocator, io, dir, roots.brain_roots);
+}
 
 pub fn resolveTargetPaths(
     allocator: std.mem.Allocator,
@@ -2047,6 +2308,18 @@ pub fn resolveAdmittedTargets(
     admitted: *trace_core.Admission,
 ) !std.ArrayList([]u8) {
     return resolveTargets(allocator, io, dir, options, require_single, admitted);
+}
+
+fn buildRootFacts(source: Source, options: Options, live_codex_root: bool) RootFacts {
+    return .{
+        .source = source,
+        .live_codex_root = live_codex_root,
+        .live_claude_root = source == .claude_code and options.root == null,
+        .claude_candidates = source == .claude_code or (options.root != null and !live_codex_root),
+        .live_antigravity_root = source == .antigravity and options.root == null,
+        .antigravity_candidates = source == .antigravity or
+            (options.root != null and !live_codex_root),
+    };
 }
 
 fn resolveTargets(
@@ -2072,17 +2345,26 @@ fn resolveTargets(
         return paths;
     }
     const source = effectiveSource(options, current);
+    const exact_session_id = options.session_id orelse current.id;
+    if (source == .antigravity and options.root == null and exact_session_id != null) {
+        if (try probeDirectAntigravityTargets(
+            allocator,
+            io,
+            dir,
+            options,
+            exact_session_id.?,
+            admitted,
+        )) |direct| return direct;
+    }
     const root = try resolveSourceRootAlloc(allocator, options, source, io, dir);
     defer allocator.free(root);
-    const live_codex_root = source == .codex and
+    const live_codex = source == .codex and
         try isLiveNativeSessionRoot(allocator, options, root, io, dir);
-    const facts = RootFacts{
-        .source = source,
-        .live_codex_root = live_codex_root,
-        .live_claude_root = source == .claude_code and options.root == null,
-        .claude_candidates = source == .claude_code or (options.root != null and !live_codex_root),
-    };
-    var paths = try collectTargetJsonlPaths(allocator, io, dir, root, options);
+    const facts = buildRootFacts(source, options, live_codex);
+    var paths = if (source == .antigravity and options.root == null)
+        try collectAntigravityDefaultRootPaths(allocator, io, dir, options)
+    else
+        try collectTargetJsonlPaths(allocator, io, dir, root, options, source == .antigravity);
     errdefer freePaths(allocator, &paths);
     if (facts.claude_candidates) {
         try excludeClaudeWorkflowJournals(allocator, io, dir, &paths, options.discovery_reads);
@@ -2093,7 +2375,6 @@ fn resolveTargets(
         null;
     defer if (archive) |archive_root| allocator.free(archive_root);
     if (archive != null) try appendArchivedPaths(allocator, io, dir, archive.?, &paths);
-    const exact_session_id = options.session_id orelse current.id;
     if (exact_session_id == null) {
         try retainCanonicalRolloutWindow(allocator, io, dir, &paths, options, facts, archive);
     }
@@ -2146,7 +2427,8 @@ fn retainCanonicalRolloutWindow(
         const archived = archive != null and
             std.mem.eql(u8, std.fs.path.dirname(path) orelse "", archive.?);
         kept.* = canonicalRolloutPathPassesWindow(path, options, modified_ms, archived) and
-            try claudePathPassesWindow(allocator, io, dir, path, options, facts);
+            try claudePathPassesWindow(allocator, io, dir, path, options, facts) and
+            try antigravityPathPassesWindow(allocator, io, dir, path, options, facts);
     }
     var write_index: usize = 0;
     for (paths.items, keep) |path, kept| {
@@ -2182,6 +2464,40 @@ fn claudePathPassesWindow(
     if (!since_rejects and upper == null) return true;
     const reads = options.discovery_reads;
     const discovered = try discoverClaudeIdentity(allocator, io, dir, path, reads);
+    var identity = discovered orelse return true;
+    defer identity.deinit(allocator);
+    const start = identity.start_time orelse return true;
+    if (since_rejects) return false;
+    const limit = upper orelse return true;
+    const start_ms = seq_time.parseIsoTimestampMillis(start) orelse return true;
+    return start_ms <= limit;
+}
+
+fn antigravityPathPassesWindow(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+    options: Options,
+    facts: RootFacts,
+) !bool {
+    if (!facts.antigravity_candidates) return true;
+    if (!trace_core.antigravity_parser.PathIdentity.read(path).canonical_layout) return true;
+    const since_rejects = facts.live_antigravity_root and
+        modifiedBefore(io, dir, path, options.since_ms);
+    const upper: ?i64 = if (options.until_ms) |until|
+        std.math.add(i64, until, claude_window_margin_ms) catch null
+    else
+        null;
+    if (!since_rejects and upper == null) return true;
+    const reads = options.discovery_reads;
+    const discovered = try antigravity_native.discoverAntigravityIdentity(
+        allocator,
+        io,
+        dir,
+        path,
+        reads,
+    );
     var identity = discovered orelse return true;
     defer identity.deinit(allocator);
     const start = identity.start_time orelse return true;
@@ -2551,6 +2867,10 @@ fn sessionPathVerdict(
     if (live_native_root and
         isCanonicalRolloutBasename(std.fs.path.basename(path)) and
         !rolloutBasenameMatchesSessionId(path, wanted)) return .drop;
+    const agy_pid = trace_core.antigravity_parser.PathIdentity.read(path);
+    if (agy_pid.canonical_layout) {
+        if (!std.mem.eql(u8, agy_pid.conversation_id.?, wanted)) return .drop;
+    }
     const reads = options.discovery_reads;
     const known = probe orelse try claudeIdentityProbe(allocator, io, dir, path, wanted, reads);
     return switch (known) {
@@ -2614,43 +2934,16 @@ fn collectJsonlPaths(
     root: []const u8,
     require_existing: bool,
 ) !std.ArrayList([]u8) {
-    var paths: std.ArrayList([]u8) = .empty;
-    errdefer freePaths(allocator, &paths);
-    var root_dir = dir.openDir(
+    return antigravity_native.collectPrunedJsonlPaths(
+        allocator,
         io,
+        dir,
         root,
-        .{ .iterate = true },
-    ) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => {
-            if (require_existing) return error.SessionRootUnavailable;
-            return paths;
-        },
-        else => return err,
-    };
-    defer root_dir.close(io);
-    var walker = try root_dir.walk(allocator);
-    defer walker.deinit();
-    var visited_entries: usize = 0;
-    while (try walker.next(io)) |entry| {
-        visited_entries += 1;
-        if (visited_entries > session_entry_visit_max) {
-            return error.SessionTraversalBoundExceeded;
-        }
-        if (entry.kind != .file) continue;
-        if (!isSessionSourcePath(entry.path)) continue;
-        if (std.mem.eql(u8, std.fs.path.basename(entry.path), ".seq-index.jsonl")) {
-            continue;
-        }
-        if (paths.items.len == session_candidate_max) {
-            return error.SessionCandidateBoundExceeded;
-        }
-        try paths.append(
-            allocator,
-            try std.fs.path.join(allocator, &.{ root, entry.path }),
-        );
-    }
-    std.mem.sort([]u8, paths.items, {}, lessThanPath);
-    return paths;
+        require_existing,
+        false,
+        session_candidate_max,
+        session_entry_visit_max,
+    );
 }
 
 fn collectTargetJsonlPaths(
@@ -2659,8 +2952,18 @@ fn collectTargetJsonlPaths(
     dir: std.Io.Dir,
     root: []const u8,
     options: Options,
+    agy_root: bool,
 ) !std.ArrayList([]u8) {
-    return collectJsonlPaths(allocator, io, dir, root, options.root != null);
+    return antigravity_native.collectPrunedJsonlPaths(
+        allocator,
+        io,
+        dir,
+        root,
+        options.root != null,
+        agy_root,
+        session_candidate_max,
+        session_entry_visit_max,
+    );
 }
 
 fn lessThanPath(_: void, left: []u8, right: []u8) bool {
@@ -3868,7 +4171,7 @@ pub const DiscoveryReads = struct {
     /// Claude Code workflow journals that corpus resolution excluded.
     workflow_journals_excluded: usize = 0,
 
-    fn charge(self: *DiscoveryReads, bytes: usize) !void {
+    pub fn charge(self: *DiscoveryReads, bytes: usize) !void {
         self.bytes = std.math.add(usize, self.bytes, bytes) catch
             return error.ObservationMetricOverflow;
         self.opened += 1;
@@ -3882,6 +4185,23 @@ const FamilyLayout = struct {
 
 fn claudeFamilyLayout(path: []const u8, root: []const u8) FamilyLayout {
     return .{ .base = trace_core.claude_parser.PathIdentity.read(path).base, .root = root };
+}
+
+pub fn antigravityFamilyPathsAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    selected: []const u8,
+    discovery: *DiscoveryReads,
+) !?std.ArrayList([]u8) {
+    return antigravity_native.familyPathsAlloc(
+        allocator,
+        io,
+        dir,
+        selected,
+        discovery,
+        session_candidate_max,
+    );
 }
 
 pub fn claudeFamilyPathsAlloc(
@@ -4094,5 +4414,76 @@ test "family admission reports an undecodable flat sibling instead of dropping i
         return error.TestExpectedAdmissionFailure;
     } else |err| {
         try std.testing.expect(err != error.OutOfMemory);
+    }
+}
+
+test "tail --once --limit emits the final N events in chronological order" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_data =
+        "{\"type\":\"session_meta\",\"timestamp\":\"2026-11-01T10:00:00Z\"," ++
+        "\"payload\":{\"id\":\"tail-s1\"}}\n" ++
+        "{\"type\":\"event_msg\",\"timestamp\":\"2026-11-01T10:00:01Z\"," ++
+        "\"payload\":{\"type\":\"user_message\",\"message\":\"m1\"}}\n" ++
+        "{\"type\":\"event_msg\",\"timestamp\":\"2026-11-01T10:00:02Z\"," ++
+        "\"payload\":{\"type\":\"agent_message\",\"message\":\"m2\"}}\n" ++
+        "{\"type\":\"event_msg\",\"timestamp\":\"2026-11-01T10:00:03Z\"," ++
+        "\"payload\":{\"type\":\"user_message\",\"message\":\"m3\"}}\n" ++
+        "{\"type\":\"event_msg\",\"timestamp\":\"2026-11-01T10:00:04Z\"," ++
+        "\"payload\":{\"type\":\"agent_message\",\"message\":\"m4\"}}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "tail.jsonl", .data = trace_data });
+    const path = try tmp.dir.realPathFileAlloc(io, "tail.jsonl", allocator);
+    defer allocator.free(path);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var full_out: std.Io.Writer.Allocating = .init(allocator);
+    defer full_out.deinit();
+    _ = try run(
+        allocator,
+        &env,
+        .tail,
+        &.{ "--once", "--path", path },
+        &full_out.writer,
+        io,
+        tmp.dir,
+        null,
+    );
+    var full_parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        full_out.written(),
+        .{},
+    );
+    defer full_parsed.deinit();
+    const all_rows = full_parsed.value.array.items;
+    try std.testing.expectEqual(@as(usize, 5), all_rows.len);
+    for ([_]usize{ 1, 2, 3, 5, 10 }) |limit| {
+        var lim_buf: [16]u8 = undefined;
+        const lim_str = try std.fmt.bufPrint(&lim_buf, "{d}", .{limit});
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        _ = try run(
+            allocator,
+            &env,
+            .tail,
+            &.{ "--once", "--path", path, "--limit", lim_str },
+            &out.writer,
+            io,
+            tmp.dir,
+            null,
+        );
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out.written(), .{});
+        defer parsed.deinit();
+        const got = parsed.value.array.items;
+        const expected_len = @min(limit, all_rows.len);
+        const start = all_rows.len - expected_len;
+        try std.testing.expectEqual(expected_len, got.len);
+        for (got, 0..) |item, idx| {
+            const want_line = all_rows[start + idx].object.get("line_number").?.integer;
+            const got_line = item.object.get("line_number").?.integer;
+            try std.testing.expectEqual(want_line, got_line);
+        }
     }
 }

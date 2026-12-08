@@ -1,6 +1,7 @@
 const std = @import("std");
 const jsonl_stream = @import("jsonl_core");
 pub const SessionInput = @import("session_input.zig").SessionInput;
+pub const antigravity_parser = @import("antigravity_parser.zig");
 pub const claude_parser = @import("claude_parser.zig");
 pub const iso_time = @import("iso_time.zig");
 const usage_counters = @import("claude_usage.zig");
@@ -19,10 +20,11 @@ pub const TraceFormat = enum {
     old_2025_08_root_meta,
     pi_session_jsonl,
     claude_code_jsonl,
+    antigravity_transcript_jsonl,
     unknown,
 };
 
-pub const TraceSource = enum { none, codex, pi, claude };
+pub const TraceSource = enum { none, codex, pi, claude, antigravity };
 
 pub const TurnStatus = enum {
     complete,
@@ -72,6 +74,7 @@ pub const TraceParseOptions = struct {
     sidecar_dir: ?std.Io.Dir = null,
     discovery_prefix: bool = false,
     claude_discovery: ?*const claude_parser.Discovery = null,
+    antigravity_discovery: ?*const antigravity_parser.Discovery = null,
     admission: ?*const Admission = null,
 };
 
@@ -523,6 +526,9 @@ pub const CanonicalSessionTrace = struct {
     claude_limitations: claude_parser.Limitations = .{},
     claude_discovery: ?claude_parser.Discovery = null,
     claude_discovery_bytes: usize = 0,
+    antigravity_limitations: antigravity_parser.Limitations = .{},
+    antigravity_discovery: ?antigravity_parser.Discovery = null,
+    antigravity_discovery_bytes: usize = 0,
 
     pub fn deinit(self: *CanonicalSessionTrace, allocator: std.mem.Allocator) void {
         self.session.deinit(allocator);
@@ -542,6 +548,7 @@ pub const CanonicalSessionTrace = struct {
         for (self.warnings.items) |warning| allocator.free(warning);
         self.warnings.deinit(allocator);
         if (self.claude_discovery) |*discovery| discovery.deinit(allocator);
+        if (self.antigravity_discovery) |*discovery| discovery.deinit(allocator);
     }
 };
 
@@ -581,8 +588,19 @@ pub fn parseRawTraceEvent(
         freeOpt(allocator, event.raw_json);
     }
     event.event_type = try dupOpt(allocator, classification.event_type);
-    event.timestamp = try dupOpt(allocator, bestTimestamp(root));
-    if (classification.format == .pi_session_jsonl) {
+    event.timestamp = try dupOpt(
+        allocator,
+        if (classification.format == .antigravity_transcript_jsonl)
+            stringField(root, "created_at")
+        else
+            bestTimestamp(root),
+    );
+    if (classification.format == .antigravity_transcript_jsonl) {
+        event.payload_json = try antigravity_parser.payloadJsonWithoutThinkingAlloc(
+            allocator,
+            root,
+        );
+    } else if (classification.format == .pi_session_jsonl) {
         event.payload_json = try piPayloadJsonAlloc(allocator, root);
     } else if (root.get("payload")) |payload| {
         event.payload_json = try stringifyJsonValue(allocator, payload);
@@ -598,6 +616,13 @@ const RawEventClassification = struct {
 };
 
 fn classifyRawEvent(root: std.json.ObjectMap) RawEventClassification {
+    if (antigravity_parser.isAntigravitySignature(root)) {
+        return .{
+            .entry_type = stringField(root, "type").?,
+            .event_type = stringField(root, "source"),
+            .format = .antigravity_transcript_jsonl,
+        };
+    }
     if (isPiStandaloneEntry(root)) {
         const message = objectField(root, "message");
         return .{
@@ -983,7 +1008,11 @@ pub fn readDiscoveryPrefixAlloc(
             else => null,
         }) orelse continue;
         const line_signature = claude_parser.signature(root, record.number);
-        if (!claude_seen and (line_signature == .codex or line_signature == .pi)) break;
+        if (!claude_seen and
+            (line_signature == .codex or line_signature == .pi or line_signature == .antigravity))
+        {
+            break;
+        }
         if (line_signature == .claude) claude_seen = true;
         if (claude_seen and claude_parser.isPrefixSeed(root)) break;
     }
@@ -1033,6 +1062,8 @@ pub fn parseSessionTraceReaderWithVisitorMetrics(
     defer pi_parser.deinit();
     var claude = claude_parser.ClaudeParser.init(allocator, &trace, options, false);
     defer claude.deinit();
+    var antigravity = antigravity_parser.AntigravityParser.init(allocator, &trace, options, false);
+    defer antigravity.deinit();
     trace.source = try parseSessionLines(
         allocator,
         &trace,
@@ -1043,11 +1074,13 @@ pub fn parseSessionTraceReaderWithVisitorMetrics(
         &parser,
         &pi_parser,
         &claude,
+        &antigravity,
         options.discovery_prefix,
     );
     switch (trace.source) {
         .pi => try pi_parser.finish(io, source_mtime_ns),
         .claude => try claude.finish(io, source_mtime_ns),
+        .antigravity => try antigravity.finish(io, source_mtime_ns),
         .codex, .none => {
             try suppressCoveredSnapshots(allocator, &trace.token_events);
             try finalizeTrace(io, allocator, &trace, source_mtime_ns, options);
@@ -1096,15 +1129,21 @@ const SourceState = struct {
             .neutral, .codex => .codex,
             .pi => .pi,
             .claude => .claude,
+            .antigravity => .antigravity,
         };
     }
 
     fn admit(self: *SourceState, line_signature: claude_parser.Signature) !void {
         const decided = self.decided.?;
         const conflicting = switch (decided) {
-            .codex => line_signature == .claude or line_signature == .pi,
-            .claude => line_signature == .codex or line_signature == .pi,
-            .pi => line_signature == .claude or line_signature == .codex,
+            .codex => line_signature == .claude or line_signature == .pi or
+                line_signature == .antigravity,
+            .claude => line_signature == .codex or line_signature == .pi or
+                line_signature == .antigravity,
+            .pi => line_signature == .claude or line_signature == .codex or
+                line_signature == .antigravity,
+            .antigravity => line_signature == .claude or line_signature == .codex or
+                line_signature == .pi,
             .none => unreachable,
         };
         if (conflicting) return error.UnsupportedSessionFormat;
@@ -1126,6 +1165,7 @@ const LineSinks = struct {
     facts: *SessionFacts,
     pi_parser: *PiParser,
     claude: *claude_parser.ClaudeParser,
+    antigravity: *antigravity_parser.AntigravityParser,
 
     fn apply(
         self: LineSinks,
@@ -1139,6 +1179,7 @@ const LineSinks = struct {
         switch (source) {
             .pi => try self.pi_parser.apply(ParsedRecord.init(root, number, line)),
             .claude => try self.claude.apply(root, number, end_offset, line),
+            .antigravity => try self.antigravity.apply(root, number, line),
             .codex => {
                 const parsed_record = ParsedRecord.init(root, number, line);
                 try parser.apply(parsed_record);
@@ -1178,6 +1219,7 @@ fn parseSessionLines(
     parser: anytype,
     pi_parser: *PiParser,
     claude: *claude_parser.ClaudeParser,
+    antigravity: *antigravity_parser.AntigravityParser,
     prefix_only: bool,
 ) !TraceSource {
     var facts: SessionFacts = .{};
@@ -1190,6 +1232,7 @@ fn parseSessionLines(
         .facts = &facts,
         .pi_parser = pi_parser,
         .claude = claude,
+        .antigravity = antigravity,
     };
     var scratch = ParseScratch.init(allocator);
     defer scratch.deinit();
@@ -1203,10 +1246,7 @@ fn parseSessionLines(
         const line = std.mem.trim(u8, record.bytes, " \t\r\n");
         if (line.len == 0) continue;
         if (state.decided == .codex and state.codex_vote and
-            try parser.skipsLine(scratch.arena.allocator(), line, &facts.workers))
-        {
-            continue;
-        }
+            try parser.skipsLine(scratch.arena.allocator(), line, &facts.workers)) continue;
         state.saw_line = true;
         const root = scratch.parse(line) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -1216,25 +1256,56 @@ fn parseSessionLines(
             },
         } orelse continue;
         state.saw_record = true;
-        const line_signature = claude_parser.signature(root, record.number);
-        const end_offset = line_end_offset;
-        if (state.decided == null) {
-            const within = claude_parser.withinPrefix(record.number, end_offset);
-            if (line_signature == .neutral and within) {
-                try state.buffer(allocator, line, record.number, end_offset);
-                continue;
-            }
-            state.decide(if (within) line_signature else .neutral);
-            try sinks.replay(parser, &state);
-        }
-        try state.admit(line_signature);
-        try sinks.apply(parser, state.decided.?, root, record.number, end_offset, line);
+        try dispatchParsedLine(
+            allocator,
+            &state,
+            sinks,
+            parser,
+            root,
+            record.number,
+            line_end_offset,
+            line,
+        );
     }
     if (state.decided == null and state.pending.items.len > 0) {
         state.decided = .codex;
         try sinks.replay(parser, &state);
     }
     metrics.* = .{ .bytes_read = lines.bytes_read, .lines_seen = lines.line_number };
+    return resolveFinalSource(trace, &state);
+}
+
+fn dispatchParsedLine(
+    allocator: std.mem.Allocator,
+    state: *SourceState,
+    sinks: LineSinks,
+    parser: anytype,
+    root: std.json.ObjectMap,
+    number: usize,
+    end_offset: usize,
+    line: []const u8,
+) !void {
+    const line_signature = claude_parser.signature(root, number);
+    if (state.decided == null) {
+        const within = claude_parser.withinPrefix(number, end_offset);
+        if (line_signature == .neutral and within) {
+            try state.buffer(allocator, line, number, end_offset);
+            return;
+        }
+        state.decide(if (within) line_signature else .neutral);
+        try sinks.replay(parser, state);
+    }
+    try state.admit(line_signature);
+    try sinks.apply(parser, state.decided.?, root, number, end_offset, line);
+}
+
+fn resolveFinalSource(trace: *CanonicalSessionTrace, state: *const SourceState) !TraceSource {
+    if (state.decided == null and !state.saw_line and
+        antigravity_parser.PathIdentity.read(trace.session.path).canonical_layout)
+    {
+        trace.source_unparsed = true;
+        return .antigravity;
+    }
     trace.source_unparsed = state.decided == null and state.saw_line;
     return state.source();
 }
@@ -2558,6 +2629,8 @@ pub fn parseSessionSummaryTraceReaderWithVisitorMetrics(
     defer pi_parser.deinit();
     var claude = claude_parser.ClaudeParser.init(allocator, &trace, options, true);
     defer claude.deinit();
+    var antigravity = antigravity_parser.AntigravityParser.init(allocator, &trace, options, true);
+    defer antigravity.deinit();
     trace.source = try parseSessionLines(
         allocator,
         &trace,
@@ -2568,11 +2641,13 @@ pub fn parseSessionSummaryTraceReaderWithVisitorMetrics(
         &parser,
         &pi_parser,
         &claude,
+        &antigravity,
         options.discovery_prefix,
     );
     switch (trace.source) {
         .pi => try pi_parser.finish(io, source_mtime_ns),
         .claude => try claude.finish(io, source_mtime_ns),
+        .antigravity => try antigravity.finish(io, source_mtime_ns),
         .codex, .none => try parser.finish(io, source_mtime_ns, options),
     }
     return trace;
@@ -7707,4 +7782,9 @@ test {
     _ = @import("claude_usage.zig");
     _ = @import("claude_turns.zig");
     _ = @import("claude_tokens.zig");
+    _ = antigravity_parser;
+    _ = @import("antigravity_usage.zig");
+    _ = @import("antigravity_turns.zig");
+    _ = @import("antigravity_tools.zig");
+    _ = @import("antigravity_discovery.zig");
 }

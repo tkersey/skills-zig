@@ -1,0 +1,373 @@
+const std = @import("std");
+const trace_core = @import("trace_core");
+const antigravity_native = @import("antigravity_native.zig");
+const native = @import("native.zig");
+const structured = @import("structured.zig");
+const trace_adapter = @import("trace_adapter.zig");
+
+const testing = std.testing;
+const allocator = testing.allocator;
+
+const root_id = "a0000000-0000-4000-8000-000000000001";
+const worker_id = "a0000000-0000-4000-8000-000000000002";
+const sub_id = "a0000000-0000-4000-8000-000000000003";
+const zst_id = "a0000000-0000-4000-8000-000000000004";
+
+const root_rel = "brain/" ++ root_id ++ "/.system_generated/logs/transcript_full.jsonl";
+const worker_rel = "brain/" ++ worker_id ++ "/.system_generated/logs/transcript_full.jsonl";
+const sub_rel = "brain/" ++ sub_id ++ "/.system_generated/logs/transcript_full.jsonl";
+const root_sidecar_rel = "brain/" ++ root_id ++ "/.system_generated/subagents/" ++
+    worker_id ++ ".json";
+const worker_sidecar_rel = "brain/" ++ worker_id ++ "/.system_generated/subagents/" ++
+    sub_id ++ ".json";
+const ann_rel = "annotations/" ++ root_id ++ ".pbtxt";
+
+const fx_base = "fixtures/antigravity/";
+const fx_root = @embedFile(fx_base ++ root_rel);
+const fx_worker = @embedFile(fx_base ++ worker_rel);
+const fx_sub = @embedFile(fx_base ++ sub_rel);
+const fx_root_sidecar = @embedFile(fx_base ++ root_sidecar_rel);
+const fx_worker_sidecar = @embedFile(fx_base ++ worker_sidecar_rel);
+const fx_ann = @embedFile(fx_base ++ ann_rel);
+const fx_zst = @embedFile(fx_base ++ "compressed.jsonl.zst");
+
+fn writeFixtureFile(dir: std.Io.Dir, rel: []const u8, bytes: []const u8) !void {
+    if (std.fs.path.dirname(rel)) |parent| try dir.createDirPath(testing.io, parent);
+    try dir.writeFile(testing.io, .{ .sub_path = rel, .data = bytes });
+}
+
+fn writeTreeFixture(dir: std.Io.Dir) !void {
+    try writeFixtureFile(dir, root_rel, fx_root);
+    try writeFixtureFile(dir, worker_rel, fx_worker);
+    try writeFixtureFile(dir, sub_rel, fx_sub);
+    try writeFixtureFile(dir, root_sidecar_rel, fx_root_sidecar);
+    try writeFixtureFile(dir, worker_sidecar_rel, fx_worker_sidecar);
+    try writeFixtureFile(dir, ann_rel, fx_ann);
+}
+
+test "antigravity 2-level tree: lineage, cwd, redaction, tokens, and structured values" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+
+    const opts = trace_core.TraceParseOptions{
+        .sidecar_dir = tmp.dir,
+        .include_occurrences = true,
+        .include_occurrence_payloads = true,
+        .include_token_events = true,
+        .include_raw = true,
+    };
+    var root_trace = try trace_core.parseSessionTrace(
+        testing.io,
+        tmp.dir,
+        allocator,
+        root_rel,
+        opts,
+    );
+    defer root_trace.deinit(allocator);
+    try testing.expectEqual(trace_core.TraceSource.antigravity, root_trace.source);
+    try testing.expectEqualStrings(root_id, root_trace.session.session_id.?);
+    try testing.expectEqualStrings("antigravity", root_trace.session.originator.?);
+    try testing.expectEqualStrings("Audit \"seq\" adapter", root_trace.session.thread_name.?);
+    try testing.expectEqualStrings("/Users/tk/work dir/repo", root_trace.session.cwd.?);
+    try testing.expectEqual(@as(i64, 1), root_trace.session.spawned_worker_count);
+    try testing.expectEqual(@as(usize, 3), root_trace.token_events.items.len);
+    for (root_trace.occurrences.items) |occ| {
+        if (occ.payload_json) |p| {
+            try testing.expect(std.mem.indexOf(u8, p, "SECRET_THINKING") == null);
+        }
+        if (occ.text) |t| try testing.expect(std.mem.indexOf(u8, t, "SECRET_THINKING") == null);
+    }
+    const raw1 = root_trace.occurrences.items[1].raw_json.?;
+    try testing.expect(std.mem.indexOf(u8, raw1, "SECRET_THINKING") != null);
+
+    var index = try structured.build(allocator, &root_trace, true, .{});
+    defer index.deinit(allocator);
+    try testing.expectEqual(@as(usize, 1), index.documents.items.len);
+    var saw_ok = false;
+    var saw_count = false;
+    for (index.values.items) |val| {
+        if (std.mem.eql(u8, val.json_pointer, "/status") and
+            std.mem.eql(u8, val.scalar_value orelse "", "ok")) saw_ok = true;
+        if (std.mem.eql(u8, val.json_pointer, "/count") and
+            std.mem.eql(u8, val.scalar_value orelse "", "3")) saw_count = true;
+    }
+    try testing.expect(saw_ok and saw_count);
+
+    var sub_trace = try trace_core.parseSessionTrace(testing.io, tmp.dir, allocator, sub_rel, opts);
+    defer sub_trace.deinit(allocator);
+    try testing.expect(sub_trace.session.is_external_worker);
+    try testing.expect(sub_trace.session.parent_session_id == null);
+    try testing.expectEqualStrings(worker_id, sub_trace.session.control_parent_session_id.?);
+    try testing.expectEqualStrings(root_id, sub_trace.session.root_session_id.?);
+    try testing.expectEqualStrings("/Users/tk/work dir/repo", sub_trace.session.cwd.?);
+    try testing.expect(!sub_trace.session.lineage_conflict);
+}
+
+test "antigravity family expansion is bidirectional from root, worker, and subworker" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+
+    for ([_][]const u8{ root_rel, worker_rel, sub_rel }) |selected| {
+        var reads = native.DiscoveryReads{};
+        var family = (try native.antigravityFamilyPathsAlloc(
+            allocator,
+            testing.io,
+            tmp.dir,
+            selected,
+            &reads,
+        )).?;
+        defer native.freePaths(allocator, &family);
+        try testing.expectEqual(@as(usize, 3), family.items.len);
+        try testing.expectEqualStrings(root_rel, family.items[0]);
+        try testing.expectEqualStrings(worker_rel, family.items[1]);
+        try testing.expectEqualStrings(sub_rel, family.items[2]);
+        try testing.expect(reads.opened >= 1);
+    }
+
+    try writeFixtureFile(
+        tmp.dir,
+        "plain.jsonl",
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c\"}}\n",
+    );
+    var reads = native.DiscoveryReads{};
+    const non_agy = try native.antigravityFamilyPathsAlloc(
+        allocator,
+        testing.io,
+        tmp.dir,
+        "plain.jsonl",
+        &reads,
+    );
+    try testing.expect(non_agy == null);
+}
+
+test "pruned collection excludes antigravity noise while keeping claude subagents" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+    const base_dir = "brain/" ++ root_id ++ "/.system_generated/";
+    try writeFixtureFile(tmp.dir, base_dir ++ "logs/transcript.jsonl", fx_root);
+    try writeFixtureFile(tmp.dir, base_dir ++ "logs/chunks/chunk-0.jsonl", "{}\n");
+    try writeFixtureFile(tmp.dir, base_dir ++ "steps/step-0.jsonl", "{}\n");
+    try writeFixtureFile(tmp.dir, base_dir ++ "messages/m.jsonl", "{}\n");
+    try writeFixtureFile(tmp.dir, base_dir ++ "tasks/t.jsonl", "{}\n");
+    try writeFixtureFile(tmp.dir, base_dir ++ "subagents/noise.jsonl", "{}\n");
+    try writeFixtureFile(tmp.dir, "brain/" ++ root_id ++ "/scratch/s.jsonl", "{}\n");
+    try writeFixtureFile(tmp.dir, "conversations/c.jsonl", "{}\n");
+    try writeFixtureFile(tmp.dir, "annotations/a.jsonl", "{}\n");
+    try writeFixtureFile(tmp.dir, "history.jsonl", "{}\n");
+    try writeFixtureFile(
+        tmp.dir,
+        "brain/" ++ zst_id ++ "/.system_generated/logs/transcript_full.jsonl.zst",
+        fx_zst,
+    );
+
+    var agy_paths = try antigravity_native.collectPrunedJsonlPaths(
+        allocator,
+        testing.io,
+        tmp.dir,
+        ".",
+        true,
+        false,
+        1024,
+        4096,
+    );
+    defer native.freePaths(allocator, &agy_paths);
+    try testing.expectEqual(@as(usize, 4), agy_paths.items.len);
+    for (agy_paths.items) |p| {
+        try testing.expect(!std.mem.endsWith(u8, p, "/transcript.jsonl"));
+        try testing.expect(std.mem.indexOf(u8, p, "chunks") == null);
+        try testing.expect(std.mem.indexOf(u8, p, "history.jsonl") == null);
+    }
+
+    var claude_tmp = testing.tmpDir(.{});
+    defer claude_tmp.cleanup();
+    const claude_worker = "proj/" ++ root_id ++ "/subagents/agent-1.jsonl";
+    try writeFixtureFile(claude_tmp.dir, "proj/" ++ root_id ++ ".jsonl", "{}\n");
+    try writeFixtureFile(claude_tmp.dir, claude_worker, "{}\n");
+    var claude_paths = try antigravity_native.collectPrunedJsonlPaths(
+        allocator,
+        testing.io,
+        claude_tmp.dir,
+        ".",
+        true,
+        false,
+        1024,
+        4096,
+    );
+    defer native.freePaths(allocator, &claude_paths);
+    try testing.expectEqual(@as(usize, 2), claude_paths.items.len);
+}
+
+test "current-session env matrix and O(1) direct session probe vs walk oracle" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+    const app_root = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(app_root);
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("ANTIGRAVITY_APP_DATA_DIR", app_root);
+    try env.put("ANTIGRAVITY_CONVERSATION_ID", worker_id);
+
+    var direct = try native.resolveTargetPaths(
+        allocator,
+        testing.io,
+        std.Io.Dir.cwd(),
+        .{ .current = true, .environment = &env },
+        true,
+    );
+    defer native.freePaths(allocator, &direct);
+    try testing.expectEqual(@as(usize, 1), direct.items.len);
+    try testing.expect(std.mem.endsWith(u8, direct.items[0], worker_rel));
+
+    const explicit_brain = try std.fs.path.join(allocator, &.{ app_root, "brain" });
+    defer allocator.free(explicit_brain);
+    var walked = try native.resolveTargetPaths(
+        allocator,
+        testing.io,
+        std.Io.Dir.cwd(),
+        .{ .root = explicit_brain, .session_id = worker_id, .environment = &env },
+        true,
+    );
+    defer native.freePaths(allocator, &walked);
+    try testing.expectEqualStrings(direct.items[0], walked.items[0]);
+
+    try env.put("CODEX_THREAD_ID", "codex-1");
+    try testing.expectError(
+        error.AmbiguousCurrentSessionSource,
+        native.resolveTargetPaths(
+            allocator,
+            testing.io,
+            std.Io.Dir.cwd(),
+            .{ .current = true, .environment = &env },
+            true,
+        ),
+    );
+    var disambig = try native.resolveTargetPaths(
+        allocator,
+        testing.io,
+        std.Io.Dir.cwd(),
+        .{ .current = true, .source = .antigravity, .environment = &env },
+        true,
+    );
+    defer native.freePaths(allocator, &disambig);
+    try testing.expectEqualStrings(direct.items[0], disambig.items[0]);
+    try testing.expectError(
+        error.CurrentSessionUnavailable,
+        native.resolveTargetPaths(
+            allocator,
+            testing.io,
+            std.Io.Dir.cwd(),
+            .{ .current = true, .source = .claude_code, .environment = &env },
+            true,
+        ),
+    );
+}
+
+test "antigravity session-graph dot deduplicates child edges and flags conflicts" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+    const app_root = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(app_root);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("ANTIGRAVITY_APP_DATA_DIR", app_root);
+
+    var dot_out: std.Io.Writer.Allocating = .init(allocator);
+    defer dot_out.deinit();
+    _ = try native.run(
+        allocator,
+        &env,
+        .session_graph,
+        &.{ "--source", "antigravity", "--format", "dot" },
+        &dot_out.writer,
+        testing.io,
+        std.Io.Dir.cwd(),
+        null,
+    );
+    const dot = dot_out.written();
+    try testing.expect(std.mem.startsWith(u8, dot, "digraph antigravity_sessions {\n"));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, dot, " -> "));
+    try testing.expect(std.mem.indexOf(u8, dot, "contradiction") == null);
+}
+
+test "antigravity sidecar digest sensitivity and corrupt sidecar conflict" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+
+    var before = try trace_adapter.parseRelationsFileSelected(
+        testing.io,
+        tmp.dir,
+        allocator,
+        &.{ .sessions, .token_events },
+        worker_rel,
+        .{},
+        null,
+    );
+    defer before.parsed.?.deinit(allocator);
+    const digest_before = before.parsed.?.corpus_digest;
+    const rec0 = before.parsed.?.trace.token_events.items[0].request_record.?;
+    try testing.expectEqualStrings("here", rec0);
+
+    try writeFixtureFile(
+        tmp.dir,
+        root_sidecar_rel,
+        "{\"conversationId\":\"" ++ worker_id ++
+            "\",\"state\":\"DONE\",\"workspaceUris\":[\"file:///other\"]}\n",
+    );
+    var after = try trace_adapter.parseRelationsFileSelected(
+        testing.io,
+        tmp.dir,
+        allocator,
+        &.{ .sessions, .token_events },
+        worker_rel,
+        .{},
+        null,
+    );
+    defer after.parsed.?.deinit(allocator);
+    try testing.expect(!std.mem.eql(u8, &digest_before, &after.parsed.?.corpus_digest));
+
+    try writeFixtureFile(tmp.dir, root_sidecar_rel, "{corrupt");
+    var corrupt = try trace_adapter.parseRelationsFileSelected(
+        testing.io,
+        tmp.dir,
+        allocator,
+        &.{ .sessions, .token_events },
+        worker_rel,
+        .{},
+        null,
+    );
+    defer corrupt.parsed.?.deinit(allocator);
+    try testing.expect(corrupt.parsed.?.trace.session.lineage_conflict);
+    try testing.expect(corrupt.parsed.?.trace.antigravity_limitations.worker_parent_unread);
+    try testing.expectEqualStrings(
+        "unplaced",
+        corrupt.parsed.?.trace.token_events.items[0].request_record.?,
+    );
+}
+
+test "antigravity zst compressed transcript parses session identity and token usage" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const zst_rel = "brain/" ++ zst_id ++ "/.system_generated/logs/transcript_full.jsonl.zst";
+    try writeFixtureFile(tmp.dir, zst_rel, fx_zst);
+
+    var zst_parsed = try trace_adapter.parseRelationsFileSelected(
+        testing.io,
+        tmp.dir,
+        allocator,
+        &.{ .sessions, .token_events },
+        zst_rel,
+        .{},
+        null,
+    );
+    defer zst_parsed.parsed.?.deinit(allocator);
+    try testing.expectEqualStrings(zst_id, zst_parsed.parsed.?.trace.session.session_id.?);
+    const zst_tok = zst_parsed.parsed.?.trace.token_events.items[0].total_tokens.?;
+    try testing.expectEqual(@as(i64, 12), zst_tok);
+}

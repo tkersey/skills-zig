@@ -6,6 +6,8 @@ pub const SessionRecord = trace_core.SessionRecord;
 pub const Admission = trace_core.Admission;
 pub const Trace = trace_core.CanonicalSessionTrace;
 pub const claude_adapter_id = trace_core.claude_parser.adapter_id;
+pub const antigravity_adapter_id = trace_core.antigravity_parser.adapter_id;
+pub const AntigravityLimitations = trace_core.antigravity_parser.Limitations;
 const definition = @import("definition.zig");
 const execution = @import("execution.zig");
 const physical = @import("physical.zig");
@@ -23,6 +25,7 @@ pub const Options = struct {
     discovery_prefix_limit: usize = max_discovery_prefix_bytes,
     sidecar_dir: ?std.Io.Dir = null,
     claude_discovery: ?*const trace_core.claude_parser.Discovery = null,
+    antigravity_discovery: ?*const trace_core.antigravity_parser.Discovery = null,
     admission: ?*const trace_core.Admission = null,
     discovery_failure_bytes: ?*?usize = null,
 };
@@ -49,17 +52,22 @@ pub const SessionIdentity = struct {
     start_time: ?[]u8 = null,
     source: trace_core.TraceSource = .none,
     claude_discovery: ?trace_core.claude_parser.Discovery = null,
+    antigravity_discovery: ?trace_core.antigravity_parser.Discovery = null,
     control_parent_session_id: ?[]u8 = null,
     forked_from_session_id: ?[]u8 = null,
     parent_relation: ?[]u8 = null,
     subagent_history_start_ordinal: ?u64 = null,
     lineage_conflict: bool = false,
     claude_limitations: trace_core.claude_parser.Limitations = .{},
+    antigravity_limitations: trace_core.antigravity_parser.Limitations = .{},
     bytes_read: usize,
     file_size: usize,
     source_mtime_ns: i128 = 0,
     repo_matches: bool = true,
+    cwd_known: bool = false,
     sidecar_mtime_ns: ?i128 = null,
+    antigravity_subagent_mtime_ns: ?i128 = null,
+    antigravity_annotation_mtime_ns: ?i128 = null,
 
     pub fn deinit(self: *SessionIdentity, allocator: std.mem.Allocator) void {
         if (self.session_id) |value| allocator.free(value);
@@ -70,9 +78,62 @@ pub const SessionIdentity = struct {
         if (self.root_session_id) |value| allocator.free(value);
         if (self.start_time) |value| allocator.free(value);
         if (self.claude_discovery) |*discovery| discovery.deinit(allocator);
+        if (self.antigravity_discovery) |*discovery| discovery.deinit(allocator);
         self.* = undefined;
     }
 };
+
+fn buildSessionIdentity(
+    allocator: std.mem.Allocator,
+    summary: *const trace_core.CanonicalSessionTrace,
+    prefix_len: usize,
+    stat: std.Io.File.Stat,
+    repo: ?[]const u8,
+) !SessionIdentity {
+    var identity: SessionIdentity = .{
+        .session_id = null,
+        .parent_session_id = null,
+        .lineage_conflict = summary.session.lineage_conflict,
+        .claude_limitations = summary.claude_limitations,
+        .antigravity_limitations = summary.antigravity_limitations,
+        .subagent_history_start_ordinal = summary.session.subagent_history_start_ordinal,
+        .bytes_read = prefix_len +| summary.claude_discovery_bytes +|
+            summary.antigravity_discovery_bytes,
+        .source = summary.source,
+        .sidecar_mtime_ns = discoveryMtime(summary.claude_discovery),
+        .antigravity_subagent_mtime_ns = if (summary.antigravity_discovery) |d|
+            d.subagent_mtime_ns
+        else
+            null,
+        .antigravity_annotation_mtime_ns = if (summary.antigravity_discovery) |d|
+            d.annotation_mtime_ns
+        else
+            null,
+        .file_size = std.math.cast(usize, stat.size) orelse
+            return error.ObservationInputByteBoundExceeded,
+        .source_mtime_ns = stat.mtime.nanoseconds,
+        .repo_matches = if (repo) |wanted|
+            if (summary.session.cwd) |cwd| pathEqualOrDescendant(cwd, wanted) else true
+        else
+            true,
+        .cwd_known = summary.session.cwd != null,
+    };
+    errdefer identity.deinit(allocator);
+    if (summary.claude_discovery) |facts| identity.claude_discovery = try facts.clone(allocator);
+    if (summary.antigravity_discovery) |facts| {
+        identity.antigravity_discovery = try facts.clone(allocator);
+    }
+    inline for (.{
+        "session_id",             "parent_session_id", "control_parent_session_id",
+        "forked_from_session_id", "parent_relation",   "root_session_id",
+        "start_time",
+    }) |field| {
+        if (@field(summary.session, field)) |value| {
+            @field(identity, field) = try allocator.dupe(u8, value);
+        }
+    }
+    return identity;
+}
 
 pub fn discoverSessionIdentity(
     io: std.Io,
@@ -99,7 +160,6 @@ pub fn discoverSessionIdentity(
     var prefix = readDiscoveryPrefixAlloc(allocator, input.reader(), options) catch |err|
         return input.sourceError(err);
     defer prefix.deinit(allocator);
-    const mtime = stat.mtime.nanoseconds;
     var discovery_options = options;
     discovery_options.sidecar_dir = dir;
     var summary = try parseDiscoveryLine(
@@ -107,39 +167,11 @@ pub fn discoverSessionIdentity(
         allocator,
         path,
         prefix.parsed(),
-        mtime,
+        stat.mtime.nanoseconds,
         discovery_options,
     );
     defer summary.deinit(allocator);
-    var identity: SessionIdentity = .{
-        .session_id = null,
-        .parent_session_id = null,
-        .lineage_conflict = summary.session.lineage_conflict,
-        .claude_limitations = summary.claude_limitations,
-        .subagent_history_start_ordinal = summary.session.subagent_history_start_ordinal,
-        .bytes_read = prefix.bytes.len +| summary.claude_discovery_bytes,
-        .source = summary.source,
-        .sidecar_mtime_ns = discoveryMtime(summary.claude_discovery),
-        .file_size = std.math.cast(usize, stat.size) orelse
-            return error.ObservationInputByteBoundExceeded,
-        .source_mtime_ns = stat.mtime.nanoseconds,
-        .repo_matches = if (repo) |wanted|
-            if (summary.session.cwd) |cwd| pathEqualOrDescendant(cwd, wanted) else true
-        else
-            true,
-    };
-    errdefer identity.deinit(allocator);
-    if (summary.claude_discovery) |facts| identity.claude_discovery = try facts.clone(allocator);
-    inline for (.{
-        "session_id",             "parent_session_id", "control_parent_session_id",
-        "forked_from_session_id", "parent_relation",   "root_session_id",
-        "start_time",
-    }) |field| {
-        if (@field(summary.session, field)) |value| {
-            @field(identity, field) = try allocator.dupe(u8, value);
-        }
-    }
-    return identity;
+    return buildSessionIdentity(allocator, &summary, prefix.bytes.len, stat, repo);
 }
 
 pub const Observation = struct {
@@ -162,6 +194,8 @@ pub const ParsedTrace = struct {
     corpus_digest: [71]u8,
     source_mtime_ns: i128,
     sidecar_mtime_ns: ?i128 = null,
+    antigravity_subagent_mtime_ns: ?i128 = null,
+    antigravity_annotation_mtime_ns: ?i128 = null,
 
     pub fn deinit(self: *ParsedTrace, allocator: std.mem.Allocator) void {
         self.trace.deinit(allocator);
@@ -173,6 +207,7 @@ pub fn adapterId(trace: *const trace_core.CanonicalSessionTrace) ?[]const u8 {
     return switch (trace.source) {
         .pi => "pi-session-jsonl/v1",
         .claude => trace_core.claude_parser.adapter_id,
+        .antigravity => trace_core.antigravity_parser.adapter_id,
         .codex => "codex-rollout-jsonl/v1",
         .none => null,
     };
@@ -357,6 +392,11 @@ fn admitSelectedInput(
     if (body_options.claude_discovery == null) {
         if (preselection.discovery) |*facts| body_options.claude_discovery = facts;
     }
+    if (body_options.antigravity_discovery == null) {
+        if (preselection.antigravity_discovery) |*facts| {
+            body_options.antigravity_discovery = facts;
+        }
+    }
     if (!SessionInput.isCompressed(path) and stat.size > options.max_input_bytes) {
         return error.ObservationInputByteBoundExceeded;
     }
@@ -412,7 +452,7 @@ fn parseSelectedRelations(
         return error.ObservationInputByteBoundExceeded;
     }
     corpus_hasher.addDiscovery(&trace);
-    metrics.bytes_read +|= trace.claude_discovery_bytes;
+    metrics.bytes_read +|= trace.claude_discovery_bytes +| trace.antigravity_discovery_bytes;
     if (metrics.bytes_read > options.max_input_bytes) {
         return error.ObservationInputByteBoundExceeded;
     }
@@ -422,6 +462,14 @@ fn parseSelectedRelations(
         .corpus_digest = corpus_hasher.digest(),
         .source_mtime_ns = modified_at,
         .sidecar_mtime_ns = discoveryMtime(trace.claude_discovery),
+        .antigravity_subagent_mtime_ns = if (trace.antigravity_discovery) |d|
+            d.subagent_mtime_ns
+        else
+            null,
+        .antigravity_annotation_mtime_ns = if (trace.antigravity_discovery) |d|
+            d.annotation_mtime_ns
+        else
+            null,
     };
 }
 
@@ -687,6 +735,7 @@ pub fn relationParseOptions(
         .as_of_ns = options.as_of_ns,
         .sidecar_dir = options.sidecar_dir,
         .claude_discovery = options.claude_discovery,
+        .antigravity_discovery = options.antigravity_discovery,
         .admission = options.admission,
         .include_occurrences = false,
         .include_message_bodies = false,
@@ -809,7 +858,7 @@ fn parseSelectedReader(
         return error.ObservationInputByteBoundExceeded;
     }
     corpus_hasher.addDiscovery(&trace);
-    metrics.bytes_read +|= trace.claude_discovery_bytes;
+    metrics.bytes_read +|= trace.claude_discovery_bytes +| trace.antigravity_discovery_bytes;
     if (metrics.bytes_read > options.max_input_bytes) {
         return error.ObservationInputByteBoundExceeded;
     }
@@ -819,6 +868,14 @@ fn parseSelectedReader(
         .corpus_digest = corpus_hasher.digest(),
         .source_mtime_ns = source_mtime_ns,
         .sidecar_mtime_ns = discoveryMtime(trace.claude_discovery),
+        .antigravity_subagent_mtime_ns = if (trace.antigravity_discovery) |d|
+            d.subagent_mtime_ns
+        else
+            null,
+        .antigravity_annotation_mtime_ns = if (trace.antigravity_discovery) |d|
+            d.annotation_mtime_ns
+        else
+            null,
     };
 }
 
@@ -826,10 +883,12 @@ const Preselection = struct {
     passes: bool = true,
     bytes_read: usize = 0,
     discovery: ?trace_core.claude_parser.Discovery = null,
+    antigravity_discovery: ?trace_core.antigravity_parser.Discovery = null,
     discovery_bytes: usize = 0,
 
     fn deinit(self: *Preselection, allocator: std.mem.Allocator) void {
         if (self.discovery) |*facts| facts.deinit(allocator);
+        if (self.antigravity_discovery) |*facts| facts.deinit(allocator);
     }
 };
 
@@ -837,6 +896,17 @@ fn canonicalPathPassesSessionSelection(
     path: []const u8,
     selection: SessionSelection,
 ) bool {
+    const agy = trace_core.antigravity_parser.PathIdentity.read(path);
+    if (agy.canonical_layout) {
+        const cid = agy.conversation_id orelse return true;
+        if (selection.session_id) |wanted| {
+            if (!std.mem.eql(u8, cid, wanted)) return false;
+        }
+        if (selection.exclude_session_id) |excluded| {
+            if (std.mem.eql(u8, cid, excluded)) return false;
+        }
+        return true;
+    }
     const name = std.fs.path.basename(path);
     const basename = if (std.mem.endsWith(u8, name, ".jsonl.zst"))
         name[0 .. name.len - ".zst".len]
@@ -935,6 +1005,7 @@ fn parseDiscoveryLine(
             .sidecar_dir = options.sidecar_dir,
             .admission = options.admission,
             .claude_discovery = options.claude_discovery,
+            .antigravity_discovery = options.antigravity_discovery,
             .discovery_prefix = true,
         },
     );
@@ -961,13 +1032,19 @@ fn preselectSession(
         options,
     );
     defer summary.deinit(allocator);
-    const read_bytes = discovery.bytes.len +| summary.claude_discovery_bytes;
+    const disc_bytes = summary.claude_discovery_bytes +| summary.antigravity_discovery_bytes;
+    const read_bytes = discovery.bytes.len +| disc_bytes;
     if (!summaryPasses(summary, selection)) return .{ .passes = false, .bytes_read = read_bytes };
-    return .{
+    var out = Preselection{
         .bytes_read = discovery.bytes.len,
-        .discovery = if (summary.claude_discovery) |facts| try facts.clone(allocator) else null,
-        .discovery_bytes = summary.claude_discovery_bytes,
+        .discovery_bytes = disc_bytes,
     };
+    errdefer out.deinit(allocator);
+    if (summary.claude_discovery) |facts| out.discovery = try facts.clone(allocator);
+    if (summary.antigravity_discovery) |facts| {
+        out.antigravity_discovery = try facts.clone(allocator);
+    }
+    return out;
 }
 
 fn summaryPasses(summary: trace_core.CanonicalSessionTrace, selection: SessionSelection) bool {
@@ -1076,6 +1153,71 @@ const PrefixReader = struct {
         return written + count;
     }
 };
+
+pub const RepoMatchResolution = struct {
+    repo_matches: bool,
+    bytes_read: usize,
+    source: trace_core.TraceSource,
+    is_external_worker: bool,
+    cwd_missing: bool,
+};
+
+pub fn resolveSessionRepoMatch(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    options: Options,
+    repo: []const u8,
+) !RepoMatchResolution {
+    const file = try openTraceFile(io, dir, path);
+    defer file.close(io);
+    const stat = try file.stat(io);
+    var raw = file.reader(io, &.{});
+    var input = try SessionInput.init(allocator, path, &raw.interface, options.max_input_bytes);
+    defer input.deinit(allocator);
+    var parse_options = trace_core.TraceParseOptions{
+        .ongoing_threshold_secs = options.ongoing_threshold_secs,
+        .as_of_ns = options.as_of_ns,
+        .sidecar_dir = options.sidecar_dir orelse dir,
+        .claude_discovery = options.claude_discovery,
+        .antigravity_discovery = options.antigravity_discovery,
+        .admission = options.admission,
+        .include_occurrences = false,
+        .include_occurrence_payloads = false,
+        .include_message_bodies = false,
+        .include_tool_output_parts = false,
+    };
+    parse_options.max_input_bytes = options.max_input_bytes;
+    var metrics = trace_core.StreamMetrics{};
+    var trace = trace_core.parseSessionSummaryTraceReaderWithVisitorMetrics(
+        io,
+        allocator,
+        path,
+        input.reader(),
+        stat.mtime.nanoseconds,
+        parse_options,
+        {},
+        noopVisitor,
+        &metrics,
+    ) catch |err| return input.sourceError(err);
+    defer trace.deinit(allocator);
+    return .{
+        .repo_matches = pathMatchesRepo(trace.session.cwd, repo),
+        .bytes_read = metrics.bytes_read +| trace.claude_discovery_bytes +|
+            trace.antigravity_discovery_bytes,
+        .source = trace.source,
+        .is_external_worker = trace.session.is_external_worker,
+        .cwd_missing = trace.session.cwd == null,
+    };
+}
+
+fn noopVisitor(_: void, _: []const u8, _: usize) !void {}
+
+pub fn pathMatchesRepo(cwd: ?[]const u8, repo: []const u8) bool {
+    const actual = cwd orelse return false;
+    return pathEqualOrDescendant(actual, repo);
+}
 
 fn pathEqualOrDescendant(path: []const u8, root: []const u8) bool {
     if (std.mem.eql(u8, path, root)) return true;
@@ -1371,6 +1513,7 @@ pub const RowSelection = struct {
     status: ?[]const u8 = null,
     contains: ?[]const u8 = null,
     remaining: ?*usize = null,
+    tail_limit: ?usize = null,
 };
 
 pub fn writeRelationRowsJsonSelected(
@@ -1671,20 +1814,7 @@ const WriteContext = struct {
                 try fillSession(self.values, self.indices, self.trace.session);
                 _ = try self.write();
             },
-            .source_events => for (self.trace.occurrences.items) |*occurrence| {
-                if (self.exhausted()) break;
-                if (!timestampPassesSelection(
-                    occurrence.timestamp,
-                    self.selection,
-                )) continue;
-                try fillSourceEvent(
-                    self.values,
-                    self.indices,
-                    self.trace.session,
-                    occurrence,
-                );
-                _ = try self.write();
-            },
+            .source_events => try self.writeSourceEvents(),
             .turns => for (self.trace.turns.items) |turn| {
                 if (!turnPassesSelection(turn, self.selection)) continue;
                 try fillTurn(self.values, self.indices, turn);
@@ -1711,6 +1841,30 @@ const WriteContext = struct {
                 _ = try self.write();
             },
             else => unreachable,
+        }
+    }
+
+    fn writeSourceEvents(self: *WriteContext) !void {
+        var skip: usize = 0;
+        if (self.selection.tail_limit) |tail_limit| {
+            var matching: usize = 0;
+            for (self.trace.occurrences.items) |*occurrence| {
+                if (timestampPassesSelection(occurrence.timestamp, self.selection)) {
+                    matching += 1;
+                }
+            }
+            skip = matching -| tail_limit;
+        }
+        var seen: usize = 0;
+        for (self.trace.occurrences.items) |*occurrence| {
+            if (self.exhausted()) break;
+            if (!timestampPassesSelection(occurrence.timestamp, self.selection)) continue;
+            if (seen < skip) {
+                seen += 1;
+                continue;
+            }
+            try fillSourceEvent(self.values, self.indices, self.trace.session, occurrence);
+            _ = try self.write();
         }
     }
 
@@ -1946,6 +2100,7 @@ pub fn traceParseOptions(
         .as_of_ns = options.as_of_ns,
         .sidecar_dir = options.sidecar_dir,
         .claude_discovery = options.claude_discovery,
+        .antigravity_discovery = options.antigravity_discovery,
         .admission = options.admission,
         .include_raw = relation == .source_events and
             containsField(demanded_fields, 8),
@@ -2004,12 +2159,22 @@ const CorpusHasher = struct {
     }
 
     fn addDiscovery(self: *CorpusHasher, trace: *const trace_core.CanonicalSessionTrace) void {
-        const facts = trace.claude_discovery orelse return;
-        self.hasher.update("\x00claude-discovery\x00");
-        const state: u8 = if (facts.sidecar) |value| @as(u8, @backingInt(value)) + 1 else 0;
-        const missing = trace.claude_limitations.worker_parent_missing;
-        self.hasher.update(&.{ state, @intFromBool(missing) });
-        self.hasher.update(&facts.sidecar_digest);
+        if (trace.claude_discovery) |facts| {
+            self.hasher.update("\x00claude-discovery\x00");
+            const state: u8 = if (facts.sidecar) |value| @as(u8, @backingInt(value)) + 1 else 0;
+            const missing = trace.claude_limitations.worker_parent_missing;
+            self.hasher.update(&.{ state, @intFromBool(missing) });
+            self.hasher.update(&facts.sidecar_digest);
+        }
+        if (trace.antigravity_discovery) |facts| {
+            self.hasher.update("\x00antigravity-discovery\x00");
+            const sub_state: u8 = @intFromEnum(facts.subagent_state);
+            const ann_state: u8 = @intFromEnum(facts.annotation_state);
+            const missing = trace.antigravity_limitations.worker_parent_missing;
+            self.hasher.update(&.{ sub_state, @intFromBool(missing), ann_state });
+            self.hasher.update(&facts.subagent_digest);
+            self.hasher.update(&facts.annotation_digest);
+        }
     }
 
     fn digest(self: CorpusHasher) [71]u8 {

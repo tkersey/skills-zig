@@ -3,6 +3,7 @@ set -euo pipefail
 
 binary=$1
 unset CLAUDE_CODE_SESSION_ID CODEX_THREAD_ID PI_SESSION_ID PI_SESSION_FILE
+unset ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_APP_DATA_DIR ANTIGRAVITY_AGENT
 bash scripts/test-seq-observation-contract.sh "$binary"
 message_definition=apps/seq/src/v1/fixtures/message-observation.json
 external_definition=apps/seq/src/v1/fixtures/external-observation.json
@@ -19,7 +20,7 @@ trap 'test -n "${cache_dir:-}" && rm -rf -- "$cache_dir"' EXIT
 export SEQ_CACHE_DIR="$cache_dir/cache"
 fixture_root="$cache_dir/fixture-root"
 cp -R apps/seq/src/v1/fixtures "$fixture_root"
-rm -rf -- "$fixture_root/claude"
+rm -rf -- "$fixture_root/claude" "$fixture_root/antigravity"
 
 check_output=$("$binary" definition check \
   --definition "$message_definition" \
@@ -433,6 +434,120 @@ if claude_stray=$(claude_workflow_env observe \
   exit 1
 fi
 jq -e '.code == "UnclassifiedSessionFormat"' <<<"$claude_stray" >/dev/null
+
+agy_fixtures=apps/seq/src/v1/fixtures/antigravity
+agy_app="$cache_dir/agy-app"
+agy_root_id=a0000000-0000-4000-8000-000000000001
+agy_worker_id=a0000000-0000-4000-8000-000000000002
+agy_sub_id=a0000000-0000-4000-8000-000000000003
+cp -R "$agy_fixtures" "$agy_app"
+rm -f -- "$agy_app/compressed.jsonl.zst"
+mkdir -p "$agy_app/brain/$agy_root_id/.system_generated/logs/chunks" \
+  "$agy_app/brain/$agy_root_id/scratch" "$agy_app/conversations"
+cp "$agy_app/brain/$agy_root_id/.system_generated/logs/transcript_full.jsonl" \
+  "$agy_app/brain/$agy_root_id/.system_generated/logs/transcript.jsonl"
+printf '{}\n' >"$agy_app/brain/$agy_root_id/.system_generated/logs/chunks/chunk-0.jsonl"
+printf '{}\n' >"$agy_app/brain/$agy_root_id/scratch/scratch.jsonl"
+printf '{}\n' >"$agy_app/history.jsonl"
+agy_env() {
+  HOME="$cache_dir/home" CODEX_HOME="$cache_dir/codex" ANTIGRAVITY_APP_DATA_DIR="$agy_app" \
+    "$binary" "$@"
+}
+"$binary" capabilities --format json |
+  jq -e '.source_adapters | any(.[]; . == "antigravity-transcript-jsonl/v1")' >/dev/null
+agy_sessions=$(agy_env sessions --source antigravity --format json)
+jq -e --arg root "$agy_root_id" --arg worker "$agy_worker_id" --arg sub "$agy_sub_id" '
+  length == 3 and
+  (map(.session_id) | sort) == [$root, $worker, $sub] and
+  all(.[]; .originator == "antigravity" and .cwd == "/Users/tk/work dir/repo") and
+  (map(select(.session_id == $root))[0].thread_name == "Audit \"seq\" adapter")' \
+  <<<"$agy_sessions" >/dev/null
+agy_root_path="$agy_app/brain/$agy_root_id/.system_generated/logs/transcript_full.jsonl"
+agy_msgs=$(agy_env query --path "$agy_root_path" \
+  --spec '{"dataset":"messages","select":["role","text"],"limit":20,"format":"json"}')
+grep -Fq 'Root FAILURE answer complete.' <<<"$agy_msgs"
+if grep -Fq 'SECRET_THINKING' <<<"$agy_msgs"; then exit 1; fi
+agy_payloads=$(agy_env query --path "$agy_root_path" \
+  --spec '{"dataset":"source_events","select":["native_id","payload_json","format"],"limit":20,"format":"json"}')
+jq -e 'all(.[]; .format == "antigravity_transcript_jsonl")' <<<"$agy_payloads" >/dev/null
+if grep -Fq 'SECRET_THINKING' <<<"$agy_payloads"; then exit 1; fi
+agy_raw=$(agy_env query --path "$agy_root_path" \
+  --spec '{"dataset":"source_events","select":["raw_json"],"limit":20,"format":"json"}')
+grep -Fq 'SECRET_THINKING' <<<"$agy_raw"
+agy_structured=$(agy_env query --path "$agy_root_path" \
+  --spec '{"dataset":"structured_values","select":["json_pointer","scalar_value"],"limit":20,"format":"json"}')
+jq -e 'any(.[]; .json_pointer == "/status" and .scalar_value == "ok") and
+  any(.[]; .json_pointer == "/count" and .scalar_value == "3")' <<<"$agy_structured" >/dev/null
+agy_tokens=$(agy_env query --path "$agy_root_path" \
+  --spec '{"dataset":"token_events","select":["usage_model","request_key","request_record","usage_finality","quantity_state","input_tokens","cached_input_tokens","output_tokens","total_tokens","cache_creation_input_tokens","reasoning_output_tokens"],"format":"json"}')
+jq -e 'length == 3 and all(.[]; .usage_model == "per-request" and .request_record == "here" and
+  .usage_finality == "final" and .quantity_state == "usable" and
+  .cache_creation_input_tokens == null and .reasoning_output_tokens == null) and
+  .[0].input_tokens == 50 and .[0].cached_input_tokens == 40 and .[0].total_tokens == 55 and
+  .[1].input_tokens == 15 and .[1].cached_input_tokens == 5 and .[1].total_tokens == 18 and
+  .[2].input_tokens == 100 and .[2].cached_input_tokens == 80 and .[2].total_tokens == 115' \
+  <<<"$agy_tokens" >/dev/null
+agy_tail=$(ANTIGRAVITY_CONVERSATION_ID="$agy_root_id" agy_env tail --current --once \
+  --limit 2 --format json)
+jq -e 'length == 2 and .[0].native_id == "step-4" and .[1].native_id == "step-5"' \
+  <<<"$agy_tail" >/dev/null
+if agy_ambig=$(CODEX_THREAD_ID=codex-1 ANTIGRAVITY_CONVERSATION_ID="$agy_root_id" \
+  agy_env tail --current --once --format json); then
+  exit 1
+fi
+jq -e '.code == "AmbiguousCurrentSessionSource"' <<<"$agy_ambig" >/dev/null
+agy_disambig=$(CODEX_THREAD_ID=codex-1 ANTIGRAVITY_CONVERSATION_ID="$agy_root_id" \
+  agy_env tail --current --once --source antigravity --limit 1 --format json)
+jq -e 'length == 1 and .[0].native_id == "step-5"' <<<"$agy_disambig" >/dev/null
+agy_dot=$(agy_env session-graph --source antigravity --format dot)
+grep -Fq 'digraph antigravity_sessions {' <<<"$agy_dot"
+test "$(grep -c ' -> ' <<<"$agy_dot")" = 2
+agy_lineage=$(agy_env observe --definition "$claude_definitions/family-lineage.json" \
+  --projection rows --path "$agy_root_path" --format json)
+jq -e --arg root "$agy_root_id" --arg worker "$agy_worker_id" --arg sub "$agy_sub_id" '
+  .corpus.adapter == "antigravity-transcript-jsonl/v1" and
+  .corpus.files == 3 and .corpus.sessions == 3 and
+  (.data.rows | map(.session_id) | sort) == [$root, $worker, $sub] and
+  .limitations == []' <<<"$agy_lineage" >/dev/null
+
+agy_nocwd_id=a0000000-0000-4000-8000-000000000099
+mkdir -p "$agy_app/brain/$agy_nocwd_id/.system_generated/logs"
+printf '%s\n%s\n' \
+  '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-10T11:00:00Z","content":"<USER_REQUEST>Solo root</USER_REQUEST>"}' \
+  '{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-10T11:00:01Z","model":"gemini-3-pro","content":"Solo answer"}' \
+  >"$agy_app/brain/$agy_nocwd_id/.system_generated/logs/transcript_full.jsonl"
+jq '.selectors += ["repo"]' "$claude_definitions/session-exclusion.json" \
+  >"$cache_dir/agy-repo-exclusion.json"
+agy_repo_obs=$(agy_env observe --definition "$cache_dir/agy-repo-exclusion.json" \
+  --projection rows --source antigravity --repo "/Users/tk/work dir/repo" \
+  --param exclude_session_id=none --format json)
+jq -e '.corpus.sessions == 3 and
+  (.limitations | index("antigravity_root_cwd_unavailable: 1") != null)' \
+  <<<"$agy_repo_obs" >/dev/null
+
+sym_base="$cache_dir/sym-def-test"
+mkdir -p "$sym_base/real/skills/pkg/definitions/seq" "$sym_base/home/.agents" "$sym_base/home/.claude" \
+  "$sym_base/real/cache-target"
+printf '{"schema":"definition-manifest/v1","entries":["seq/obs.json"]}\n' \
+  >"$sym_base/real/skills/pkg/definitions/manifest.json"
+cp "$message_definition" "$sym_base/real/skills/pkg/definitions/seq/obs.json"
+ln -s "$sym_base/real/skills" "$sym_base/home/.agents/skills"
+ln -s "$sym_base/home/.agents/skills" "$sym_base/home/.claude/skills"
+ln -s "$sym_base/real/cache-target" "$sym_base/cache-link"
+ln -s "$sym_base/real/skills/pkg/definitions/seq/obs.json" "$sym_base/leaf-link.json"
+sym_cold=$(HOME="$sym_base/home" SEQ_CACHE_DIR="$sym_base/cache-link/sub" "$binary" definition check \
+  --definition "$sym_base/home/.agents/skills/pkg/definitions/seq/obs.json" --format json)
+jq -e '.valid == true and .compile_stats.cache_hit == false' <<<"$sym_cold" >/dev/null
+sym_warm=$(HOME="$sym_base/home" SEQ_CACHE_DIR="$sym_base/cache-link/sub" "$binary" definition check \
+  --definition "$sym_base/home/.claude/skills/pkg/definitions/seq/obs.json" --format json)
+jq -e --arg d "$(jq -r '.definition.digest' <<<"$sym_cold")" '
+  .valid == true and .compile_stats.cache_hit == true and .definition.digest == $d' \
+  <<<"$sym_warm" >/dev/null
+if sym_leaf=$(HOME="$sym_base/home" "$binary" definition check \
+  --definition "$sym_base/leaf-link.json" --format json); then
+  exit 1
+fi
+jq -e '.valid == false and .errors[0].code == "SymlinkDefinitionPath"' <<<"$sym_leaf" >/dev/null
 
 external_output=$("$binary" observe \
   --definition "$external_definition" \

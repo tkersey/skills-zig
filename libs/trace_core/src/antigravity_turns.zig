@@ -1,0 +1,532 @@
+const std = @import("std");
+const claude_parser = @import("claude_parser.zig");
+const core = @import("root.zig");
+const iso_time = @import("iso_time.zig");
+const usage = @import("antigravity_usage.zig");
+
+const dupOpt = claude_parser.dupOpt;
+const freeOpt = claude_parser.freeOpt;
+const replaceOpt = claude_parser.replaceOpt;
+const replaceNullable = claude_parser.replaceNullable;
+
+pub const State = enum {
+    idle,
+    awaiting_model,
+    awaiting_tools,
+    completed,
+};
+
+pub fn extractUserRequest(content: []const u8) []const u8 {
+    const open_tag = "<USER_REQUEST>";
+    const close_tag = "</USER_REQUEST>";
+    if (std.mem.indexOf(u8, content, open_tag)) |open_idx| {
+        const after_open = open_idx + open_tag.len;
+        if (std.mem.indexOfPos(u8, content, after_open, close_tag)) |close_idx| {
+            return std.mem.trim(u8, content[after_open..close_idx], " \t\r\n");
+        }
+    }
+    return std.mem.trim(u8, content, " \t\r\n");
+}
+
+pub fn extractSystemMessageSender(content: []const u8) ?[]const u8 {
+    const key = "sender=";
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, content, cursor, key)) |idx| {
+        const start = idx + key.len;
+        const rest = content[start..];
+        const end = std.mem.indexOfAny(u8, rest, " \t\r\n<") orelse rest.len;
+        const candidate = rest[0..end];
+        if (claude_parser.isUuid(candidate)) return candidate;
+        cursor = start;
+    }
+    return null;
+}
+
+pub fn extractSystemMessageBody(content: []const u8) []const u8 {
+    const marker = "content=";
+    var slice = content;
+    if (std.mem.indexOf(u8, content, marker)) |idx| {
+        slice = content[idx + marker.len ..];
+    }
+    if (std.mem.lastIndexOf(u8, slice, "</SYSTEM_MESSAGE>")) |close_idx| {
+        slice = slice[0..close_idx];
+    }
+    return std.mem.trim(u8, slice, " \t\r\n");
+}
+
+const PendingOpener = struct {
+    step_index: i64,
+    timestamp: ?[]u8 = null,
+    origin: []const u8,
+    body: []u8,
+
+    fn deinit(self: *PendingOpener, allocator: std.mem.Allocator) void {
+        freeOpt(allocator, self.timestamp);
+        allocator.free(self.body);
+        self.* = undefined;
+    }
+};
+
+pub const Machine = struct {
+    allocator: std.mem.Allocator,
+    trace: *core.CanonicalSessionTrace,
+    options: core.TraceParseOptions,
+    summary: bool,
+    state: State = .idle,
+    pending_tools: usize = 0,
+    in_flight_tool: bool = false,
+    current_turn: ?usize = null,
+    summary_turn_count: i64 = 0,
+    summary_status_reason: ?[]const u8 = null,
+    pending_opener: ?PendingOpener = null,
+    turn_summers: std.ArrayList(usage.Summer) = .empty,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        trace: *core.CanonicalSessionTrace,
+        options: core.TraceParseOptions,
+        summary: bool,
+    ) Machine {
+        return .{
+            .allocator = allocator,
+            .trace = trace,
+            .options = options,
+            .summary = summary,
+        };
+    }
+
+    pub fn deinit(self: *Machine) void {
+        if (self.pending_opener) |*opener| opener.deinit(self.allocator);
+        self.turn_summers.deinit(self.allocator);
+    }
+
+    pub fn currentTurnIndex(self: *const Machine) ?i64 {
+        const pos = self.current_turn orelse return null;
+        return @intCast(pos + 1);
+    }
+
+    pub fn onUserInput(
+        self: *Machine,
+        step_index: i64,
+        timestamp: ?[]const u8,
+        content: ?[]const u8,
+    ) !?usize {
+        try self.closeOpenAsSuperseded();
+        self.clearPendingOpener();
+        const prompt = if (content) |raw| extractUserRequest(raw) else null;
+        const turn_pos = try self.openTurn(step_index, timestamp, "user", prompt);
+        self.state = .awaiting_model;
+        self.pending_tools = 0;
+        self.in_flight_tool = false;
+        return turn_pos;
+    }
+
+    pub fn onSystemMessage(
+        self: *Machine,
+        step_index: i64,
+        timestamp: ?[]const u8,
+        content: ?[]const u8,
+    ) !?usize {
+        if (self.state == .awaiting_model or self.state == .awaiting_tools) {
+            return self.current_turn;
+        }
+        self.clearPendingOpener();
+        const text = content orelse return null;
+        const origin: []const u8 = if (extractSystemMessageSender(text) != null)
+            "peer"
+        else
+            "system";
+        const body = try self.allocator.dupe(u8, extractSystemMessageBody(text));
+        errdefer self.allocator.free(body);
+        const ts = try dupOpt(self.allocator, timestamp);
+        self.pending_opener = .{
+            .step_index = step_index,
+            .timestamp = ts,
+            .origin = origin,
+            .body = body,
+        };
+        return null;
+    }
+
+    pub fn onCheckpoint(
+        self: *Machine,
+        step_index: i64,
+        timestamp: ?[]const u8,
+        quantity: usage.Quantity,
+    ) !usize {
+        const pos = try self.ensureOpenTurn(step_index, timestamp);
+        if (!self.summary) {
+            self.trace.turns.items[pos].has_compaction = true;
+            self.turn_summers.items[pos].add(quantity);
+        }
+        return pos;
+    }
+
+    pub fn onPlannerResponse(
+        self: *Machine,
+        step_index: i64,
+        line_number: usize,
+        timestamp: ?[]const u8,
+        status: []const u8,
+        model: ?[]const u8,
+        content: ?[]const u8,
+        err_text: ?[]const u8,
+        tool_call_count: usize,
+        quantity: usage.Quantity,
+    ) !usize {
+        const pos = try self.ensureOpenTurn(step_index, timestamp);
+        if (!self.summary) {
+            self.turn_summers.items[pos].add(quantity);
+            if (model) |m| try replaceOpt(self.allocator, &self.trace.turns.items[pos].model, m);
+        }
+        if (std.mem.eql(u8, status, "CANCELED")) {
+            try self.completeAborted(
+                pos,
+                timestamp,
+                "antigravity_canceled",
+                err_text orelse "canceled",
+            );
+            return pos;
+        }
+        if (std.mem.eql(u8, status, "ERROR")) {
+            try self.completeError(pos, timestamp, err_text);
+            return pos;
+        }
+        if (tool_call_count > 0) {
+            try self.markAwaitingTools(pos, tool_call_count, content);
+            return pos;
+        }
+        try self.completeDone(pos, line_number, timestamp, content);
+        return pos;
+    }
+
+    pub fn onGeneric(self: *Machine, status: []const u8) ?usize {
+        if (std.mem.eql(u8, status, "RUNNING")) self.in_flight_tool = true;
+        if (self.pending_tools > 0) {
+            self.pending_tools -= 1;
+            if (self.pending_tools == 0 and self.state == .awaiting_tools) {
+                self.state = .awaiting_model;
+            }
+        }
+        return self.current_turn;
+    }
+
+    pub fn onErrorMessage(
+        self: *Machine,
+        step_index: i64,
+        timestamp: ?[]const u8,
+        err_text: ?[]const u8,
+    ) !usize {
+        const pos = try self.ensureOpenTurn(step_index, timestamp);
+        if (!self.summary) {
+            const turn = &self.trace.turns.items[pos];
+            turn.status = .@"error";
+            try replaceOpt(self.allocator, &turn.status_reason, "antigravity_error");
+            try replaceNullable(self.allocator, &turn.@"error", err_text);
+            try self.setCompletedTime(turn, timestamp);
+        }
+        self.summary_status_reason = "antigravity_error";
+        return pos;
+    }
+
+    pub fn finish(self: *Machine, io: std.Io, source_mtime_ns: i128) !void {
+        const count: i64 = if (self.summary)
+            self.summary_turn_count
+        else
+            @intCast(self.trace.turns.items.len);
+        self.trace.session.turn_count = count;
+        if (!self.summary) {
+            for (self.trace.turns.items, self.turn_summers.items) |*turn, summer| {
+                summer.applyTurn(turn);
+            }
+        }
+        const open_at_eof = self.state == .awaiting_model or
+            self.state == .awaiting_tools or self.in_flight_tool;
+        if (open_at_eof and self.current_turn != null) {
+            const as_of_ns = self.options.as_of_ns orelse std.Io.Clock.real.now(io).nanoseconds;
+            const age_secs = @divTrunc(as_of_ns - source_mtime_ns, std.time.ns_per_s);
+            const fresh = age_secs <= self.options.ongoing_threshold_secs;
+            const reason = if (fresh) "fresh_ongoing_turn" else "stale_ongoing_file";
+            self.trace.session.is_ongoing = fresh;
+            try replaceOpt(self.allocator, &self.trace.session.status_reason, reason);
+            if (!self.summary) {
+                const turn = &self.trace.turns.items[self.current_turn.?];
+                turn.status = if (fresh) .ongoing else .aborted;
+                try replaceOpt(self.allocator, &turn.status_reason, reason);
+            }
+            return;
+        }
+        self.trace.session.is_ongoing = false;
+        const final_reason = if (!self.summary and self.current_turn != null)
+            self.trace.turns.items[self.current_turn.?].status_reason
+        else
+            self.summary_status_reason;
+        if (final_reason) |reason| {
+            try replaceOpt(self.allocator, &self.trace.session.status_reason, reason);
+        }
+    }
+
+    fn ensureOpenTurn(self: *Machine, step_index: i64, timestamp: ?[]const u8) !usize {
+        if (self.current_turn) |pos| {
+            if (self.state != .completed) return pos;
+        }
+        if (self.pending_opener) |*opener| {
+            defer self.clearPendingOpener();
+            const pos = try self.openTurn(
+                opener.step_index,
+                opener.timestamp orelse timestamp,
+                opener.origin,
+                opener.body,
+            );
+            self.state = .awaiting_model;
+            self.pending_tools = 0;
+            self.in_flight_tool = false;
+            return pos;
+        }
+        const pos = try self.openTurn(step_index, timestamp, "system", null);
+        self.state = .awaiting_model;
+        self.pending_tools = 0;
+        self.in_flight_tool = false;
+        return pos;
+    }
+
+    fn openTurn(
+        self: *Machine,
+        step_index: i64,
+        timestamp: ?[]const u8,
+        origin: []const u8,
+        prompt: ?[]const u8,
+    ) !usize {
+        if (self.summary) {
+            const idx: usize = @intCast(self.summary_turn_count);
+            self.summary_turn_count += 1;
+            self.current_turn = idx;
+            self.summary_status_reason = null;
+            return idx;
+        }
+        const pos = self.trace.turns.items.len;
+        const turn_id = try std.fmt.allocPrint(self.allocator, "step-{d}", .{step_index});
+        const path = self.allocator.dupe(u8, self.trace.session.path) catch |err| {
+            self.allocator.free(turn_id);
+            return err;
+        };
+        var turn = core.TurnRecord{
+            .path = path,
+            .turn_id = turn_id,
+            .turn_index = @intCast(pos + 1),
+            .status = .ongoing,
+        };
+        errdefer turn.deinit(self.allocator);
+        turn.session_id = try dupOpt(self.allocator, self.trace.session.session_id);
+        turn.started_at = try dupOpt(self.allocator, timestamp);
+        turn.origin = try self.allocator.dupe(u8, origin);
+        if (prompt) |text| {
+            if (text.len > 0) {
+                if (self.options.include_message_bodies) {
+                    turn.user_message = try self.allocator.dupe(u8, text);
+                }
+                turn.user_preview = try core.previewAlloc(self.allocator, text);
+            }
+        }
+        try self.turn_summers.append(self.allocator, .{});
+        errdefer _ = self.turn_summers.pop();
+        try self.trace.turns.append(self.allocator, turn);
+        self.current_turn = pos;
+        return pos;
+    }
+
+    fn closeOpenAsSuperseded(self: *Machine) !void {
+        if (self.state != .awaiting_model and self.state != .awaiting_tools) return;
+        const pos = self.current_turn orelse return;
+        if (!self.summary) {
+            const turn = &self.trace.turns.items[pos];
+            turn.status = .aborted;
+            try replaceOpt(self.allocator, &turn.status_reason, "antigravity_superseded");
+        }
+        self.summary_status_reason = "antigravity_superseded";
+        self.state = .completed;
+        self.pending_tools = 0;
+        self.in_flight_tool = false;
+    }
+
+    fn completeAborted(
+        self: *Machine,
+        pos: usize,
+        timestamp: ?[]const u8,
+        reason: []const u8,
+        aborted_reason: []const u8,
+    ) !void {
+        if (!self.summary) {
+            const turn = &self.trace.turns.items[pos];
+            turn.status = .aborted;
+            try replaceOpt(self.allocator, &turn.status_reason, reason);
+            try replaceOpt(self.allocator, &turn.aborted_reason, aborted_reason);
+            try self.setCompletedTime(turn, timestamp);
+        }
+        self.summary_status_reason = reason;
+        self.state = .completed;
+        self.pending_tools = 0;
+        self.in_flight_tool = false;
+    }
+
+    fn completeError(
+        self: *Machine,
+        pos: usize,
+        timestamp: ?[]const u8,
+        err_text: ?[]const u8,
+    ) !void {
+        if (!self.summary) {
+            const turn = &self.trace.turns.items[pos];
+            turn.status = .@"error";
+            try replaceOpt(self.allocator, &turn.status_reason, "antigravity_error");
+            try replaceNullable(self.allocator, &turn.@"error", err_text);
+            try self.setCompletedTime(turn, timestamp);
+        }
+        self.summary_status_reason = "antigravity_error";
+        self.state = .completed;
+        self.pending_tools = 0;
+        self.in_flight_tool = false;
+    }
+
+    fn markAwaitingTools(self: *Machine, pos: usize, count: usize, content: ?[]const u8) !void {
+        if (!self.summary) {
+            const turn = &self.trace.turns.items[pos];
+            turn.tool_count = std.math.add(
+                i64,
+                turn.tool_count,
+                @intCast(count),
+            ) catch turn.tool_count;
+            freeOpt(self.allocator, turn.@"error");
+            turn.@"error" = null;
+            if (content) |raw| {
+                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+                if (trimmed.len > 0) {
+                    const preview = try core.previewAlloc(self.allocator, trimmed);
+                    freeOpt(self.allocator, turn.assistant_preview);
+                    turn.assistant_preview = preview;
+                }
+            }
+        }
+        self.pending_tools = count;
+        self.state = .awaiting_tools;
+    }
+
+    fn completeDone(
+        self: *Machine,
+        pos: usize,
+        line_number: usize,
+        timestamp: ?[]const u8,
+        content: ?[]const u8,
+    ) !void {
+        if (!self.summary) {
+            const turn = &self.trace.turns.items[pos];
+            turn.status = .complete;
+            try replaceOpt(self.allocator, &turn.status_reason, "antigravity_done");
+            freeOpt(self.allocator, turn.@"error");
+            turn.@"error" = null;
+            freeOpt(self.allocator, turn.aborted_reason);
+            turn.aborted_reason = null;
+            if (content) |raw| {
+                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+                if (trimmed.len > 0) {
+                    if (self.options.include_message_bodies) {
+                        try replaceOpt(self.allocator, &turn.final_answer, trimmed);
+                    }
+                    const preview = try core.previewAlloc(self.allocator, trimmed);
+                    freeOpt(self.allocator, turn.assistant_preview);
+                    turn.assistant_preview = preview;
+                    turn.final_answer_line = line_number;
+                }
+            }
+            try self.setCompletedTime(turn, timestamp);
+        }
+        self.summary_status_reason = "antigravity_done";
+        self.state = .completed;
+        self.pending_tools = 0;
+        self.in_flight_tool = false;
+    }
+
+    fn setCompletedTime(self: *Machine, turn: *core.TurnRecord, timestamp: ?[]const u8) !void {
+        const ts = timestamp orelse return;
+        try replaceOpt(self.allocator, &turn.completed_at, ts);
+        const start = turn.started_at orelse return;
+        const start_ms = iso_time.parseIsoTimestampMillis(start) orelse return;
+        const end_ms = iso_time.parseIsoTimestampMillis(ts) orelse return;
+        turn.duration_ms = @max(@as(i64, 0), end_ms - start_ms);
+    }
+
+    fn clearPendingOpener(self: *Machine) void {
+        if (self.pending_opener) |*opener| {
+            opener.deinit(self.allocator);
+            self.pending_opener = null;
+        }
+    }
+};
+
+test "antigravity prompt extractors unwrap user request and system message envelopes" {
+    const wrapped = "<USER_REQUEST>\n  build seq  \n</USER_REQUEST>\n<SKILL>extra</SKILL>";
+    try std.testing.expectEqualStrings("build seq", extractUserRequest(wrapped));
+    try std.testing.expectEqualStrings("plain", extractUserRequest("  plain \n"));
+
+    const sys = "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T00:00:00Z " ++
+        "sender=0a8b36b3-5fd2-47c6-98e4-908d21452104 priority=HIGH content=Audit trace_core\n" ++
+        "</SYSTEM_MESSAGE>";
+    try std.testing.expectEqualStrings(
+        "0a8b36b3-5fd2-47c6-98e4-908d21452104",
+        extractSystemMessageSender(sys).?,
+    );
+    try std.testing.expectEqualStrings("Audit trace_core", extractSystemMessageBody(sys));
+    try std.testing.expect(extractSystemMessageSender("sender=not-a-uuid") == null);
+}
+
+test "antigravity turn machine handles tool loops, mid-turn system messages, and liveness" {
+    const allocator = std.testing.allocator;
+    var trace = core.CanonicalSessionTrace{
+        .session = try core.SessionRecord.init(allocator, "t.jsonl"),
+    };
+    defer trace.deinit(allocator);
+    var machine = Machine.init(allocator, &trace, .{ .as_of_ns = 100 * std.time.ns_per_s }, false);
+    defer machine.deinit();
+
+    const t0 = (try machine.onUserInput(
+        0,
+        "2026-12-07T10:00:00Z",
+        "<USER_REQUEST>hi</USER_REQUEST>",
+    )).?;
+    try std.testing.expectEqual(@as(usize, 0), t0);
+    _ = try machine.onPlannerResponse(
+        1,
+        2,
+        "2026-12-07T10:00:01Z",
+        "DONE",
+        "gemini",
+        "",
+        null,
+        2,
+        .{},
+    );
+    try std.testing.expectEqual(State.awaiting_tools, machine.state);
+    const mid = try machine.onSystemMessage(2, "2026-12-07T10:00:02Z", "interleaved");
+    try std.testing.expectEqual(@as(?usize, 0), mid);
+    _ = machine.onGeneric("DONE");
+    try std.testing.expectEqual(State.awaiting_tools, machine.state);
+    _ = machine.onGeneric("DONE");
+    try std.testing.expectEqual(State.awaiting_model, machine.state);
+    _ = try machine.onPlannerResponse(
+        5,
+        6,
+        "2026-12-07T10:00:05Z",
+        "DONE",
+        "gemini",
+        "done",
+        null,
+        0,
+        .{},
+    );
+    try std.testing.expectEqual(State.completed, machine.state);
+    try machine.finish(std.testing.io, 90 * std.time.ns_per_s);
+    try std.testing.expectEqual(@as(usize, 1), trace.turns.items.len);
+    try std.testing.expectEqual(core.TurnStatus.complete, trace.turns.items[0].status);
+    try std.testing.expectEqual(@as(?i64, 5000), trace.turns.items[0].duration_ms);
+    try std.testing.expect(!trace.session.is_ongoing);
+}
