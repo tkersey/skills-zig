@@ -310,8 +310,10 @@ pub const Queue = struct {
                 self.pending.clearRetainingCapacity();
                 self.pending_head = 0;
             }
-            if (pending.spawn) |*spawn| {
-                try self.recordSpawnIfPresent(spawn, envelope.body, envelope.created_at);
+            if (std.mem.eql(u8, status, "DONE")) {
+                if (pending.spawn) |*spawn| {
+                    try self.recordSpawnIfPresent(spawn, envelope.body, envelope.created_at);
+                }
             }
             if (!self.summary) {
                 try self.applyResultToTool(
@@ -363,7 +365,7 @@ pub const Queue = struct {
         }
     }
 
-    fn expirePending(self: *Queue) void {
+    pub fn expirePending(self: *Queue) void {
         for (self.pending.items[self.pending_head..]) |*item| {
             if (!self.summary) {
                 if (self.findTool(item.call_id)) |pos| {
@@ -534,10 +536,10 @@ pub const Queue = struct {
                 }
             }
         }
-        if (std.mem.eql(u8, status, "ERROR")) {
+        if (std.mem.eql(u8, status, "ERROR") or std.mem.eql(u8, status, "CANCELED")) {
             tool.lifecycle_status = .failed;
             try replaceOpt(self.allocator, &tool.output_text, err_text orelse envelope.body);
-        } else if (is_running) {
+        } else if (is_running or !std.mem.eql(u8, status, "DONE")) {
             tool.lifecycle_status = .unresolved;
             if (envelope.body.len > 0) {
                 try replaceOpt(self.allocator, &tool.output_text, envelope.body);

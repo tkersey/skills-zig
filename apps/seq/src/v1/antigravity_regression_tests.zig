@@ -496,3 +496,186 @@ test "parent-only observation binds parent-read child sidecars into corpus diges
     const mtime_deleted = deleted.parsed.?.antigravity_child_sidecars_mtime_digest.?;
     try testing.expect(!std.mem.eql(u8, &mtime_before, &mtime_deleted));
 }
+
+test "non-edge observations skip child sidecars while keeping digest parity and spawn counts" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+    var sess = try trace_adapter.parseRelationsFileSelected(
+        testing.io,
+        tmp.dir,
+        allocator,
+        &.{.sessions},
+        root_rel,
+        .{},
+        null,
+    );
+    defer sess.parsed.?.deinit(allocator);
+    var turns = try trace_adapter.parseRelationsFileSelected(
+        testing.io,
+        tmp.dir,
+        allocator,
+        &.{.turns},
+        root_rel,
+        .{},
+        null,
+    );
+    defer turns.parsed.?.deinit(allocator);
+    try testing.expectEqualStrings(&sess.parsed.?.corpus_digest, &turns.parsed.?.corpus_digest);
+    try testing.expectEqual(sess.parsed.?.metrics.bytes_read, turns.parsed.?.metrics.bytes_read);
+    try testing.expect(sess.parsed.?.antigravity_child_sidecars_mtime_digest == null);
+    try testing.expectEqual(@as(i64, 1), sess.parsed.?.trace.session.spawned_worker_count);
+    try testing.expectEqual(@as(i64, 1), turns.parsed.?.trace.session.spawned_worker_count);
+    try testing.expectEqual(@as(usize, 0), sess.parsed.?.trace.graph_edges.items.len);
+}
+
+test "explicit root time-window pruning probes each Antigravity transcript once" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+    const brain = try tmp.dir.realPathFileAlloc(testing.io, "brain", allocator);
+    defer allocator.free(brain);
+    var reads = native.DiscoveryReads{};
+    var paths = try native.resolveTargetPaths(allocator, testing.io, std.Io.Dir.cwd(), .{
+        .root = brain,
+        .until_ms = 2_000_000_000_000,
+        .discovery_reads = &reads,
+    }, false);
+    defer native.freePaths(allocator, &paths);
+    try testing.expectEqual(@as(usize, 3), paths.items.len);
+    try testing.expectEqual(@as(usize, 3), reads.opened);
+}
+
+test "ancestry edits, moved sidecar, and sidecar byte bounds update digests and fail closed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+    var base = try trace_adapter.parseRelationsFileSelected(
+        testing.io,
+        tmp.dir,
+        allocator,
+        &.{.sessions},
+        sub_rel,
+        .{},
+        null,
+    );
+    defer base.parsed.?.deinit(allocator);
+    try testing.expect(base.parsed.?.antigravity_ancestry_mtime_digest != null);
+    const base_digest = base.parsed.?.corpus_digest;
+    try testing.expectError(
+        error.ObservationInputByteBoundExceeded,
+        trace_adapter.parseRelationsFileSelected(
+            testing.io,
+            tmp.dir,
+            allocator,
+            &.{.sessions},
+            sub_rel,
+            .{ .max_input_bytes = fx_sub.len + 16 },
+            null,
+        ),
+    );
+    try writeFixtureFile(
+        tmp.dir,
+        root_sidecar_rel,
+        "{\"conversationId\":\"" ++ worker_id ++ "\",\"state\":\"RUNNING\"}\n",
+    );
+    var edited = try trace_adapter.parseRelationsFileSelected(
+        testing.io,
+        tmp.dir,
+        allocator,
+        &.{.sessions},
+        sub_rel,
+        .{},
+        null,
+    );
+    defer edited.parsed.?.deinit(allocator);
+    try testing.expect(!std.mem.eql(u8, &base_digest, &edited.parsed.?.corpus_digest));
+}
+
+test "direct Antigravity probe rejects uppercase mismatch, symlinks, and foreign logs" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+    const app_root = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(app_root);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("ANTIGRAVITY_APP_DATA_DIR", app_root);
+
+    var upper_id: [36]u8 = undefined;
+    for (worker_id, 0..) |ch, i| upper_id[i] = std.ascii.toUpper(ch);
+    try testing.expectError(error.SessionNotFound, native.resolveTargetPaths(
+        allocator,
+        testing.io,
+        std.Io.Dir.cwd(),
+        .{ .source = .antigravity, .session_id = &upper_id, .environment = &env },
+        true,
+    ));
+
+    const sym_id = "a0000000-0000-4000-8000-000000000088";
+    try tmp.dir.symLink(testing.io, worker_id, "brain/" ++ sym_id, .{});
+    try testing.expectError(error.SessionNotFound, native.resolveTargetPaths(
+        allocator,
+        testing.io,
+        std.Io.Dir.cwd(),
+        .{ .source = .antigravity, .session_id = sym_id, .environment = &env },
+        true,
+    ));
+
+    const foreign_id = "a0000000-0000-4000-8000-000000000089";
+    try writeFixtureFile(
+        tmp.dir,
+        "brain/" ++ foreign_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"other-codex-id\"}}\n",
+    );
+    try testing.expectError(error.SessionNotFound, native.resolveTargetPaths(
+        allocator,
+        testing.io,
+        std.Io.Dir.cwd(),
+        .{ .source = .antigravity, .session_id = foreign_id, .environment = &env },
+        true,
+    ));
+}
+
+test "direct Antigravity probe admits worker parent and detects standalone ambiguity" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+    const app_root = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(app_root);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("ANTIGRAVITY_APP_DATA_DIR", app_root);
+
+    var admitted: trace_core.Admission = .{};
+    defer admitted.deinit(allocator);
+    var direct = try native.resolveAdmittedTargets(
+        allocator,
+        testing.io,
+        std.Io.Dir.cwd(),
+        .{ .source = .antigravity, .session_id = worker_id, .environment = &env },
+        true,
+        &admitted,
+    );
+    defer native.freePaths(allocator, &direct);
+    var worker_trace = try trace_core.parseSessionTrace(
+        testing.io,
+        std.Io.Dir.cwd(),
+        allocator,
+        direct.items[0],
+        .{ .admission = &admitted },
+    );
+    defer worker_trace.deinit(allocator);
+    try testing.expect(!worker_trace.antigravity_limitations.worker_parent_missing);
+    try testing.expect(!worker_trace.session.lineage_conflict);
+
+    const standalone = "brain/" ++ worker_id ++ ".jsonl";
+    try writeFixtureFile(tmp.dir, standalone, fx_worker);
+    try testing.expectError(error.AmbiguousSessionTarget, native.resolveTargetPaths(
+        allocator,
+        testing.io,
+        std.Io.Dir.cwd(),
+        .{ .source = .antigravity, .session_id = worker_id, .environment = &env },
+        true,
+    ));
+}

@@ -118,6 +118,104 @@ pub fn resolveRootsAlloc(
     return .{ .display_root = display, .brain_roots = list };
 }
 
+fn statPathKindNoSymlink(io: std.Io, dir: std.Io.Dir, path: []const u8) !?std.Io.File.Kind {
+    const stat = (if (std.fs.path.isAbsolute(path))
+        std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })
+    else
+        dir.statFile(io, path, .{ .follow_symlinks = false })) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return null,
+        else => return err,
+    };
+    return stat.kind;
+}
+
+fn realPathMatchesTail(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    expected: []const []const u8,
+) !bool {
+    const real = (if (std.fs.path.isAbsolute(path))
+        std.Io.Dir.cwd().realPathFileAlloc(io, path, allocator)
+    else
+        dir.realPathFileAlloc(io, path, allocator)) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return err,
+    };
+    defer allocator.free(real);
+    var cur: []const u8 = real;
+    var idx = expected.len;
+    while (idx > 0) {
+        idx -= 1;
+        if (!std.mem.eql(u8, std.fs.path.basename(cur), expected[idx])) return false;
+        if (idx > 0) cur = std.fs.path.dirname(cur) orelse return false;
+    }
+    return true;
+}
+
+fn isCanonicalSubdirChain(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    brain: []const u8,
+    segments: []const []const u8,
+) !bool {
+    var parts: [4][]const u8 = undefined;
+    std.debug.assert(segments.len + 1 <= parts.len);
+    parts[0] = brain;
+    for (segments, 0..) |seg, i| {
+        parts[i + 1] = seg;
+        const prefix = try std.fs.path.join(allocator, parts[0 .. i + 2]);
+        defer allocator.free(prefix);
+        const kind = (try statPathKindNoSymlink(io, dir, prefix)) orelse return false;
+        if (kind != .directory) return false;
+    }
+    return true;
+}
+
+pub fn probeDirectCandidatesAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    brain_roots: []const []const u8,
+    wanted: []const u8,
+) !std.ArrayList([]u8) {
+    var found: std.ArrayList([]u8) = .empty;
+    errdefer native.freePaths(allocator, &found);
+    if (!isUuid(wanted)) return found;
+    for (brain_roots) |brain| {
+        if (try resolveCanonicalLogInBrain(allocator, io, dir, brain, wanted)) |canon| {
+            errdefer allocator.free(canon);
+            try found.append(allocator, canon);
+        }
+        try appendStandaloneCandidatesInBrain(allocator, io, dir, brain, wanted, &found);
+    }
+    return found;
+}
+
+fn appendStandaloneCandidatesInBrain(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    brain: []const u8,
+    wanted: []const u8,
+    found: *std.ArrayList([]u8),
+) !void {
+    for ([_][]const u8{ ".jsonl", ".jsonl.zst" }) |ext| {
+        const name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ wanted, ext });
+        defer allocator.free(name);
+        const path = try std.fs.path.join(allocator, &.{ brain, name });
+        errdefer allocator.free(path);
+        const kind = try statPathKindNoSymlink(io, dir, path);
+        if (kind == .file and try realPathMatchesTail(io, dir, allocator, path, &.{name})) {
+            try found.append(allocator, path);
+        } else {
+            allocator.free(path);
+        }
+    }
+}
+
 pub fn probeDirectSessionAlloc(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -125,45 +223,45 @@ pub fn probeDirectSessionAlloc(
     brain_roots: []const []const u8,
     wanted: []const u8,
 ) !?[]u8 {
-    if (!isUuid(wanted)) return null;
-    var found: ?[]u8 = null;
-    errdefer if (found) |p| allocator.free(p);
-    for (brain_roots) |brain| {
-        const candidate = (try resolveCanonicalLogInBrain(allocator, io, dir, brain, wanted)) orelse
-            continue;
-        if (found != null) {
-            allocator.free(candidate);
-            return error.AmbiguousSessionTarget;
-        }
-        found = candidate;
-    }
-    return found;
+    var candidates = try probeDirectCandidatesAlloc(allocator, io, dir, brain_roots, wanted);
+    defer native.freePaths(allocator, &candidates);
+    if (candidates.items.len == 0) return null;
+    if (candidates.items.len > 1) return error.AmbiguousSessionTarget;
+    const only = candidates.items[0];
+    candidates.items.len = 0;
+    return only;
 }
 
-fn resolveCanonicalLogInBrain(
+pub fn resolveCanonicalLogInBrain(
     allocator: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
     brain: []const u8,
     conv_id: []const u8,
 ) !?[]u8 {
+    if (!try isCanonicalSubdirChain(
+        allocator,
+        io,
+        dir,
+        brain,
+        &.{ conv_id, ".system_generated", "logs" },
+    )) return null;
     for (variant_names) |name| {
         const path = try std.fs.path.join(
             allocator,
             &.{ brain, conv_id, ".system_generated", "logs", name },
         );
         errdefer allocator.free(path);
-        const stat = (if (std.fs.path.isAbsolute(path))
-            std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })
-        else
-            dir.statFile(io, path, .{ .follow_symlinks = false })) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => {
-                allocator.free(path);
-                continue;
-            },
-            else => return err,
-        };
-        if (stat.kind == .file) return path;
+        const kind = try statPathKindNoSymlink(io, dir, path);
+        if (kind == .file and try realPathMatchesTail(
+            io,
+            dir,
+            allocator,
+            path,
+            &.{ conv_id, ".system_generated", "logs", name },
+        )) {
+            return path;
+        }
         allocator.free(path);
     }
     return null;
@@ -176,12 +274,24 @@ fn nameInList(name: []const u8, list: []const []const u8) bool {
     return false;
 }
 
-fn hasPathComponent(path: []const u8, needle: []const u8) bool {
-    var iter = std.mem.tokenizeAny(u8, path, "/\\");
-    while (iter.next()) |component| {
-        if (std.mem.eql(u8, component, needle)) return true;
+const TailComponents = struct {
+    prev2: ?[]const u8 = null,
+    prev: ?[]const u8 = null,
+    last: ?[]const u8 = null,
+};
+
+fn lastThreeComponents(root: []const u8, rel_parent: []const u8) TailComponents {
+    var tail: TailComponents = .{};
+    for ([_][]const u8{ root, rel_parent }) |part| {
+        var iter = std.mem.tokenizeAny(u8, part, "/\\");
+        while (iter.next()) |comp| {
+            if (std.mem.eql(u8, comp, ".")) continue;
+            tail.prev2 = tail.prev;
+            tail.prev = tail.last;
+            tail.last = comp;
+        }
     }
-    return false;
+    return tail;
 }
 
 pub fn shouldPruneDirectory(
@@ -191,20 +301,23 @@ pub fn shouldPruneDirectory(
     agy_root: bool,
     has_brain: bool,
 ) bool {
+    _ = agy_root;
+    const tail = lastThreeComponents(root, rel_parent);
     if (nameInList(name, &system_generated_pruned)) {
-        return agy_root or
-            hasPathComponent(rel_parent, ".system_generated") or
-            hasPathComponent(root, ".system_generated");
+        const last = tail.last orelse return false;
+        const prev = tail.prev orelse return false;
+        if (std.mem.eql(u8, last, ".system_generated") and isUuid(prev)) return true;
+        const prev2 = tail.prev2 orelse return false;
+        return std.mem.eql(u8, last, "logs") and
+            std.mem.eql(u8, prev, ".system_generated") and
+            isUuid(prev2);
     }
     if (std.mem.eql(u8, name, "scratch")) {
-        const parent_base = if (rel_parent.len > 0)
-            std.fs.path.basename(rel_parent)
-        else
-            std.fs.path.basename(root);
-        return agy_root or isUuid(parent_base);
+        const parent_base = tail.last orelse return false;
+        return isUuid(parent_base);
     }
     if (nameInList(name, &app_root_pruned)) {
-        return agy_root or (rel_parent.len == 0 and has_brain);
+        return rel_parent.len == 0 and has_brain;
     }
     return false;
 }
@@ -356,32 +469,32 @@ pub fn dedupTranscriptVariants(
     allocator: std.mem.Allocator,
     paths: *std.ArrayList([]u8),
 ) !void {
-    var best_by_dir: std.StringHashMapUnmanaged(u8) = .empty;
-    defer best_by_dir.deinit(allocator);
-    for (paths.items) |path| {
-        const pid = PathIdentity.read(path);
-        if (!pid.canonical_layout) continue;
-        const prio = variantPriority(path) orelse continue;
-        const log_dir = std.fs.path.dirname(path) orelse continue;
-        const entry = try best_by_dir.getOrPut(allocator, log_dir);
-        if (!entry.found_existing or prio < entry.value_ptr.*) {
-            entry.value_ptr.* = prio;
+    const keep = try allocator.alloc(bool, paths.items.len);
+    defer allocator.free(keep);
+    {
+        var best_by_dir: std.StringHashMapUnmanaged(u8) = .empty;
+        defer best_by_dir.deinit(allocator);
+        for (paths.items) |path| {
+            const pid = PathIdentity.read(path);
+            if (!pid.canonical_layout) continue;
+            const prio = variantPriority(path) orelse continue;
+            const log_dir = std.fs.path.dirname(path) orelse continue;
+            const entry = try best_by_dir.getOrPut(allocator, log_dir);
+            if (!entry.found_existing or prio < entry.value_ptr.*) {
+                entry.value_ptr.* = prio;
+            }
+        }
+        for (paths.items, keep) |path, *kept| {
+            kept.* = true;
+            if (!PathIdentity.read(path).canonical_layout) continue;
+            const prio = variantPriority(path) orelse continue;
+            const log_dir = std.fs.path.dirname(path) orelse continue;
+            if (best_by_dir.get(log_dir)) |best| kept.* = prio == best;
         }
     }
     var write_idx: usize = 0;
-    for (paths.items) |path| {
-        const pid = PathIdentity.read(path);
-        var keep = true;
-        if (pid.canonical_layout) {
-            if (variantPriority(path)) |prio| {
-                if (std.fs.path.dirname(path)) |log_dir| {
-                    if (best_by_dir.get(log_dir)) |best| {
-                        keep = prio == best;
-                    }
-                }
-            }
-        }
-        if (keep) {
+    for (paths.items, keep) |path, kept| {
+        if (kept) {
             paths.items[write_idx] = path;
             write_idx += 1;
         } else {
@@ -432,6 +545,15 @@ const QueueNode = struct {
     depth: usize,
 };
 
+fn appendDupedPath(
+    allocator: std.mem.Allocator,
+    paths: *std.ArrayList([]u8),
+    path: []const u8,
+) !void {
+    try paths.ensureUnusedCapacity(allocator, 1);
+    paths.appendAssumeCapacity(try allocator.dupe(u8, path));
+}
+
 pub fn familyPathsAlloc(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -439,12 +561,13 @@ pub fn familyPathsAlloc(
     selected: []const u8,
     discovery: *native.DiscoveryReads,
     candidate_max: usize,
+    entry_visit_max: usize,
 ) !?std.ArrayList([]u8) {
     const pid = PathIdentity.read(selected);
     if (!pid.canonical_layout) return null;
     const brain_base = pid.brain_base orelse return null;
     const selected_id = pid.conversation_id orelse return null;
-    var identity = (try discoverAntigravityIdentity(
+    var identity = (try probeAntigravityIdentity(
         allocator,
         io,
         dir,
@@ -456,7 +579,7 @@ pub fn familyPathsAlloc(
         if (isUuid(root)) root else selected_id
     else
         selected_id;
-    var paths = try collectFamilyBfs(
+    return try collectFamilyBfs(
         allocator,
         io,
         dir,
@@ -465,22 +588,125 @@ pub fn familyPathsAlloc(
         selected_id,
         selected,
         candidate_max,
+        entry_visit_max,
     );
-    errdefer native.freePaths(allocator, &paths);
-    var has_selected = false;
-    for (paths.items) |p| {
-        if (std.mem.eql(u8, p, selected)) {
-            has_selected = true;
-            break;
+}
+
+const FamilyState = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    brain_base: []const u8,
+    selected_id: []const u8,
+    selected: []const u8,
+    candidate_max: usize,
+    entry_visit_max: usize,
+    visited_entries: usize = 0,
+    visited: std.StringHashMapUnmanaged(void) = .empty,
+    queue: std.ArrayList(QueueNode) = .empty,
+    head: usize = 0,
+
+    fn deinit(self: *FamilyState) void {
+        var it = self.visited.keyIterator();
+        while (it.next()) |key| self.allocator.free(key.*);
+        self.visited.deinit(self.allocator);
+        for (self.queue.items) |item| self.allocator.free(item.id);
+        self.queue.deinit(self.allocator);
+    }
+
+    fn drain(self: *FamilyState, paths: *std.ArrayList([]u8)) !void {
+        while (self.head < self.queue.items.len) {
+            const cur = self.queue.items[self.head];
+            self.head += 1;
+            if (std.mem.eql(u8, cur.id, self.selected_id)) {
+                if (paths.items.len == self.candidate_max) {
+                    return error.SessionCandidateBoundExceeded;
+                }
+                try appendDupedPath(self.allocator, paths, self.selected);
+            } else if (try resolveCanonicalLogInBrain(
+                self.allocator,
+                self.io,
+                self.dir,
+                self.brain_base,
+                cur.id,
+            )) |p| {
+                errdefer self.allocator.free(p);
+                if (paths.items.len == self.candidate_max) {
+                    return error.SessionCandidateBoundExceeded;
+                }
+                try paths.append(self.allocator, p);
+            }
+            if (cur.depth >= family_depth_max) {
+                if (try self.hasUnvisitedSubagentChild(cur.id)) {
+                    return error.SessionTraversalBoundExceeded;
+                }
+                continue;
+            }
+            try self.enqueueSubagentChildren(cur);
         }
     }
-    if (!has_selected) {
-        if (paths.items.len == candidate_max) return error.SessionCandidateBoundExceeded;
-        try paths.append(allocator, try allocator.dupe(u8, selected));
-        std.mem.sort([]u8, paths.items, {}, lessThanPath);
+
+    fn openSubagentsDir(self: *FamilyState, conv_id: []const u8) !?std.Io.Dir {
+        if (!try isCanonicalSubdirChain(
+            self.allocator,
+            self.io,
+            self.dir,
+            self.brain_base,
+            &.{ conv_id, ".system_generated", "subagents" },
+        )) return null;
+        const sub_dir = try std.fs.path.join(
+            self.allocator,
+            &.{ self.brain_base, conv_id, ".system_generated", "subagents" },
+        );
+        defer self.allocator.free(sub_dir);
+        return (if (std.fs.path.isAbsolute(sub_dir))
+            std.Io.Dir.openDirAbsolute(self.io, sub_dir, .{ .iterate = true })
+        else
+            self.dir.openDir(self.io, sub_dir, .{ .iterate = true })) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return null,
+            else => return err,
+        };
     }
-    return paths;
-}
+
+    fn hasUnvisitedSubagentChild(self: *FamilyState, conv_id: []const u8) !bool {
+        var opened = (try self.openSubagentsDir(conv_id)) orelse return false;
+        defer opened.close(self.io);
+        var iter = opened.iterate();
+        while (try iter.next(self.io)) |entry| {
+            self.visited_entries += 1;
+            if (self.visited_entries > self.entry_visit_max) {
+                return error.SessionTraversalBoundExceeded;
+            }
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
+            const stem = entry.name[0 .. entry.name.len - ".json".len];
+            if (isUuid(stem) and !self.visited.contains(stem)) return true;
+        }
+        return false;
+    }
+
+    fn enqueueSubagentChildren(self: *FamilyState, cur: QueueNode) !void {
+        var opened = (try self.openSubagentsDir(cur.id)) orelse return;
+        defer opened.close(self.io);
+        var iter = opened.iterate();
+        while (try iter.next(self.io)) |entry| {
+            self.visited_entries += 1;
+            if (self.visited_entries > self.entry_visit_max) {
+                return error.SessionTraversalBoundExceeded;
+            }
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
+            const stem = entry.name[0 .. entry.name.len - ".json".len];
+            if (!isUuid(stem)) continue;
+            try enqueueFamilyId(
+                self.allocator,
+                &self.visited,
+                &self.queue,
+                stem,
+                cur.depth + 1,
+                self.candidate_max,
+            );
+        }
+    }
+};
 
 fn collectFamilyBfs(
     allocator: std.mem.Allocator,
@@ -491,44 +717,33 @@ fn collectFamilyBfs(
     selected_id: []const u8,
     selected: []const u8,
     candidate_max: usize,
+    entry_visit_max: usize,
 ) !std.ArrayList([]u8) {
     var paths: std.ArrayList([]u8) = .empty;
     errdefer native.freePaths(allocator, &paths);
-    var visited: std.StringHashMapUnmanaged(void) = .empty;
-    defer {
-        var it = visited.keyIterator();
-        while (it.next()) |key| allocator.free(key.*);
-        visited.deinit(allocator);
-    }
-    var queue: std.ArrayList(QueueNode) = .empty;
-    defer {
-        for (queue.items) |item| allocator.free(item.id);
-        queue.deinit(allocator);
-    }
-    try enqueueFamilyId(allocator, &visited, &queue, start_id, 0, candidate_max);
-    var head: usize = 0;
-    while (head < queue.items.len) {
-        const cur = queue.items[head];
-        head += 1;
-        if (std.mem.eql(u8, cur.id, selected_id)) {
-            if (paths.items.len == candidate_max) return error.SessionCandidateBoundExceeded;
-            try paths.append(allocator, try allocator.dupe(u8, selected));
-        } else if (try resolveCanonicalLogInBrain(allocator, io, dir, brain_base, cur.id)) |p| {
-            errdefer allocator.free(p);
-            if (paths.items.len == candidate_max) return error.SessionCandidateBoundExceeded;
-            try paths.append(allocator, p);
-        }
-        if (cur.depth >= family_depth_max) continue;
-        try enqueueSubagentChildren(
+    var state = FamilyState{
+        .allocator = allocator,
+        .io = io,
+        .dir = dir,
+        .brain_base = brain_base,
+        .selected_id = selected_id,
+        .selected = selected,
+        .candidate_max = candidate_max,
+        .entry_visit_max = entry_visit_max,
+    };
+    defer state.deinit();
+    try enqueueFamilyId(allocator, &state.visited, &state.queue, start_id, 0, candidate_max);
+    try state.drain(&paths);
+    if (!state.visited.contains(selected_id)) {
+        try enqueueFamilyId(
             allocator,
-            io,
-            dir,
-            brain_base,
-            cur,
-            &visited,
-            &queue,
+            &state.visited,
+            &state.queue,
+            selected_id,
+            0,
             candidate_max,
         );
+        try state.drain(&paths);
     }
     std.mem.sort([]u8, paths.items, {}, lessThanPath);
     return paths;
@@ -544,44 +759,13 @@ fn enqueueFamilyId(
 ) !void {
     if (visited.contains(id)) return;
     if (visited.count() >= candidate_max *| 4) return error.SessionCandidateBoundExceeded;
+    try visited.ensureUnusedCapacity(allocator, 1);
+    try queue.ensureUnusedCapacity(allocator, 1);
     const key = try allocator.dupe(u8, id);
     errdefer allocator.free(key);
-    try visited.put(allocator, key, {});
     const qid = try allocator.dupe(u8, id);
-    errdefer allocator.free(qid);
-    try queue.append(allocator, .{ .id = qid, .depth = depth });
-}
-
-fn enqueueSubagentChildren(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    dir: std.Io.Dir,
-    brain_base: []const u8,
-    cur: QueueNode,
-    visited: *std.StringHashMapUnmanaged(void),
-    queue: *std.ArrayList(QueueNode),
-    candidate_max: usize,
-) !void {
-    const sub_dir = try std.fs.path.join(
-        allocator,
-        &.{ brain_base, cur.id, ".system_generated", "subagents" },
-    );
-    defer allocator.free(sub_dir);
-    var opened = (if (std.fs.path.isAbsolute(sub_dir))
-        std.Io.Dir.openDirAbsolute(io, sub_dir, .{ .iterate = true })
-    else
-        dir.openDir(io, sub_dir, .{ .iterate = true })) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return,
-        else => return err,
-    };
-    defer opened.close(io);
-    var iter = opened.iterate();
-    while (try iter.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
-        const stem = entry.name[0 .. entry.name.len - ".json".len];
-        if (!isUuid(stem)) continue;
-        try enqueueFamilyId(allocator, visited, queue, stem, cur.depth + 1, candidate_max);
-    }
+    visited.putAssumeCapacity(key, {});
+    queue.appendAssumeCapacity(.{ .id = qid, .depth = depth });
 }
 
 test "resolveRootsAlloc is caller-invariant across unset and standard CLI/IDE env vars" {
@@ -629,4 +813,219 @@ test "resolveRootsAlloc is caller-invariant across unset and standard CLI/IDE en
     defer r_custom.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), r_custom.brain_roots.len);
     try std.testing.expect(std.mem.endsWith(u8, r_custom.display_root, "custom/brain"));
+}
+
+test "dedupTranscriptVariants retains one winner across 3+ variants without UAF" {
+    const allocator = std.testing.allocator;
+    const base = "/tmp/brain/a0000000-0000-4000-8000-000000000001/.system_generated/logs/";
+    var paths: std.ArrayList([]u8) = .empty;
+    defer native.freePaths(allocator, &paths);
+    for ([_][]const u8{
+        base ++ "transcript.jsonl",
+        base ++ "transcript.jsonl.zst",
+        base ++ "transcript_full.jsonl",
+        base ++ "transcript_full.jsonl.zst",
+    }) |p| {
+        try paths.append(allocator, try allocator.dupe(u8, p));
+    }
+    std.mem.sort([]u8, paths.items, {}, lessThanPath);
+    try dedupTranscriptVariants(allocator, &paths);
+    try std.testing.expectEqual(@as(usize, 1), paths.items.len);
+    try std.testing.expectEqualStrings(base ++ "transcript_full.jsonl", paths.items[0]);
+}
+
+test "shouldPruneDirectory does not prune non-Antigravity subagents under .system_generated" {
+    try std.testing.expect(!shouldPruneDirectory(
+        "subagents",
+        "/tmp/.system_generated/claude-projects",
+        "10000000-0000-4000-8000-000000000001",
+        false,
+        false,
+    ));
+}
+
+test "familyPathsAlloc propagates FileNotFound on canonical --path instead of returning null" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(abs);
+    const missing = try std.fs.path.join(allocator, &.{
+        abs,
+        "brain",
+        "a0000000-0000-4000-8000-000000000099",
+        ".system_generated",
+        "logs",
+        "transcript_full.jsonl",
+    });
+    defer allocator.free(missing);
+    var reads = native.DiscoveryReads{};
+    try std.testing.expectError(
+        error.FileNotFound,
+        familyPathsAlloc(allocator, io, tmp.dir, missing, &reads, 64, 256),
+    );
+}
+
+fn exerciseFamilyPathsOom(
+    allocator: std.mem.Allocator,
+    dir: std.Io.Dir,
+    selected: []const u8,
+) !void {
+    var reads = native.DiscoveryReads{};
+    var paths = (try familyPathsAlloc(
+        allocator,
+        std.testing.io,
+        dir,
+        selected,
+        &reads,
+        64,
+        256,
+    )) orelse
+        return error.TestExpectedFamilyPaths;
+    native.freePaths(allocator, &paths);
+}
+
+test "familyPathsAlloc unwinds cleanly on every allocation failure" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p1 = "a0000000-0000-4000-8000-000000000001";
+    const p2 = "a0000000-0000-4000-8000-000000000002";
+    try tmp.dir.createDirPath(io, "brain/" ++ p1 ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "brain/" ++ p1 ++ "/.system_generated/subagents");
+    try tmp.dir.createDirPath(io, "brain/" ++ p2 ++ "/.system_generated/logs");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p1 ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+            "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"r\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p1 ++ "/.system_generated/subagents/" ++ p2 ++ ".json",
+        .data = "{\"conversationId\":\"" ++ p2 ++ "\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p2 ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+            "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ p1 ++ " content=go\"}\n",
+    });
+    const abs = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(abs);
+    const sel = try std.fs.path.join(allocator, &.{
+        abs, "brain", p1, ".system_generated", "logs", "transcript_full.jsonl",
+    });
+    defer allocator.free(sel);
+    try @import("test_support").checkAllAllocationFailures(
+        allocator,
+        exerciseFamilyPathsOom,
+        .{ tmp.dir, sel },
+    );
+}
+
+test "familyPathsAlloc enforces entry_visit_max and expands disconnected selected children" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const r_id = "a0000000-0000-4000-8000-000000000001";
+    const m_id = "a0000000-0000-4000-8000-000000000002";
+    const c_id = "a0000000-0000-4000-8000-000000000003";
+    for ([_][]const u8{ r_id, m_id, c_id }) |id| {
+        const log_dir = try std.fs.path.join(
+            allocator,
+            &.{ "brain", id, ".system_generated", "logs" },
+        );
+        defer allocator.free(log_dir);
+        try tmp.dir.createDirPath(io, log_dir);
+    }
+    try tmp.dir.createDirPath(io, "brain/" ++ m_id ++ "/.system_generated/subagents");
+    const root_line =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+        "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"r\"}\n";
+    const mid_line =
+        "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ r_id ++ " content=go\"}\n";
+    const child_line =
+        "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ m_id ++ " content=go\"}\n";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ r_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = root_line,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ m_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = mid_line,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ c_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = child_line,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ m_id ++ "/.system_generated/subagents/" ++ c_id ++ ".json",
+        .data = "{\"conversationId\":\"" ++ c_id ++ "\"}\n",
+    });
+    for (0..4) |idx| {
+        const noise = try std.fmt.allocPrint(
+            allocator,
+            "brain/{s}/.system_generated/subagents/noise-{d}.txt",
+            .{ m_id, idx },
+        );
+        defer allocator.free(noise);
+        try tmp.dir.writeFile(io, .{ .sub_path = noise, .data = "x" });
+    }
+    const sel = "brain/" ++ m_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    var reads = native.DiscoveryReads{};
+    try std.testing.expectError(
+        error.SessionTraversalBoundExceeded,
+        familyPathsAlloc(allocator, io, tmp.dir, sel, &reads, 64, 3),
+    );
+    var disconn = try collectFamilyBfs(allocator, io, tmp.dir, "brain", r_id, m_id, sel, 64, 64);
+    defer native.freePaths(allocator, &disconn);
+    try std.testing.expectEqual(@as(usize, 3), disconn.items.len);
+}
+
+test "familyPathsAlloc fails closed when descendant depth exceeds family_depth_max" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ids: [family_depth_max + 2][36]u8 = undefined;
+    for (&ids, 0..) |*slot, idx| {
+        _ = try std.fmt.bufPrint(slot, "a0000000-0000-4000-8000-{d:0>12}", .{idx + 1});
+    }
+    const root_id = "a0000000-0000-4000-8000-000000000001";
+    const root_log = "brain/" ++ root_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    try tmp.dir.createDirPath(io, "brain/" ++ root_id ++ "/.system_generated/logs");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = root_log,
+        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+            "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"r\"}\n",
+    });
+    for (0..family_depth_max + 1) |idx| {
+        const sub_dir = try std.fs.path.join(
+            allocator,
+            &.{ "brain", &ids[idx], ".system_generated", "subagents" },
+        );
+        defer allocator.free(sub_dir);
+        try tmp.dir.createDirPath(io, sub_dir);
+        const sidecar = try std.fmt.allocPrint(
+            allocator,
+            "{s}/{s}.json",
+            .{ sub_dir, &ids[idx + 1] },
+        );
+        defer allocator.free(sidecar);
+        const body = try std.fmt.allocPrint(
+            allocator,
+            "{{\"conversationId\":\"{s}\"}}\n",
+            .{&ids[idx + 1]},
+        );
+        defer allocator.free(body);
+        try tmp.dir.writeFile(io, .{ .sub_path = sidecar, .data = body });
+    }
+    var reads = native.DiscoveryReads{};
+    try std.testing.expectError(
+        error.SessionTraversalBoundExceeded,
+        familyPathsAlloc(allocator, io, tmp.dir, root_log, &reads, 256, 4096),
+    );
 }

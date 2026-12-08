@@ -2254,6 +2254,65 @@ fn collectAntigravityDefaultPaths(
     return paths;
 }
 
+const DirectProbeVerdict = union(enum) {
+    keep: ?[]u8,
+    drop,
+    failed: anyerror,
+};
+
+fn probeDirectCandidateVerdict(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    wanted: []const u8,
+    options: Options,
+    need_parent: bool,
+) !DirectProbeVerdict {
+    const summary_options = traceOptions(.sessions, null);
+    const parsed = trace_core.parseSessionSummaryTrace(io, dir, allocator, path, summary_options);
+    var trace = parsed catch |err|
+        return .{ .failed = sourceFailure(options, path, err) };
+    defer trace.deinit(allocator);
+    const actual = trace.session.session_id orelse return .drop;
+    if (!std.mem.eql(u8, actual, wanted)) return .drop;
+    if (!need_parent) return .{ .keep = null };
+    const parent = if (trace.antigravity_discovery) |d|
+        d.parent_id orelse trace.session.control_parent_session_id
+    else
+        trace.session.control_parent_session_id;
+    return .{ .keep = if (parent) |p| try allocator.dupe(u8, p) else null };
+}
+
+fn initDirectAntigravityAdmission(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    matched: []const u8,
+    parent_id: ?[]const u8,
+) !trace_core.Admission {
+    const pid = trace_core.antigravity_parser.PathIdentity.read(matched);
+    if (pid.canonical_layout) {
+        if (parent_id) |parent| {
+            if (trace_core.claude_parser.isUuid(parent)) {
+                if (try antigravity_native.resolveCanonicalLogInBrain(
+                    allocator,
+                    io,
+                    dir,
+                    pid.brain_base.?,
+                    parent,
+                )) |parent_path| {
+                    defer allocator.free(parent_path);
+                    const paths = [_][]const u8{ matched, parent_path };
+                    return trace_core.Admission.initAlloc(allocator, &paths);
+                }
+            }
+        }
+    }
+    const only = [_][]const u8{matched};
+    return trace_core.Admission.initAlloc(allocator, &only);
+}
+
 fn probeDirectAntigravityTargets(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2264,17 +2323,55 @@ fn probeDirectAntigravityTargets(
 ) !?std.ArrayList([]u8) {
     var roots = try antigravity_native.resolveRootsAlloc(allocator, options.environment, io, dir);
     defer roots.deinit(allocator);
-    const direct = (try antigravity_native.probeDirectSessionAlloc(
+    var candidates = try antigravity_native.probeDirectCandidatesAlloc(
         allocator,
         io,
         dir,
         roots.brain_roots,
         wanted,
-    )) orelse return null;
+    );
+    defer freePaths(allocator, &candidates);
+    if (candidates.items.len == 0) return null;
+    var matched: ?[]u8 = null;
+    errdefer if (matched) |p| allocator.free(p);
+    var matched_parent: ?[]u8 = null;
+    defer if (matched_parent) |p| allocator.free(p);
+    for (candidates.items) |candidate| {
+        const verdict = try probeDirectCandidateVerdict(
+            io,
+            dir,
+            allocator,
+            candidate,
+            wanted,
+            options,
+            admitted != null,
+        );
+        switch (verdict) {
+            .drop => continue,
+            .failed => |err| return err,
+            .keep => |parent| {
+                errdefer if (parent) |p| allocator.free(p);
+                if (matched != null) return error.AmbiguousSessionTarget;
+                matched = try allocator.dupe(u8, candidate);
+                matched_parent = parent;
+            },
+        }
+    }
+    const direct = matched orelse return null;
     var single: std.ArrayList([]u8) = .empty;
     errdefer freePaths(allocator, &single);
-    try single.append(allocator, direct);
-    if (admitted) |set| set.* = try trace_core.Admission.initAlloc(allocator, single.items);
+    try single.ensureUnusedCapacity(allocator, 1);
+    single.appendAssumeCapacity(direct);
+    matched = null;
+    if (admitted) |set| {
+        set.* = try initDirectAntigravityAdmission(
+            allocator,
+            io,
+            dir,
+            single.items[0],
+            matched_parent,
+        );
+    }
     return single;
 }
 
@@ -2455,6 +2552,7 @@ fn claudePathPassesWindow(
     if (!facts.claude_candidates) return true;
     if (isCanonicalRolloutBasename(std.fs.path.basename(path))) return true;
     if (opencode_adapter.recognizes(path)) return true;
+    if (trace_core.antigravity_parser.PathIdentity.read(path).canonical_layout) return true;
     const since_rejects = facts.live_claude_root and
         modifiedBefore(io, dir, path, options.since_ms);
     const upper: ?i64 = if (options.until_ms) |until|
@@ -4201,6 +4299,7 @@ pub fn antigravityFamilyPathsAlloc(
         selected,
         discovery,
         session_candidate_max,
+        session_entry_visit_max,
     );
 }
 

@@ -63,6 +63,7 @@ pub const TraceParseOptions = struct {
     include_occurrences: bool = true,
     include_occurrence_payloads: bool = true,
     include_token_events: bool = false,
+    include_session_edges: bool = true,
     include_message_bodies: bool = true,
     /// Derived output parts are unnecessary for queries that only need wrapper
     /// fields or raw source events. Text normalization still occurs without them.

@@ -17,7 +17,7 @@ pub const ancestry_depth_max: usize = 64;
 pub const parent_header_line_max: usize = 16 * 1024 * 1024;
 pub const empty_digest: [71]u8 = "sha256:".* ++ @as([64]u8, @splat('0'));
 
-const transcript_variants = [_][]const u8{
+pub const transcript_variants = [_][]const u8{
     "transcript_full.jsonl",
     "transcript_full.jsonl.zst",
     "transcript.jsonl",
@@ -55,7 +55,7 @@ pub const PathIdentity = struct {
             if (!claude_parser.isUuid(conv_id)) return .{};
             return .{
                 .conversation_id = conv_id,
-                .brain_base = std.fs.path.dirname(conv_dir),
+                .brain_base = std.fs.path.dirname(conv_dir) orelse ".",
                 .is_compact = std.mem.eql(u8, stem, "transcript"),
                 .canonical_layout = true,
             };
@@ -134,9 +134,13 @@ pub const Discovery = struct {
     child_sidecars_digest: [71]u8 = empty_digest,
     child_sidecars_mtime_digest: ?[71]u8 = null,
     child_sidecars_bytes: usize = 0,
+    ancestry_digest: ?[71]u8 = null,
+    ancestry_mtime_digest: ?[71]u8 = null,
+    ancestry_bytes: usize = 0,
 
     pub fn totalBytes(self: Discovery) usize {
-        return self.subagent_bytes +| self.annotation_bytes +| self.child_sidecars_bytes;
+        return self.subagent_bytes +| self.annotation_bytes +| self.child_sidecars_bytes +|
+            self.ancestry_bytes;
     }
 
     pub fn clone(self: Discovery, allocator: std.mem.Allocator) !Discovery {
@@ -155,6 +159,9 @@ pub const Discovery = struct {
             .child_sidecars_digest = self.child_sidecars_digest,
             .child_sidecars_mtime_digest = self.child_sidecars_mtime_digest,
             .child_sidecars_bytes = self.child_sidecars_bytes,
+            .ancestry_digest = self.ancestry_digest,
+            .ancestry_mtime_digest = self.ancestry_mtime_digest,
+            .ancestry_bytes = self.ancestry_bytes,
         };
         errdefer copy.deinit(allocator);
         copy.parent_id = try dupOpt(allocator, self.parent_id);
@@ -215,6 +222,10 @@ pub fn decodeFileUriAlloc(allocator: std.mem.Allocator, uri: []const u8) !?[]u8 
         }
         try out.append(allocator, raw_path[idx]);
         idx += 1;
+    }
+    if (!std.unicode.utf8ValidateSlice(out.items)) {
+        out.deinit(allocator);
+        return null;
     }
     return try out.toOwnedSlice(allocator);
 }
@@ -308,50 +319,117 @@ const SidecarRead = struct {
     }
 };
 
+const OpenRegularResult = union(enum) {
+    absent,
+    unreadable: ?i128,
+    opened: struct {
+        file: std.Io.File,
+        stat: std.Io.File.Stat,
+    },
+};
+
+const ByteBudget = struct {
+    limit: ?usize = null,
+    used: usize = 0,
+
+    fn charge(self: *ByteBudget, bytes: usize) !void {
+        self.used +|= bytes;
+        if (self.limit) |lim| {
+            if (self.used > lim) return error.SessionInputByteBoundExceeded;
+        }
+    }
+
+    fn remaining(self: ByteBudget) usize {
+        return if (self.limit) |lim| lim -| self.used else parent_header_line_max;
+    }
+};
+
+fn openRegularNoSymlink(
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+) !OpenRegularResult {
+    const pre = (if (std.fs.path.isAbsolute(path))
+        std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })
+    else
+        dir.statFile(io, path, .{ .follow_symlinks = false })) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return .absent,
+        error.Canceled => return err,
+        else => return .{ .unreadable = null },
+    };
+    if (pre.kind != .file) return .{ .unreadable = pre.mtime.nanoseconds };
+    const opened = if (std.fs.path.isAbsolute(path))
+        std.Io.Dir.openFileAbsolute(
+            io,
+            path,
+            .{ .allow_directory = false, .follow_symlinks = false },
+        )
+    else
+        dir.openFile(io, path, .{ .allow_directory = false, .follow_symlinks = false });
+    const file = opened catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return .absent,
+        error.Canceled => return err,
+        else => return .{ .unreadable = pre.mtime.nanoseconds },
+    };
+    errdefer file.close(io);
+    const stat = file.stat(io) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => {
+            file.close(io);
+            return .{ .unreadable = pre.mtime.nanoseconds };
+        },
+    };
+    if (stat.kind != .file) {
+        file.close(io);
+        return .{ .unreadable = stat.mtime.nanoseconds };
+    }
+    return .{ .opened = .{ .file = file, .stat = stat } };
+}
+
 fn readBoundedFile(
     io: std.Io,
     dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     path: []const u8,
+    budget: *ByteBudget,
 ) !SidecarRead {
-    const opened = if (std.fs.path.isAbsolute(path))
-        std.Io.Dir.openFileAbsolute(io, path, .{})
-    else
-        dir.openFile(io, path, .{});
-    const file = opened catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return .{ .state = .absent },
-        error.Canceled => return err,
-        else => return .{ .state = .unreadable },
+    const open_res = try openRegularNoSymlink(io, dir, path);
+    const opened = switch (open_res) {
+        .absent => return .{ .state = .absent },
+        .unreadable => |mt| return .{ .state = .unreadable, .mtime_ns = mt },
+        .opened => |o| o,
     };
-    defer file.close(io);
-    const stat = file.stat(io) catch |err| switch (err) {
-        error.Canceled => return err,
-        else => return .{ .state = .unreadable },
-    };
-    if (stat.kind != .file or stat.size > sidecar_bytes_max) {
-        return .{ .state = .unreadable, .mtime_ns = stat.mtime.nanoseconds };
+    defer opened.file.close(io);
+    if (opened.stat.size > sidecar_bytes_max) {
+        return .{ .state = .unreadable, .mtime_ns = opened.stat.mtime.nanoseconds };
     }
-    var reader = file.reader(io, &.{});
+    if (budget.limit) |lim| {
+        if (opened.stat.size > lim -| budget.used) return error.SessionInputByteBoundExceeded;
+    }
+    var reader = opened.file.reader(io, &.{});
+    const read_limit = @min(sidecar_bytes_max, budget.remaining());
     const bytes = reader.interface.allocRemaining(
         allocator,
-        .limited(sidecar_bytes_max + 1),
+        .limited(read_limit +| 1),
     ) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => {
-                if (reader.err) |io_err| {
-                    if (io_err == error.Canceled) return error.Canceled;
-                }
-                return .{ .state = .unreadable, .mtime_ns = stat.mtime.nanoseconds };
-            },
-        };
+        error.OutOfMemory => return err,
+        else => {
+            if (reader.err) |io_err| {
+                if (io_err == error.Canceled) return error.Canceled;
+            }
+            return .{ .state = .unreadable, .mtime_ns = opened.stat.mtime.nanoseconds };
+        },
+    };
+    errdefer allocator.free(bytes);
     if (bytes.len > sidecar_bytes_max) {
         allocator.free(bytes);
-        return .{ .state = .unreadable, .mtime_ns = stat.mtime.nanoseconds };
+        return .{ .state = .unreadable, .mtime_ns = opened.stat.mtime.nanoseconds };
     }
+    try budget.charge(bytes.len);
     return .{
         .state = .parsed,
         .digest = digestOf(bytes),
-        .mtime_ns = stat.mtime.nanoseconds,
+        .mtime_ns = opened.stat.mtime.nanoseconds,
         .bytes = bytes,
     };
 }
@@ -395,6 +473,28 @@ pub fn readChildSidecarForParent(
     brain_base: []const u8,
     parent_id: []const u8,
     child_id: []const u8,
+    max_bytes: ?usize,
+) !ChildSidecarRead {
+    var budget = ByteBudget{ .limit = max_bytes };
+    return readChildSidecarForParentBounded(
+        io,
+        dir,
+        allocator,
+        brain_base,
+        parent_id,
+        child_id,
+        &budget,
+    );
+}
+
+fn readChildSidecarForParentBounded(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    brain_base: []const u8,
+    parent_id: []const u8,
+    child_id: []const u8,
+    budget: *ByteBudget,
 ) !ChildSidecarRead {
     const file_name = try std.fmt.allocPrint(allocator, "{s}.json", .{child_id});
     defer allocator.free(file_name);
@@ -403,7 +503,7 @@ pub fn readChildSidecarForParent(
         &.{ brain_base, parent_id, ".system_generated", "subagents", file_name },
     );
     defer allocator.free(sidecar_path);
-    var raw = try readBoundedFile(io, dir, allocator, sidecar_path);
+    var raw = try readBoundedFile(io, dir, allocator, sidecar_path, budget);
     defer raw.deinit(allocator);
     var out = ChildSidecarRead{
         .state = raw.state,
@@ -432,20 +532,40 @@ pub fn readDiscovery(
     layout: PathIdentity,
     sender_parent: ?[]const u8,
     first_line_is_user_input: bool,
+    max_bytes: ?usize,
 ) !Discovery {
     var result = Discovery{};
     errdefer result.deinit(allocator);
     if (!layout.canonical_layout) return result;
     const conv_id = layout.conversation_id orelse return result;
     const brain_base = layout.brain_base orelse return result;
-    try readAnnotationInto(io, dir, allocator, brain_base, conv_id, &result);
+    var budget = ByteBudget{ .limit = max_bytes };
+    try readAnnotationInto(io, dir, allocator, brain_base, conv_id, &budget, &result);
     if (sender_parent) |parent_id| {
-        try probeParentSidecar(io, dir, allocator, brain_base, parent_id, conv_id, &result);
+        try probeParentSidecar(
+            io,
+            dir,
+            allocator,
+            brain_base,
+            parent_id,
+            conv_id,
+            &budget,
+            &result,
+        );
     } else if (!first_line_is_user_input) {
-        try probeSiblingParents(io, dir, allocator, brain_base, conv_id, &result);
+        try probeSiblingParents(io, dir, allocator, brain_base, conv_id, &budget, &result);
     }
     if (result.parent_id) |parent_id| {
-        try resolveRootSession(io, dir, allocator, brain_base, conv_id, parent_id, &result);
+        try resolveRootSession(
+            io,
+            dir,
+            allocator,
+            brain_base,
+            conv_id,
+            parent_id,
+            &budget,
+            &result,
+        );
     }
     return result;
 }
@@ -456,15 +576,16 @@ fn readAnnotationInto(
     allocator: std.mem.Allocator,
     brain_base: []const u8,
     conv_id: []const u8,
+    budget: *ByteBudget,
     result: *Discovery,
 ) !void {
-    if (std.mem.eql(u8, brain_base, "/")) return;
+    if (!std.mem.eql(u8, std.fs.path.basename(brain_base), "brain")) return;
     const app_dir = std.fs.path.dirname(brain_base) orelse ".";
     const file_name = try std.fmt.allocPrint(allocator, "{s}.pbtxt", .{conv_id});
     defer allocator.free(file_name);
     const ann_path = try std.fs.path.join(allocator, &.{ app_dir, "annotations", file_name });
     defer allocator.free(ann_path);
-    var raw = try readBoundedFile(io, dir, allocator, ann_path);
+    var raw = try readBoundedFile(io, dir, allocator, ann_path, budget);
     defer raw.deinit(allocator);
     result.annotation_state = raw.state;
     result.annotation_mtime_ns = raw.mtime_ns;
@@ -481,37 +602,151 @@ fn probeParentSidecar(
     brain_base: []const u8,
     parent_id: []const u8,
     child_id: []const u8,
+    budget: *ByteBudget,
     result: *Discovery,
 ) !void {
+    var read = try readChildSidecarForParentBounded(
+        io,
+        dir,
+        allocator,
+        brain_base,
+        parent_id,
+        child_id,
+        budget,
+    );
+    defer read.deinit(allocator);
+    result.subagent_state = read.state;
+    result.subagent_mtime_ns = read.mtime_ns;
+    result.subagent_digest = read.digest;
+    result.subagent_bytes = read.bytes_len;
+    if (read.info) |*info| {
+        result.parent_id = try allocator.dupe(u8, parent_id);
+        result.cwd = info.cwd;
+        info.cwd = null;
+        result.agent_type = info.type_name;
+        info.type_name = null;
+        result.agent_role = info.role;
+        info.role = null;
+        result.worker_state = info.state;
+        info.state = null;
+        result.spawn_step_index = info.spawn_step_index;
+    }
+}
+
+const SiblingMatch = struct {
+    kind: enum { absent, found, ambiguous, unreadable } = .absent,
+    parent_id: ?[]u8 = null,
+    conflict_digest: ?[71]u8 = null,
+    conflict_mtime_digest: ?[71]u8 = null,
+
+    fn deinit(self: *SiblingMatch, allocator: std.mem.Allocator) void {
+        freeOpt(allocator, self.parent_id);
+        self.* = undefined;
+    }
+};
+
+fn lessThanSlice(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+fn findSiblingParentAlloc(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    brain_base: []const u8,
+    child_id: []const u8,
+) !SiblingMatch {
+    var brain_dir = (if (std.fs.path.isAbsolute(brain_base))
+        std.Io.Dir.openDirAbsolute(io, brain_base, .{ .iterate = true })
+    else
+        dir.openDir(io, brain_base, .{ .iterate = true })) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return .{ .kind = .absent },
+        error.Canceled => return err,
+        else => return .{ .kind = .unreadable },
+    };
+    defer brain_dir.close(io);
+    var candidates: std.ArrayList([]u8) = .empty;
+    defer {
+        for (candidates.items) |item| allocator.free(item);
+        candidates.deinit(allocator);
+    }
+    var iter = brain_dir.iterate();
+    while (iter.next(io) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return .{ .kind = .unreadable },
+    }) |entry| {
+        if (entry.kind != .directory or !claude_parser.isUuid(entry.name)) continue;
+        if (std.mem.eql(u8, entry.name, child_id)) continue;
+        if (candidates.items.len >= parent_probe_max) return .{ .kind = .unreadable };
+        try candidates.ensureUnusedCapacity(allocator, 1);
+        candidates.appendAssumeCapacity(try allocator.dupe(u8, entry.name));
+    }
+    std.mem.sort([]u8, candidates.items, {}, lessThanSlice);
+    return statSiblingCandidates(io, brain_dir, allocator, candidates.items, child_id);
+}
+
+fn statSiblingCandidates(
+    io: std.Io,
+    brain_dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    candidates: []const []const u8,
+    child_id: []const u8,
+) !SiblingMatch {
     const file_name = try std.fmt.allocPrint(allocator, "{s}.json", .{child_id});
     defer allocator.free(file_name);
-    const sidecar_path = try std.fs.path.join(
-        allocator,
-        &.{ brain_base, parent_id, ".system_generated", "subagents", file_name },
-    );
-    defer allocator.free(sidecar_path);
-    var raw = try readBoundedFile(io, dir, allocator, sidecar_path);
-    defer raw.deinit(allocator);
-    result.subagent_state = raw.state;
-    result.subagent_mtime_ns = raw.mtime_ns;
-    if (raw.state != .parsed) return;
-    result.subagent_digest = raw.digest;
-    result.subagent_bytes = raw.bytes.?.len;
-    var info = (try parseSubagentSidecarAlloc(allocator, raw.bytes.?)) orelse {
-        result.subagent_state = .unreadable;
-        return;
-    };
-    defer info.deinit(allocator);
-    if (!std.mem.eql(u8, info.conversation_id, child_id)) {
-        result.subagent_state = .unreadable;
-        return;
+    var first_parent: ?[]const u8 = null;
+    var first_mtime: i128 = 0;
+    var match_count: usize = 0;
+    var content_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var mtime_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    for (candidates) |cand| {
+        const rel = try std.fs.path.join(
+            allocator,
+            &.{ cand, ".system_generated", "subagents", file_name },
+        );
+        defer allocator.free(rel);
+        const st = brain_dir.statFile(io, rel, .{ .follow_symlinks = false }) catch |err|
+            switch (err) {
+                error.FileNotFound, error.NotDir => continue,
+                error.Canceled => return err,
+                else => return .{ .kind = .unreadable },
+            };
+        if (st.kind != .file) return .{ .kind = .unreadable };
+        match_count += 1;
+        if (match_count == 1) {
+            first_parent = cand;
+            first_mtime = st.mtime.nanoseconds;
+        } else {
+            if (match_count == 2) {
+                hashSiblingConflict(&content_hasher, &mtime_hasher, first_parent.?, first_mtime);
+            }
+            hashSiblingConflict(&content_hasher, &mtime_hasher, cand, st.mtime.nanoseconds);
+        }
     }
-    result.parent_id = try allocator.dupe(u8, parent_id);
-    result.cwd = try dupOpt(allocator, info.cwd);
-    result.agent_type = try dupOpt(allocator, info.type_name);
-    result.agent_role = try dupOpt(allocator, info.role);
-    result.worker_state = try dupOpt(allocator, info.state);
-    result.spawn_step_index = info.spawn_step_index;
+    if (match_count == 0) return .{ .kind = .absent };
+    if (match_count == 1) {
+        return .{ .kind = .found, .parent_id = try allocator.dupe(u8, first_parent.?) };
+    }
+    return .{
+        .kind = .ambiguous,
+        .conflict_digest = digestOfSha256(&content_hasher),
+        .conflict_mtime_digest = digestOfSha256(&mtime_hasher),
+    };
+}
+
+fn hashSiblingConflict(
+    content_hasher: *std.crypto.hash.sha2.Sha256,
+    mtime_hasher: *std.crypto.hash.sha2.Sha256,
+    parent_id: []const u8,
+    mtime_ns: i128,
+) void {
+    content_hasher.update("\x00sibling-conflict\x00");
+    content_hasher.update(parent_id);
+    var mtime_buf: [16]u8 = undefined;
+    std.mem.writeInt(i128, &mtime_buf, mtime_ns, .big);
+    mtime_hasher.update("\x00sibling-conflict\x00");
+    mtime_hasher.update(parent_id);
+    mtime_hasher.update(&mtime_buf);
 }
 
 fn probeSiblingParents(
@@ -520,49 +755,112 @@ fn probeSiblingParents(
     allocator: std.mem.Allocator,
     brain_base: []const u8,
     child_id: []const u8,
+    budget: *ByteBudget,
     result: *Discovery,
 ) !void {
-    var brain_dir = (if (std.fs.path.isAbsolute(brain_base))
-        std.Io.Dir.openDirAbsolute(io, brain_base, .{ .iterate = true })
-    else
-        dir.openDir(io, brain_base, .{ .iterate = true })) catch |err| switch (err) {
-        error.Canceled => return err,
-        else => return,
-    };
-    defer brain_dir.close(io);
-    const file_name = try std.fmt.allocPrint(allocator, "{s}.json", .{child_id});
-    defer allocator.free(file_name);
-    var iter = brain_dir.iterate();
-    var probed: usize = 0;
-    var matched_parent: ?[]u8 = null;
-    defer freeOpt(allocator, matched_parent);
-    while (iter.next(io) catch |err| switch (err) {
-        error.Canceled => return err,
-        else => return,
-    }) |entry| {
-        if (entry.kind != .directory or !claude_parser.isUuid(entry.name)) continue;
-        if (std.mem.eql(u8, entry.name, child_id)) continue;
-        probed += 1;
-        if (probed > parent_probe_max) break;
-        const rel = try std.fs.path.join(
-            allocator,
-            &.{ entry.name, ".system_generated", "subagents", file_name },
-        );
-        defer allocator.free(rel);
-        const st = brain_dir.statFile(io, rel, .{ .follow_symlinks = false }) catch |err|
-            switch (err) {
-                error.Canceled => return err,
-                else => continue,
-            };
-        if (st.kind != .file) continue;
-        if (matched_parent != null) {
+    var match = try findSiblingParentAlloc(io, dir, allocator, brain_base, child_id);
+    defer match.deinit(allocator);
+    switch (match.kind) {
+        .absent => {},
+        .unreadable => result.subagent_state = .unreadable,
+        .ambiguous => {
             result.parent_cycle = true;
-            return;
-        }
-        matched_parent = try allocator.dupe(u8, entry.name);
+            result.ancestry_digest = match.conflict_digest;
+            result.ancestry_mtime_digest = match.conflict_mtime_digest;
+        },
+        .found => try probeParentSidecar(
+            io,
+            dir,
+            allocator,
+            brain_base,
+            match.parent_id.?,
+            child_id,
+            budget,
+            result,
+        ),
     }
-    if (matched_parent) |parent_id| {
-        try probeParentSidecar(io, dir, allocator, brain_base, parent_id, child_id, result);
+}
+
+const TranscriptHintKind = enum(u8) {
+    user_input = 0,
+    sender_parent = 1,
+    no_sender = 2,
+    absent = 3,
+    unreadable = 4,
+};
+
+const TranscriptHint = struct {
+    kind: TranscriptHintKind = .absent,
+    sender: ?[]u8 = null,
+    digest: [71]u8 = empty_digest,
+    mtime_ns: ?i128 = null,
+    bytes_read: usize = 0,
+
+    fn deinit(self: *TranscriptHint, allocator: std.mem.Allocator) void {
+        freeOpt(allocator, self.sender);
+        self.* = undefined;
+    }
+};
+
+const AncestryHashers = struct {
+    content: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
+    mtime: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
+    touched: bool = false,
+
+    fn noteHint(self: *AncestryHashers, conv_id: []const u8, hint: TranscriptHint) void {
+        self.touched = true;
+        self.content.update("\x00hop-hint\x00");
+        self.content.update(conv_id);
+        self.content.update(&.{@backingInt(hint.kind)});
+        self.content.update(&hint.digest);
+        self.mtime.update("\x00hop-hint\x00");
+        self.mtime.update(conv_id);
+        hashOptMtime(&self.mtime, hint.mtime_ns);
+    }
+
+    fn noteSidecar(
+        self: *AncestryHashers,
+        parent_id: []const u8,
+        child_id: []const u8,
+        read: ChildSidecarRead,
+    ) void {
+        self.touched = true;
+        self.content.update("\x00hop-sidecar\x00");
+        self.content.update(parent_id);
+        self.content.update("\x00");
+        self.content.update(child_id);
+        self.content.update(&.{@backingInt(read.state)});
+        self.content.update(&read.digest);
+        self.mtime.update("\x00hop-sidecar\x00");
+        self.mtime.update(parent_id);
+        self.mtime.update("\x00");
+        self.mtime.update(child_id);
+        hashOptMtime(&self.mtime, read.mtime_ns);
+    }
+
+    fn noteTag(self: *AncestryHashers, tag: []const u8, conv_id: []const u8) void {
+        self.touched = true;
+        self.content.update(tag);
+        self.content.update(conv_id);
+        self.mtime.update(tag);
+        self.mtime.update(conv_id);
+    }
+
+    fn apply(self: *AncestryHashers, result: *Discovery) void {
+        if (!self.touched) return;
+        result.ancestry_digest = digestOfSha256(&self.content);
+        result.ancestry_mtime_digest = digestOfSha256(&self.mtime);
+    }
+};
+
+fn hashOptMtime(hasher: *std.crypto.hash.sha2.Sha256, mtime_ns: ?i128) void {
+    if (mtime_ns) |mt| {
+        var buf: [16]u8 = undefined;
+        std.mem.writeInt(i128, &buf, mt, .big);
+        hasher.update(&.{1});
+        hasher.update(&buf);
+    } else {
+        hasher.update(&.{0});
     }
 }
 
@@ -573,6 +871,7 @@ fn resolveRootSession(
     brain_base: []const u8,
     child_id: []const u8,
     parent_id: []const u8,
+    budget: *ByteBudget,
     result: *Discovery,
 ) !void {
     var visited: std.ArrayList([]u8) = .empty;
@@ -584,107 +883,234 @@ fn resolveRootSession(
     visited.appendAssumeCapacity(try allocator.dupe(u8, child_id));
     var current = try allocator.dupe(u8, parent_id);
     defer allocator.free(current);
+    var hashers = AncestryHashers{};
     for (0..ancestry_depth_max) |_| {
-        for (visited.items) |seen| {
-            if (std.mem.eql(u8, seen, current)) {
-                result.parent_cycle = true;
-                return;
-            }
+        if (containsSlice(visited.items, current)) {
+            hashers.noteTag("\x00hop-cycle\x00", current);
+            hashers.apply(result);
+            result.parent_cycle = true;
+            return;
         }
         try visited.ensureUnusedCapacity(allocator, 1);
         visited.appendAssumeCapacity(try allocator.dupe(u8, current));
-        const next_parent = (try peekTranscriptSenderAlloc(
+        var next_step = try resolveNextAncestorHop(
             io,
             dir,
             allocator,
             brain_base,
             current,
-        )) orelse break;
-        defer allocator.free(next_parent);
-        var verified = try readChildSidecarForParent(
-            io,
-            dir,
-            allocator,
-            brain_base,
-            next_parent,
-            current,
+            budget,
+            &hashers,
+            result,
         );
-        defer verified.deinit(allocator);
-        if (verified.info == null) break;
-        const next_copy = try allocator.dupe(u8, next_parent);
-        allocator.free(current);
-        current = next_copy;
+        defer next_step.deinit(allocator);
+        switch (next_step.action) {
+            .reached_root => break,
+            .conflict => {
+                hashers.apply(result);
+                result.parent_cycle = true;
+                if (next_step.unreadable) result.subagent_state = .unreadable;
+                return;
+            },
+            .ascend => {
+                const next_copy = try allocator.dupe(u8, next_step.next_parent.?);
+                allocator.free(current);
+                current = next_copy;
+            },
+        }
     } else {
+        hashers.noteTag("\x00hop-depth-limit\x00", current);
+        hashers.apply(result);
         result.parent_cycle = true;
         return;
     }
+    hashers.apply(result);
     result.root_session_id = try allocator.dupe(u8, current);
 }
 
-fn peekTranscriptSenderAlloc(
+const HopResolution = struct {
+    action: enum { reached_root, ascend, conflict } = .reached_root,
+    next_parent: ?[]u8 = null,
+    unreadable: bool = false,
+
+    fn deinit(self: *HopResolution, allocator: std.mem.Allocator) void {
+        freeOpt(allocator, self.next_parent);
+        self.* = undefined;
+    }
+};
+
+fn resolveNextAncestorHop(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    brain_base: []const u8,
+    current: []const u8,
+    budget: *ByteBudget,
+    hashers: *AncestryHashers,
+    result: *Discovery,
+) !HopResolution {
+    var hint = try peekTranscriptHintsAlloc(io, dir, allocator, brain_base, current, budget);
+    defer hint.deinit(allocator);
+    result.ancestry_bytes +|= hint.bytes_read;
+    hashers.noteHint(current, hint);
+    var next_parent: ?[]u8 = null;
+    defer freeOpt(allocator, next_parent);
+    switch (hint.kind) {
+        .user_input => return .{ .action = .reached_root },
+        .unreadable => return .{ .action = .conflict, .unreadable = true },
+        .sender_parent => {
+            next_parent = hint.sender;
+            hint.sender = null;
+        },
+        .no_sender, .absent => {
+            var sib = try findSiblingParentAlloc(io, dir, allocator, brain_base, current);
+            defer sib.deinit(allocator);
+            switch (sib.kind) {
+                .absent => {
+                    hashers.noteTag("\x00hop-sibling-absent\x00", current);
+                    return .{ .action = .reached_root };
+                },
+                .unreadable => {
+                    hashers.noteTag("\x00hop-sibling-unreadable\x00", current);
+                    return .{ .action = .conflict, .unreadable = true };
+                },
+                .ambiguous => {
+                    hashers.noteTag("\x00hop-sibling-ambiguous\x00", current);
+                    if (sib.conflict_digest) |d| hashers.content.update(&d);
+                    if (sib.conflict_mtime_digest) |m| hashers.mtime.update(&m);
+                    return .{ .action = .conflict };
+                },
+                .found => {
+                    next_parent = sib.parent_id;
+                    sib.parent_id = null;
+                },
+            }
+        },
+    }
+    var verified = try readChildSidecarForParentBounded(
+        io,
+        dir,
+        allocator,
+        brain_base,
+        next_parent.?,
+        current,
+        budget,
+    );
+    defer verified.deinit(allocator);
+    result.ancestry_bytes +|= verified.bytes_len;
+    hashers.noteSidecar(next_parent.?, current, verified);
+    if (verified.info == null) return .{ .action = .conflict, .unreadable = true };
+    const out = next_parent;
+    next_parent = null;
+    return .{ .action = .ascend, .next_parent = out };
+}
+
+fn containsSlice(haystack: []const []const u8, needle: []const u8) bool {
+    for (haystack) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
+}
+
+fn peekTranscriptHintsAlloc(
     io: std.Io,
     dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     brain_base: []const u8,
     conv_id: []const u8,
-) !?[]u8 {
+    budget: *ByteBudget,
+) !TranscriptHint {
     for (transcript_variants) |name| {
         const log_path = try std.fs.path.join(
             allocator,
             &.{ brain_base, conv_id, ".system_generated", "logs", name },
         );
         defer allocator.free(log_path);
-        const opened = if (std.fs.path.isAbsolute(log_path))
-            std.Io.Dir.openFileAbsolute(io, log_path, .{})
-        else
-            dir.openFile(io, log_path, .{});
-        const file = opened catch |err| switch (err) {
-            error.Canceled => return err,
-            else => continue,
-        };
-        defer file.close(io);
-        return try readFirstLineSenderAlloc(io, allocator, log_path, file);
+        const open_res = try openRegularNoSymlink(io, dir, log_path);
+        switch (open_res) {
+            .absent => continue,
+            .unreadable => |mt| return .{ .kind = .unreadable, .mtime_ns = mt },
+            .opened => |o| {
+                defer o.file.close(io);
+                return try readFirstRecordHintsAlloc(
+                    io,
+                    allocator,
+                    log_path,
+                    o.file,
+                    o.stat.mtime.nanoseconds,
+                    budget,
+                );
+            },
+        }
     }
-    return null;
+    return .{ .kind = .absent };
 }
 
-fn readFirstLineSenderAlloc(
+fn readFirstRecordHintsAlloc(
     io: std.Io,
     allocator: std.mem.Allocator,
     log_path: []const u8,
     file: std.Io.File,
-) !?[]u8 {
+    mtime_ns: i128,
+    budget: *ByteBudget,
+) !TranscriptHint {
+    const read_limit = @min(parent_header_line_max, budget.remaining());
+    if (budget.limit != null and read_limit == 0) return error.SessionInputByteBoundExceeded;
     var raw = file.reader(io, &.{});
-    var input = try core.SessionInput.init(
-        allocator,
-        log_path,
-        &raw.interface,
-        parent_header_line_max,
-    );
+    var input = try core.SessionInput.init(allocator, log_path, &raw.interface, read_limit);
     defer input.deinit(allocator);
-    var bounded = input.reader().limited(.limited(parent_header_line_max +| 1), &.{});
+    var bounded = input.reader().limited(.limited(read_limit +| 1), &.{});
     var lines = try jsonl_stream.Stream.init(allocator, &bounded.interface, .{
-        .max_line_bytes = parent_header_line_max,
+        .max_line_bytes = read_limit,
     });
     defer lines.deinit();
-    var blank_lines: usize = 0;
-    while (blank_lines < 64) : (blank_lines += 1) {
+    var line_count: usize = 0;
+    while (line_count < 64) : (line_count += 1) {
         const next = lines.next() catch |err| switch (err) {
             error.OutOfMemory => return err,
+            error.LineTooLong => {
+                if (budget.limit != null) return error.SessionInputByteBoundExceeded;
+                return .{
+                    .kind = .unreadable,
+                    .mtime_ns = mtime_ns,
+                    .bytes_read = lines.bytes_read,
+                };
+            },
             else => {
                 if (raw.err) |io_err| if (io_err == error.Canceled) return error.Canceled;
-                return null;
+                const mapped = input.sourceError(err);
+                if (mapped == error.CompressedSessionInputByteBoundExceeded and
+                    budget.limit != null)
+                {
+                    return error.SessionInputByteBoundExceeded;
+                }
+                return .{
+                    .kind = .unreadable,
+                    .mtime_ns = mtime_ns,
+                    .bytes_read = lines.bytes_read,
+                };
             },
         };
-        const record = next orelse return null;
+        const record = next orelse {
+            try budget.charge(lines.bytes_read);
+            return .{ .kind = .no_sender, .mtime_ns = mtime_ns, .bytes_read = lines.bytes_read };
+        };
         const trimmed = std.mem.trim(u8, record.bytes, " \t\r\n");
         if (trimmed.len == 0) continue;
-        return parseSenderFromLineAlloc(allocator, trimmed);
+        if (try parseHintFromLineAlloc(allocator, trimmed)) |parsed| {
+            var out = parsed;
+            errdefer out.deinit(allocator);
+            try budget.charge(lines.bytes_read);
+            out.mtime_ns = mtime_ns;
+            out.bytes_read = lines.bytes_read;
+            return out;
+        }
     }
-    return null;
+    try budget.charge(lines.bytes_read);
+    return .{ .kind = .no_sender, .mtime_ns = mtime_ns, .bytes_read = lines.bytes_read };
 }
 
-fn parseSenderFromLineAlloc(allocator: std.mem.Allocator, trimmed: []const u8) !?[]u8 {
+fn parseHintFromLineAlloc(allocator: std.mem.Allocator, trimmed: []const u8) !?TranscriptHint {
     var parsed = std.json.parseFromSlice(
         std.json.Value,
         allocator,
@@ -696,11 +1122,27 @@ fn parseSenderFromLineAlloc(allocator: std.mem.Allocator, trimmed: []const u8) !
     };
     defer parsed.deinit();
     const obj = valueObject(parsed.value) orelse return null;
-    if (!claude_parser.eql(stringField(obj, "type"), "SYSTEM_MESSAGE")) return null;
-    const content = stringField(obj, "content") orelse return null;
-    const sender = @import("antigravity_turns.zig").extractSystemMessageSender(content) orelse
-        return null;
-    return try allocator.dupe(u8, sender);
+    const step_index = integerField(obj, "step_index") orelse return null;
+    if (step_index < 0) return null;
+    const source = stringField(obj, "source") orelse return null;
+    if (!@import("antigravity_parser.zig").isAntigravitySource(source)) return null;
+    const rec_type = stringField(obj, "type") orelse return null;
+    const digest = digestOf(trimmed);
+    if (std.mem.eql(u8, rec_type, "USER_INPUT")) {
+        return .{ .kind = .user_input, .digest = digest };
+    }
+    if (step_index == 0 and std.mem.eql(u8, rec_type, "SYSTEM_MESSAGE")) {
+        if (stringField(obj, "content")) |content| {
+            if (@import("antigravity_turns.zig").extractSystemMessageSender(content)) |sender| {
+                return .{
+                    .kind = .sender_parent,
+                    .sender = try allocator.dupe(u8, sender),
+                    .digest = digest,
+                };
+            }
+        }
+    }
+    return .{ .kind = .no_sender, .digest = digest };
 }
 
 pub fn parentTranscriptPresent(
@@ -711,6 +1153,9 @@ pub fn parentTranscriptPresent(
     parent_id: []const u8,
     admission: ?*const core.Admission,
 ) !bool {
+    _ = io;
+    _ = dir;
+    const set = admission orelse return false;
     const brain_base = layout.brain_base orelse return false;
     for (transcript_variants) |name| {
         const p = try std.fs.path.join(
@@ -718,17 +1163,7 @@ pub fn parentTranscriptPresent(
             &.{ brain_base, parent_id, ".system_generated", "logs", name },
         );
         defer allocator.free(p);
-        if (admission) |set| {
-            if (set.admits(p)) return true;
-        }
-        const st = (if (std.fs.path.isAbsolute(p))
-            std.Io.Dir.cwd().statFile(io, p, .{ .follow_symlinks = false })
-        else
-            dir.statFile(io, p, .{ .follow_symlinks = false })) catch |err| switch (err) {
-            error.Canceled => return err,
-            else => continue,
-        };
-        if (st.kind == .file) return true;
+        if (set.admits(p)) return true;
     }
     return false;
 }
@@ -837,7 +1272,7 @@ fn setupAncestryFixture(io: std.Io, dir: std.Io.Dir, allocator: std.mem.Allocato
         try dir.writeFile(io, .{ .sub_path = sub, .data = data });
     }
     const m1_line = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
-        "\"status\":\"DONE\",\"content\":\"sender=" ++ r_id ++ " go\"}\n";
+        "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ r_id ++ " content=go\"}\n";
     const zst_bytes = try writeZstdSingleFrameAlloc(allocator, m1_line);
     defer allocator.free(zst_bytes);
     try dir.writeFile(io, .{
@@ -850,7 +1285,7 @@ fn setupAncestryFixture(io: std.Io, dir: std.Io.Dir, allocator: std.mem.Allocato
     const big_line = try std.fmt.allocPrint(
         allocator,
         "{{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
-            "\"status\":\"DONE\",\"content\":\"sender={s} {s}\"}}\n",
+            "\"status\":\"DONE\",\"content\":\"[Message] sender={s} content={s}\"}}\n",
         .{ r_id, pad },
     );
     defer allocator.free(big_line);
@@ -874,15 +1309,20 @@ test "antigravity ancestry walk handles .zst and >16 KiB intermediate worker hea
     const layout1 = PathIdentity.read(
         "brain/" ++ g1_id ++ "/.system_generated/logs/transcript_full.jsonl",
     );
-    var d1 = try readDiscovery(io, tmp.dir, allocator, layout1, m1_id, false);
+    var d1 = try readDiscovery(io, tmp.dir, allocator, layout1, m1_id, false, null);
     defer d1.deinit(allocator);
     try std.testing.expectEqualStrings(r_id, d1.root_session_id.?);
     const layout2 = PathIdentity.read(
         "brain/" ++ g2_id ++ "/.system_generated/logs/transcript_full.jsonl",
     );
-    var d2 = try readDiscovery(io, tmp.dir, allocator, layout2, m2_id, false);
+    var d2 = try readDiscovery(io, tmp.dir, allocator, layout2, m2_id, false, null);
     defer d2.deinit(allocator);
     try std.testing.expectEqualStrings(r_id, d2.root_session_id.?);
+    try std.testing.expect(d2.ancestry_bytes >= 20 * 1024);
+    try std.testing.expectError(
+        error.SessionInputByteBoundExceeded,
+        readDiscovery(io, tmp.dir, allocator, layout2, m2_id, false, 2048),
+    );
 }
 
 fn exerciseAncestryOom(allocator: std.mem.Allocator, dir: std.Io.Dir) !void {
@@ -891,7 +1331,7 @@ fn exerciseAncestryOom(allocator: std.mem.Allocator, dir: std.Io.Dir) !void {
     const layout = PathIdentity.read(
         "brain/" ++ g1_id ++ "/.system_generated/logs/transcript_full.jsonl",
     );
-    var d = try readDiscovery(std.testing.io, dir, allocator, layout, m1_id, false);
+    var d = try readDiscovery(std.testing.io, dir, allocator, layout, m1_id, false, null);
     defer d.deinit(allocator);
 }
 
@@ -904,4 +1344,98 @@ test "antigravity ancestry walk propagates OOM and leaks no memory" {
         exerciseAncestryOom,
         .{tmp.dir},
     );
+}
+
+test "decodeFileUriAlloc rejects invalid percent-decoded UTF-8" {
+    try std.testing.expect((try decodeFileUriAlloc(std.testing.allocator, "file:///work/%ff")) ==
+        null);
+}
+
+test "PathIdentity.read resolves brain-relative canonical paths to dot" {
+    const id = "60000000-0000-4000-8000-000000000001";
+    const pid = PathIdentity.read(id ++ "/.system_generated/logs/transcript_full.jsonl");
+    try std.testing.expect(pid.canonical_layout);
+    try std.testing.expectEqualStrings(".", pid.brain_base.?);
+}
+
+test "parentTranscriptPresent strictly respects Admission without live-disk bypass" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p_id = "60000000-0000-4000-8000-000000000011";
+    const c_id = "60000000-0000-4000-8000-000000000012";
+    const p_path = "brain/" ++ p_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    const c_path = "brain/" ++ c_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    try tmp.dir.createDirPath(io, "brain/" ++ p_id ++ "/.system_generated/logs");
+    try tmp.dir.writeFile(io, .{ .sub_path = p_path, .data = "{}\n" });
+    var admission = try core.Admission.initAlloc(allocator, &.{c_path});
+    defer admission.deinit(allocator);
+    const layout = PathIdentity.read(c_path);
+    try std.testing.expect(!try parentTranscriptPresent(
+        io,
+        tmp.dir,
+        allocator,
+        layout,
+        p_id,
+        &admission,
+    ));
+}
+
+test "resolveRootSession flags broken ancestor sidecar instead of promoting intermediate root" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const r_id = "60000000-0000-4000-8000-000000000021";
+    const m_id = "60000000-0000-4000-8000-000000000022";
+    const g_id = "60000000-0000-4000-8000-000000000023";
+    try tmp.dir.createDirPath(io, "brain/" ++ m_id ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "brain/" ++ m_id ++ "/.system_generated/subagents");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ m_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+            "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ r_id ++ " content=go\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ m_id ++ "/.system_generated/subagents/" ++ g_id ++ ".json",
+        .data = "{\"conversationId\":\"" ++ g_id ++ "\"}\n",
+    });
+    const layout = PathIdentity.read(
+        "brain/" ++ g_id ++ "/.system_generated/logs/transcript_full.jsonl",
+    );
+    var d = try readDiscovery(io, tmp.dir, allocator, layout, m_id, false, null);
+    defer d.deinit(allocator);
+    try std.testing.expect(d.parent_cycle);
+    try std.testing.expect(d.root_session_id == null);
+}
+
+test "readDiscovery rejects symlinked sidecar and annotation files" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p_id = "60000000-0000-4000-8000-000000000031";
+    const c_id = "60000000-0000-4000-8000-000000000032";
+    try tmp.dir.createDirPath(io, "brain/" ++ p_id ++ "/.system_generated/subagents");
+    try tmp.dir.createDirPath(io, "annotations");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "real_sidecar.json",
+        .data = "{\"conversationId\":\"" ++ c_id ++ "\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "real_ann.pbtxt", .data = "title: \"t\"\n" });
+    try tmp.dir.symLink(
+        io,
+        "../../../../real_sidecar.json",
+        "brain/" ++ p_id ++ "/.system_generated/subagents/" ++ c_id ++ ".json",
+        .{},
+    );
+    try tmp.dir.symLink(io, "../real_ann.pbtxt", "annotations/" ++ c_id ++ ".pbtxt", .{});
+    const layout = PathIdentity.read(
+        "brain/" ++ c_id ++ "/.system_generated/logs/transcript_full.jsonl",
+    );
+    var d = try readDiscovery(io, tmp.dir, allocator, layout, p_id, false, null);
+    defer d.deinit(allocator);
+    try std.testing.expectEqual(SidecarState.unreadable, d.subagent_state);
+    try std.testing.expectEqual(SidecarState.unreadable, d.annotation_state);
 }

@@ -30,11 +30,17 @@ pub fn extractUserRequest(content: []const u8) []const u8 {
 }
 
 pub fn extractSystemMessageSender(content: []const u8) ?[]const u8 {
+    const msg_tag = "[Message]";
+    const msg_idx = std.mem.indexOf(u8, content, msg_tag) orelse return null;
+    const after_msg = content[msg_idx + msg_tag.len ..];
+    const header_end = std.mem.indexOf(u8, after_msg, "content=") orelse
+        std.mem.indexOf(u8, after_msg, "</SYSTEM_MESSAGE>") orelse after_msg.len;
+    const header = after_msg[0..header_end];
     const key = "sender=";
     var cursor: usize = 0;
-    while (std.mem.indexOfPos(u8, content, cursor, key)) |idx| {
+    while (std.mem.indexOfPos(u8, header, cursor, key)) |idx| {
         const start = idx + key.len;
-        const rest = content[start..];
+        const rest = header[start..];
         const end = std.mem.indexOfAny(u8, rest, " \t\r\n<") orelse rest.len;
         const candidate = rest[0..end];
         if (claude_parser.isUuid(candidate)) return candidate;
@@ -60,6 +66,7 @@ const PendingOpener = struct {
     timestamp: ?[]u8 = null,
     origin: []const u8,
     body: []u8,
+    occ_idx: ?usize = null,
 
     fn deinit(self: *PendingOpener, allocator: std.mem.Allocator) void {
         freeOpt(allocator, self.timestamp);
@@ -101,9 +108,13 @@ pub const Machine = struct {
         self.turn_summers.deinit(self.allocator);
     }
 
-    pub fn currentTurnIndex(self: *const Machine) ?i64 {
-        const pos = self.current_turn orelse return null;
-        return @intCast(pos + 1);
+    pub fn openTurnPos(self: *const Machine) ?usize {
+        if (self.state == .idle or self.state == .completed) return null;
+        return self.current_turn;
+    }
+
+    pub fn setPendingOpenerOccurrence(self: *Machine, occ_idx: ?usize) void {
+        if (self.pending_opener) |*opener| opener.occ_idx = occ_idx;
     }
 
     pub fn onUserInput(
@@ -197,15 +208,16 @@ pub const Machine = struct {
             try self.markAwaitingTools(pos, tool_call_count, content);
             return pos;
         }
-        if (std.mem.eql(u8, status, "RUNNING")) {
-            try self.markAwaitingModel(pos, content);
+        if (std.mem.eql(u8, status, "DONE")) {
+            try self.completeDone(pos, line_number, timestamp, content);
             return pos;
         }
-        try self.completeDone(pos, line_number, timestamp, content);
+        try self.markAwaitingModel(pos, content);
         return pos;
     }
 
     pub fn onGeneric(self: *Machine, status: []const u8) ?usize {
+        if (self.state == .idle or self.state == .completed) return null;
         if (std.mem.eql(u8, status, "RUNNING")) self.in_flight_tool = true;
         if (self.pending_tools > 0) {
             self.pending_tools -= 1;
@@ -281,6 +293,7 @@ pub const Machine = struct {
             }
         }
         if (self.pending_opener) |*opener| {
+            const opener_occ = opener.occ_idx;
             defer self.clearPendingOpener();
             const pos = try self.openTurn(
                 opener.step_index,
@@ -288,6 +301,13 @@ pub const Machine = struct {
                 opener.origin,
                 opener.body,
             );
+            if (!self.summary) {
+                if (opener_occ) |idx| {
+                    if (idx < self.trace.occurrences.items.len) {
+                        self.trace.occurrences.items[idx].turn_index = @intCast(pos + 1);
+                    }
+                }
+            }
             self.state = .awaiting_model;
             self.pending_tools = 0;
             self.in_flight_tool = false;
@@ -393,9 +413,21 @@ pub const Machine = struct {
             try self.setCompletedTime(turn, timestamp);
         }
         self.summary_status_reason = "antigravity_error";
-        self.state = .completed;
+        self.state = .errored;
         self.pending_tools = 0;
         self.in_flight_tool = false;
+    }
+
+    fn resetTransientCompletion(self: *Machine, turn: *core.TurnRecord) void {
+        freeOpt(self.allocator, turn.@"error");
+        turn.@"error" = null;
+        freeOpt(self.allocator, turn.aborted_reason);
+        turn.aborted_reason = null;
+        freeOpt(self.allocator, turn.status_reason);
+        turn.status_reason = null;
+        freeOpt(self.allocator, turn.completed_at);
+        turn.completed_at = null;
+        turn.duration_ms = null;
     }
 
     fn markAwaitingTools(self: *Machine, pos: usize, count: usize, content: ?[]const u8) !void {
@@ -407,10 +439,7 @@ pub const Machine = struct {
                 turn.tool_count,
                 @intCast(count),
             ) catch turn.tool_count;
-            freeOpt(self.allocator, turn.@"error");
-            turn.@"error" = null;
-            freeOpt(self.allocator, turn.aborted_reason);
-            turn.aborted_reason = null;
+            self.resetTransientCompletion(turn);
             try self.updateInterimPreview(turn, content);
         }
         self.summary_status_reason = null;
@@ -422,10 +451,7 @@ pub const Machine = struct {
         if (!self.summary) {
             const turn = &self.trace.turns.items[pos];
             turn.status = .ongoing;
-            freeOpt(self.allocator, turn.@"error");
-            turn.@"error" = null;
-            freeOpt(self.allocator, turn.aborted_reason);
-            turn.aborted_reason = null;
+            self.resetTransientCompletion(turn);
             try self.updateInterimPreview(turn, content);
         }
         self.summary_status_reason = null;
@@ -743,4 +769,56 @@ test "antigravity turn machine satisfies error and running laws across generated
             try std.testing.expectEqualStrings("fresh_ongoing_turn", trace.session.status_reason.?);
         }
     }
+}
+
+test "extractSystemMessageSender ignores sender=<uuid> inside content payload" {
+    const body =
+        "<SYSTEM_MESSAGE>[Message] sender=scheduler content=Quoted " ++
+        "sender=10000000-0000-4000-8000-000000000001</SYSTEM_MESSAGE>";
+    try std.testing.expect(extractSystemMessageSender(body) == null);
+    const valid =
+        "<SYSTEM_MESSAGE>[Message] timestamp=2026-12-07T00:00:00Z " ++
+        "sender=10000000-0000-4000-8000-000000000001 content=hi</SYSTEM_MESSAGE>";
+    try std.testing.expectEqualStrings(
+        "10000000-0000-4000-8000-000000000001",
+        extractSystemMessageSender(valid).?,
+    );
+}
+
+test "planner ERROR stays recoverable in same turn and retry clears stale completed_at" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var trace = core.CanonicalSessionTrace{
+        .session = try core.SessionRecord.init(allocator, "retry.jsonl"),
+    };
+    defer trace.deinit(allocator);
+    var m = Machine.init(allocator, &trace, .{ .as_of_ns = 10 * std.time.ns_per_s }, false);
+    defer m.deinit();
+    _ = try m.onUserInput(0, "2026-12-07T10:00:00Z", "go");
+    _ = try m.onPlannerResponse(
+        1,
+        2,
+        "2026-12-07T10:00:01Z",
+        "ERROR",
+        "gemini-3",
+        null,
+        "429",
+        0,
+        .{},
+    );
+    _ = try m.onPlannerResponse(
+        2,
+        3,
+        "2026-12-07T10:00:02Z",
+        "RUNNING",
+        "gemini-3",
+        "retrying",
+        null,
+        0,
+        .{},
+    );
+    try m.finish(io, 10 * std.time.ns_per_s);
+    try std.testing.expectEqual(@as(usize, 1), trace.turns.items.len);
+    try std.testing.expect(trace.turns.items[0].completed_at == null);
+    try std.testing.expect(trace.turns.items[0].duration_ms == null);
 }

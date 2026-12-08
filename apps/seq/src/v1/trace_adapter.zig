@@ -69,6 +69,7 @@ pub const SessionIdentity = struct {
     sidecar_mtime_ns: ?i128 = null,
     antigravity_subagent_mtime_ns: ?i128 = null,
     antigravity_annotation_mtime_ns: ?i128 = null,
+    antigravity_ancestry_mtime_digest: ?[71]u8 = null,
 
     pub fn deinit(self: *SessionIdentity, allocator: std.mem.Allocator) void {
         if (self.session_id) |value| allocator.free(value);
@@ -108,6 +109,10 @@ fn buildSessionIdentity(
             null,
         .antigravity_annotation_mtime_ns = if (summary.antigravity_discovery) |d|
             d.annotation_mtime_ns
+        else
+            null,
+        .antigravity_ancestry_mtime_digest = if (summary.antigravity_discovery) |d|
+            d.ancestry_mtime_digest
         else
             null,
         .file_size = std.math.cast(usize, stat.size) orelse
@@ -198,6 +203,7 @@ pub const ParsedTrace = struct {
     antigravity_subagent_mtime_ns: ?i128 = null,
     antigravity_annotation_mtime_ns: ?i128 = null,
     antigravity_child_sidecars_mtime_digest: ?[71]u8 = null,
+    antigravity_ancestry_mtime_digest: ?[71]u8 = null,
 
     pub fn deinit(self: *ParsedTrace, allocator: std.mem.Allocator) void {
         self.trace.deinit(allocator);
@@ -438,7 +444,7 @@ fn parseSelectedRelations(
 ) !ParsedTrace {
     var metrics = trace_core.StreamMetrics{};
     var corpus_hasher = CorpusHasher{};
-    var trace = try trace_core.parseSessionTraceReaderWithVisitorMetrics(
+    var trace = trace_core.parseSessionTraceReaderWithVisitorMetrics(
         io,
         allocator,
         path,
@@ -448,7 +454,10 @@ fn parseSelectedRelations(
         &corpus_hasher,
         CorpusHasher.visit,
         &metrics,
-    );
+    ) catch |err| return switch (err) {
+        error.SessionInputByteBoundExceeded => error.ObservationInputByteBoundExceeded,
+        else => err,
+    };
     errdefer trace.deinit(allocator);
     if (metrics.bytes_read > options.max_input_bytes) {
         return error.ObservationInputByteBoundExceeded;
@@ -458,11 +467,20 @@ fn parseSelectedRelations(
     if (metrics.bytes_read > options.max_input_bytes) {
         return error.ObservationInputByteBoundExceeded;
     }
+    return buildParsedTrace(trace, metrics, corpus_hasher.digest(), modified_at);
+}
+
+fn buildParsedTrace(
+    trace: trace_core.CanonicalSessionTrace,
+    metrics: trace_core.StreamMetrics,
+    corpus_digest: [71]u8,
+    source_mtime_ns: i128,
+) ParsedTrace {
     return .{
         .trace = trace,
         .metrics = metrics,
-        .corpus_digest = corpus_hasher.digest(),
-        .source_mtime_ns = modified_at,
+        .corpus_digest = corpus_digest,
+        .source_mtime_ns = source_mtime_ns,
         .sidecar_mtime_ns = discoveryMtime(trace.claude_discovery),
         .antigravity_subagent_mtime_ns = if (trace.antigravity_discovery) |d|
             d.subagent_mtime_ns
@@ -474,6 +492,10 @@ fn parseSelectedRelations(
             null,
         .antigravity_child_sidecars_mtime_digest = if (trace.antigravity_discovery) |d|
             d.child_sidecars_mtime_digest
+        else
+            null,
+        .antigravity_ancestry_mtime_digest = if (trace.antigravity_discovery) |d|
+            d.ancestry_mtime_digest
         else
             null,
     };
@@ -743,9 +765,11 @@ pub fn relationParseOptions(
         .claude_discovery = options.claude_discovery,
         .antigravity_discovery = options.antigravity_discovery,
         .admission = options.admission,
+        .max_input_bytes = options.max_input_bytes,
         .include_occurrences = false,
         .include_message_bodies = false,
         .include_tool_output_parts = false,
+        .include_session_edges = false,
     };
     for (relations) |relation| {
         result.include_raw = result.include_raw or relation == .source_events;
@@ -764,6 +788,8 @@ pub fn relationParseOptions(
             relation == .tool_results or relation == .tool_lifecycle;
         result.include_message_bodies = result.include_message_bodies or
             relation == .turns or relation == .messages;
+        result.include_session_edges = result.include_session_edges or
+            relation == .session_edges;
     }
     result.include_occurrence_payloads = for (relations) |relation| {
         if (relation != .token_events) break true;
@@ -835,8 +861,8 @@ fn parseSelectedReader(
         options,
     );
     var corpus_hasher = CorpusHasher{};
-    var trace = if (relation == .sessions)
-        try trace_core.parseSessionSummaryTraceReaderWithVisitorMetrics(
+    var trace = (if (relation == .sessions)
+        trace_core.parseSessionSummaryTraceReaderWithVisitorMetrics(
             io,
             allocator,
             path,
@@ -848,7 +874,7 @@ fn parseSelectedReader(
             &metrics,
         )
     else
-        try trace_core.parseSessionTraceReaderWithVisitorMetrics(
+        trace_core.parseSessionTraceReaderWithVisitorMetrics(
             io,
             allocator,
             path,
@@ -858,7 +884,10 @@ fn parseSelectedReader(
             &corpus_hasher,
             CorpusHasher.visit,
             &metrics,
-        );
+        )) catch |err| return switch (err) {
+        error.SessionInputByteBoundExceeded => error.ObservationInputByteBoundExceeded,
+        else => err,
+    };
     errdefer trace.deinit(allocator);
     if (metrics.bytes_read > options.max_input_bytes) {
         return error.ObservationInputByteBoundExceeded;
@@ -868,25 +897,7 @@ fn parseSelectedReader(
     if (metrics.bytes_read > options.max_input_bytes) {
         return error.ObservationInputByteBoundExceeded;
     }
-    return ParsedTrace{
-        .trace = trace,
-        .metrics = metrics,
-        .corpus_digest = corpus_hasher.digest(),
-        .source_mtime_ns = source_mtime_ns,
-        .sidecar_mtime_ns = discoveryMtime(trace.claude_discovery),
-        .antigravity_subagent_mtime_ns = if (trace.antigravity_discovery) |d|
-            d.subagent_mtime_ns
-        else
-            null,
-        .antigravity_annotation_mtime_ns = if (trace.antigravity_discovery) |d|
-            d.annotation_mtime_ns
-        else
-            null,
-        .antigravity_child_sidecars_mtime_digest = if (trace.antigravity_discovery) |d|
-            d.child_sidecars_mtime_digest
-        else
-            null,
-    };
+    return buildParsedTrace(trace, metrics, corpus_hasher.digest(), source_mtime_ns);
 }
 
 const Preselection = struct {
@@ -1016,9 +1027,14 @@ fn parseDiscoveryLine(
             .admission = options.admission,
             .claude_discovery = options.claude_discovery,
             .antigravity_discovery = options.antigravity_discovery,
+            .max_input_bytes = options.discovery_prefix_limit,
+            .include_session_edges = false,
             .discovery_prefix = true,
         },
-    );
+    ) catch |err| return switch (err) {
+        error.SessionInputByteBoundExceeded => error.ObservationDiscoveryByteBoundExceeded,
+        else => err,
+    };
 }
 
 fn preselectSession(
@@ -1201,6 +1217,7 @@ pub fn resolveSessionRepoMatch(
         .include_occurrence_payloads = false,
         .include_message_bodies = false,
         .include_tool_output_parts = false,
+        .include_session_edges = false,
     };
     parse_options.max_input_bytes = options.max_input_bytes;
     var metrics = trace_core.StreamMetrics{};
@@ -1214,7 +1231,10 @@ pub fn resolveSessionRepoMatch(
         {},
         noopVisitor,
         &metrics,
-    ) catch |err| return input.sourceError(err);
+    ) catch |err| return switch (input.sourceError(err)) {
+        error.SessionInputByteBoundExceeded => error.ObservationInputByteBoundExceeded,
+        else => |mapped| mapped,
+    };
     defer trace.deinit(allocator);
     if (metrics.bytes_read > options.max_input_bytes) {
         return error.ObservationInputByteBoundExceeded;
@@ -2123,6 +2143,7 @@ pub fn traceParseOptions(
         .claude_discovery = options.claude_discovery,
         .antigravity_discovery = options.antigravity_discovery,
         .admission = options.admission,
+        .max_input_bytes = options.max_input_bytes,
         .include_raw = relation == .source_events and
             containsField(demanded_fields, 8),
         .include_occurrence_payloads = (relation == .source_events and
@@ -2142,6 +2163,7 @@ pub fn traceParseOptions(
         .include_message_bodies = relation == .turns and
             (containsField(demanded_fields, 9) or
                 containsField(demanded_fields, 10)),
+        .include_session_edges = relation == .session_edges,
     };
 }
 
@@ -2179,6 +2201,16 @@ const CorpusHasher = struct {
         self.hasher.update(line);
     }
 
+    fn updateOptSlice(self: *CorpusHasher, tag: []const u8, opt: ?[]const u8) void {
+        if (opt) |slice| {
+            var length: [8]u8 = undefined;
+            std.mem.writeInt(u64, &length, @intCast(slice.len), .big);
+            self.hasher.update(tag);
+            self.hasher.update(&length);
+            self.hasher.update(slice);
+        }
+    }
+
     fn addDiscovery(self: *CorpusHasher, trace: *const trace_core.CanonicalSessionTrace) void {
         if (trace.claude_discovery) |facts| {
             self.hasher.update("\x00claude-discovery\x00");
@@ -2189,12 +2221,23 @@ const CorpusHasher = struct {
         }
         if (trace.antigravity_discovery) |facts| {
             self.hasher.update("\x00antigravity-discovery\x00");
-            const sub_state: u8 = @intFromEnum(facts.subagent_state);
-            const ann_state: u8 = @intFromEnum(facts.annotation_state);
+            const sub_state: u8 = @backingInt(facts.subagent_state);
+            const ann_state: u8 = @backingInt(facts.annotation_state);
             const missing = trace.antigravity_limitations.worker_parent_missing;
-            self.hasher.update(&.{ sub_state, @intFromBool(missing), ann_state });
+            self.hasher.update(&.{
+                sub_state,
+                @intFromBool(missing),
+                ann_state,
+                @intFromBool(facts.parent_cycle),
+            });
             self.hasher.update(&facts.subagent_digest);
             self.hasher.update(&facts.annotation_digest);
+            self.updateOptSlice("\x00agy-parent\x00", facts.parent_id);
+            self.updateOptSlice("\x00agy-root\x00", facts.root_session_id);
+            if (facts.ancestry_digest) |ancestry| {
+                self.hasher.update("\x00agy-ancestry\x00");
+                self.hasher.update(&ancestry);
+            }
             if (facts.child_sidecars_count > 0) {
                 var count_buf: [8]u8 = undefined;
                 std.mem.writeInt(u64, &count_buf, @intCast(facts.child_sidecars_count), .big);
