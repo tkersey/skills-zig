@@ -448,6 +448,7 @@ cp "$agy_app/brain/$agy_root_id/.system_generated/logs/transcript_full.jsonl" \
   "$agy_app/brain/$agy_root_id/.system_generated/logs/transcript.jsonl"
 printf '{}\n' >"$agy_app/brain/$agy_root_id/.system_generated/logs/chunks/chunk-0.jsonl"
 printf '{}\n' >"$agy_app/brain/$agy_root_id/scratch/scratch.jsonl"
+printf '{"step":1,"note":"experiment"}\n' >"$agy_app/brain/$agy_root_id/experiment-log.jsonl"
 printf '{}\n' >"$agy_app/history.jsonl"
 agy_env() {
   HOME="$cache_dir/home" CODEX_HOME="$cache_dir/codex" ANTIGRAVITY_APP_DATA_DIR="$agy_app" \
@@ -506,11 +507,21 @@ grep -Fq 'digraph antigravity_sessions {' <<<"$agy_dot"
 test "$(grep -c ' -> ' <<<"$agy_dot")" = 2
 agy_lineage=$(agy_env observe --definition "$claude_definitions/family-lineage.json" \
   --projection rows --path "$agy_root_path" --format json)
-jq -e --arg root "$agy_root_id" --arg worker "$agy_worker_id" --arg sub "$agy_sub_id" '
+jq -e --arg root "$agy_root_id" --arg worker "$agy_worker_id" --arg sub "$agy_sub_id" \
+  --arg brain "$agy_app/brain" '
   .corpus.adapter == "antigravity-transcript-jsonl/v1" and
   .corpus.files == 3 and .corpus.sessions == 3 and
+  .selection.root == $brain and .selection.archive_root == null and
   (.data.rows | map(.session_id) | sort) == [$root, $worker, $sub] and
   .limitations == []' <<<"$agy_lineage" >/dev/null
+agy_lineage_nohome=$(env -u HOME -u CODEX_HOME -u ANTIGRAVITY_APP_DATA_DIR \
+  SEQ_CACHE_DIR="$cache_dir/nohome-cache" \
+  "$binary" observe --definition "$claude_definitions/family-lineage.json" \
+  --projection rows --path "$agy_root_path" --format json)
+jq -e --arg brain "$agy_app/brain" \
+  --arg sd "$(jq -r '.selection_digest' <<<"$agy_lineage")" '
+  .selection.root == $brain and .selection.archive_root == null and
+  .selection_digest == $sd and .corpus.sessions == 3' <<<"$agy_lineage_nohome" >/dev/null
 
 agy_nocwd_id=a0000000-0000-4000-8000-000000000099
 mkdir -p "$agy_app/brain/$agy_nocwd_id/.system_generated/logs"

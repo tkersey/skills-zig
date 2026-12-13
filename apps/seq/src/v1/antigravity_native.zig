@@ -224,9 +224,14 @@ fn brainDirHasUuidEntry(
 
 fn probePrunedMarkerDir(io: std.Io, handle: std.Io.Dir, name: []const u8) !bool {
     const kind = statPathKindNoSymlink(io, handle, name) catch |err| switch (err) {
-        error.AccessDenied => return false,
+        error.AccessDenied, error.PermissionDenied => return true,
         else => return err,
     };
+    return kind == .directory;
+}
+
+fn hasSystemGeneratedDir(io: std.Io, handle: std.Io.Dir) !bool {
+    const kind = (try statPathKindNoSymlink(io, handle, ".system_generated")) orelse return false;
     return kind == .directory;
 }
 
@@ -308,8 +313,100 @@ pub fn collectPrunedJsonlPaths(
         &paths,
     );
     std.mem.sort([]u8, paths.items, {}, lessThanPath);
-    try dedupTranscriptVariants(allocator, &paths);
+    if (prune_mode != .none) try dedupTranscriptVariants(allocator, &paths);
     return paths;
+}
+
+const DirRole = enum(u8) {
+    unrestricted,
+    app_root,
+    brain_root,
+    conv_root,
+    system_generated,
+    canonical_logs,
+};
+
+const WalkFrame = struct {
+    dir: std.Io.Dir,
+    iter: std.Io.Dir.Iterator,
+    rel_dir: []u8,
+    owns_dir: bool,
+    dir_is_app_root: bool,
+    role: DirRole,
+    best_log_prio: ?u8 = null,
+
+    fn deinit(self: *WalkFrame, io: std.Io, allocator: std.mem.Allocator) void {
+        if (self.owns_dir) self.dir.close(io);
+        allocator.free(self.rel_dir);
+        self.* = undefined;
+    }
+};
+
+fn isSystemGeneratedDir(root: []const u8, rel_dir: []const u8) bool {
+    const tail = lastThreeComponents(root, rel_dir);
+    const last = tail.last orelse return false;
+    const prev = tail.prev orelse return false;
+    return std.mem.eql(u8, last, ".system_generated") and isUuid(prev);
+}
+
+fn isBrainConversationDir(root: []const u8, rel_dir: []const u8) bool {
+    const tail = lastThreeComponents(root, rel_dir);
+    const last = tail.last orelse return false;
+    const prev = tail.prev orelse return false;
+    return std.mem.eql(u8, prev, "brain") and isUuid(last);
+}
+
+fn resolveDirRole(
+    io: std.Io,
+    handle: std.Io.Dir,
+    root: []const u8,
+    rel_dir: []const u8,
+    prune_mode: PruneMode,
+    dir_is_app_root: bool,
+    parent_role: ?DirRole,
+) !DirRole {
+    if (prune_mode == .none) return .unrestricted;
+    if (parent_role) |parent| switch (parent) {
+        .app_root => return .brain_root,
+        .brain_root => return .conv_root,
+        .conv_root => return .system_generated,
+        .system_generated => return .canonical_logs,
+        .canonical_logs => return .canonical_logs,
+        .unrestricted => {},
+    };
+    if (isCanonicalLogsDir(root, rel_dir)) return .canonical_logs;
+    if (isSystemGeneratedDir(root, rel_dir)) return .system_generated;
+    if (prune_mode == .antigravity and parent_role == null) {
+        const tail = lastThreeComponents(root, rel_dir);
+        if (tail.last) |last| {
+            if (isUuid(last)) return .conv_root;
+            if (std.mem.eql(u8, last, "brain")) return .brain_root;
+        }
+        if (dir_is_app_root) return .app_root;
+        return .brain_root;
+    }
+    if (isBrainConversationDir(root, rel_dir) and try hasSystemGeneratedDir(io, handle)) {
+        return .conv_root;
+    }
+    return .unrestricted;
+}
+
+fn shouldDescendDirectory(
+    name: []const u8,
+    root: []const u8,
+    rel_dir: []const u8,
+    prune_mode: PruneMode,
+    dir_is_app_root: bool,
+    role: DirRole,
+) bool {
+    return switch (role) {
+        .canonical_logs => false,
+        .system_generated => std.mem.eql(u8, name, "logs"),
+        .conv_root => std.mem.eql(u8, name, ".system_generated"),
+        .brain_root => isUuid(name),
+        .app_root => std.mem.eql(u8, name, "brain"),
+        .unrestricted => !shouldPruneDirectory(name, root, rel_dir, prune_mode, dir_is_app_root),
+    };
 }
 
 pub fn collectPrunedJsonlPathsInto(
@@ -332,20 +429,28 @@ pub fn collectPrunedJsonlPathsInto(
         else => return err,
     };
     defer root_dir.close(io);
-    var stack: std.ArrayList([]u8) = .empty;
+    var stack: std.ArrayList(WalkFrame) = .empty;
     defer {
-        for (stack.items) |item| allocator.free(item);
+        for (stack.items) |*frame| frame.deinit(io, allocator);
         stack.deinit(allocator);
     }
-    try stack.append(allocator, try allocator.dupe(u8, ""));
-    while (stack.pop()) |rel_dir| {
-        defer allocator.free(rel_dir);
-        try visitDirectory(
+    const root_is_app = try isAntigravityAppDir(io, root_dir, prune_mode, visited, entry_visit_max);
+    const root_role = try resolveDirRole(io, root_dir, root, "", prune_mode, root_is_app, null);
+    const empty_rel = try allocator.dupe(u8, "");
+    errdefer allocator.free(empty_rel);
+    try stack.append(allocator, .{
+        .dir = root_dir,
+        .iter = root_dir.iterate(),
+        .rel_dir = empty_rel,
+        .owns_dir = false,
+        .dir_is_app_root = root_is_app,
+        .role = root_role,
+    });
+    while (stack.items.len > 0) {
+        try stepWalkFrame(
             allocator,
             io,
-            root_dir,
             root,
-            rel_dir,
             prune_mode,
             candidate_max,
             entry_visit_max,
@@ -373,72 +478,136 @@ fn appendCandidatePath(
     try paths.append(allocator, full);
 }
 
-fn visitDirectory(
+fn stepWalkFrame(
     allocator: std.mem.Allocator,
     io: std.Io,
-    root_dir: std.Io.Dir,
     root: []const u8,
-    rel_dir: []const u8,
     prune_mode: PruneMode,
     candidate_max: usize,
     entry_visit_max: usize,
     visited: *usize,
-    stack: *std.ArrayList([]u8),
+    stack: *std.ArrayList(WalkFrame),
     paths: *std.ArrayList([]u8),
 ) !void {
-    var opened = if (rel_dir.len == 0)
-        null
-    else
-        root_dir.openDir(io, rel_dir, .{ .iterate = true }) catch |err| switch (err) {
+    const top = &stack.items[stack.items.len - 1];
+    const maybe_entry = try top.iter.next(io);
+    const entry = maybe_entry orelse {
+        var finished = stack.pop().?;
+        defer finished.deinit(io, allocator);
+        if (finished.best_log_prio) |prio| {
+            try appendCandidatePath(
+                allocator,
+                root,
+                finished.rel_dir,
+                variant_names[prio],
+                candidate_max,
+                paths,
+            );
+        }
+        return;
+    };
+    visited.* += 1;
+    if (visited.* > entry_visit_max) return error.SessionTraversalBoundExceeded;
+    if (entry.kind == .directory) {
+        if (!shouldDescendDirectory(
+            entry.name,
+            root,
+            top.rel_dir,
+            prune_mode,
+            top.dir_is_app_root,
+            top.role,
+        )) return;
+        try pushChildFrame(
+            allocator,
+            io,
+            root,
+            prune_mode,
+            entry_visit_max,
+            visited,
+            top.dir,
+            top.rel_dir,
+            top.role,
+            entry.name,
+            stack,
+        );
+        return;
+    }
+    if (entry.kind != .file or !isSessionSourcePath(entry.name)) return;
+    try handleWalkFile(allocator, root, top, entry.name, candidate_max, paths);
+}
+
+fn pushChildFrame(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    prune_mode: PruneMode,
+    entry_visit_max: usize,
+    visited: *usize,
+    parent_dir: std.Io.Dir,
+    parent_rel: []const u8,
+    parent_role: DirRole,
+    child_name: []const u8,
+    stack: *std.ArrayList(WalkFrame),
+) !void {
+    var child_dir = parent_dir.openDir(io, child_name, .{ .iterate = true }) catch |err|
+        switch (err) {
             error.FileNotFound, error.NotDir => return,
             else => return err,
         };
-    defer if (opened) |*d| d.close(io);
-    const handle = if (opened) |d| d else root_dir;
-    const dir_is_app_root = try isAntigravityAppDir(
+    errdefer child_dir.close(io);
+    const child_rel = if (parent_rel.len == 0)
+        try allocator.dupe(u8, child_name)
+    else
+        try std.fs.path.join(allocator, &.{ parent_rel, child_name });
+    errdefer allocator.free(child_rel);
+    const child_is_app = if (parent_role == .unrestricted and prune_mode != .none)
+        try isAntigravityAppDir(io, child_dir, prune_mode, visited, entry_visit_max)
+    else
+        false;
+    const child_role = try resolveDirRole(
         io,
-        handle,
+        child_dir,
+        root,
+        child_rel,
         prune_mode,
-        visited,
-        entry_visit_max,
+        child_is_app,
+        parent_role,
     );
-    const in_logs = prune_mode != .none and isCanonicalLogsDir(root, rel_dir);
-    var best_log_prio: ?u8 = null;
-    var iter = handle.iterate();
-    while (try iter.next(io)) |entry| {
-        visited.* += 1;
-        if (visited.* > entry_visit_max) return error.SessionTraversalBoundExceeded;
-        if (entry.kind == .directory) {
-            if (shouldPruneDirectory(entry.name, root, rel_dir, prune_mode, dir_is_app_root)) {
-                continue;
+    try stack.append(allocator, .{
+        .dir = child_dir,
+        .iter = child_dir.iterate(),
+        .rel_dir = child_rel,
+        .owns_dir = true,
+        .dir_is_app_root = child_is_app,
+        .role = child_role,
+    });
+}
+
+fn handleWalkFile(
+    allocator: std.mem.Allocator,
+    root: []const u8,
+    frame: *WalkFrame,
+    name: []const u8,
+    candidate_max: usize,
+    paths: *std.ArrayList([]u8),
+) !void {
+    switch (frame.role) {
+        .canonical_logs => {
+            const prio = variantPriority(name) orelse return;
+            if (frame.best_log_prio == null or prio < frame.best_log_prio.?) {
+                frame.best_log_prio = prio;
             }
-            const child = if (rel_dir.len == 0)
-                try allocator.dupe(u8, entry.name)
-            else
-                try std.fs.path.join(allocator, &.{ rel_dir, entry.name });
-            errdefer allocator.free(child);
-            try stack.append(allocator, child);
-            continue;
-        }
-        if (entry.kind != .file or !isSessionSourcePath(entry.name)) continue;
-        if (in_logs) {
-            const prio = variantPriority(entry.name) orelse continue;
-            if (best_log_prio == null or prio < best_log_prio.?) best_log_prio = prio;
-            continue;
-        }
-        if (std.mem.eql(u8, entry.name, ".seq-index.jsonl")) continue;
-        if (dir_is_app_root and std.mem.eql(u8, entry.name, "history.jsonl")) continue;
-        try appendCandidatePath(allocator, root, rel_dir, entry.name, candidate_max, paths);
-    }
-    if (best_log_prio) |prio| {
-        try appendCandidatePath(
-            allocator,
-            root,
-            rel_dir,
-            variant_names[prio],
-            candidate_max,
-            paths,
-        );
+        },
+        .app_root, .conv_root, .system_generated => {},
+        .brain_root => {
+            if (!PathIdentity.read(name).layoutNamed()) return;
+            try appendCandidatePath(allocator, root, frame.rel_dir, name, candidate_max, paths);
+        },
+        .unrestricted => {
+            if (std.mem.eql(u8, name, ".seq-index.jsonl")) return;
+            if (frame.dir_is_app_root and std.mem.eql(u8, name, "history.jsonl")) return;
+            try appendCandidatePath(allocator, root, frame.rel_dir, name, candidate_max, paths);
+        },
     }
 }
 
@@ -574,30 +743,17 @@ fn collectFallbackFamilySeedsAlloc(
         const cur = next_parent.?;
         if (containsId(seeds.items, cur)) break;
         try appendDupedPath(allocator, &seeds, cur);
-        const parent_path = (try resolveCanonicalLogInBrain(
-            allocator,
+        var step = try discovery_mod.resolveVerifiedParentStepAlloc(
             io,
             dir,
+            allocator,
             brain_base,
             cur,
-        )) orelse break;
-        defer allocator.free(parent_path);
-        var probed = (try discoverAntigravityIdentity(
-            allocator,
-            io,
-            dir,
-            parent_path,
-            discovery,
-        )) orelse break;
-        defer probed.deinit(allocator);
-        if (probed.root_session_id) |root| {
-            if (isUuid(root) and !containsId(seeds.items, root)) {
-                try appendDupedPath(allocator, &seeds, root);
-            }
-            break;
-        }
-        const up = directParentId(&probed);
-        const next_copy = if (up) |pid|
+        );
+        defer step.deinit(allocator);
+        if (step.bytes_read > 0) try discovery.charge(step.bytes_read);
+        if (step.action != .ascend) break;
+        const next_copy = if (step.parent_id) |pid|
             if (isUuid(pid)) try allocator.dupe(u8, pid) else null
         else
             null;
@@ -1249,4 +1405,180 @@ test "familyPathsAlloc fails closed on fallback leaf and midpoint queries over f
         error.SessionTraversalBoundExceeded,
         familyPathsAlloc(allocator, io, tmp.dir, mid_log, &mid_reads, 256, 4096),
     );
+}
+
+test "collectPrunedJsonlPaths skips dedup in none mode, confines antigravity, and walks deep" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "d0000000-0000-4000-8000-000000000001";
+    const logs = "brain/" ++ id ++ "/.system_generated/logs";
+    try tmp.dir.createDirPath(io, logs);
+    try tmp.dir.createDirPath(io, "brain/" ++ id ++ "/.system_generated/other");
+    try tmp.dir.createDirPath(io, "brain/" ++ id ++ "/artifacts");
+    try tmp.dir.createDirPath(io, "brain/brain");
+    const rec = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+        "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"ok\"}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = logs ++ "/transcript_full.jsonl", .data = rec });
+    try tmp.dir.writeFile(io, .{ .sub_path = logs ++ "/transcript.jsonl", .data = rec });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ id ++ "/experiment-log.jsonl",
+        .data = "{\"step\":1}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ id ++ "/artifacts/notes.jsonl",
+        .data = "{\"step\":2}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ id ++ "/.system_generated/other/x.jsonl",
+        .data = "{\"step\":3}\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "brain/stray.jsonl", .data = "{\"step\":4}\n" });
+
+    var agy = try collectPrunedJsonlPaths(
+        allocator,
+        io,
+        tmp.dir,
+        "brain",
+        true,
+        .antigravity,
+        64,
+        4096,
+    );
+    defer native.freePaths(allocator, &agy);
+    try std.testing.expectEqual(@as(usize, 1), agy.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, agy.items[0], "/transcript_full.jsonl"));
+
+    var none_paths = try collectPrunedJsonlPaths(
+        allocator,
+        io,
+        tmp.dir,
+        logs,
+        true,
+        .none,
+        64,
+        4096,
+    );
+    defer native.freePaths(allocator, &none_paths);
+    try std.testing.expectEqual(@as(usize, 2), none_paths.items.len);
+}
+
+test "collectPrunedJsonlPaths walks 60-level deep tree without NameTooLong" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cur = try tmp.dir.createDirPathOpen(io, "deep", .{});
+    defer cur.close(io);
+    for (0..60) |level| {
+        const seg = try std.fmt.allocPrint(
+            allocator,
+            "level_{d:0>2}_aaaaaaaaaaaaaaaaaaaa",
+            .{level},
+        );
+        defer allocator.free(seg);
+        const next = try cur.createDirPathOpen(io, seg, .{});
+        cur.close(io);
+        cur = next;
+    }
+    var deep = try collectPrunedJsonlPaths(allocator, io, tmp.dir, "deep", true, .auto, 64, 4096);
+    defer native.freePaths(allocator, &deep);
+    try std.testing.expectEqual(@as(usize, 0), deep.items.len);
+}
+
+test "fallback family ascent fails closed over depth bound across missing interior transcript" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ids: [family_depth_max + 3][36]u8 = undefined;
+    for (&ids, 0..) |*slot, idx| {
+        _ = try std.fmt.bufPrint(slot, "e0000000-0000-4000-8000-{d:0>12}", .{idx + 1});
+    }
+    try writeLinearWorkerChain(allocator, io, tmp.dir, &ids);
+    const del_log = try std.fs.path.join(
+        allocator,
+        &.{ "brain", &ids[ids.len - 3], ".system_generated", "logs", "transcript_full.jsonl" },
+    );
+    defer allocator.free(del_log);
+    try tmp.dir.deleteFile(io, del_log);
+    const leaf_log = try std.fs.path.join(
+        allocator,
+        &.{ "brain", &ids[ids.len - 1], ".system_generated", "logs", "transcript_full.jsonl" },
+    );
+    defer allocator.free(leaf_log);
+    var reads = native.DiscoveryReads{};
+    try std.testing.expectError(
+        error.SessionTraversalBoundExceeded,
+        familyPathsAlloc(allocator, io, tmp.dir, leaf_log, &reads, 256, 4096),
+    );
+}
+
+test "fallback family ascent admits cycle ancestors and siblings past missing interior log" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var cyc = std.testing.tmpDir(.{});
+    defer cyc.cleanup();
+    const a_id = "f0000000-0000-4000-8000-000000000001";
+    const b_id = "f0000000-0000-4000-8000-000000000002";
+    const s_id = "f0000000-0000-4000-8000-000000000003";
+    const m_id = "f0000000-0000-4000-8000-000000000004";
+    const c_id = "f0000000-0000-4000-8000-000000000005";
+    for ([_][]const u8{ a_id, b_id, s_id, c_id }) |id| {
+        const log_dir = try std.fs.path.join(
+            allocator,
+            &.{ "brain", id, ".system_generated", "logs" },
+        );
+        defer allocator.free(log_dir);
+        try cyc.dir.createDirPath(io, log_dir);
+    }
+    for ([_][2][]const u8{
+        .{ a_id, b_id },
+        .{ b_id, a_id },
+        .{ b_id, s_id },
+        .{ b_id, m_id },
+        .{ m_id, c_id },
+    }) |edge| {
+        const sub = try std.fs.path.join(
+            allocator,
+            &.{ "brain", edge[0], ".system_generated", "subagents" },
+        );
+        defer allocator.free(sub);
+        try cyc.dir.createDirPath(io, sub);
+        const f = try std.fmt.allocPrint(allocator, "{s}/{s}.json", .{ sub, edge[1] });
+        defer allocator.free(f);
+        const body = try std.fmt.allocPrint(
+            allocator,
+            "{{\"conversationId\":\"{s}\"}}\n",
+            .{edge[1]},
+        );
+        defer allocator.free(body);
+        try cyc.dir.writeFile(io, .{ .sub_path = f, .data = body });
+    }
+    for ([_][2][]const u8{
+        .{ a_id, b_id },
+        .{ b_id, a_id },
+        .{ s_id, b_id },
+        .{ c_id, m_id },
+    }) |p| {
+        const lp = try std.fs.path.join(
+            allocator,
+            &.{ "brain", p[0], ".system_generated", "logs", "transcript_full.jsonl" },
+        );
+        defer allocator.free(lp);
+        const lb = try std.fmt.allocPrint(
+            allocator,
+            "{{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+                "\"status\":\"DONE\",\"content\":\"[Message] sender={s} content=go\"}}\n",
+            .{p[1]},
+        );
+        defer allocator.free(lb);
+        try cyc.dir.writeFile(io, .{ .sub_path = lp, .data = lb });
+    }
+    const c_path = "brain/" ++ c_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    var creads = native.DiscoveryReads{};
+    var fam = (try familyPathsAlloc(allocator, io, cyc.dir, c_path, &creads, 64, 4096)).?;
+    defer native.freePaths(allocator, &fam);
+    try std.testing.expectEqual(@as(usize, 4), fam.items.len);
 }

@@ -747,7 +747,8 @@ fn parseSessionSource(
         &metrics,
     ) catch |err| return input.sourceError(err);
     errdefer result.deinit(allocator);
-    if (metrics.bytes_read > options.max_input_bytes) return error.SessionInputByteBoundExceeded;
+    const total_bytes = metrics.bytes_read +| result.antigravity_discovery_bytes;
+    if (total_bytes > options.max_input_bytes) return error.SessionInputByteBoundExceeded;
     return result;
 }
 
@@ -1082,7 +1083,7 @@ pub fn parseSessionTraceReaderWithVisitorMetrics(
     switch (trace.source) {
         .pi => try pi_parser.finish(io, source_mtime_ns),
         .claude => try claude.finish(io, source_mtime_ns),
-        .antigravity => try antigravity.finish(io, source_mtime_ns),
+        .antigravity => try antigravity.finish(io, source_mtime_ns, metrics.bytes_read),
         .codex, .none => {
             try suppressCoveredSnapshots(allocator, &trace.token_events);
             try finalizeTrace(io, allocator, &trace, source_mtime_ns, options);
@@ -2649,7 +2650,7 @@ pub fn parseSessionSummaryTraceReaderWithVisitorMetrics(
     switch (trace.source) {
         .pi => try pi_parser.finish(io, source_mtime_ns),
         .claude => try claude.finish(io, source_mtime_ns),
-        .antigravity => try antigravity.finish(io, source_mtime_ns),
+        .antigravity => try antigravity.finish(io, source_mtime_ns, metrics.bytes_read),
         .codex, .none => try parser.finish(io, source_mtime_ns, options),
     }
     return trace;

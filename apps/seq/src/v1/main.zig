@@ -788,13 +788,7 @@ fn runObserve(
     );
     defer bindings.deinit(allocator);
     if (usesRelationGraph(&context.definition_plan)) {
-        const physical_selection = try seq.relation_graph.selectsPhysically(
-            allocator,
-            &context.definition_plan,
-            &context.native_plan,
-            args.projection,
-        );
-        const resolved_root = if (args.selectors.path == null or !physical_selection)
+        const resolved_root = if (args.selectors.path == null)
             try resolveObservationRootAlloc(allocator, &args, io, dir)
         else
             null;
@@ -963,6 +957,12 @@ fn emitObservationResult(
         .rows_materialized = execution.result.materialized_row_count,
         .output_rows = execution.result.row_count,
     };
+    var selection = args.selection();
+    if (execution.has_selection_override) {
+        selection.root = execution.selection_root_override;
+        selection.archive_root = execution.selection_archive_override;
+    }
+    try selection.validateText();
     const rendered = try renderObservationAlloc(
         allocator,
         .{
@@ -970,7 +970,7 @@ fn emitObservationResult(
             .projection_name = args.projection,
             .parameters_digest = &bindings.values_digest,
             .seq_version = Version,
-            .selection = args.selection(),
+            .selection = selection,
             .context = .{
                 .as_of_ms = args.as_of_ms,
                 .ongoing_threshold_secs = ongoing_threshold_secs,
@@ -1018,6 +1018,9 @@ const ObservationExecution = struct {
     graph_arena: ?*std.heap.ArenaAllocator = null,
     graph_result_owned: bool = false,
     projection_bounded: bool = false,
+    has_selection_override: bool = false,
+    selection_root_override: ?[]const u8 = null,
+    selection_archive_override: ?[]const u8 = null,
 
     fn deinit(self: *ObservationExecution, allocator: std.mem.Allocator) void {
         if (self.runner) |*runner| runner.deinit();
@@ -1049,6 +1052,9 @@ const GraphObservationContext = struct {
     plans: *const seq.compiled_plan.PlanSet,
     bindings: *const definition_core.parameters.Bindings,
     admission: ?*const seq.trace_adapter.Admission = null,
+    has_selection_override: bool = false,
+    selection_root_override: ?[]const u8 = null,
+    selection_archive_override: ?[]const u8 = null,
 
     fn init(
         io: std.Io,
@@ -1142,6 +1148,9 @@ const GraphObservationContext = struct {
             .graph_arena = self.arena,
             .claude_limitations = metrics.claude,
             .antigravity_limitations = metrics.antigravity,
+            .has_selection_override = self.has_selection_override,
+            .selection_root_override = self.selection_root_override,
+            .selection_archive_override = self.selection_archive_override,
         };
     }
 };
@@ -1252,6 +1261,34 @@ fn graphDiscoverySelectors(args: *const ObserveArgs) seq.native.Options {
     return selectors;
 }
 
+fn bindGraphSelectionRoot(
+    io: std.Io,
+    dir: std.Io.Dir,
+    args: *const ObserveArgs,
+    graph: *GraphObservationContext,
+    antigravity_path: ?[]const u8,
+) !void {
+    if (antigravity_path) |selected_path| {
+        const brain_base = seq.native.antigravityBrainBase(selected_path);
+        graph.has_selection_override = true;
+        graph.selection_root_override = if (brain_base) |base|
+            try graph.arena.allocator().dupe(u8, base)
+        else
+            null;
+        graph.selection_archive_override = null;
+        return;
+    }
+    if (args.selectors.path == null or args.resolved_root != null) return;
+    const root = try resolveObservationRootAlloc(graph.arena.allocator(), args, io, dir);
+    const archive = if (observesCodexDefaultRoot(args))
+        try seq.native.archiveRootAlloc(graph.arena.allocator(), root)
+    else
+        null;
+    graph.has_selection_override = true;
+    graph.selection_root_override = root;
+    graph.selection_archive_override = archive;
+}
+
 fn resolveGraphPaths(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1259,6 +1296,7 @@ fn resolveGraphPaths(
     args: *const ObserveArgs,
     physical_selection: bool,
     discovery: *seq.native.DiscoveryReads,
+    graph: ?*GraphObservationContext,
 ) !std.ArrayList([]u8) {
     if (physical_selection) {
         var selectors = args.selectors;
@@ -1274,9 +1312,15 @@ fn resolveGraphPaths(
                 dir,
                 selected_path,
                 discovery,
-            )) |admitted| return admitted;
+            )) |admitted| {
+                var owned = admitted;
+                errdefer seq.native.freePaths(allocator, &owned);
+                if (graph) |g| try bindGraphSelectionRoot(io, dir, args, g, selected_path);
+                return owned;
+            }
         }
     }
+    if (graph) |g| try bindGraphSelectionRoot(io, dir, args, g, null);
     var corpus_selectors = graphDiscoverySelectors(args);
     corpus_selectors.discovery_reads = discovery;
     var paths = try seq.native.resolveTargetPaths(allocator, io, dir, corpus_selectors, false);
@@ -1494,7 +1538,15 @@ fn executeMaterializedGraphObservation(
         args.projection,
     );
     var family = seq.native.DiscoveryReads{};
-    var paths = try resolveGraphPaths(allocator, io, dir, args, physical_selection, &family);
+    var paths = try resolveGraphPaths(
+        allocator,
+        io,
+        dir,
+        args,
+        physical_selection,
+        &family,
+        &graph,
+    );
     defer seq.native.freePaths(allocator, &paths);
     try rows.reserve(&graph, paths.items.len);
     var metrics = PhysicalMetrics{};
@@ -2219,7 +2271,7 @@ fn executeStreamingGraphObservation(
     errdefer arena.deinit();
     var graph = GraphObservationContext.init(io, dir, allocator, arena, args, context, bindings);
     var family = seq.native.DiscoveryReads{};
-    var paths = try resolveGraphPaths(allocator, io, dir, args, false, &family);
+    var paths = try resolveGraphPaths(allocator, io, dir, args, false, &family, &graph);
     defer seq.native.freePaths(allocator, &paths);
     var admission = try seq.trace_adapter.Admission.initAlloc(allocator, paths.items);
     defer admission.deinit(allocator);
@@ -4462,7 +4514,7 @@ fn testGraphPaths(
     physical_selection: bool,
 ) !std.ArrayList([]u8) {
     var family = seq.native.DiscoveryReads{};
-    return resolveGraphPaths(allocator, io, dir, args, physical_selection, &family);
+    return resolveGraphPaths(allocator, io, dir, args, physical_selection, &family, null);
 }
 
 const ClaudeLimitationCounts = struct {
@@ -5124,4 +5176,72 @@ test "streaming and materialized --repo preserve roots and exclude rejected byte
     try std.testing.expectEqualStrings(in_id, scoped.result.rows().row(0)[0].string);
     const d1 = &streamed.source_metadata_digest;
     try std.testing.expectEqualStrings(d1, &scoped.source_metadata_digest);
+}
+
+test "antigravity --path graph observation binds brain_base without HOME or CODEX_HOME" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "90000000-0000-4000-8000-000000000001";
+    const log_dir = "app/brain/" ++ id ++ "/.system_generated/logs";
+    try tmp.dir.createDirPath(io, log_dir);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = log_dir ++ "/transcript_full.jsonl",
+        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+            "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"hi\"}\n",
+    });
+    const abs_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(abs_root);
+    const brain_base = try std.fs.path.join(allocator, &.{ abs_root, "app", "brain" });
+    defer allocator.free(brain_base);
+    const sel_path = try std.fs.path.join(
+        allocator,
+        &.{ brain_base, id, ".system_generated", "logs", "transcript_full.jsonl" },
+    );
+    defer allocator.free(sel_path);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "lineage.json", .data = phase0_lineage_repo_def });
+    var empty_env = std.process.Environ.Map.init(allocator);
+    defer empty_env.deinit();
+    var plans = try loadDefinition(io, tmp.dir, allocator, &empty_env, "lineage.json", .{});
+    defer plans.deinit(allocator);
+    const bindings: definition_core.parameters.Bindings = .{
+        .items = &.{},
+        .values_digest = @splat('0'),
+    };
+    var args = testObservation(.{ .path = sel_path, .environment = &empty_env });
+    args.projection = "rows";
+    const schedule = (try seq.relation_graph.streamingLineagePlan(
+        allocator,
+        &plans.definition_plan,
+        &plans.native_plan,
+        "rows",
+    )).?;
+    var streamed = try executeStreamingGraphObservation(
+        io,
+        tmp.dir,
+        allocator,
+        &args,
+        &plans,
+        &bindings,
+        schedule,
+    );
+    defer streamed.deinit(allocator);
+    try std.testing.expect(streamed.has_selection_override);
+    try std.testing.expectEqualStrings(brain_base, streamed.selection_root_override.?);
+    try std.testing.expect(streamed.selection_archive_override == null);
+
+    var mat = try executeMaterializedGraphObservation(
+        io,
+        tmp.dir,
+        allocator,
+        &args,
+        &plans,
+        &bindings,
+    );
+    defer mat.deinit(allocator);
+    try std.testing.expect(mat.has_selection_override);
+    try std.testing.expectEqualStrings(brain_base, mat.selection_root_override.?);
+    try std.testing.expect(mat.selection_archive_override == null);
 }

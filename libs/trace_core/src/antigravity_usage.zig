@@ -61,15 +61,23 @@ pub fn read(root: std.json.ObjectMap) Quantity {
 pub const Summer = struct {
     has_any: bool = false,
     overflow: bool = false,
+    invalid: bool = false,
     input: i64 = 0,
     cached: i64 = 0,
     output: i64 = 0,
     total: i64 = 0,
 
     pub fn add(self: *Summer, quantity: Quantity) void {
-        if (!quantity.usable()) return;
+        switch (quantity.state) {
+            .missing => return,
+            .invalid, .unsupported => {
+                self.invalid = true;
+                return;
+            },
+            .usable => {},
+        }
         self.has_any = true;
-        if (self.overflow) return;
+        if (self.overflow or self.invalid) return;
         const next_in = std.math.add(i64, self.input, quantity.input) catch {
             self.overflow = true;
             return;
@@ -93,7 +101,7 @@ pub const Summer = struct {
     }
 
     pub fn applySession(self: Summer, session: *core.SessionRecord) void {
-        if (!self.has_any or self.overflow) return;
+        if (!self.has_any or self.overflow or self.invalid) return;
         session.input_tokens = self.input;
         session.cached_input_tokens = self.cached;
         session.output_tokens = self.output;
@@ -102,7 +110,7 @@ pub const Summer = struct {
     }
 
     pub fn applyTurn(self: Summer, turn: *core.TurnRecord) void {
-        if (!self.has_any or self.overflow) return;
+        if (!self.has_any or self.overflow or self.invalid) return;
         turn.input_tokens = self.input;
         turn.cached_input_tokens = self.cached;
         turn.output_tokens = self.output;
@@ -211,4 +219,51 @@ test "antigravity summer accumulates checked sums and guards overflow" {
         .total = std.math.maxInt(i64),
     });
     try std.testing.expect(sum.overflow);
+}
+
+test "antigravity summer voids session and turn totals on invalid usage" {
+    const allocator = std.testing.allocator;
+    var sum = Summer{};
+    sum.add(.{
+        .present = true,
+        .state = .usable,
+        .input = 100,
+        .cached = 20,
+        .output = 10,
+        .total = 110,
+    });
+    const per_record_overflow = try quantityFromJson(
+        "{\"input_tokens\":9223372036854775807,\"cache_read_tokens\":1,\"output_tokens\":0}",
+    );
+    try std.testing.expectEqual(QuantityState.invalid, per_record_overflow.state);
+    sum.add(per_record_overflow);
+    try std.testing.expect(sum.invalid);
+
+    var session = try core.SessionRecord.init(allocator, "invalid-usage.jsonl");
+    defer session.deinit(allocator);
+    sum.applySession(&session);
+    try std.testing.expect(session.input_tokens == null);
+    try std.testing.expect(session.total_tokens == null);
+
+    var turn = core.TurnRecord{
+        .path = try allocator.dupe(u8, "invalid-usage.jsonl"),
+        .turn_id = try allocator.dupe(u8, "step-0"),
+        .turn_index = 1,
+        .status = .complete,
+    };
+    defer turn.deinit(allocator);
+    sum.applyTurn(&turn);
+    try std.testing.expect(turn.input_tokens == null);
+    try std.testing.expect(turn.total_tokens == null);
+
+    var neg_sum = Summer{};
+    neg_sum.add(try quantityFromJson(
+        "{\"input_tokens\":-1,\"cache_read_tokens\":0,\"output_tokens\":5}",
+    ));
+    neg_sum.add(try quantityFromJson(
+        "{\"input_tokens\":5,\"cache_read_tokens\":0,\"output_tokens\":5}",
+    ));
+    try std.testing.expect(neg_sum.invalid);
+    neg_sum.applySession(&session);
+    try std.testing.expect(session.total_tokens == null);
 }

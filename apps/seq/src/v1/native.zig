@@ -4291,6 +4291,10 @@ fn claudeFamilyLayout(path: []const u8, root: []const u8) FamilyLayout {
     return .{ .base = trace_core.claude_parser.PathIdentity.read(path).base, .root = root };
 }
 
+pub fn antigravityBrainBase(path: []const u8) ?[]const u8 {
+    return trace_core.antigravity_parser.PathIdentity.read(path).brain_base;
+}
+
 pub fn antigravityFamilyPathsAlloc(
     allocator: std.mem.Allocator,
     io: std.Io,

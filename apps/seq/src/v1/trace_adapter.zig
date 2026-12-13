@@ -405,11 +405,16 @@ fn admitSelectedInput(
             body_options.antigravity_discovery = facts;
         }
     }
-    if (!SessionInput.isCompressed(path) and stat.size > options.max_input_bytes) {
+    if (preselection.discovery_bytes > options.max_input_bytes) {
+        return error.ObservationInputByteBoundExceeded;
+    }
+    const parse_max_bytes = options.max_input_bytes - preselection.discovery_bytes;
+    body_options.max_input_bytes = parse_max_bytes;
+    if (!SessionInput.isCompressed(path) and stat.size > parse_max_bytes) {
         return error.ObservationInputByteBoundExceeded;
     }
     var remainder = source.limited(
-        .limited((options.max_input_bytes +| 1) -| prefix.bytes.len),
+        .limited((parse_max_bytes +| 1) -| prefix.bytes.len),
         &.{},
     );
     var replay_reader = PrefixReader.init(prefix.bytes, &remainder.interface);

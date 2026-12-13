@@ -17,49 +17,105 @@ pub const State = enum {
     completed,
 };
 
-fn findClosingUserRequest(content: []const u8, after_open: usize) ?usize {
-    const close_tag = "</USER_REQUEST>";
-    const skill_open = "<SKILL>";
-    const skill_close = "</SKILL>";
-    var scan: usize = after_open;
-    var last_close: ?usize = null;
-    while (std.mem.indexOfPos(u8, content, scan, close_tag)) |close_idx| {
-        if (std.mem.indexOfPos(u8, content, scan, skill_open)) |s_open| {
-            if (s_open < close_idx) {
-                const search_end = s_open + skill_open.len;
-                if (std.mem.indexOfPos(u8, content, search_end, skill_close)) |s_close| {
-                    scan = s_close + skill_close.len;
-                    continue;
-                }
-                if (last_close != null) break;
+const WrapperTag = struct {
+    open: []const u8,
+    close: []const u8,
+};
+
+const sibling_wrapper_tags = [_]WrapperTag{
+    .{ .open = "<SKILL>", .close = "</SKILL>" },
+    .{ .open = "<ADDITIONAL_METADATA>", .close = "</ADDITIONAL_METADATA>" },
+    .{ .open = "<USER_SETTINGS_CHANGE>", .close = "</USER_SETTINGS_CHANGE>" },
+    .{ .open = "<PLAN>", .close = "</PLAN>" },
+};
+
+fn trimLeadingWs(text: []const u8) usize {
+    var idx: usize = 0;
+    while (idx < text.len and std.mem.indexOfScalar(u8, " \t\r\n", text[idx]) != null) {
+        idx += 1;
+    }
+    return idx;
+}
+
+fn matchWrapperPrefix(slice: []const u8) ?WrapperTag {
+    for (sibling_wrapper_tags) |tag| {
+        if (std.mem.startsWith(u8, slice, tag.open)) return tag;
+    }
+    return null;
+}
+
+fn skipBalancedWrapper(content: []const u8, start: usize, tag: WrapperTag) ?usize {
+    std.debug.assert(std.mem.startsWith(u8, content[start..], tag.open));
+    var scan = start + tag.open.len;
+    var depth: usize = 1;
+    while (depth > 0) {
+        const next_close = std.mem.indexOfPos(u8, content, scan, tag.close) orelse return null;
+        if (std.mem.indexOfPos(u8, content, scan, tag.open)) |next_open| {
+            if (next_open < next_close) {
+                depth += 1;
+                scan = next_open + tag.open.len;
+                continue;
             }
         }
-        last_close = close_idx;
-        scan = close_idx + close_tag.len;
+        depth -= 1;
+        scan = next_close + tag.close.len;
     }
-    return last_close;
+    return scan;
+}
+
+const TrailingCheck = union(enum) {
+    valid,
+    invalid_at: usize,
+};
+
+fn validateTrailingEnvelope(content: []const u8, start: usize) TrailingCheck {
+    var cursor = start;
+    while (cursor < content.len) {
+        cursor += trimLeadingWs(content[cursor..]);
+        if (cursor >= content.len) return .valid;
+        const tag = matchWrapperPrefix(content[cursor..]) orelse {
+            return .{ .invalid_at = cursor };
+        };
+        cursor = skipBalancedWrapper(content, cursor, tag) orelse return .valid;
+    }
+    return .valid;
+}
+
+fn findOpeningUserRequest(content: []const u8) ?usize {
+    const open_tag = "<USER_REQUEST>";
+    var cursor: usize = 0;
+    while (cursor < content.len) {
+        cursor += trimLeadingWs(content[cursor..]);
+        if (cursor >= content.len) return null;
+        if (std.mem.startsWith(u8, content[cursor..], open_tag)) {
+            return cursor + open_tag.len;
+        }
+        const tag = matchWrapperPrefix(content[cursor..]) orelse return null;
+        cursor = skipBalancedWrapper(content, cursor, tag) orelse return null;
+    }
+    return null;
+}
+
+fn findClosingUserRequest(content: []const u8, after_open: usize) ?usize {
+    const close_tag = "</USER_REQUEST>";
+    var scan = after_open;
+    while (std.mem.indexOfPos(u8, content, scan, close_tag)) |close_idx| {
+        switch (validateTrailingEnvelope(content, close_idx + close_tag.len)) {
+            .valid => return close_idx,
+            .invalid_at => |fail_pos| {
+                std.debug.assert(fail_pos >= close_idx + close_tag.len);
+                scan = fail_pos;
+            },
+        }
+    }
+    return null;
 }
 
 pub fn extractUserRequest(content: []const u8) []const u8 {
-    const open_tag = "<USER_REQUEST>";
-    const skill_open = "<SKILL>";
-    const skill_close = "</SKILL>";
-    var cursor: usize = 0;
-    while (std.mem.indexOfPos(u8, content, cursor, open_tag)) |open_idx| {
-        if (std.mem.indexOfPos(u8, content, cursor, skill_open)) |s_open| {
-            if (s_open < open_idx) {
-                const search_end = s_open + skill_open.len;
-                if (std.mem.indexOfPos(u8, content, search_end, skill_close)) |s_close| {
-                    cursor = s_close + skill_close.len;
-                    continue;
-                }
-            }
-        }
-        const after_open = open_idx + open_tag.len;
+    if (findOpeningUserRequest(content)) |after_open| {
         if (findClosingUserRequest(content, after_open)) |close_idx| {
             return std.mem.trim(u8, content[after_open..close_idx], " \t\r\n");
         }
-        break;
     }
     return std.mem.trim(u8, content, " \t\r\n");
 }
@@ -272,6 +328,7 @@ pub const Machine = struct {
         const pos = try self.ensureOpenTurn(step_index, timestamp);
         if (!self.summary) {
             const turn = &self.trace.turns.items[pos];
+            self.resetTransientCompletion(turn);
             turn.status = .@"error";
             try replaceOpt(self.allocator, &turn.status_reason, "antigravity_error");
             try replaceNullable(self.allocator, &turn.@"error", err_text);
@@ -423,6 +480,7 @@ pub const Machine = struct {
     ) !void {
         if (!self.summary) {
             const turn = &self.trace.turns.items[pos];
+            self.resetTransientCompletion(turn);
             turn.status = .aborted;
             try replaceOpt(self.allocator, &turn.status_reason, reason);
             try replaceOpt(self.allocator, &turn.aborted_reason, aborted_reason);
@@ -442,6 +500,7 @@ pub const Machine = struct {
     ) !void {
         if (!self.summary) {
             const turn = &self.trace.turns.items[pos];
+            self.resetTransientCompletion(turn);
             turn.status = .@"error";
             try replaceOpt(self.allocator, &turn.status_reason, "antigravity_error");
             try replaceNullable(self.allocator, &turn.@"error", err_text);
@@ -518,12 +577,9 @@ pub const Machine = struct {
     ) !void {
         if (!self.summary) {
             const turn = &self.trace.turns.items[pos];
+            self.resetTransientCompletion(turn);
             turn.status = .complete;
             try replaceOpt(self.allocator, &turn.status_reason, "antigravity_done");
-            freeOpt(self.allocator, turn.@"error");
-            turn.@"error" = null;
-            freeOpt(self.allocator, turn.aborted_reason);
-            turn.aborted_reason = null;
             if (content) |raw| {
                 const trimmed = std.mem.trim(u8, raw, " \t\r\n");
                 if (trimmed.len > 0) {
@@ -892,4 +948,81 @@ test "extractUserRequest skips USER_REQUEST inside SKILL block and onGeneric kee
     try std.testing.expect(m.onGeneric("RUNNING") == null);
     try m.finish(io, 10 * std.time.ns_per_s);
     try std.testing.expectEqual(core.TurnStatus.@"error", trace.turns.items[0].status);
+}
+
+test "extractUserRequest handles unclosed prompt SKILL, nested SKILL, and trailing metadata" {
+    const unclosed_in_prompt =
+        "<USER_REQUEST>How does <SKILL> work?</USER_REQUEST>\n<SKILL>docs</SKILL>";
+    try std.testing.expectEqualStrings(
+        "How does <SKILL> work?",
+        extractUserRequest(unclosed_in_prompt),
+    );
+
+    const nested_skill = "<USER_REQUEST>audit</USER_REQUEST>\n" ++
+        "<SKILL>See <SKILL>...</SKILL> and </USER_REQUEST></SKILL>";
+    try std.testing.expectEqualStrings("audit", extractUserRequest(nested_skill));
+
+    const trailing_meta = "<USER_REQUEST>fix</USER_REQUEST>\n" ++
+        "<ADDITIONAL_METADATA>tag=</USER_REQUEST></ADDITIONAL_METADATA>";
+    try std.testing.expectEqualStrings("fix", extractUserRequest(trailing_meta));
+
+    const trailing_settings = "<USER_REQUEST>prefs</USER_REQUEST>\n" ++
+        "<USER_SETTINGS_CHANGE>tag=</USER_REQUEST></USER_SETTINGS_CHANGE>";
+    try std.testing.expectEqualStrings("prefs", extractUserRequest(trailing_settings));
+
+    const quoted_plus_meta = "<USER_REQUEST>fix </USER_REQUEST> tag</USER_REQUEST>\n" ++
+        "<ADDITIONAL_METADATA>x=</USER_REQUEST></ADDITIONAL_METADATA>\n" ++
+        "<SKILL>See <SKILL>inner</SKILL> and </USER_REQUEST></SKILL>";
+    try std.testing.expectEqualStrings(
+        "fix </USER_REQUEST> tag",
+        extractUserRequest(quoted_plus_meta),
+    );
+
+    const leading_nested =
+        "<SKILL>See <SKILL>inner</SKILL> <USER_REQUEST>fake</USER_REQUEST></SKILL>\n" ++
+        "<ADDITIONAL_METADATA><USER_REQUEST>meta</USER_REQUEST></ADDITIONAL_METADATA>\n" ++
+        "<USER_REQUEST>real</USER_REQUEST>";
+    try std.testing.expectEqualStrings("real", extractUserRequest(leading_nested));
+
+    const unwrapped_quote = "Please explain <USER_REQUEST>foo</USER_REQUEST> tags";
+    try std.testing.expectEqualStrings(unwrapped_quote, extractUserRequest(unwrapped_quote));
+}
+
+test "errored turn transitions clear stale error, completed_at, and duration_ms" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var trace = core.CanonicalSessionTrace{
+        .session = try core.SessionRecord.init(allocator, "err-transitions.jsonl"),
+    };
+    defer trace.deinit(allocator);
+    var m = Machine.init(allocator, &trace, .{ .as_of_ns = 10 * std.time.ns_per_s }, false);
+    defer m.deinit();
+
+    _ = try m.onUserInput(0, "2026-12-07T10:00:00Z", "t1");
+    _ = try m.onErrorMessage(1, "2026-12-07T10:00:05Z", "boom1");
+    _ = try m.onPlannerResponse(2, 3, null, "CANCELED", "gemini-3", null, null, 0, .{});
+    const t1 = trace.turns.items[0];
+    try std.testing.expectEqual(core.TurnStatus.aborted, t1.status);
+    try std.testing.expect(t1.@"error" == null);
+    try std.testing.expect(t1.completed_at == null);
+    try std.testing.expect(t1.duration_ms == null);
+
+    _ = try m.onUserInput(3, "2026-12-07T10:01:00Z", "t2");
+    _ = try m.onErrorMessage(4, "2026-12-07T10:01:05Z", "boom2");
+    _ = try m.onPlannerResponse(5, 6, "not-a-time", "DONE", "gemini-3", "ok", null, 0, .{});
+    const t2 = trace.turns.items[1];
+    try std.testing.expectEqual(core.TurnStatus.complete, t2.status);
+    try std.testing.expect(t2.@"error" == null);
+    try std.testing.expectEqualStrings("not-a-time", t2.completed_at.?);
+    try std.testing.expect(t2.duration_ms == null);
+
+    _ = try m.onUserInput(6, "2026-12-07T10:02:00Z", "t3");
+    _ = try m.onErrorMessage(7, "2026-12-07T10:02:05Z", "first");
+    _ = try m.onErrorMessage(8, null, null);
+    try m.finish(io, 10 * std.time.ns_per_s);
+    const t3 = trace.turns.items[2];
+    try std.testing.expectEqual(core.TurnStatus.@"error", t3.status);
+    try std.testing.expect(t3.@"error" == null);
+    try std.testing.expect(t3.completed_at == null);
+    try std.testing.expect(t3.duration_ms == null);
 }

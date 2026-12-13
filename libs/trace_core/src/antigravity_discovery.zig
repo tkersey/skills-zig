@@ -12,9 +12,14 @@ const freeOpt = claude_parser.freeOpt;
 
 pub const sidecar_bytes_max: usize = 64 * 1024;
 pub const parent_probe_max: usize = 4096;
+pub const parent_probe_entries_max: usize = 16384;
 pub const ancestry_depth_max: usize = 64;
 pub const parent_header_line_max: usize = 16 * 1024 * 1024;
 pub const empty_digest: [71]u8 = "sha256:".* ++ @as([64]u8, @splat('0'));
+
+comptime {
+    std.debug.assert(parent_probe_entries_max >= parent_probe_max);
+}
 
 pub const transcript_variants = [_][]const u8{
     "transcript_full.jsonl",
@@ -826,6 +831,24 @@ fn findSiblingParentAlloc(
     brain_base: []const u8,
     child_id: []const u8,
 ) !SiblingMatch {
+    return findSiblingParentBoundedAlloc(
+        io,
+        dir,
+        allocator,
+        brain_base,
+        child_id,
+        parent_probe_entries_max,
+    );
+}
+
+fn findSiblingParentBoundedAlloc(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    brain_base: []const u8,
+    child_id: []const u8,
+    entries_max: usize,
+) !SiblingMatch {
     var brain_dir = (if (std.fs.path.isAbsolute(brain_base))
         std.Io.Dir.openDirAbsolute(io, brain_base, .{ .iterate = true })
     else
@@ -840,11 +863,14 @@ fn findSiblingParentAlloc(
         for (candidates.items) |item| allocator.free(item);
         candidates.deinit(allocator);
     }
+    var entries_seen: usize = 0;
     var iter = brain_dir.iterate();
     while (iter.next(io) catch |err| switch (err) {
         error.Canceled => return err,
         else => return .{ .kind = .unreadable },
     }) |entry| {
+        entries_seen += 1;
+        if (entries_seen > entries_max) return .{ .kind = .unreadable };
         if (entry.kind != .directory or !claude_parser.isUuid(entry.name)) continue;
         if (std.mem.eql(u8, entry.name, child_id)) continue;
         if (candidates.items.len >= parent_probe_max) return .{ .kind = .unreadable };
@@ -1193,6 +1219,52 @@ fn resolveNextAncestorHop(
     return .{ .action = .ascend, .next_parent = out };
 }
 
+pub const ParentStep = struct {
+    action: enum { reached_root, ascend, conflict } = .reached_root,
+    parent_id: ?[]u8 = null,
+    bytes_read: usize = 0,
+
+    pub fn deinit(self: *ParentStep, allocator: std.mem.Allocator) void {
+        freeOpt(allocator, self.parent_id);
+        self.* = undefined;
+    }
+};
+
+pub fn resolveVerifiedParentStepAlloc(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    brain_base: []const u8,
+    conv_id: []const u8,
+) !ParentStep {
+    var budget = ByteBudget{};
+    var hashers = AncestryHashers{};
+    var scratch = Discovery{};
+    defer scratch.deinit(allocator);
+    var hop = try resolveNextAncestorHop(
+        io,
+        dir,
+        allocator,
+        brain_base,
+        conv_id,
+        &budget,
+        &hashers,
+        &scratch,
+    );
+    defer hop.deinit(allocator);
+    const parent = hop.next_parent;
+    hop.next_parent = null;
+    return .{
+        .action = switch (hop.action) {
+            .reached_root => .reached_root,
+            .ascend => .ascend,
+            .conflict => .conflict,
+        },
+        .parent_id = parent,
+        .bytes_read = scratch.ancestry_bytes,
+    };
+}
+
 fn containsSlice(haystack: []const []const u8, needle: []const u8) bool {
     for (haystack) |item| {
         if (std.mem.eql(u8, item, needle)) return true;
@@ -1365,6 +1437,7 @@ const HeaderLineReader = struct {
 };
 
 const LineHintResult = union(enum) {
+    skip,
     neutral,
     unreadable,
     decided: TranscriptHint,
@@ -1401,6 +1474,7 @@ fn readFirstRecordHintsAlloc(
     var reader = HeaderLineReader{ .reader = input.reader() };
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var saw_neutral_first = false;
+    var line_end_offset: usize = 0;
     var line_num: usize = 0;
     while (line_num < claude_parser.prefix_lines_max) : (line_num += 1) {
         const line = reader.nextLineAlloc(allocator, read_limit) catch |err| {
@@ -1420,11 +1494,20 @@ fn readFirstRecordHintsAlloc(
             return finishHeaderEof(saw_neutral_first, &hasher, mtime_ns, reader.bytes_consumed);
         };
         defer allocator.free(owned);
+        line_end_offset +|= owned.len + 1;
         const trimmed = std.mem.trim(u8, owned, " \t\r\n");
         if (trimmed.len == 0) continue;
         hasher.update("\x00");
         hasher.update(trimmed);
-        switch (try classifyHintLineAlloc(allocator, trimmed, line_num + 1, saw_neutral_first)) {
+        const within = claude_parser.withinPrefix(line_num + 1, line_end_offset);
+        switch (try classifyHintLineAlloc(
+            allocator,
+            trimmed,
+            line_num + 1,
+            within,
+            saw_neutral_first,
+        )) {
+            .skip => {},
             .neutral => saw_neutral_first = true,
             .unreadable => {
                 return finishUnreadableHint(budget, &hasher, mtime_ns, reader.bytes_consumed);
@@ -1492,6 +1575,7 @@ fn classifyHintLineAlloc(
     allocator: std.mem.Allocator,
     trimmed: []const u8,
     line_number: usize,
+    within_prefix: bool,
     saw_neutral_first: bool,
 ) !LineHintResult {
     var parsed = std.json.parseFromSlice(
@@ -1504,7 +1588,8 @@ fn classifyHintLineAlloc(
         else => return .unreadable,
     };
     defer parsed.deinit();
-    const obj = valueObject(parsed.value) orelse return .unreadable;
+    const obj = valueObject(parsed.value) orelse return .skip;
+    if (!within_prefix) return .unreadable;
     const sig = claude_parser.signature(obj, line_number);
     switch (sig) {
         .codex, .claude, .pi => return .unreadable,
@@ -1935,4 +2020,97 @@ test "peekTranscriptHints falls back past symlinked transcript_full and matches 
     defer d.deinit(allocator);
     try std.testing.expect(!d.parent_cycle);
     try std.testing.expectEqualStrings(r_id, d.root_session_id.?);
+}
+
+test "findSiblingParentBoundedAlloc enforces total directory entry cap on non-UUID noise" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p_id = "60000000-0000-4000-8000-000000000071";
+    const c_id = "60000000-0000-4000-8000-000000000072";
+    try tmp.dir.createDirPath(io, "brain/" ++ p_id ++ "/.system_generated/subagents");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p_id ++ "/.system_generated/subagents/" ++ c_id ++ ".json",
+        .data = "{\"conversationId\":\"" ++ c_id ++ "\"}\n",
+    });
+    for (0..4) |idx| {
+        const noise = try std.fmt.allocPrint(allocator, "brain/noise-{d}.txt", .{idx});
+        defer allocator.free(noise);
+        try tmp.dir.writeFile(io, .{ .sub_path = noise, .data = "x" });
+    }
+    var ok = try findSiblingParentBoundedAlloc(io, tmp.dir, allocator, "brain", c_id, 5);
+    defer ok.deinit(allocator);
+    try std.testing.expectEqual(.found, ok.kind);
+    try std.testing.expectEqualStrings(p_id, ok.parent_id.?);
+
+    var capped = try findSiblingParentBoundedAlloc(io, tmp.dir, allocator, "brain", c_id, 4);
+    defer capped.deinit(allocator);
+    try std.testing.expectEqual(.unreadable, capped.kind);
+}
+
+test "ancestor hint reader skips non-object JSON and enforces 4 MiB withinPrefix parity" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const r_id = "60000000-0000-4000-8000-000000000081";
+    const m_id = "60000000-0000-4000-8000-000000000082";
+    const g_id = "60000000-0000-4000-8000-000000000083";
+    for ([_][]const u8{ r_id, m_id, g_id }) |id| {
+        const logs = try std.fmt.allocPrint(allocator, "brain/{s}/.system_generated/logs", .{id});
+        defer allocator.free(logs);
+        try tmp.dir.createDirPath(io, logs);
+        const subs = try std.fmt.allocPrint(
+            allocator,
+            "brain/{s}/.system_generated/subagents",
+            .{id},
+        );
+        defer allocator.free(subs);
+        try tmp.dir.createDirPath(io, subs);
+    }
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ r_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+            "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"root\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ r_id ++ "/.system_generated/subagents/" ++ m_id ++ ".json",
+        .data = "{\"conversationId\":\"" ++ m_id ++ "\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ m_id ++ "/.system_generated/subagents/" ++ g_id ++ ".json",
+        .data = "{\"conversationId\":\"" ++ g_id ++ "\"}\n",
+    });
+    const m_log = "brain/" ++ m_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = m_log,
+        .data = "[]\nnull\n123\n{\"step_index\":0,\"source\":\"SYSTEM\"," ++
+            "\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"content\":\"[Message] sender=" ++
+            r_id ++ " content=go\"}\n",
+    });
+    const g_layout = PathIdentity.read(
+        "brain/" ++ g_id ++ "/.system_generated/logs/transcript_full.jsonl",
+    );
+    var d_ok = try readDiscovery(io, tmp.dir, allocator, g_layout, m_id, false, null);
+    defer d_ok.deinit(allocator);
+    try std.testing.expect(!d_ok.parent_cycle);
+    try std.testing.expectEqualStrings(r_id, d_ok.root_session_id.?);
+
+    const spaces = try allocator.alloc(u8, claude_parser.prefix_bytes_max + 16);
+    defer allocator.free(spaces);
+    @memset(spaces, ' ');
+    const past_prefix = try std.fmt.allocPrint(
+        allocator,
+        "{s}\n{{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+            "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"late\"}}\n",
+        .{spaces},
+    );
+    defer allocator.free(past_prefix);
+    try tmp.dir.writeFile(io, .{ .sub_path = m_log, .data = past_prefix });
+    var d_late = try readDiscovery(io, tmp.dir, allocator, g_layout, m_id, false, null);
+    defer d_late.deinit(allocator);
+    try std.testing.expect(d_late.parent_cycle);
+    try std.testing.expect(d_late.ancestor_unreadable);
+    try std.testing.expect(d_late.root_session_id == null);
 }
