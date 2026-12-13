@@ -1270,11 +1270,16 @@ fn bindGraphSelectionRoot(
 ) !void {
     if (antigravity_path) |selected_path| {
         const brain_base = seq.native.antigravityBrainBase(selected_path);
-        graph.has_selection_override = true;
-        graph.selection_root_override = if (brain_base) |base|
+        const root = if (brain_base) |base|
             try graph.arena.allocator().dupe(u8, base)
         else
             null;
+        var selection = args.selection();
+        selection.root = root;
+        selection.archive_root = null;
+        try selection.validateText();
+        graph.has_selection_override = true;
+        graph.selection_root_override = root;
         graph.selection_archive_override = null;
         return;
     }
@@ -1284,6 +1289,10 @@ fn bindGraphSelectionRoot(
         try seq.native.archiveRootAlloc(graph.arena.allocator(), root)
     else
         null;
+    var selection = args.selection();
+    selection.root = root;
+    selection.archive_root = archive;
+    try selection.validateText();
     graph.has_selection_override = true;
     graph.selection_root_override = root;
     graph.selection_archive_override = archive;
@@ -5244,4 +5253,54 @@ test "antigravity --path graph observation binds brain_base without HOME or CODE
     try std.testing.expect(mat.has_selection_override);
     try std.testing.expectEqualStrings(brain_base, mat.selection_root_override.?);
     try std.testing.expect(mat.selection_archive_override == null);
+}
+
+test "graph --path validates deferred fallback root UTF-8 before reading corpus" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "lineage.json", .data = phase0_lineage_repo_def });
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("CODEX_HOME", "/nonexistent/caf\xe9");
+    var plans = try loadDefinition(io, tmp.dir, a, &env, "lineage.json", .{});
+    defer plans.deinit(a);
+    const b: definition_core.parameters.Bindings = .{ .items = &.{}, .values_digest = @splat('0') };
+    const sched = (try seq.relation_graph.streamingLineagePlan(
+        a,
+        &plans.definition_plan,
+        &plans.native_plan,
+        "rows",
+    )).?;
+    var bad = testObservation(.{
+        .path = "/nonexistent/not-antigravity.jsonl",
+        .environment = &env,
+    });
+    bad.projection = "rows";
+    try std.testing.expectError(
+        error.ObservationSelectionNotUtf8,
+        executeStreamingGraphObservation(io, tmp.dir, a, &bad, &plans, &b, sched),
+    );
+    try std.testing.expectError(
+        error.ObservationSelectionNotUtf8,
+        executeMaterializedGraphObservation(io, tmp.dir, a, &bad, &plans, &b),
+    );
+
+    const log_dir = "app/brain/90000000-0000-4000-8000-000000000002/.system_generated/logs";
+    try tmp.dir.createDirPath(io, log_dir);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = log_dir ++ "/transcript_full.jsonl",
+        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+            "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"ok\"}\n",
+    });
+    const abs_root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(abs_root);
+    const agy_path = try std.fs.path.join(a, &.{ abs_root, log_dir, "transcript_full.jsonl" });
+    defer a.free(agy_path);
+    var agy_args = testObservation(.{ .path = agy_path, .environment = &env });
+    agy_args.projection = "rows";
+    var ok = try executeStreamingGraphObservation(io, tmp.dir, a, &agy_args, &plans, &b, sched);
+    defer ok.deinit(a);
+    try std.testing.expect(ok.has_selection_override);
 }

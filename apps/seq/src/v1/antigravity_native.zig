@@ -1302,9 +1302,9 @@ test "collectPrunedJsonlPaths skips chmod 000 annotations and conversations unde
         .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
             "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"ok\"}\n",
     });
-    var ann = try tmp.dir.openDir(io, "app/annotations", .{});
+    var ann = try tmp.dir.openDir(io, "app/annotations", .{ .iterate = true });
     defer ann.close(io);
-    var conv = try tmp.dir.openDir(io, "app/conversations", .{});
+    var conv = try tmp.dir.openDir(io, "app/conversations", .{ .iterate = true });
     defer conv.close(io);
     try ann.setPermissions(io, .fromMode(0o000));
     defer ann.setPermissions(io, .fromMode(0o700)) catch |err| {
