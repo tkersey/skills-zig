@@ -1660,25 +1660,34 @@ fn buildQueryOperations(
         });
     }
     var first_blocking: ?u16 = null;
-    if (sort_count != 0) {
+    var limit_state_count: u16 = 0;
+    if (sort_count != 0 and limit != 0) {
         first_blocking = @intCast(operations.items.len);
         try operations.append(allocator, .{
-            .sort = .{ .start = 0, .len = @intCast(sort_count) },
+            .top_k = .{
+                .keys = .{ .start = 0, .len = @intCast(sort_count) },
+                .count = limit,
+            },
         });
-    }
-    if (limit != 0) {
-        try operations.append(allocator, .{
-            .limit = .{ .count = limit, .state_index = 0 },
-        });
+    } else {
+        if (sort_count != 0) {
+            first_blocking = @intCast(operations.items.len);
+            try operations.append(allocator, .{
+                .sort = .{ .start = 0, .len = @intCast(sort_count) },
+            });
+        }
+        if (limit != 0) {
+            limit_state_count = 1;
+            try operations.append(allocator, .{
+                .limit = .{ .count = limit, .state_index = 0 },
+            });
+        }
     }
     return .{
         .items = try operations.toOwnedSlice(allocator),
         .first_blocking = first_blocking,
-        .limit_state_count = if (limit == 0) 0 else 1,
-        .max_rows = if (first_blocking == null and limit != 0)
-            limit
-        else
-            100_000,
+        .limit_state_count = limit_state_count,
+        .max_rows = if (limit != 0) limit else 100_000,
     };
 }
 
@@ -4604,4 +4613,49 @@ test "tail --once --limit emits the final N events in chronological order" {
             try std.testing.expectEqual(want_line, got_line);
         }
     }
+}
+
+test "opencode tail --once --limit streams via top_k past retained byte bound" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pad: [4096]u8 = @splat('x');
+    var file = try tmp.dir.createFile(io, "prompt-history.jsonl", .{});
+    defer file.close(io);
+    var buf: [8192]u8 = undefined;
+    var writer = file.writer(io, &buf);
+    const total_rows: usize = 1600;
+    for (1..total_rows + 1) |idx| {
+        try writer.interface.print("{{\"input\":\"row-{d}-{s}\"}}\n", .{ idx, pad });
+    }
+    try writer.interface.flush();
+    const path = try tmp.dir.realPathFileAlloc(io, "prompt-history.jsonl", allocator);
+    defer allocator.free(path);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    _ = try run(
+        allocator,
+        &env,
+        .tail,
+        &.{ "--once", "--path", path, "--limit", "2" },
+        &out.writer,
+        io,
+        tmp.dir,
+        null,
+    );
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out.written(), .{});
+    defer parsed.deinit();
+    const rows = parsed.value.array.items;
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqual(
+        @as(i64, @intCast(total_rows - 1)),
+        rows[0].object.get("line_number").?.integer,
+    );
+    try std.testing.expectEqual(
+        @as(i64, @intCast(total_rows)),
+        rows[1].object.get("line_number").?.integer,
+    );
 }

@@ -329,7 +329,10 @@ pub const Queue = struct {
         turn_pos: ?usize,
         occurrence_index: ?usize,
     ) !void {
-        const envelope = parseGenericEnvelope(content orelse "");
+        const envelope: ?GenericEnvelope = if (content) |raw|
+            parseGenericEnvelope(raw)
+        else
+            null;
         if (self.pending_head < self.pending.items.len) {
             var pending = self.pending.items[self.pending_head];
             self.pending_head += 1;
@@ -339,8 +342,10 @@ pub const Queue = struct {
                 self.pending_head = 0;
             }
             if (std.mem.eql(u8, status, "DONE")) {
-                if (pending.spawn) |*spawn| {
-                    try self.recordSpawnIfPresent(spawn, envelope.body, envelope.created_at);
+                if (envelope) |env| {
+                    if (pending.spawn) |*spawn| {
+                        try self.recordSpawnIfPresent(spawn, env.body, env.created_at);
+                    }
                 }
             }
             if (!self.summary) {
@@ -542,7 +547,7 @@ pub const Queue = struct {
         line_number: usize,
         timestamp: ?[]const u8,
         status: []const u8,
-        envelope: GenericEnvelope,
+        envelope: ?GenericEnvelope,
         err_text: ?[]const u8,
         occurrence_index: ?usize,
     ) !void {
@@ -550,10 +555,13 @@ pub const Queue = struct {
         const pos = self.findTool(call_id) orelse return;
         const tool = &self.trace.tools.items[pos];
         tool.finalized_line = @intCast(line_number);
-        if (envelope.created_at) |ts| try replaceOpt(self.allocator, &tool.started_at, ts);
+        const env_created = if (envelope) |env| env.created_at else null;
+        const env_completed = if (envelope) |env| env.completed_at else null;
+        const env_body: ?[]const u8 = if (envelope) |env| env.body else null;
+        if (env_created) |ts| try replaceOpt(self.allocator, &tool.started_at, ts);
         const is_running = std.mem.eql(u8, status, "RUNNING");
         if (!is_running) {
-            if (envelope.completed_at orelse timestamp) |ts| {
+            if (env_completed orelse timestamp) |ts| {
                 try replaceOpt(self.allocator, &tool.completed_at, ts);
             }
             if (tool.started_at != null and tool.completed_at != null) {
@@ -568,34 +576,58 @@ pub const Queue = struct {
             std.mem.eql(u8, status, "CANCELED");
         if (is_error_status) {
             tool.lifecycle_status = .failed;
-            try replaceOpt(self.allocator, &tool.output_text, err_text orelse envelope.body);
+            if (err_text orelse env_body) |text| {
+                try replaceOpt(self.allocator, &tool.output_text, text);
+            }
         } else if (is_running or !std.mem.eql(u8, status, "DONE")) {
             tool.lifecycle_status = .unresolved;
-            if (envelope.body.len > 0) {
-                try replaceOpt(self.allocator, &tool.output_text, envelope.body);
+            if (env_body) |body| {
+                if (body.len > 0) try replaceOpt(self.allocator, &tool.output_text, body);
             }
         } else {
             if (tool.lifecycle_status != .inferred) tool.lifecycle_status = .completed;
-            if (std.mem.eql(u8, tool_name, "run_command")) {
-                const unwrapped = unwrapCommandOutput(envelope.body);
-                tool.exit_code = unwrapped.exit_code;
-                try replaceOpt(self.allocator, &tool.output_text, unwrapped.output_text);
-            } else {
-                try replaceOpt(self.allocator, &tool.output_text, envelope.body);
+            if (env_body) |body| {
+                if (std.mem.eql(u8, tool_name, "run_command")) {
+                    const unwrapped = unwrapCommandOutput(body);
+                    tool.exit_code = unwrapped.exit_code;
+                    try replaceOpt(self.allocator, &tool.output_text, unwrapped.output_text);
+                } else {
+                    try replaceOpt(self.allocator, &tool.output_text, body);
+                }
             }
         }
         if (!self.options.include_tool_output_parts) return;
+        const use_err = is_error_status and err_text != null;
+        const part_text = if (use_err) err_text.? else (env_body orelse return);
+        try self.appendOutputPart(
+            tool,
+            occurrence_index,
+            line_number,
+            env_completed orelse timestamp,
+            if (use_err) "/error" else "/content",
+            part_text,
+        );
+    }
+
+    fn appendOutputPart(
+        self: *Queue,
+        tool: *core.ToolLifecycleRecord,
+        occurrence_index: ?usize,
+        line_number: usize,
+        timestamp: ?[]const u8,
+        payload_pointer: []const u8,
+        text: []const u8,
+    ) !void {
         const source_event_id = if (occurrence_index) |occ_idx|
             self.trace.occurrences.items[occ_idx].sourceEventId()
         else
             null;
-        const use_err = is_error_status and err_text != null;
         const part_json = try std.json.Stringify.valueAlloc(self.allocator, .{
             .source_event_id = source_event_id,
             .line_number = line_number,
-            .timestamp = envelope.completed_at orelse timestamp,
-            .payload_pointer = if (use_err) "/error" else "/content",
-            .text = if (use_err) err_text.? else envelope.body,
+            .timestamp = timestamp,
+            .payload_pointer = payload_pointer,
+            .text = text,
             .process_results = no_process_results,
         }, .{});
         errdefer self.allocator.free(part_json);
@@ -694,4 +726,47 @@ test "tool output_parts uses /error pointer when ERROR or CANCELED supplies erro
     const o1 = p1.value.array.items[0].object;
     try std.testing.expectEqualStrings("/content", o1.get("payload_pointer").?.string);
     try std.testing.expectEqualStrings("canceled in content", o1.get("text").?.string);
+}
+
+test "tool output_parts omits absent content/error while preserving explicit empty content" {
+    const allocator = std.testing.allocator;
+    const body =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"go\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"tool_calls\":[" ++
+        "{\"name\":\"read_file\",\"args\":{\"Path\":\"/a\"}}," ++
+        "{\"name\":\"read_file\",\"args\":{\"Path\":\"/b\"}}," ++
+        "{\"name\":\"read_file\",\"args\":{\"Path\":\"/c\"}}," ++
+        "{\"name\":\"read_file\",\"args\":{\"Path\":\"/d\"}}]}\n" ++
+        "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"GENERIC\",\"status\":\"RUNNING\"}\n" ++
+        "{\"step_index\":3,\"source\":\"SYSTEM\",\"type\":\"GENERIC\",\"status\":\"DONE\"}\n" ++
+        "{\"step_index\":4,\"source\":\"SYSTEM\",\"type\":\"GENERIC\",\"status\":\"ERROR\"}\n" ++
+        "{\"step_index\":5,\"source\":\"SYSTEM\",\"type\":\"GENERIC\"," ++
+        "\"status\":\"DONE\",\"content\":\"\"}\n";
+    var trace = try core.parseSessionTraceBytes(
+        std.testing.io,
+        allocator,
+        "output-parts-absent.jsonl",
+        body,
+        0,
+        .{ .include_tool_output_parts = true },
+    );
+    defer trace.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 4), trace.tools.items.len);
+    for (trace.tools.items[0..3]) |tool| {
+        try std.testing.expect(tool.output_text == null);
+        try std.testing.expect(tool.output_parts_json == null);
+    }
+    try std.testing.expectEqualStrings("", trace.tools.items[3].output_text.?);
+    var p3 = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        trace.tools.items[3].output_parts_json.?,
+        .{},
+    );
+    defer p3.deinit();
+    const o3 = p3.value.array.items[0].object;
+    try std.testing.expectEqualStrings("/content", o3.get("payload_pointer").?.string);
+    try std.testing.expectEqualStrings("", o3.get("text").?.string);
 }

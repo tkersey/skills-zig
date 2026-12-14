@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const jsonl_core = @import("jsonl_core");
 const claude_parser = @import("claude_parser.zig");
 const core = @import("root.zig");
 
@@ -14,7 +16,7 @@ pub const sidecar_bytes_max: usize = 64 * 1024;
 pub const parent_probe_max: usize = 4096;
 pub const parent_probe_entries_max: usize = 16384;
 pub const ancestry_depth_max: usize = 64;
-pub const parent_header_line_max: usize = 16 * 1024 * 1024;
+pub const parent_header_line_max: usize = jsonl_core.default_max_line_bytes;
 pub const empty_digest: [71]u8 = "sha256:".* ++ @as([64]u8, @splat('0'));
 
 comptime {
@@ -135,6 +137,7 @@ pub const Discovery = struct {
     sibling_probe_unreadable: bool = false,
     sibling_ambiguous: bool = false,
     ancestor_unreadable: bool = false,
+    parent_transcript_absent: bool = false,
     annotation_state: SidecarState = .absent,
     annotation_digest: [71]u8 = empty_digest,
     annotation_mtime_ns: ?i128 = null,
@@ -166,6 +169,7 @@ pub const Discovery = struct {
             .sibling_probe_unreadable = self.sibling_probe_unreadable,
             .sibling_ambiguous = self.sibling_ambiguous,
             .ancestor_unreadable = self.ancestor_unreadable,
+            .parent_transcript_absent = self.parent_transcript_absent,
             .annotation_state = self.annotation_state,
             .annotation_digest = self.annotation_digest,
             .annotation_mtime_ns = self.annotation_mtime_ns,
@@ -411,6 +415,67 @@ pub fn realPathMatchesTail(
     return pathTailMatches(real_buf[0..len], expected);
 }
 
+pub fn openSearchDir(
+    io: std.Io,
+    parent: std.Io.Dir,
+    path: []const u8,
+    follow_symlinks: bool,
+) !std.Io.Dir {
+    try io.checkCancel();
+    const is_abs = std.fs.path.isAbsolute(path);
+    const effective_parent = if (is_abs) std.Io.Dir.cwd() else parent;
+    const opened = if (is_abs)
+        std.Io.Dir.openDirAbsolute(io, path, .{ .follow_symlinks = follow_symlinks })
+    else
+        parent.openDir(io, path, .{ .follow_symlinks = follow_symlinks });
+    return opened catch |err| {
+        if (builtin.os.tag != .macos or err != error.AccessDenied) return err;
+        const native_opener = comptime std.Io.Threaded.io(undefined).vtable.dirOpenDir;
+        if (io.vtable.dirOpenDir != native_opener) return err;
+        return openDarwinSearchDir(io, effective_parent, path, follow_symlinks);
+    };
+}
+
+noinline fn openDarwinSearchDir(
+    io: std.Io,
+    parent: std.Io.Dir,
+    path: []const u8,
+    follow_symlinks: bool,
+) !std.Io.Dir {
+    if (path.len >= std.posix.PATH_MAX) return error.NameTooLong;
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.BadPathName;
+    var buffer: [std.posix.PATH_MAX]u8 = undefined;
+    @memcpy(buffer[0..path.len], path);
+    buffer[path.len] = 0;
+    const base_flags: std.c.O = .{
+        .DIRECTORY = true,
+        .NOFOLLOW = !follow_symlinks,
+        .CLOEXEC = true,
+    };
+    const flags: std.c.O = @bitCast(@as(u32, @bitCast(base_flags)) | 0x40000000);
+    // Interrupted syscalls retry until cancellation or a result.
+    while (true) { // tiger: event-loop
+        try io.checkCancel();
+        const result = std.c.openat(parent.handle, buffer[0..path.len :0], flags);
+        switch (std.posix.errno(result)) {
+            .SUCCESS => return .{ .handle = result },
+            .INTR => continue,
+            .INVAL, .ILSEQ => return error.BadPathName,
+            .ACCES => return error.AccessDenied,
+            .LOOP => return error.SymLinkLoop,
+            .MFILE => return error.ProcessFdQuotaExceeded,
+            .NAMETOOLONG => return error.NameTooLong,
+            .NFILE => return error.SystemFdQuotaExceeded,
+            .NODEV, .NXIO => return error.NoDevice,
+            .NOENT => return error.FileNotFound,
+            .NOMEM => return error.SystemResources,
+            .NOTDIR => return error.NotDir,
+            .PERM => return error.PermissionDenied,
+            else => |err| return std.posix.unexpectedErrno(err),
+        }
+    }
+}
+
 fn openSubdirChainFromDir(
     io: std.Io,
     start_dir: std.Io.Dir,
@@ -423,29 +488,32 @@ fn openSubdirChainFromDir(
     errdefer if (owns_cur) cur.close(io);
     for (segments, 0..) |seg, idx| {
         const is_last = idx + 1 == segments.len;
-        const next = cur.openDir(io, seg, .{
-            .follow_symlinks = false,
-            .iterate = is_last and iterate_leaf,
-        }) catch |err| {
-            if (owns_cur) cur.close(io);
-            return switch (err) {
-                error.FileNotFound => .absent,
-                error.NotDir, error.SymLinkLoop => .non_canonical,
-                error.Canceled => err,
-                else => .{ .unreadable = err },
-            };
+        const opened = if (is_last and iterate_leaf)
+            cur.openDir(io, seg, .{ .follow_symlinks = false, .iterate = true })
+        else
+            openSearchDir(io, cur, seg, false);
+        const next = opened catch |err| switch (err) {
+            error.Canceled => return err,
+            else => {
+                if (owns_cur) cur.close(io);
+                return switch (err) {
+                    error.FileNotFound => .absent,
+                    error.NotDir, error.SymLinkLoop => .non_canonical,
+                    else => .{ .unreadable = err },
+                };
+            },
         };
         if (owns_cur) cur.close(io);
         cur = next;
         owns_cur = true;
     }
     var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const len = cur.realPath(io, &real_buf) catch |err| {
-        cur.close(io);
-        return switch (err) {
-            error.Canceled => err,
-            else => .{ .unreadable = err },
-        };
+    const len = cur.realPath(io, &real_buf) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => {
+            cur.close(io);
+            return .{ .unreadable = err };
+        },
     };
     if (!pathTailMatches(real_buf[0..len], segments)) {
         cur.close(io);
@@ -461,34 +529,13 @@ pub fn openCanonicalSubdirChain(
     segments: []const []const u8,
     iterate_leaf: bool,
 ) !PinnedDirResult {
-    var base_dir = (if (std.fs.path.isAbsolute(base))
-        std.Io.Dir.openDirAbsolute(io, base, .{})
-    else
-        dir.openDir(io, base, .{})) catch |err| switch (err) {
+    var base_dir = openSearchDir(io, dir, base, true) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return .absent,
         error.Canceled => return err,
         else => return .{ .unreadable = err },
     };
     defer base_dir.close(io);
     return openSubdirChainFromDir(io, base_dir, segments, iterate_leaf);
-}
-
-pub fn isCanonicalSubdirChain(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    dir: std.Io.Dir,
-    base: []const u8,
-    segments: []const []const u8,
-) !bool {
-    _ = allocator;
-    return switch (try openCanonicalSubdirChain(io, dir, base, segments, false)) {
-        .opened => |opened| {
-            opened.close(io);
-            return true;
-        },
-        .absent, .non_canonical => false,
-        .unreadable => |err| err,
-    };
 }
 
 const ByteBudget = struct {
@@ -540,12 +587,12 @@ fn openRegularInPinnedDir(
         return .{ .non_regular = stat.mtime.nanoseconds };
     }
     var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const real_len = file.realPath(io, &real_buf) catch |err| {
-        file.close(io);
-        return switch (err) {
-            error.Canceled => err,
-            else => .{ .unreadable = stat.mtime.nanoseconds },
-        };
+    const real_len = file.realPath(io, &real_buf) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => {
+            file.close(io);
+            return .{ .unreadable = stat.mtime.nanoseconds };
+        },
     };
     if (!pathTailMatches(real_buf[0..real_len], &.{file_name})) {
         file.close(io);
@@ -1126,7 +1173,7 @@ fn resolveRootSession(
     var current = try allocator.dupe(u8, parent_id);
     defer allocator.free(current);
     var hashers = AncestryHashers{};
-    for (0..ancestry_depth_max) |_| {
+    for (0..ancestry_depth_max) |hops| {
         if (containsSlice(visited.items, current)) {
             hashers.noteTag("\x00hop-cycle\x00", current);
             hashers.apply(result);
@@ -1146,6 +1193,9 @@ fn resolveRootSession(
             result,
         );
         defer next_step.deinit(allocator);
+        if (hops == 0 and next_step.transcript_absent) {
+            result.parent_transcript_absent = true;
+        }
         switch (next_step.action) {
             .reached_root => break,
             .conflict => {
@@ -1174,12 +1224,52 @@ const HopResolution = struct {
     action: enum { reached_root, ascend, conflict } = .reached_root,
     next_parent: ?[]u8 = null,
     unreadable: bool = false,
+    transcript_absent: bool = false,
 
     fn deinit(self: *HopResolution, allocator: std.mem.Allocator) void {
         freeOpt(allocator, self.next_parent);
         self.* = undefined;
     }
 };
+
+fn resolveSiblingHop(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    brain_base: []const u8,
+    current: []const u8,
+    transcript_absent: bool,
+    hashers: *AncestryHashers,
+    next_parent: *?[]u8,
+) !?HopResolution {
+    var sib = try findSiblingParentAlloc(io, dir, allocator, brain_base, current);
+    defer sib.deinit(allocator);
+    switch (sib.kind) {
+        .absent => {
+            hashers.noteTag("\x00hop-sibling-absent\x00", current);
+            return .{ .action = .reached_root, .transcript_absent = transcript_absent };
+        },
+        .unreadable => {
+            hashers.noteTag("\x00hop-sibling-unreadable\x00", current);
+            return .{
+                .action = .conflict,
+                .unreadable = true,
+                .transcript_absent = transcript_absent,
+            };
+        },
+        .ambiguous => {
+            hashers.noteTag("\x00hop-sibling-ambiguous\x00", current);
+            if (sib.conflict_digest) |d| hashers.content.update(&d);
+            if (sib.conflict_mtime_digest) |m| hashers.mtime.update(&m);
+            return .{ .action = .conflict, .transcript_absent = transcript_absent };
+        },
+        .found => {
+            next_parent.* = sib.parent_id;
+            sib.parent_id = null;
+            return null;
+        },
+    }
+}
 
 fn resolveNextAncestorHop(
     io: std.Io,
@@ -1195,6 +1285,7 @@ fn resolveNextAncestorHop(
     defer hint.deinit(allocator);
     result.ancestry_bytes +|= hint.bytes_read;
     hashers.noteHint(current, hint);
+    const transcript_absent = hint.kind == .absent;
     var next_parent: ?[]u8 = null;
     defer freeOpt(allocator, next_parent);
     switch (hint.kind) {
@@ -1205,28 +1296,16 @@ fn resolveNextAncestorHop(
             hint.sender = null;
         },
         .no_sender, .absent => {
-            var sib = try findSiblingParentAlloc(io, dir, allocator, brain_base, current);
-            defer sib.deinit(allocator);
-            switch (sib.kind) {
-                .absent => {
-                    hashers.noteTag("\x00hop-sibling-absent\x00", current);
-                    return .{ .action = .reached_root };
-                },
-                .unreadable => {
-                    hashers.noteTag("\x00hop-sibling-unreadable\x00", current);
-                    return .{ .action = .conflict, .unreadable = true };
-                },
-                .ambiguous => {
-                    hashers.noteTag("\x00hop-sibling-ambiguous\x00", current);
-                    if (sib.conflict_digest) |d| hashers.content.update(&d);
-                    if (sib.conflict_mtime_digest) |m| hashers.mtime.update(&m);
-                    return .{ .action = .conflict };
-                },
-                .found => {
-                    next_parent = sib.parent_id;
-                    sib.parent_id = null;
-                },
-            }
+            if (try resolveSiblingHop(
+                io,
+                dir,
+                allocator,
+                brain_base,
+                current,
+                transcript_absent,
+                hashers,
+                &next_parent,
+            )) |done| return done;
         },
     }
     var verified = try readChildSidecarForParentBounded(
@@ -1241,10 +1320,20 @@ fn resolveNextAncestorHop(
     defer verified.deinit(allocator);
     result.ancestry_bytes +|= verified.bytes_len;
     hashers.noteSidecar(next_parent.?, current, verified);
-    if (verified.info == null) return .{ .action = .conflict, .unreadable = true };
+    if (verified.info == null) {
+        return .{
+            .action = .conflict,
+            .unreadable = true,
+            .transcript_absent = transcript_absent,
+        };
+    }
     const out = next_parent;
     next_parent = null;
-    return .{ .action = .ascend, .next_parent = out };
+    return .{
+        .action = .ascend,
+        .next_parent = out,
+        .transcript_absent = transcript_absent,
+    };
 }
 
 pub const ParentStep = struct {
@@ -1300,13 +1389,19 @@ fn containsSlice(haystack: []const []const u8, needle: []const u8) bool {
     return false;
 }
 
-pub fn resolveCanonicalLogInBrain(
+pub const CanonicalLogLookup = union(enum) {
+    found: []u8,
+    absent,
+    non_canonical,
+};
+
+pub fn resolveCanonicalLogInBrainClassified(
     allocator: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
     brain: []const u8,
     conv_id: []const u8,
-) !?[]u8 {
+) !CanonicalLogLookup {
     var logs_dir = switch (try openCanonicalSubdirChain(
         io,
         dir,
@@ -1314,13 +1409,15 @@ pub fn resolveCanonicalLogInBrain(
         &.{ conv_id, ".system_generated", "logs" },
         false,
     )) {
-        .absent, .non_canonical => return null,
+        .absent => return .absent,
+        .non_canonical => return .non_canonical,
         .unreadable => |err| return err,
         .opened => |d| d,
     };
     defer logs_dir.close(io);
+    var saw_non_canonical = false;
     for (transcript_variants) |name| {
-        const kind = try statPathKindNoSymlink(io, logs_dir, name);
+        const kind = (try statPathKindNoSymlink(io, logs_dir, name)) orelse continue;
         if (kind == .file and try realPathMatchesTail(
             io,
             logs_dir,
@@ -1328,13 +1425,27 @@ pub fn resolveCanonicalLogInBrain(
             name,
             &.{ conv_id, ".system_generated", "logs", name },
         )) {
-            return try std.fs.path.join(
+            return .{ .found = try std.fs.path.join(
                 allocator,
                 &.{ brain, conv_id, ".system_generated", "logs", name },
-            );
+            ) };
         }
+        saw_non_canonical = true;
     }
-    return null;
+    return if (saw_non_canonical) .non_canonical else .absent;
+}
+
+pub fn resolveCanonicalLogInBrain(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    brain: []const u8,
+    conv_id: []const u8,
+) !?[]u8 {
+    return switch (try resolveCanonicalLogInBrainClassified(allocator, io, dir, brain, conv_id)) {
+        .found => |path| path,
+        .absent, .non_canonical => null,
+    };
 }
 
 fn peekTranscriptHintsAlloc(
@@ -1476,7 +1587,7 @@ fn readFirstRecordHintsAlloc(
     var saw_neutral_first = false;
     var line_end_offset: usize = 0;
     var line_num: usize = 0;
-    while (line_num <= claude_parser.prefix_lines_max) : (line_num += 1) {
+    while (line_num <= read_limit) : (line_num += 1) {
         const line = reader.nextLineAlloc(allocator, read_limit) catch |err| {
             return handleHeaderReadError(
                 err,
@@ -1484,6 +1595,7 @@ fn readFirstRecordHintsAlloc(
                 &input,
                 budget,
                 budget_bound,
+                read_limit,
                 &hasher,
                 mtime_ns,
                 reader.bytes_consumed,
@@ -1546,6 +1658,7 @@ fn handleHeaderReadError(
     input: *const core.SessionInput,
     budget: *ByteBudget,
     budget_bound: bool,
+    read_limit: usize,
     hasher: *std.crypto.hash.sha2.Sha256,
     mtime_ns: i128,
     bytes_consumed: usize,
@@ -1558,7 +1671,7 @@ fn handleHeaderReadError(
     {
         return error.SessionInputByteBoundExceeded;
     }
-    const charged = @min(bytes_consumed, parent_header_line_max);
+    const charged = @min(bytes_consumed, read_limit);
     try budget.charge(charged);
     return .{
         .kind = .unreadable,
@@ -2220,4 +2333,218 @@ test "sibling discovery flags self-parenting cycles and handles chmod 000 sideca
     try std.testing.expect(!amb.sibling_probe_unreadable);
     try std.testing.expect(amb.ancestry_digest != null);
     try std.testing.expect(amb.ancestry_mtime_digest != null);
+}
+
+test "cancel in pinned dir and file opens closes handles exactly once" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "a/b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/b/f.json", .data = "{}\n" });
+
+    const Probe = struct {
+        var dir_opens: usize = 0;
+        var dir_closes: usize = 0;
+        var file_closes: usize = 0;
+        var cancel_open_on: usize = 0;
+        var cancel_dir_rp: bool = false;
+        var cancel_file_rp: bool = false;
+
+        fn openDir(
+            ud: ?*anyopaque,
+            d: std.Io.Dir,
+            sub: []const u8,
+            opts: std.Io.Dir.OpenOptions,
+        ) std.Io.Dir.OpenError!std.Io.Dir {
+            dir_opens += 1;
+            if (dir_opens == cancel_open_on) return error.Canceled;
+            return std.testing.io.vtable.dirOpenDir(ud, d, sub, opts);
+        }
+
+        fn closeDir(ud: ?*anyopaque, dirs: []const std.Io.Dir) void {
+            dir_closes += dirs.len;
+            std.testing.io.vtable.dirClose(ud, dirs);
+        }
+
+        fn dirRealPath(
+            ud: ?*anyopaque,
+            d: std.Io.Dir,
+            out: []u8,
+        ) std.Io.Dir.RealPathError!usize {
+            if (cancel_dir_rp) return error.Canceled;
+            return std.testing.io.vtable.dirRealPath(ud, d, out);
+        }
+
+        fn fileRealPath(
+            ud: ?*anyopaque,
+            f: std.Io.File,
+            out: []u8,
+        ) std.Io.File.RealPathError!usize {
+            if (cancel_file_rp) return error.Canceled;
+            return std.testing.io.vtable.fileRealPath(ud, f, out);
+        }
+
+        fn closeFile(ud: ?*anyopaque, files: []const std.Io.File) void {
+            file_closes += files.len;
+            std.testing.io.vtable.fileClose(ud, files);
+        }
+    };
+
+    var vtable = io.vtable.*;
+    vtable.dirOpenDir = Probe.openDir;
+    vtable.dirClose = Probe.closeDir;
+    vtable.dirRealPath = Probe.dirRealPath;
+    vtable.fileRealPath = Probe.fileRealPath;
+    vtable.fileClose = Probe.closeFile;
+    const cancel_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+
+    Probe.dir_opens = 0;
+    Probe.dir_closes = 0;
+    Probe.cancel_open_on = 2;
+    Probe.cancel_dir_rp = false;
+    try std.testing.expectError(
+        error.Canceled,
+        openSubdirChainFromDir(cancel_io, tmp.dir, &.{ "a", "b" }, false),
+    );
+    try std.testing.expectEqual(@as(usize, 1), Probe.dir_closes);
+
+    Probe.dir_opens = 0;
+    Probe.dir_closes = 0;
+    Probe.cancel_open_on = 0;
+    Probe.cancel_dir_rp = true;
+    try std.testing.expectError(
+        error.Canceled,
+        openSubdirChainFromDir(cancel_io, tmp.dir, &.{ "a", "b" }, false),
+    );
+    try std.testing.expectEqual(@as(usize, 2), Probe.dir_closes);
+
+    Probe.file_closes = 0;
+    Probe.cancel_dir_rp = false;
+    Probe.cancel_file_rp = true;
+    var sub = try tmp.dir.openDir(io, "a/b", .{});
+    defer sub.close(io);
+    try std.testing.expectError(error.Canceled, openRegularInPinnedDir(cancel_io, sub, "f.json"));
+    try std.testing.expectEqual(@as(usize, 1), Probe.file_closes);
+}
+
+test "search-only chmod 111 directories work for discovery and canonical log lookup" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p_id = "60000000-0000-4000-8000-0000000000b1";
+    const c_id = "60000000-0000-4000-8000-0000000000b2";
+    try tmp.dir.createDirPath(io, "annotations");
+    try tmp.dir.createDirPath(io, "brain/" ++ p_id ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "brain/" ++ p_id ++ "/.system_generated/subagents");
+    try tmp.dir.createDirPath(io, "brain/" ++ c_id ++ "/.system_generated/logs");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "annotations/" ++ c_id ++ ".pbtxt",
+        .data = "title: \"S\"\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+            "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"root\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p_id ++ "/.system_generated/subagents/" ++ c_id ++ ".json",
+        .data = "{\"conversationId\":\"" ++ c_id ++ "\"}\n",
+    });
+    const lock_paths = [_][]const u8{
+        "annotations",
+        "brain/" ++ p_id ++ "/.system_generated/logs",
+        "brain/" ++ p_id ++ "/.system_generated/subagents",
+        "brain/" ++ p_id ++ "/.system_generated",
+    };
+    var handles: [lock_paths.len]std.Io.Dir = undefined;
+    for (lock_paths, 0..) |lp, idx| {
+        handles[idx] = try tmp.dir.openDir(io, lp, .{});
+        try handles[idx].setPermissions(io, .fromMode(0o111));
+    }
+    defer {
+        var idx = lock_paths.len;
+        while (idx > 0) {
+            idx -= 1;
+            handles[idx].setPermissions(io, .fromMode(0o700)) catch |err| {
+                std.debug.panic("restore permissions: {t}", .{err});
+            };
+            handles[idx].close(io);
+        }
+    }
+    const c_layout = PathIdentity.read(
+        "brain/" ++ c_id ++ "/.system_generated/logs/transcript_full.jsonl",
+    );
+    var d = try readDiscovery(io, tmp.dir, allocator, c_layout, p_id, false, null);
+    defer d.deinit(allocator);
+    try std.testing.expectEqualStrings(p_id, d.root_session_id.?);
+    try std.testing.expectEqualStrings("S", d.title.?);
+    try std.testing.expect(!d.parent_transcript_absent);
+
+    const lookup = try resolveCanonicalLogInBrainClassified(allocator, io, tmp.dir, "brain", p_id);
+    switch (lookup) {
+        .found => |p| allocator.free(p),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "ancestor header parity accepts >256 skipped lines before EOF and rejects late objects" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const r_id = "60000000-0000-4000-8000-0000000000c1";
+    const m_id = "60000000-0000-4000-8000-0000000000c2";
+    const g_id = "60000000-0000-4000-8000-0000000000c3";
+    for ([_][]const u8{ r_id, m_id, g_id }) |id| {
+        const logs = try std.fmt.allocPrint(allocator, "brain/{s}/.system_generated/logs", .{id});
+        defer allocator.free(logs);
+        try tmp.dir.createDirPath(io, logs);
+        const subs = try std.fmt.allocPrint(
+            allocator,
+            "brain/{s}/.system_generated/subagents",
+            .{id},
+        );
+        defer allocator.free(subs);
+        try tmp.dir.createDirPath(io, subs);
+    }
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ r_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+            "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"root\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ r_id ++ "/.system_generated/subagents/" ++ m_id ++ ".json",
+        .data = "{\"conversationId\":\"" ++ m_id ++ "\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ m_id ++ "/.system_generated/subagents/" ++ g_id ++ ".json",
+        .data = "{\"conversationId\":\"" ++ g_id ++ "\"}\n",
+    });
+    const m_log = "brain/" ++ m_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    const g_layout = PathIdentity.read(
+        "brain/" ++ g_id ++ "/.system_generated/logs/transcript_full.jsonl",
+    );
+    var lines_260: [3 * 260]u8 = undefined;
+    for (0..260) |i| @memcpy(lines_260[i * 3 .. i * 3 + 3], "[]\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = m_log, .data = &lines_260 });
+    var d_ok = try readDiscovery(io, tmp.dir, allocator, g_layout, m_id, false, null);
+    defer d_ok.deinit(allocator);
+    try std.testing.expect(!d_ok.parent_cycle);
+    try std.testing.expectEqualStrings(r_id, d_ok.root_session_id.?);
+
+    const late_obj = try std.fmt.allocPrint(
+        allocator,
+        "{s}{{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+            "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"late\"}}\n",
+        .{lines_260[0 .. 3 * claude_parser.prefix_lines_max]},
+    );
+    defer allocator.free(late_obj);
+    try tmp.dir.writeFile(io, .{ .sub_path = m_log, .data = late_obj });
+    var d_late = try readDiscovery(io, tmp.dir, allocator, g_layout, m_id, false, null);
+    defer d_late.deinit(allocator);
+    try std.testing.expect(d_late.parent_cycle);
+    try std.testing.expect(d_late.ancestor_unreadable);
+    try std.testing.expect(d_late.root_session_id == null);
+    try std.testing.expectEqual(jsonl_core.default_max_line_bytes, parent_header_line_max);
 }

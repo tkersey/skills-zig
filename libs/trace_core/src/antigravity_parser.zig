@@ -35,11 +35,31 @@ pub fn isAntigravitySignature(root: std.json.ObjectMap) bool {
     return rec_type.len > 0 and status.len > 0;
 }
 
+const UsageFinality = enum {
+    final,
+    provisional,
+    unknown,
+
+    fn asSlice(self: UsageFinality) ?[]const u8 {
+        return switch (self) {
+            .final => "final",
+            .provisional => "provisional",
+            .unknown => null,
+        };
+    }
+};
+
+fn classifyStatusFinality(status: []const u8) UsageFinality {
+    if (std.mem.eql(u8, status, "DONE")) return .final;
+    if (claude_parser.oneOf(status, &.{ "CANCELED", "ERROR", "RUNNING" })) return .provisional;
+    return .unknown;
+}
+
 const PendingTokenRow = struct {
     occurrence_index: usize,
     turn_index: ?i64,
     step_index: ?i64,
-    is_final: bool,
+    finality: UsageFinality,
     model: ?[]u8 = null,
     quantity: usage_mod.Quantity,
 
@@ -116,7 +136,8 @@ pub const AntigravityParser = struct {
         }
         if (source == null or !isAntigravitySource(source.?)) {
             try self.warn(line_number, "Unknown Antigravity record source");
-            _ = try self.appendOccurrence(ctx, null, rec_type, null, null, true, false);
+            const occ_idx = try self.appendOccurrence(ctx, null, rec_type, null, null, true, false);
+            try self.recordUnaccountableUsage(occ_idx, null, ctx, false);
             return;
         }
         try self.checkTruncatedFields(root, line_number);
@@ -143,6 +164,30 @@ pub const AntigravityParser = struct {
         err_text: ?[]const u8,
     };
 
+    fn recordUnaccountableUsage(
+        self: *AntigravityParser,
+        occurrence_index: ?usize,
+        turn_pos: ?usize,
+        ctx: RecordContext,
+        always_emit: bool,
+    ) !void {
+        const quantity = usage_mod.read(ctx.root);
+        if (quantity.present) {
+            self.session_summer.invalid = true;
+            self.token_observation_count += 1;
+        }
+        if ((always_emit or quantity.present) and !self.summary and
+            self.options.include_token_events)
+        {
+            const is_checkpoint = std.mem.eql(u8, ctx.rec_type, "CHECKPOINT");
+            const model = stringField(ctx.root, "model") orelse if (is_checkpoint)
+                self.trace.session.model
+            else
+                null;
+            try self.recordTokenRow(occurrence_index, turn_pos, null, .final, model, quantity);
+        }
+    }
+
     fn handleMissingStepIndex(
         self: *AntigravityParser,
         ctx: RecordContext,
@@ -150,24 +195,8 @@ pub const AntigravityParser = struct {
     ) !void {
         try self.warn(ctx.line_number, "Antigravity record missing or negative step_index");
         const occ_idx = try self.appendOccurrence(ctx, null, ctx.rec_type, null, null, true, false);
-        if (!valid_source) return;
-        const is_planner = std.mem.eql(u8, ctx.rec_type, "PLANNER_RESPONSE");
-        const is_checkpoint = std.mem.eql(u8, ctx.rec_type, "CHECKPOINT");
-        if (!is_planner and !is_checkpoint) return;
-        const quantity = usage_mod.read(ctx.root);
-        if (quantity.present) {
-            self.session_summer.invalid = true;
-            self.token_observation_count += 1;
-        }
-        if ((is_planner or quantity.present) and !self.summary and
-            self.options.include_token_events)
-        {
-            const model = stringField(ctx.root, "model") orelse if (is_checkpoint)
-                self.trace.session.model
-            else
-                null;
-            try self.recordTokenRow(occ_idx, null, null, ctx.status, model, quantity);
-        }
+        const is_planner = valid_source and std.mem.eql(u8, ctx.rec_type, "PLANNER_RESPONSE");
+        try self.recordUnaccountableUsage(occ_idx, null, ctx, is_planner);
     }
 
     fn dispatchRecord(self: *AntigravityParser, ctx: RecordContext) !void {
@@ -178,15 +207,17 @@ pub const AntigravityParser = struct {
         if (std.mem.eql(u8, ctx.rec_type, "CHECKPOINT")) return self.applyCheckpoint(ctx);
         if (std.mem.eql(u8, ctx.rec_type, "ERROR_MESSAGE")) return self.applyErrorMessage(ctx);
         try self.warn(ctx.line_number, "Unknown Antigravity record type");
-        _ = try self.appendOccurrence(
+        const turn_pos = self.turns.openTurnPos();
+        const occ_idx = try self.appendOccurrence(
             ctx,
-            self.turns.openTurnPos(),
+            turn_pos,
             ctx.rec_type,
             null,
             null,
             true,
             false,
         );
+        try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, false);
     }
 
     pub fn finish(
@@ -257,7 +288,7 @@ pub const AntigravityParser = struct {
         self.tools.expirePending();
         const turn_pos = try self.turns.onUserInput(ctx.step_index.?, ctx.created_at, ctx.content);
         const visible = ctx.content != null and ctx.content.?.len > 0;
-        _ = try self.appendOccurrence(
+        const occ_idx = try self.appendOccurrence(
             ctx,
             turn_pos,
             "USER_INPUT",
@@ -266,11 +297,13 @@ pub const AntigravityParser = struct {
             false,
             visible,
         );
+        try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, false);
     }
 
     fn applyPlanner(self: *AntigravityParser, ctx: RecordContext) !void {
         const step = ctx.step_index.?;
-        if (!claude_parser.oneOf(ctx.status, &.{ "DONE", "CANCELED", "ERROR", "RUNNING" })) {
+        const finality = classifyStatusFinality(ctx.status);
+        if (finality == .unknown) {
             try self.warn(ctx.line_number, "Unknown Antigravity PLANNER_RESPONSE status");
         }
         const model = stringField(ctx.root, "model");
@@ -319,7 +352,7 @@ pub const AntigravityParser = struct {
         );
         if (quantity.present) self.token_observation_count += 1;
         if (!self.summary and self.options.include_token_events) {
-            try self.recordTokenRow(occ_idx, turn_pos, step, ctx.status, model, quantity);
+            try self.recordTokenRow(occ_idx, turn_pos, step, finality, model, quantity);
         }
     }
 
@@ -334,6 +367,7 @@ pub const AntigravityParser = struct {
             true,
             false,
         );
+        try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, false);
         try self.tools.finalizeNext(
             ctx.step_index.?,
             ctx.line_number,
@@ -362,10 +396,15 @@ pub const AntigravityParser = struct {
             false,
         );
         if (turn_pos == null) self.turns.setPendingOpenerOccurrence(occ_idx);
+        try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, false);
     }
 
     fn applyCheckpoint(self: *AntigravityParser, ctx: RecordContext) !void {
         const step = ctx.step_index.?;
+        const finality = classifyStatusFinality(ctx.status);
+        if (finality == .unknown) {
+            try self.warn(ctx.line_number, "Unknown Antigravity CHECKPOINT status");
+        }
         const quantity = usage_mod.read(ctx.root);
         self.session_summer.add(quantity);
         const turn_pos = try self.turns.onCheckpoint(step, ctx.created_at, quantity);
@@ -382,7 +421,7 @@ pub const AntigravityParser = struct {
             self.token_observation_count += 1;
             if (!self.summary and self.options.include_token_events) {
                 const model = stringField(ctx.root, "model") orelse self.trace.session.model;
-                try self.recordTokenRow(occ_idx, turn_pos, step, ctx.status, model, quantity);
+                try self.recordTokenRow(occ_idx, turn_pos, step, finality, model, quantity);
             }
         }
     }
@@ -394,7 +433,7 @@ pub const AntigravityParser = struct {
             ctx.created_at,
             ctx.err_text,
         );
-        _ = try self.appendOccurrence(
+        const occ_idx = try self.appendOccurrence(
             ctx,
             turn_pos,
             "ERROR_MESSAGE",
@@ -403,6 +442,7 @@ pub const AntigravityParser = struct {
             true,
             false,
         );
+        try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, false);
     }
 
     fn appendOccurrence(
@@ -464,7 +504,7 @@ pub const AntigravityParser = struct {
         occurrence_index: ?usize,
         turn_pos: ?usize,
         step_index: ?i64,
-        status: []const u8,
+        finality: UsageFinality,
         model: ?[]const u8,
         quantity: usage_mod.Quantity,
     ) !void {
@@ -473,7 +513,7 @@ pub const AntigravityParser = struct {
             .occurrence_index = occ_idx,
             .turn_index = if (turn_pos) |pos| @intCast(pos + 1) else null,
             .step_index = step_index,
-            .is_final = std.mem.eql(u8, status, "DONE"),
+            .finality = finality,
             .model = try dupOpt(self.allocator, model),
             .quantity = quantity,
         };
@@ -566,17 +606,18 @@ pub const AntigravityParser = struct {
         if (facts.cwd) |cwd| {
             try replaceOpt(self.allocator, &self.trace.session.cwd, cwd);
         }
-        if (self.options.admission != null) {
-            const present = try discovery_mod.parentTranscriptPresent(
+        const parent_missing = if (self.options.admission != null)
+            !try discovery_mod.parentTranscriptPresent(
                 self.allocator,
                 layout,
                 parent_id,
                 self.options.admission,
-            );
-            if (!present) {
-                self.trace.session.lineage_conflict = true;
-                self.trace.antigravity_limitations.worker_parent_missing = true;
-            }
+            )
+        else
+            facts.parent_transcript_absent;
+        if (parent_missing) {
+            self.trace.session.lineage_conflict = true;
+            self.trace.antigravity_limitations.worker_parent_missing = true;
         }
     }
 
@@ -640,7 +681,7 @@ pub const AntigravityParser = struct {
                 .has_last_usage = row.quantity.present,
                 .usage_model = "per-request",
                 .request_record = if (conflict) "unplaced" else "here",
-                .usage_finality = if (row.is_final) "final" else "provisional",
+                .usage_finality = row.finality.asSlice(),
                 .quantity_state = @tagName(row.quantity.state),
                 .cache_creation_input_tokens = null,
                 .reasoning_output_tokens = null,
@@ -1719,4 +1760,79 @@ test "unkeyed usage records void totals and discovery_prefix ignores line-limit 
     defer summary.deinit(allocator);
     try std.testing.expectEqualStrings("Exact Prefix Boundary", summary.session.thread_name.?);
     try std.testing.expect(summary.antigravity_discovery_bytes > 0);
+}
+
+test "unkeyed non-DONE, unknown status, and unknown source/type usage fail closed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const unkeyed_body =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"go\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":10,\"output_tokens\":5}\n" ++
+        "{\"step_index\":-1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"CANCELED\",\"input_tokens\":3,\"output_tokens\":2}\n" ++
+        "{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"RUNNING\"," ++
+        "\"input_tokens\":1,\"output_tokens\":1}\n" ++
+        "{\"step_index\":2,\"source\":\"BOGUS\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":4,\"output_tokens\":1}\n" ++
+        "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"FUTURE_REC\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":2,\"output_tokens\":1}\n";
+    var t1 = try core.parseSessionTraceBytes(io, allocator, "u1.jsonl", unkeyed_body, 0, .{
+        .include_token_events = true,
+    });
+    defer t1.deinit(allocator);
+    try std.testing.expect(t1.session.total_tokens == null);
+    try std.testing.expectEqual(@as(i64, 5), t1.session.token_usage_observation_count);
+    try std.testing.expectEqual(@as(usize, 5), t1.token_events.items.len);
+    for (t1.token_events.items[1..]) |ev| {
+        try std.testing.expect(ev.request_key == null);
+        try std.testing.expectEqualStrings("final", ev.usage_finality.?);
+    }
+
+    const unknown_status =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"go\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"input_tokens\":7}\n" ++
+        "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\"," ++
+        "\"status\":\"WEIRD\",\"input_tokens\":3}\n";
+    var t2 = try core.parseSessionTraceBytes(io, allocator, "u2.jsonl", unknown_status, 0, .{
+        .include_token_events = true,
+    });
+    defer t2.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), t2.token_events.items.len);
+    try std.testing.expect(t2.token_events.items[0].usage_finality == null);
+    try std.testing.expect(t2.token_events.items[1].usage_finality == null);
+    try std.testing.expectEqual(@as(usize, 2), t2.warnings.items.len);
+}
+
+test "default parseSessionTrace without admission flags deleted parent transcript" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p_id = "91000000-0000-4000-8000-000000000001";
+    const c_id = "91000000-0000-4000-8000-000000000002";
+    try tmp.dir.createDirPath(io, "brain/" ++ p_id ++ "/.system_generated/subagents");
+    try tmp.dir.createDirPath(io, "brain/" ++ c_id ++ "/.system_generated/logs");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p_id ++ "/.system_generated/subagents/" ++ c_id ++ ".json",
+        .data = "{\"conversationId\":\"" ++ c_id ++ "\"}\n",
+    });
+    const c_log = "brain/" ++ c_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = c_log,
+        .data = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+            "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ p_id ++ " content=go\"}\n" ++
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+            "\"status\":\"DONE\",\"input_tokens\":5,\"output_tokens\":2,\"content\":\"ok\"}\n",
+    });
+    var trace = try core.parseSessionTrace(io, tmp.dir, allocator, c_log, .{
+        .include_token_events = true,
+    });
+    defer trace.deinit(allocator);
+    try std.testing.expect(trace.session.lineage_conflict);
+    try std.testing.expect(trace.antigravity_limitations.worker_parent_missing);
+    try std.testing.expectEqualStrings("unplaced", trace.token_events.items[0].request_record.?);
 }
