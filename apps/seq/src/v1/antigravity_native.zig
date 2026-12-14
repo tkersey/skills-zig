@@ -8,7 +8,6 @@ const PathIdentity = discovery_mod.PathIdentity;
 const isUuid = trace_core.claude_parser.isUuid;
 const statPathKindNoSymlink = discovery_mod.statPathKindNoSymlink;
 const realPathMatchesTail = discovery_mod.realPathMatchesTail;
-const isCanonicalSubdirChain = discovery_mod.isCanonicalSubdirChain;
 const variant_names = discovery_mod.transcript_variants;
 pub const resolveCanonicalLogInBrain = discovery_mod.resolveCanonicalLogInBrain;
 
@@ -72,54 +71,118 @@ fn singleBrainRoots(allocator: std.mem.Allocator, brain: []const u8) !Roots {
     return .{ .display_root = display, .brain_roots = list };
 }
 
-pub fn resolveRootsAlloc(
+pub const CandidateRoots = struct {
+    custom_brain: ?[]u8 = null,
+    home_display: ?[]u8 = null,
+    app_brain: ?[]u8 = null,
+    cli_brain: ?[]u8 = null,
+
+    pub fn deinit(self: *CandidateRoots, allocator: std.mem.Allocator) void {
+        if (self.custom_brain) |p| allocator.free(p);
+        if (self.home_display) |p| allocator.free(p);
+        if (self.app_brain) |p| allocator.free(p);
+        if (self.cli_brain) |p| allocator.free(p);
+        self.* = undefined;
+    }
+
+    pub fn validateUtf8(self: CandidateRoots) !void {
+        const items = .{ self.custom_brain, self.home_display, self.app_brain, self.cli_brain };
+        inline for (items) |opt| {
+            if (opt) |path| {
+                if (!std.unicode.utf8ValidateSlice(path)) {
+                    return error.ObservationSelectionNotUtf8;
+                }
+            }
+        }
+    }
+};
+
+pub fn resolveCandidateRootsAlloc(
     allocator: std.mem.Allocator,
     environment: ?*const std.process.Environ.Map,
     io: std.Io,
     dir: std.Io.Dir,
-) !Roots {
+) !CandidateRoots {
     const home_raw = envValue(environment, "HOME");
     const home_abs = if (home_raw) |h|
         try native.absolutePathAlloc(allocator, environment, h, io, dir)
     else
         null;
     defer if (home_abs) |h| allocator.free(h);
-    const cli_brain = if (home_abs) |h|
+    var cli_brain = if (home_abs) |h|
         try std.fs.path.join(allocator, &.{ h, ".gemini", "antigravity-cli", "brain" })
     else
         null;
-    defer if (cli_brain) |p| allocator.free(p);
-    const app_brain = if (home_abs) |h|
+    errdefer if (cli_brain) |p| allocator.free(p);
+    var app_brain = if (home_abs) |h|
         try std.fs.path.join(allocator, &.{ h, ".gemini", "antigravity", "brain" })
     else
         null;
-    defer if (app_brain) |p| allocator.free(p);
+    errdefer if (app_brain) |p| allocator.free(p);
 
     if (envValue(environment, "ANTIGRAVITY_APP_DATA_DIR")) |raw_dir| {
         const base = try native.absolutePathAlloc(allocator, environment, raw_dir, io, dir);
         defer allocator.free(base);
         const custom_brain = try std.fs.path.join(allocator, &.{ base, "brain" });
-        defer allocator.free(custom_brain);
+        errdefer allocator.free(custom_brain);
         const is_std_cli = cli_brain != null and std.mem.eql(u8, custom_brain, cli_brain.?);
         const is_std_app = app_brain != null and std.mem.eql(u8, custom_brain, app_brain.?);
         if (!is_std_cli and !is_std_app) {
-            if (!try dirExists(io, dir, custom_brain)) return error.SessionRootUnavailable;
-            return singleBrainRoots(allocator, custom_brain);
+            if (cli_brain) |p| allocator.free(p);
+            if (app_brain) |p| allocator.free(p);
+            return .{ .custom_brain = custom_brain };
         }
+        allocator.free(custom_brain);
     }
     const home = home_abs orelse return error.EnvironmentVariableNotFound;
-    const cli_ok = try dirExists(io, dir, cli_brain.?);
-    const app_ok = try dirExists(io, dir, app_brain.?);
-    if (!cli_ok and !app_ok) return error.SessionRootUnavailable;
-    if (cli_ok and !app_ok) return singleBrainRoots(allocator, cli_brain.?);
-    if (app_ok and !cli_ok) return singleBrainRoots(allocator, app_brain.?);
     const display = try std.fs.path.join(allocator, &.{ home, ".gemini" });
+    const out = CandidateRoots{
+        .home_display = display,
+        .app_brain = app_brain,
+        .cli_brain = cli_brain,
+    };
+    app_brain = null;
+    cli_brain = null;
+    return out;
+}
+
+pub fn validateDefaultRootsUtf8(
+    allocator: std.mem.Allocator,
+    environment: ?*const std.process.Environ.Map,
+    io: std.Io,
+    dir: std.Io.Dir,
+) !void {
+    var candidates = try resolveCandidateRootsAlloc(allocator, environment, io, dir);
+    defer candidates.deinit(allocator);
+    try candidates.validateUtf8();
+}
+
+pub fn resolveRootsAlloc(
+    allocator: std.mem.Allocator,
+    environment: ?*const std.process.Environ.Map,
+    io: std.Io,
+    dir: std.Io.Dir,
+) !Roots {
+    var candidates = try resolveCandidateRootsAlloc(allocator, environment, io, dir);
+    defer candidates.deinit(allocator);
+    if (candidates.custom_brain) |custom_brain| {
+        if (!try dirExists(io, dir, custom_brain)) return error.SessionRootUnavailable;
+        return singleBrainRoots(allocator, custom_brain);
+    }
+    const cli_brain = candidates.cli_brain.?;
+    const app_brain = candidates.app_brain.?;
+    const cli_ok = try dirExists(io, dir, cli_brain);
+    const app_ok = try dirExists(io, dir, app_brain);
+    if (!cli_ok and !app_ok) return error.SessionRootUnavailable;
+    if (cli_ok and !app_ok) return singleBrainRoots(allocator, cli_brain);
+    if (app_ok and !cli_ok) return singleBrainRoots(allocator, app_brain);
+    const display = try allocator.dupe(u8, candidates.home_display.?);
     errdefer allocator.free(display);
     const list = try allocator.alloc([]u8, 2);
     errdefer allocator.free(list);
-    list[0] = try allocator.dupe(u8, app_brain.?);
+    list[0] = try allocator.dupe(u8, app_brain);
     errdefer allocator.free(list[0]);
-    list[1] = try allocator.dupe(u8, cli_brain.?);
+    list[1] = try allocator.dupe(u8, cli_brain);
     return .{ .display_root = display, .brain_roots = list };
 }
 
@@ -202,22 +265,29 @@ fn isCanonicalLogsDir(root: []const u8, rel_parent: []const u8) bool {
         isUuid(prev2);
 }
 
-fn brainDirHasUuidEntry(
+fn dirHasAntigravityConversation(
     io: std.Io,
-    parent_dir: std.Io.Dir,
+    brain_dir: std.Io.Dir,
     visited: *usize,
     entry_visit_max: usize,
 ) !bool {
-    var brain = parent_dir.openDir(io, "brain", .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return false,
-        else => return err,
-    };
-    defer brain.close(io);
-    var iter = brain.iterate();
+    var iter = brain_dir.iterate();
     while (try iter.next(io)) |entry| {
         visited.* += 1;
         if (visited.* > entry_visit_max) return error.SessionTraversalBoundExceeded;
-        if (entry.kind == .directory and isUuid(entry.name)) return true;
+        if (entry.kind != .directory or !isUuid(entry.name)) continue;
+        var child = brain_dir.openDir(io, entry.name, .{ .follow_symlinks = false }) catch |err|
+            switch (err) {
+                error.FileNotFound, error.NotDir, error.SymLinkLoop => continue,
+                error.AccessDenied, error.PermissionDenied => continue,
+                else => return err,
+            };
+        defer child.close(io);
+        const has_sys = hasSystemGeneratedDir(io, child) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => false,
+            else => return err,
+        };
+        if (has_sys) return true;
     }
     return false;
 }
@@ -245,10 +315,14 @@ fn isAntigravityAppDir(
     if (prune_mode == .none) return false;
     const kind = (try statPathKindNoSymlink(io, handle, "brain")) orelse return false;
     if (kind != .directory) return false;
-    if (prune_mode == .antigravity) return true;
     if (try probePrunedMarkerDir(io, handle, "annotations")) return true;
     if (try probePrunedMarkerDir(io, handle, "conversations")) return true;
-    return try brainDirHasUuidEntry(io, handle, visited, entry_visit_max);
+    var brain = handle.openDir(io, "brain", .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return err,
+    };
+    defer brain.close(io);
+    return try dirHasAntigravityConversation(io, brain, visited, entry_visit_max);
 }
 
 pub fn shouldPruneDirectory(
@@ -349,13 +423,6 @@ fn isSystemGeneratedDir(root: []const u8, rel_dir: []const u8) bool {
     return std.mem.eql(u8, last, ".system_generated") and isUuid(prev);
 }
 
-fn isBrainConversationDir(root: []const u8, rel_dir: []const u8) bool {
-    const tail = lastThreeComponents(root, rel_dir);
-    const last = tail.last orelse return false;
-    const prev = tail.prev orelse return false;
-    return std.mem.eql(u8, prev, "brain") and isUuid(last);
-}
-
 fn resolveDirRole(
     io: std.Io,
     handle: std.Io.Dir,
@@ -364,6 +431,8 @@ fn resolveDirRole(
     prune_mode: PruneMode,
     dir_is_app_root: bool,
     parent_role: ?DirRole,
+    visited: *usize,
+    entry_visit_max: usize,
 ) !DirRole {
     if (prune_mode == .none) return .unrestricted;
     if (parent_role) |parent| switch (parent) {
@@ -376,17 +445,24 @@ fn resolveDirRole(
     };
     if (isCanonicalLogsDir(root, rel_dir)) return .canonical_logs;
     if (isSystemGeneratedDir(root, rel_dir)) return .system_generated;
+    if (dir_is_app_root) return .app_root;
+    const tail = lastThreeComponents(root, rel_dir);
     if (prune_mode == .antigravity and parent_role == null) {
-        const tail = lastThreeComponents(root, rel_dir);
         if (tail.last) |last| {
             if (isUuid(last)) return .conv_root;
             if (std.mem.eql(u8, last, "brain")) return .brain_root;
         }
-        if (dir_is_app_root) return .app_root;
         return .brain_root;
     }
-    if (isBrainConversationDir(root, rel_dir) and try hasSystemGeneratedDir(io, handle)) {
-        return .conv_root;
+    if (tail.last) |last| {
+        if (std.mem.eql(u8, last, "brain") and
+            try dirHasAntigravityConversation(io, handle, visited, entry_visit_max))
+        {
+            return .brain_root;
+        }
+        if (isUuid(last) and try hasSystemGeneratedDir(io, handle)) {
+            return .conv_root;
+        }
     }
     return .unrestricted;
 }
@@ -435,13 +511,22 @@ pub fn collectPrunedJsonlPathsInto(
         stack.deinit(allocator);
     }
     const root_is_app = try isAntigravityAppDir(io, root_dir, prune_mode, visited, entry_visit_max);
-    const root_role = try resolveDirRole(io, root_dir, root, "", prune_mode, root_is_app, null);
-    const empty_rel = try allocator.dupe(u8, "");
-    errdefer allocator.free(empty_rel);
-    try stack.append(allocator, .{
+    const root_role = try resolveDirRole(
+        io,
+        root_dir,
+        root,
+        "",
+        prune_mode,
+        root_is_app,
+        null,
+        visited,
+        entry_visit_max,
+    );
+    try stack.ensureUnusedCapacity(allocator, 1);
+    stack.appendAssumeCapacity(.{
         .dir = root_dir,
         .iter = root_dir.iterate(),
-        .rel_dir = empty_rel,
+        .rel_dir = try allocator.dupe(u8, ""),
         .owns_dir = false,
         .dir_is_app_root = root_is_app,
         .role = root_role,
@@ -572,6 +657,8 @@ fn pushChildFrame(
         prune_mode,
         child_is_app,
         parent_role,
+        visited,
+        entry_visit_max,
     );
     try stack.append(allocator, .{
         .dir = child_dir,
@@ -882,24 +969,16 @@ const FamilyState = struct {
     }
 
     fn openSubagentsDir(self: *FamilyState, conv_id: []const u8) !?std.Io.Dir {
-        if (!try isCanonicalSubdirChain(
-            self.allocator,
+        return switch (try discovery_mod.openCanonicalSubdirChain(
             self.io,
             self.dir,
             self.brain_base,
             &.{ conv_id, ".system_generated", "subagents" },
-        )) return null;
-        const sub_dir = try std.fs.path.join(
-            self.allocator,
-            &.{ self.brain_base, conv_id, ".system_generated", "subagents" },
-        );
-        defer self.allocator.free(sub_dir);
-        return (if (std.fs.path.isAbsolute(sub_dir))
-            std.Io.Dir.openDirAbsolute(self.io, sub_dir, .{ .iterate = true })
-        else
-            self.dir.openDir(self.io, sub_dir, .{ .iterate = true })) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => return null,
-            else => return err,
+            true,
+        )) {
+            .opened => |opened| opened,
+            .absent, .non_canonical => null,
+            .unreadable => |err| err,
         };
     }
 
@@ -1581,4 +1660,142 @@ test "fallback family ascent admits cycle ancestors and siblings past missing in
     var fam = (try familyPathsAlloc(allocator, io, cyc.dir, c_path, &creads, 64, 4096)).?;
     defer native.freePaths(allocator, &fam);
     try std.testing.expectEqual(@as(usize, 4), fam.items.len);
+}
+
+test "auto mode confines appDataDir and brain without touching unreadable daemon dirs" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id1 = "b1000000-0000-4000-8000-000000000001";
+    const id2 = "b1000000-0000-4000-8000-000000000002";
+    try tmp.dir.createDirPath(io, "app/daemon");
+    try tmp.dir.createDirPath(io, "app/brain/" ++ id1 ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "app/brain/" ++ id2);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "app/brain/" ++ id1 ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = "{}\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/brain/stray.jsonl", .data = "{}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/brain/" ++ id2 ++ "/exp.jsonl", .data = "{}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/stray.jsonl", .data = "{}\n" });
+    var daemon = try tmp.dir.openDir(io, "app/daemon", .{ .iterate = true });
+    defer daemon.close(io);
+    try daemon.setPermissions(io, .fromMode(0o000));
+    defer daemon.setPermissions(io, .fromMode(0o700)) catch |err| {
+        std.debug.panic("restore daemon permissions: {t}", .{err});
+    };
+
+    var app_paths = try collectPrunedJsonlPaths(
+        allocator,
+        io,
+        tmp.dir,
+        "app",
+        true,
+        .auto,
+        64,
+        4096,
+    );
+    defer native.freePaths(allocator, &app_paths);
+    try std.testing.expectEqual(@as(usize, 1), app_paths.items.len);
+
+    var brain_paths = try collectPrunedJsonlPaths(
+        allocator,
+        io,
+        tmp.dir,
+        "app/brain",
+        true,
+        .auto,
+        64,
+        4096,
+    );
+    defer native.freePaths(allocator, &brain_paths);
+    try std.testing.expectEqual(@as(usize, 1), brain_paths.items.len);
+
+    try tmp.dir.createDirPath(io, id2 ++ "/annotations");
+    try tmp.dir.createDirPath(io, id2 ++ "/brain/" ++ id1 ++ "/.system_generated/logs");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = id2 ++ "/brain/" ++ id1 ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = "{}\n",
+    });
+    var uuid_app = try collectPrunedJsonlPaths(
+        allocator,
+        io,
+        tmp.dir,
+        id2,
+        true,
+        .antigravity,
+        64,
+        4096,
+    );
+    defer native.freePaths(allocator, &uuid_app);
+    try std.testing.expectEqual(@as(usize, 1), uuid_app.items.len);
+}
+
+test "auto mode confines exported uuid dirs while leaving claude brain/uuid unrestricted" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id1 = "b1000000-0000-4000-8000-000000000001";
+    try tmp.dir.createDirPath(io, "export/" ++ id1 ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "export/" ++ id1 ++ "/scratch");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "export/" ++ id1 ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = "{}\n",
+    });
+    try tmp.dir.writeFile(
+        io,
+        .{ .sub_path = "export/" ++ id1 ++ "/scratch/s.jsonl", .data = "{}\n" },
+    );
+    var exp_paths = try collectPrunedJsonlPaths(
+        allocator,
+        io,
+        tmp.dir,
+        "export/" ++ id1,
+        true,
+        .auto,
+        64,
+        4096,
+    );
+    defer native.freePaths(allocator, &exp_paths);
+    try std.testing.expectEqual(@as(usize, 1), exp_paths.items.len);
+
+    try tmp.dir.createDirPath(io, "claude/brain/" ++ id1 ++ "/subagents");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "claude/brain/" ++ id1 ++ "/subagents/agent-1.jsonl",
+        .data = "{}\n",
+    });
+    var claude_paths = try collectPrunedJsonlPaths(
+        allocator,
+        io,
+        tmp.dir,
+        "claude/brain",
+        true,
+        .auto,
+        64,
+        4096,
+    );
+    defer native.freePaths(allocator, &claude_paths);
+    try std.testing.expectEqual(@as(usize, 1), claude_paths.items.len);
+}
+
+test "validateDefaultRootsUtf8 rejects non-UTF-8 env vars without dirExists probes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var env_custom = std.process.Environ.Map.init(allocator);
+    defer env_custom.deinit();
+    try env_custom.put("ANTIGRAVITY_APP_DATA_DIR", "/nonexistent/caf\xe9");
+    try std.testing.expectError(
+        error.ObservationSelectionNotUtf8,
+        validateDefaultRootsUtf8(allocator, &env_custom, io, std.Io.Dir.cwd()),
+    );
+
+    var env_home = std.process.Environ.Map.init(allocator);
+    defer env_home.deinit();
+    try env_home.put("HOME", "/nonexistent/caf\xe9");
+    try std.testing.expectError(
+        error.ObservationSelectionNotUtf8,
+        validateDefaultRootsUtf8(allocator, &env_home, io, std.Io.Dir.cwd()),
+    );
 }

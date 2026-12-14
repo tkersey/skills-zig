@@ -564,7 +564,9 @@ pub const Queue = struct {
                 }
             }
         }
-        if (std.mem.eql(u8, status, "ERROR") or std.mem.eql(u8, status, "CANCELED")) {
+        const is_error_status = std.mem.eql(u8, status, "ERROR") or
+            std.mem.eql(u8, status, "CANCELED");
+        if (is_error_status) {
             tool.lifecycle_status = .failed;
             try replaceOpt(self.allocator, &tool.output_text, err_text orelse envelope.body);
         } else if (is_running or !std.mem.eql(u8, status, "DONE")) {
@@ -587,12 +589,13 @@ pub const Queue = struct {
             self.trace.occurrences.items[occ_idx].sourceEventId()
         else
             null;
+        const use_err = is_error_status and err_text != null;
         const part_json = try std.json.Stringify.valueAlloc(self.allocator, .{
             .source_event_id = source_event_id,
             .line_number = line_number,
             .timestamp = envelope.completed_at orelse timestamp,
-            .payload_pointer = "/content",
-            .text = envelope.body,
+            .payload_pointer = if (use_err) "/error" else "/content",
+            .text = if (use_err) err_text.? else envelope.body,
             .process_results = no_process_results,
         }, .{});
         errdefer self.allocator.free(part_json);
@@ -645,4 +648,50 @@ test "unwrapCommandOutput handles truncation banner and preserves literal stdout
     const kept = unwrapCommandOutput(literal);
     try std.testing.expect(kept.exit_code == null);
     try std.testing.expectEqualStrings(literal, kept.output_text);
+}
+
+test "tool output_parts uses /error pointer when ERROR or CANCELED supplies error text" {
+    const allocator = std.testing.allocator;
+    const body =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"go\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"read_file\"," ++
+        "\"args\":{\"Path\":\"/a\"}},{\"name\":\"read_file\",\"args\":{\"Path\":\"/b\"}}]}\n" ++
+        "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"GENERIC\"," ++
+        "\"status\":\"ERROR\",\"error\":\"permission denied\"}\n" ++
+        "{\"step_index\":3,\"source\":\"SYSTEM\",\"type\":\"GENERIC\"," ++
+        "\"status\":\"CANCELED\",\"content\":\"canceled in content\"}\n";
+    var trace = try core.parseSessionTraceBytes(
+        std.testing.io,
+        allocator,
+        "output-parts-err.jsonl",
+        body,
+        0,
+        .{ .include_tool_output_parts = true },
+    );
+    defer trace.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), trace.tools.items.len);
+
+    var p0 = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        trace.tools.items[0].output_parts_json.?,
+        .{},
+    );
+    defer p0.deinit();
+    const o0 = p0.value.array.items[0].object;
+    try std.testing.expectEqualStrings("/error", o0.get("payload_pointer").?.string);
+    try std.testing.expectEqualStrings("permission denied", o0.get("text").?.string);
+
+    var p1 = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        trace.tools.items[1].output_parts_json.?,
+        .{},
+    );
+    defer p1.deinit();
+    const o1 = p1.value.array.items[0].object;
+    try std.testing.expectEqualStrings("/content", o1.get("payload_pointer").?.string);
+    try std.testing.expectEqualStrings("canceled in content", o1.get("text").?.string);
 }

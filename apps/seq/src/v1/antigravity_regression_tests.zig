@@ -811,4 +811,17 @@ test "pruning preserves non-Antigravity sources and prunes nested appDataDir roo
     );
     defer native.freePaths(allocator, &nested);
     try testing.expectEqual(@as(usize, 1), nested.items.len);
+
+    var agy_env = std.process.Environ.Map.init(allocator);
+    defer agy_env.deinit();
+    try agy_env.put("ANTIGRAVITY_CONVERSATION_ID", id);
+    var current_in_wrapper = try native.resolveTargetPaths(
+        allocator,
+        testing.io,
+        tmp.dir,
+        .{ .root = "gemini_backup", .current = true, .environment = &agy_env },
+        true,
+    );
+    defer native.freePaths(allocator, &current_in_wrapper);
+    try testing.expectEqual(@as(usize, 1), current_in_wrapper.items.len);
 }

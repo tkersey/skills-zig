@@ -788,29 +788,45 @@ fn runObserve(
     );
     defer bindings.deinit(allocator);
     if (usesRelationGraph(&context.definition_plan)) {
-        const resolved_root = if (args.selectors.path == null)
-            try resolveObservationRootAlloc(allocator, &args, io, dir)
-        else
-            null;
-        defer if (resolved_root) |root| allocator.free(root);
-        args.resolved_root = resolved_root;
-        const archive_root = if (resolved_root != null and observesCodexDefaultRoot(&args))
-            try seq.native.archiveRootAlloc(allocator, resolved_root.?)
-        else
-            null;
-        defer if (archive_root) |root| allocator.free(root);
-        args.resolved_archive_root = archive_root;
-        try args.selection().validateText();
-        return emitGraphObservation(
-            io,
-            dir,
-            allocator,
-            &args,
-            &context,
-            &bindings,
-        );
+        return emitValidatedGraphObservation(io, dir, allocator, &args, &context, &bindings);
     }
     return emitLinearObservation(io, dir, allocator, &args, &context, &bindings);
+}
+
+fn emitValidatedGraphObservation(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    args: *ObserveArgs,
+    context: *const seq.compiled_plan.PlanSet,
+    bindings: *const definition_core.parameters.Bindings,
+) !u8 {
+    if (args.input_specs.len != 0) {
+        return error.ExternalInputNotAcceptedForPhysicalObservation;
+    }
+    try validateSelectedSelectors(&context.definition_plan, args.selectors);
+    try seq.relation_graph.requireBoundParameters(
+        allocator,
+        &context.definition_plan,
+        &context.native_plan,
+        bindings,
+        args.projection,
+    );
+    try args.selection().validateText();
+    const resolved_root = if (args.selectors.path == null) blk: {
+        try validateDefaultObservationRootUtf8(allocator, args, io, dir);
+        break :blk try resolveObservationRootAlloc(allocator, args, io, dir);
+    } else null;
+    defer if (resolved_root) |root| allocator.free(root);
+    args.resolved_root = resolved_root;
+    const archive_root = if (resolved_root != null and observesCodexDefaultRoot(args))
+        try seq.native.archiveRootAlloc(allocator, resolved_root.?)
+    else
+        null;
+    defer if (archive_root) |root| allocator.free(root);
+    args.resolved_archive_root = archive_root;
+    try args.selection().validateText();
+    return emitGraphObservation(io, dir, allocator, args, context, bindings);
 }
 
 fn emitLinearObservation(
@@ -829,10 +845,17 @@ fn emitLinearObservation(
         args.projection,
     );
     defer program.deinit(allocator);
-    const resolved_root = if (program.source == .physical and args.selectors.path == null)
-        try resolveObservationRootAlloc(allocator, args, io, dir)
-    else
-        null;
+    if (program.source == .physical) {
+        if (args.input_specs.len != 0) {
+            return error.ExternalInputNotAcceptedForPhysicalObservation;
+        }
+        try validateSelectedSelectors(&context.definition_plan, args.selectors);
+    }
+    try args.selection().validateText();
+    const resolved_root = if (program.source == .physical and args.selectors.path == null) blk: {
+        try validateDefaultObservationRootUtf8(allocator, args, io, dir);
+        break :blk try resolveObservationRootAlloc(allocator, args, io, dir);
+    } else null;
     defer if (resolved_root) |root| allocator.free(root);
     args.resolved_root = resolved_root;
     const archive_root = if (resolved_root != null and observesCodexDefaultRoot(args))
@@ -1284,6 +1307,7 @@ fn bindGraphSelectionRoot(
         return;
     }
     if (args.selectors.path == null or args.resolved_root != null) return;
+    try validateDefaultObservationRootUtf8(graph.arena.allocator(), args, io, dir);
     const root = try resolveObservationRootAlloc(graph.arena.allocator(), args, io, dir);
     const archive = if (observesCodexDefaultRoot(args))
         try seq.native.archiveRootAlloc(graph.arena.allocator(), root)
@@ -1313,23 +1337,28 @@ fn resolveGraphPaths(
         selectors.discovery_reads = discovery;
         return seq.native.resolveTargetPaths(allocator, io, dir, selectors, false);
     }
-    if (args.selectors.path) |selected_path| {
-        if (args.selectors.root == null) {
-            if (try seq.native.antigravityFamilyPathsAlloc(
-                allocator,
-                io,
-                dir,
-                selected_path,
-                discovery,
-            )) |admitted| {
-                var owned = admitted;
-                errdefer seq.native.freePaths(allocator, &owned);
-                if (graph) |g| try bindGraphSelectionRoot(io, dir, args, g, selected_path);
-                return owned;
-            }
+    const canonical_agy_path: ?[]const u8 = if (args.selectors.path) |p| blk: {
+        const allow_agy = args.selectors.root == null and
+            (args.selectors.source == null or args.selectors.source == .antigravity);
+        break :blk if (allow_agy and seq.native.antigravityBrainBase(p) != null) p else null;
+    } else null;
+    if (graph) |g| try bindGraphSelectionRoot(io, dir, args, g, canonical_agy_path);
+    if (canonical_agy_path) |selected_path| {
+        if (try seq.native.antigravityFamilyPathsAlloc(
+            allocator,
+            io,
+            dir,
+            selected_path,
+            discovery,
+        )) |admitted| {
+            return admitted;
         }
+        var single: std.ArrayList([]u8) = .empty;
+        errdefer seq.native.freePaths(allocator, &single);
+        try single.ensureUnusedCapacity(allocator, 1);
+        single.appendAssumeCapacity(try allocator.dupe(u8, selected_path));
+        return single;
     }
-    if (graph) |g| try bindGraphSelectionRoot(io, dir, args, g, null);
     var corpus_selectors = graphDiscoverySelectors(args);
     corpus_selectors.discovery_reads = discovery;
     var paths = try seq.native.resolveTargetPaths(allocator, io, dir, corpus_selectors, false);
@@ -1395,6 +1424,32 @@ fn materializedSessionRejected(
     return false;
 }
 
+fn isDeferredAntigravityRepoReject(
+    selected: seq.trace_adapter.SelectedParse,
+    repo: ?[]const u8,
+    session: seq.trace_adapter.SessionRecord,
+) bool {
+    const wanted = repo orelse return false;
+    return selected.deferred_antigravity_repo and
+        !seq.trace_adapter.pathMatchesRepo(session.cwd, wanted);
+}
+
+fn recordRejectedTrace(
+    metrics: *PhysicalMetrics,
+    selected: seq.trace_adapter.SelectedParse,
+    repo: ?[]const u8,
+    parsed: *const seq.trace_adapter.ParsedTrace,
+    input_bound: usize,
+) !void {
+    if (isDeferredAntigravityRepoReject(selected, repo, parsed.trace.session)) {
+        noteAntigravityRootCwdUnavailable(&metrics.antigravity, repo, &parsed.trace);
+        try recordDiscoveryBytes(metrics, parsed.metrics.bytes_read);
+        metrics.discovery_opened += 1;
+    } else {
+        try recordCorpusBytes(metrics, parsed.metrics.bytes_read, input_bound);
+    }
+}
+
 fn readMaterializedGraphPaths(
     graph: *const GraphObservationContext,
     rows: *MaterializedGraphScans,
@@ -1417,17 +1472,15 @@ fn readMaterializedGraphPaths(
             return error.GraphObservationOpenCodeUnsupported;
         }
         const input_bound = graph.plans.definition_plan.bounds.max_input_bytes;
-        const read_bound = if (selectors.repo != null)
-            input_bound
-        else
-            input_bound -| metrics.corpus_bytes;
+        var options = graph.traceOptions(input_bound -| metrics.corpus_bytes);
+        if (selectors.repo != null) options.repo_probe_max_input_bytes = input_bound;
         var selected = try seq.trace_adapter.parseRelationsFileSelected(
             graph.io,
             graph.dir,
             graph.allocator,
             rows.relations.items,
             path,
-            graph.traceOptions(read_bound),
+            options,
             session_selection,
         );
         defer if (selected.parsed) |*parsed| parsed.deinit(graph.allocator);
@@ -1439,9 +1492,7 @@ fn readMaterializedGraphPaths(
             selectors,
             parsed.trace.session,
         )) {
-            noteAntigravityRootCwdUnavailable(&metrics.antigravity, selectors.repo, &parsed.trace);
-            try recordDiscoveryBytes(metrics, parsed.metrics.bytes_read);
-            metrics.discovery_opened += 1;
+            try recordRejectedTrace(metrics, selected, selectors.repo, parsed, input_bound);
             continue;
         }
         try metrics.admitTrace(&parsed.trace);
@@ -2854,11 +2905,8 @@ fn feedTraceFile(
     metrics: *PhysicalMetrics,
     admission: *const seq.trace_adapter.Admission,
 ) !seq.execution.Feed {
-    const read_bound = if (args.selectors.repo != null)
-        bounds.max_input_bytes
-    else
-        bounds.max_input_bytes -| metrics.corpus_bytes;
-    var options = args.traceOptions(read_bound);
+    var options = args.traceOptions(bounds.max_input_bytes -| metrics.corpus_bytes);
+    if (args.selectors.repo != null) options.repo_probe_max_input_bytes = bounds.max_input_bytes;
     options.admission = admission;
     const selected = try seq.trace_adapter.parseFileSelected(
         io,
@@ -2877,13 +2925,13 @@ fn feedTraceFile(
     else
         seq.native.sessionMetadataPasses(parsed.trace.session, args.selectors);
     if (!passes) {
-        noteAntigravityRootCwdUnavailable(
-            &metrics.antigravity,
+        try recordRejectedTrace(
+            metrics,
+            selected,
             args.selectors.repo,
-            &parsed.trace,
+            &parsed,
+            bounds.max_input_bytes,
         );
-        try recordDiscoveryBytes(metrics, parsed.metrics.bytes_read);
-        metrics.discovery_opened += 1;
         return .continue_scanning;
     }
     try metrics.admitTrace(&parsed.trace);
@@ -4648,6 +4696,23 @@ fn observationLimitationsAlloc(
     return limitations.items;
 }
 
+fn validateDefaultObservationRootUtf8(
+    allocator: std.mem.Allocator,
+    args: *const ObserveArgs,
+    io: std.Io,
+    dir: std.Io.Dir,
+) !void {
+    if (args.selectors.root != null) return;
+    if ((args.selectors.source orelse .codex) == .antigravity) {
+        try seq.native.validateAntigravityDefaultRootUtf8(
+            allocator,
+            args.selectors.environment,
+            io,
+            dir,
+        );
+    }
+}
+
 fn resolveObservationRootAlloc(
     allocator: std.mem.Allocator,
     args: *const ObserveArgs,
@@ -5303,4 +5368,209 @@ test "graph --path validates deferred fallback root UTF-8 before reading corpus"
     var ok = try executeStreamingGraphObservation(io, tmp.dir, a, &agy_args, &plans, &b, sched);
     defer ok.deinit(a);
     try std.testing.expect(ok.has_selection_override);
+
+    var codex_src = testObservation(.{ .path = agy_path, .source = .codex, .environment = &env });
+    codex_src.projection = "rows";
+    try std.testing.expectError(
+        error.ObservationSelectionNotUtf8,
+        executeStreamingGraphObservation(io, tmp.dir, a, &codex_src, &plans, &b, sched),
+    );
+
+    const bad_utf8_agy = "/tmp/caf\xe9/brain/90000000-0000-4000-8000-000000000003/" ++
+        ".system_generated/logs/transcript_full.jsonl";
+    var bad_agy = testObservation(.{ .path = bad_utf8_agy, .environment = &env });
+    bad_agy.projection = "rows";
+    try std.testing.expectError(
+        error.ObservationSelectionNotUtf8,
+        executeStreamingGraphObservation(io, tmp.dir, a, &bad_agy, &plans, &b, sched),
+    );
+}
+
+const tight_sessions_bound_def =
+    \\{"schema":"seq-observation-definition/v1","id":"test/tight-sessions-bound",
+    \\ "requires":{"abi":"seq-observation-abi/v1","operators":["scan"]},
+    \\ "parameters":{},"selectors":["root","repo","since"],"inputs":[],
+    \\ "relations":[{"name":"sessions","fields":["session_id"]}],
+    \\ "pipeline":[{"op":"scan","relation":"sessions","as":"s"}],
+    \\ "projections":{"rows":{"relation":"s","schema":"test-rows/v1",
+    \\   "fields":["session_id"],"renderers":["json"]}},
+    \\ "bounds":{"max_rows":10,"max_output_bytes":4096,"max_fold_states":4,"max_input_bytes":200}}
+;
+
+test "time-filtered sessions stay filename-order-independent under max_input_bytes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = tight_sessions_bound_def });
+    const abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(abs);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", abs);
+    var plans = try loadDefinition(io, tmp.dir, a, &env, "def.json", .{});
+    defer plans.deinit(a);
+    const bindings: definition_core.parameters.Bindings = .{
+        .items = &.{},
+        .values_digest = @splat('0'),
+    };
+    var program = try seq.execution.compile(
+        a,
+        &plans.definition_plan,
+        &plans.native_plan,
+        &bindings,
+        "rows",
+    );
+    defer program.deinit(a);
+    const out = try a.alloc(seq.execution.Value, 10);
+    defer a.free(out);
+
+    const pad40: [40]u8 = @splat(' ');
+    const match_line = "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-02T00:00:00Z\"," ++
+        "\"payload\":{\"id\":\"m1\",\"cwd\":\"/repo-a\"}}\n" ++ pad40 ++ "\n";
+    const legacy_body = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"old\"}}\n" ++
+        "{\"type\":\"event_msg\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"payload\":{}}\n";
+    for ([_][2][]const u8{
+        .{ "ord1/a-legacy.jsonl", "ord1/b-match.jsonl" },
+        .{ "ord2/b-legacy.jsonl", "ord2/a-match.jsonl" },
+    }) |pair| {
+        const dir_name = std.fs.path.dirname(pair[0]).?;
+        try tmp.dir.createDirPath(io, dir_name);
+        try tmp.dir.writeFile(io, .{ .sub_path = pair[0], .data = legacy_body });
+        try tmp.dir.writeFile(io, .{ .sub_path = pair[1], .data = match_line });
+        const root_path = try std.fs.path.join(a, &.{ abs, dir_name });
+        defer a.free(root_path);
+        var args = testObservation(.{
+            .root = root_path,
+            .since_ms = 1_796_083_200_000, // 2026-12-01T00:00:00Z
+            .environment = &env,
+        });
+        args.projection = "rows";
+        try std.testing.expectError(
+            error.ObservationInputByteBoundExceeded,
+            executeObservation(io, tmp.dir, a, &args, &plans, &program, out),
+        );
+    }
+}
+
+const repo_zst_bound_def =
+    \\{"schema":"seq-observation-definition/v1","id":"test/repo-zst-bound",
+    \\ "requires":{"abi":"seq-observation-abi/v1","operators":["scan"]},
+    \\ "parameters":{},"selectors":["root","repo"],"inputs":[],
+    \\ "relations":[{"name":"sessions","fields":["session_id"]}],
+    \\ "pipeline":[{"op":"scan","relation":"sessions","as":"s"}],
+    \\ "projections":{"rows":{"relation":"s","schema":"test-rows/v1",
+    \\   "fields":["session_id"],"renderers":["json"]}},
+    \\ "bounds":{"max_rows":10,"max_output_bytes":4096,"max_fold_states":4,"max_input_bytes":80000}}
+;
+
+fn buildCorruptTailZstAlloc(allocator: std.mem.Allocator) ![]u8 {
+    const zhdr = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"m2\",\"cwd\":\"/repo-a\"}}\n";
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const pad_len: usize = 65536;
+    const b1: u24 = zhdr.len * 8;
+    const b2: u24 = @intCast(pad_len * 8);
+    try out.appendSlice(allocator, "\x28\xb5\x2f\xfd");
+    try out.appendSlice(allocator, &[_]u8{ 0x00, 0x40 });
+    const h1 = [_]u8{ @truncate(b1), @truncate(b1 >> 8), @truncate(b1 >> 16) };
+    try out.appendSlice(allocator, &h1);
+    try out.appendSlice(allocator, zhdr);
+    const h2 = [_]u8{ @truncate(b2), @truncate(b2 >> 8), @truncate(b2 >> 16) };
+    try out.appendSlice(allocator, &h2);
+    try out.appendNTimes(allocator, ' ', pad_len - 1);
+    try out.append(allocator, '\n');
+    try out.appendSlice(allocator, "\xff\xff\xff\xff");
+    return out.toOwnedSlice(allocator);
+}
+
+test "prefix-confirmed --repo enforces remaining byte bound before corrupt compressed tail" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = repo_zst_bound_def });
+    try tmp.dir.createDirPath(io, "zcorpus");
+    var m1: std.ArrayList(u8) = .empty;
+    defer m1.deinit(a);
+    try m1.appendSlice(
+        a,
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"m1\",\"cwd\":\"/repo-a\"}}\n",
+    );
+    try m1.appendNTimes(a, ' ', 79800);
+    try m1.append(a, '\n');
+    try tmp.dir.writeFile(io, .{ .sub_path = "zcorpus/a-first.jsonl", .data = m1.items });
+    const corrupt_zst = try buildCorruptTailZstAlloc(a);
+    defer a.free(corrupt_zst);
+    try tmp.dir.writeFile(io, .{ .sub_path = "zcorpus/b-corrupt.jsonl.zst", .data = corrupt_zst });
+
+    const abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(abs);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", abs);
+    var plans = try loadDefinition(io, tmp.dir, a, &env, "def.json", .{});
+    defer plans.deinit(a);
+    const bindings: definition_core.parameters.Bindings = .{
+        .items = &.{},
+        .values_digest = @splat('0'),
+    };
+    var program = try seq.execution.compile(
+        a,
+        &plans.definition_plan,
+        &plans.native_plan,
+        &bindings,
+        "rows",
+    );
+    defer program.deinit(a);
+    const out = try a.alloc(seq.execution.Value, 10);
+    defer a.free(out);
+    const root_path = try std.fs.path.join(a, &.{ abs, "zcorpus" });
+    defer a.free(root_path);
+    var args = testObservation(.{ .root = root_path, .repo = "/repo-a", .environment = &env });
+    args.projection = "rows";
+    try std.testing.expectError(
+        error.ObservationInputByteBoundExceeded,
+        executeObservation(io, tmp.dir, a, &args, &plans, &program, out),
+    );
+}
+
+test "runObserve validates selectors, parameters, and UTF-8 before antigravity root probes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = tight_sessions_bound_def });
+    const abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(abs);
+    const def_path = try std.fs.path.join(a, &.{ abs, "def.json" });
+    defer a.free(def_path);
+
+    var empty_home = std.process.Environ.Map.init(a);
+    defer empty_home.deinit();
+    try empty_home.put("HOME", abs);
+    try std.testing.expectError(
+        error.ObservationSelectorNotDeclared,
+        runObserve(io, tmp.dir, a, &empty_home, &.{
+            "--definition", def_path, "--projection", "rows", "--source", "antigravity",
+            "--last",       "1h",
+        }),
+    );
+    try std.testing.expectError(
+        error.ObservationSelectionNotUtf8,
+        runObserve(io, tmp.dir, a, &empty_home, &.{
+            "--definition", def_path,    "--projection", "rows", "--source", "antigravity",
+            "--repo",       "/bad/\xff",
+        }),
+    );
+
+    var bad_env = std.process.Environ.Map.init(a);
+    defer bad_env.deinit();
+    try bad_env.put("ANTIGRAVITY_APP_DATA_DIR", "/nonexistent/caf\xe9");
+    try std.testing.expectError(
+        error.ObservationSelectionNotUtf8,
+        runObserve(io, tmp.dir, a, &bad_env, &.{
+            "--definition", def_path, "--projection", "rows", "--source", "antigravity",
+        }),
+    );
 }

@@ -38,7 +38,7 @@ pub fn isAntigravitySignature(root: std.json.ObjectMap) bool {
 const PendingTokenRow = struct {
     occurrence_index: usize,
     turn_index: ?i64,
-    step_index: i64,
+    step_index: ?i64,
     is_final: bool,
     model: ?[]u8 = null,
     quantity: usage_mod.Quantity,
@@ -111,8 +111,7 @@ pub const AntigravityParser = struct {
             .err_text = stringField(root, "error"),
         };
         if (ctx.step_index == null) {
-            try self.warn(line_number, "Antigravity record missing or negative step_index");
-            _ = try self.appendOccurrence(ctx, null, rec_type, null, null, true, false);
+            try self.handleMissingStepIndex(ctx, source != null and isAntigravitySource(source.?));
             return;
         }
         if (source == null or !isAntigravitySource(source.?)) {
@@ -143,6 +142,33 @@ pub const AntigravityParser = struct {
         content: ?[]const u8,
         err_text: ?[]const u8,
     };
+
+    fn handleMissingStepIndex(
+        self: *AntigravityParser,
+        ctx: RecordContext,
+        valid_source: bool,
+    ) !void {
+        try self.warn(ctx.line_number, "Antigravity record missing or negative step_index");
+        const occ_idx = try self.appendOccurrence(ctx, null, ctx.rec_type, null, null, true, false);
+        if (!valid_source) return;
+        const is_planner = std.mem.eql(u8, ctx.rec_type, "PLANNER_RESPONSE");
+        const is_checkpoint = std.mem.eql(u8, ctx.rec_type, "CHECKPOINT");
+        if (!is_planner and !is_checkpoint) return;
+        const quantity = usage_mod.read(ctx.root);
+        if (quantity.present) {
+            self.session_summer.invalid = true;
+            self.token_observation_count += 1;
+        }
+        if ((is_planner or quantity.present) and !self.summary and
+            self.options.include_token_events)
+        {
+            const model = stringField(ctx.root, "model") orelse if (is_checkpoint)
+                self.trace.session.model
+            else
+                null;
+            try self.recordTokenRow(occ_idx, null, null, ctx.status, model, quantity);
+        }
+    }
 
     fn dispatchRecord(self: *AntigravityParser, ctx: RecordContext) !void {
         if (std.mem.eql(u8, ctx.rec_type, "USER_INPUT")) return self.applyUserInput(ctx);
@@ -411,8 +437,9 @@ pub const AntigravityParser = struct {
         occ.native_id = if (ctx.step_index) |si|
             try std.fmt.allocPrint(self.allocator, "step-{d}", .{si})
         else
-            try std.fmt.allocPrint(self.allocator, "line-{d}", .{ctx.line_number});
+            null;
         if (message_visible) {
+            std.debug.assert(occ.native_id != null);
             occ.message_id = try self.allocator.dupe(u8, occ.native_id.?);
         }
         if (self.options.include_occurrence_payloads) {
@@ -436,7 +463,7 @@ pub const AntigravityParser = struct {
         self: *AntigravityParser,
         occurrence_index: ?usize,
         turn_pos: ?usize,
-        step_index: i64,
+        step_index: ?i64,
         status: []const u8,
         model: ?[]const u8,
         quantity: usage_mod.Quantity,
@@ -470,7 +497,10 @@ pub const AntigravityParser = struct {
             cachedDiscoveryMatches(given.*, self.sender_parent, self.first_line_is_user_input)
         else
             false;
-        const discovery_budget = self.options.max_input_bytes -| transcript_bytes_read;
+        const discovery_budget: ?usize = if (self.options.discovery_prefix)
+            null
+        else
+            self.options.max_input_bytes -| transcript_bytes_read;
         const facts = if (reuse_cached)
             try self.options.antigravity_discovery.?.clone(self.allocator)
         else
@@ -617,13 +647,15 @@ pub const AntigravityParser = struct {
             };
             errdefer event.deinit(self.allocator);
             event.model = try dupOpt(self.allocator, row.model);
-            const key_prefix = self.trace.session.session_id orelse
-                self.trace.occurrences.items[row.occurrence_index].sourceEventId();
-            event.request_key = try std.fmt.allocPrint(
-                self.allocator,
-                "{s}:step-{d}",
-                .{ key_prefix, row.step_index },
-            );
+            event.request_key = if (row.step_index) |step| blk: {
+                const key_prefix = self.trace.session.session_id orelse
+                    self.trace.occurrences.items[row.occurrence_index].sourceEventId();
+                break :blk try std.fmt.allocPrint(
+                    self.allocator,
+                    "{s}:step-{d}",
+                    .{ key_prefix, step },
+                );
+            } else null;
             if (row.quantity.usable()) {
                 event.input_tokens = row.quantity.input;
                 event.cached_input_tokens = row.quantity.cached;
@@ -736,7 +768,10 @@ pub const AntigravityParser = struct {
         for (unique_ids.items) |cid| {
             const used = transcript_bytes_read +|
                 self.trace.antigravity_discovery_bytes +| total_bytes;
-            const remaining = self.options.max_input_bytes -| used;
+            const remaining: ?usize = if (self.options.discovery_prefix)
+                null
+            else
+                self.options.max_input_bytes -| used;
             var read = try discovery_mod.readChildSidecarForParent(
                 io,
                 dir,
@@ -1343,7 +1378,13 @@ test "parser validates post-decision records and syncs tools across cancel and e
     try std.testing.expectEqual(@as(usize, 1), trace.tools.items.len);
     try std.testing.expectEqual(@as(i64, 1), trace.turns.items[1].tool_count);
     try std.testing.expect(trace.warnings.items.len >= 1);
-    try std.testing.expectEqual(@as(usize, 2), trace.token_events.items.len);
+    try std.testing.expectEqual(@as(usize, 3), trace.token_events.items.len);
+    try std.testing.expect(trace.token_events.items[2].request_key == null);
+    try std.testing.expect(trace.session.total_tokens == null);
+    try std.testing.expectEqual(@as(i64, 1), trace.session.token_usage_observation_count);
+    const missing_step_occ = trace.occurrences.items[trace.occurrences.items.len - 1];
+    try std.testing.expect(missing_step_occ.native_id == null);
+    try std.testing.expect(missing_step_occ.message_id == null);
 }
 
 test "parser reconciles stale cached discovery when body sender_parent differs" {
@@ -1627,4 +1668,55 @@ test "first-record hint parity ignores missing-status line 1 across direct and a
     try std.testing.expect(!m_trace.session.lineage_conflict);
     try std.testing.expect(!c_trace.session.lineage_conflict);
     try std.testing.expectEqualStrings(p_id, u_trace.session.control_parent_session_id.?);
+}
+
+test "unkeyed usage records void totals and discovery_prefix ignores line-limit sidecar squeeze" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const body =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"go\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":10,\"cache_read_tokens\":0,\"output_tokens\":5}\n" ++
+        "{\"step_index\":-1,\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":3,\"cache_read_tokens\":0,\"output_tokens\":2}\n";
+    var trace = try core.parseSessionTraceBytes(
+        io,
+        allocator,
+        "80000000-0000-4000-8000-000000000090.jsonl",
+        body,
+        0,
+        .{ .include_token_events = true },
+    );
+    defer trace.deinit(allocator);
+    try std.testing.expect(trace.session.total_tokens == null);
+    try std.testing.expectEqual(@as(i64, 2), trace.session.token_usage_observation_count);
+    try std.testing.expectEqual(@as(usize, 2), trace.token_events.items.len);
+    try std.testing.expect(trace.token_events.items[0].request_key != null);
+    try std.testing.expect(trace.token_events.items[1].request_key == null);
+    try std.testing.expectEqualStrings("usable", trace.token_events.items[1].quantity_state.?);
+    try std.testing.expect(trace.occurrences.items[2].native_id == null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cid = "80000000-0000-4000-8000-000000000091";
+    try tmp.dir.createDirPath(io, "annotations");
+    try tmp.dir.createDirPath(io, "brain/" ++ cid ++ "/.system_generated/logs");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "annotations/" ++ cid ++ ".pbtxt",
+        .data = "title: \"Exact Prefix Boundary\"\n",
+    });
+    const header =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"hi\"}\n";
+    const path = "brain/" ++ cid ++ "/.system_generated/logs/transcript_full.jsonl";
+    var reader = std.Io.Reader.fixed(header);
+    var summary = try core.parseSessionSummaryTraceReader(io, allocator, path, &reader, 0, .{
+        .sidecar_dir = tmp.dir,
+        .max_input_bytes = header.len - 1,
+        .discovery_prefix = true,
+    });
+    defer summary.deinit(allocator);
+    try std.testing.expectEqualStrings("Exact Prefix Boundary", summary.session.thread_name.?);
+    try std.testing.expect(summary.antigravity_discovery_bytes > 0);
 }

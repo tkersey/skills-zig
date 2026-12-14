@@ -111,11 +111,14 @@ and lineage fields from that line too: a `session_meta` or Pi session header on 
 line establishes none (a Codex `session_meta` there adds a warning), so that file is a
 session without an identity on every strategy. A prefix that omits a selected field,
 such as a legacy first line without `cwd` or a timestamp, cannot exclude its file,
-which is then read and charged. Linear and single-source strategies then drop that
-session when its parsed `cwd` or time fails the selectors; for non-Antigravity
-adapters, lineage and multi-scan graph scopes keep it, while Antigravity resolves
-in-transcript `cwd` under `--repo` across every strategy and excludes unmatched or
-`cwd`-less roots (reporting `antigravity_root_cwd_unavailable`).
+which is then read and charged against `bounds.max_input_bytes`. Linear and
+single-source strategies then drop that session when its parsed `cwd` or time fails
+the selectors; for non-Antigravity adapters, lineage and multi-scan graph scopes keep
+it. Antigravity root transcripts carry no prefix `cwd`, so under `--repo` every
+strategy probes `cwd`-less Antigravity transcripts under the per-file
+`bounds.max_input_bytes` cap to resolve in-transcript `cwd`, excludes unmatched or
+`cwd`-less roots (reporting `antigravity_root_cwd_unavailable`), and charges those
+rejected probes to `discovery_bytes_read` rather than `corpus_bytes_read`.
 Plain-only streaming lineage execution reserves discovered file sizes before
 prefetch; compressed disk sizes are never substituted for decoded reservations.
 The unreserved remainder of the bound is spare: a session that grows after

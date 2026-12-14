@@ -23,6 +23,7 @@ pub const Options = struct {
     as_of_ns: ?i128 = null,
     structured_limits: structured.Limits = .{},
     max_input_bytes: usize = 64 * 1024 * 1024 * 1024,
+    repo_probe_max_input_bytes: ?usize = null,
     discovery_prefix_limit: usize = max_discovery_prefix_bytes,
     sidecar_dir: ?std.Io.Dir = null,
     claude_discovery: ?*const trace_core.claude_parser.Discovery = null,
@@ -44,6 +45,7 @@ pub const SelectedParse = struct {
     parsed: ?ParsedTrace,
     discovery_bytes_read: usize,
     file_opened: bool,
+    deferred_antigravity_repo: bool = false,
 };
 
 pub const SessionIdentity = struct {
@@ -349,11 +351,15 @@ fn parseAdmittedFile(
     defer file.close(io);
     const stat = try file.stat(io);
     var raw = file.reader(io, &.{});
+    const max_read = @max(
+        @max(options.max_input_bytes, options.repo_probe_max_input_bytes orelse 0),
+        options.discovery_prefix_limit,
+    );
     var input = try SessionInput.init(
         allocator,
         path,
         &raw.interface,
-        @max(options.max_input_bytes, options.discovery_prefix_limit),
+        max_read,
     );
     defer input.deinit(allocator);
     return admitSelectedInput(
@@ -393,30 +399,25 @@ fn admitSelectedInput(
     else
         Preselection{};
     defer preselection.deinit(allocator);
-    if (!preselection.passes) {
-        return skippedSelection(true, preselection.bytes_read);
-    }
+    if (!preselection.passes) return skippedSelection(true, preselection.bytes_read);
     var body_options = options;
     if (body_options.claude_discovery == null) {
         if (preselection.discovery) |*facts| body_options.claude_discovery = facts;
     }
-    if (body_options.antigravity_discovery == null) {
-        if (preselection.antigravity_discovery) |*facts| {
-            body_options.antigravity_discovery = facts;
-        }
-    }
-    if (preselection.discovery_bytes > options.max_input_bytes) {
+    if (preselection.antigravity_discovery) |*facts| body_options.antigravity_discovery = facts;
+    const effective_bound = if (preselection.deferred_antigravity_repo)
+        options.repo_probe_max_input_bytes orelse options.max_input_bytes
+    else
+        options.max_input_bytes;
+    if (preselection.discovery_bytes > effective_bound) {
         return error.ObservationInputByteBoundExceeded;
     }
-    const parse_max_bytes = options.max_input_bytes - preselection.discovery_bytes;
+    const parse_max_bytes = effective_bound - preselection.discovery_bytes;
     body_options.max_input_bytes = parse_max_bytes;
     if (!SessionInput.isCompressed(path) and stat.size > parse_max_bytes) {
         return error.ObservationInputByteBoundExceeded;
     }
-    var remainder = source.limited(
-        .limited((parse_max_bytes +| 1) -| prefix.bytes.len),
-        &.{},
-    );
+    var remainder = source.limited(.limited((parse_max_bytes +| 1) -| prefix.bytes.len), &.{});
     var replay_reader = PrefixReader.init(prefix.bytes, &remainder.interface);
     var parsed = try parser.parse(
         io,
@@ -428,13 +429,12 @@ fn admitSelectedInput(
     );
     errdefer parsed.deinit(allocator);
     parsed.metrics.bytes_read +|= preselection.discovery_bytes;
-    if (parsed.metrics.bytes_read > options.max_input_bytes) {
-        return error.ObservationInputByteBoundExceeded;
-    }
+    if (parsed.metrics.bytes_read > effective_bound) return error.ObservationInputByteBoundExceeded;
     return .{
         .parsed = parsed,
         .discovery_bytes_read = 0,
         .file_opened = true,
+        .deferred_antigravity_repo = preselection.deferred_antigravity_repo,
     };
 }
 
@@ -911,6 +911,7 @@ const Preselection = struct {
     discovery: ?trace_core.claude_parser.Discovery = null,
     antigravity_discovery: ?trace_core.antigravity_parser.Discovery = null,
     discovery_bytes: usize = 0,
+    deferred_antigravity_repo: bool = false,
 
     fn deinit(self: *Preselection, allocator: std.mem.Allocator) void {
         if (self.discovery) |*facts| facts.deinit(allocator);
@@ -1069,6 +1070,9 @@ fn preselectSession(
     var out = Preselection{
         .bytes_read = discovery.bytes.len,
         .discovery_bytes = disc_bytes,
+        .deferred_antigravity_repo = selection.repo != null and
+            summary.source == .antigravity and
+            summary.session.cwd == null,
     };
     errdefer out.deinit(allocator);
     if (summary.claude_discovery) |facts| out.discovery = try facts.clone(allocator);
@@ -3052,6 +3056,66 @@ test "trace adapter applies temporal selectors to physical event rows" {
         "observed",
         result.rows().row(0)[2].string,
     );
+}
+
+test "stale antigravity_discovery cache adopts refreshed preselection without double charging" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p_id = "b0000000-0000-4000-8000-000000000001";
+    const c_id = "b0000000-0000-4000-8000-000000000002";
+    try tmp.dir.createDirPath(io, "annotations");
+    try tmp.dir.createDirPath(io, "brain/" ++ p_id ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "brain/" ++ p_id ++ "/.system_generated/subagents");
+    try tmp.dir.createDirPath(io, "brain/" ++ c_id ++ "/.system_generated/logs");
+    const ann = "title: \"Cached Title\"\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "annotations/" ++ c_id ++ ".pbtxt", .data = ann });
+    const p_body = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"root\"}\n";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = p_body,
+    });
+    const sub = "{\"conversationId\":\"" ++ c_id ++
+        "\",\"workspaceUris\":[\"file:///repo-fresh\"]}\n";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p_id ++ "/.system_generated/subagents/" ++ c_id ++ ".json",
+        .data = sub,
+    });
+    const c_body = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ p_id ++ " content=go\"}\n";
+    const c_path = "brain/" ++ c_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    try tmp.dir.writeFile(io, .{ .sub_path = c_path, .data = c_body });
+
+    const stale = trace_core.antigravity_parser.Discovery{};
+    const exact_budget = c_body.len + ann.len + sub.len + p_body.len;
+    var selected = try parseRelationsFileSelected(
+        io,
+        tmp.dir,
+        allocator,
+        &.{.sessions},
+        c_path,
+        .{
+            .max_input_bytes = exact_budget,
+            .antigravity_discovery = &stale,
+        },
+        .{ .repo = "/repo-fresh" },
+    );
+    defer if (selected.parsed) |*parsed| parsed.deinit(allocator);
+    try std.testing.expect(selected.parsed != null);
+    try std.testing.expectEqual(exact_budget, selected.parsed.?.metrics.bytes_read);
+
+    var identity = try discoverSessionIdentity(
+        io,
+        tmp.dir,
+        allocator,
+        c_path,
+        .{ .discovery_prefix_limit = c_body.len - 1 },
+        null,
+    );
+    defer identity.deinit(allocator);
+    try std.testing.expectEqualStrings(p_id, identity.root_session_id.?);
 }
 
 pub fn discoveryMtime(discovery: ?trace_core.claude_parser.Discovery) ?i128 {

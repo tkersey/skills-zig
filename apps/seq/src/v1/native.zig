@@ -2186,6 +2186,15 @@ pub fn resolveSourceRootAlloc(
     };
 }
 
+pub fn validateAntigravityDefaultRootUtf8(
+    allocator: std.mem.Allocator,
+    environment: ?*const std.process.Environ.Map,
+    io: std.Io,
+    dir: std.Io.Dir,
+) !void {
+    return antigravity_native.validateDefaultRootsUtf8(allocator, environment, io, dir);
+}
+
 fn resolveAntigravityDisplayRootAlloc(
     allocator: std.mem.Allocator,
     environment: ?*const std.process.Environ.Map,
@@ -3045,8 +3054,8 @@ fn collectJsonlPaths(
 }
 
 fn resolvePruneMode(source: Source, options: Options) antigravity_native.PruneMode {
-    if (source == .antigravity) return .antigravity;
-    if (options.root != null and options.source == null) return .auto;
+    if (source == .antigravity and options.root == null) return .antigravity;
+    if (options.root != null and (options.source == null or source == .antigravity)) return .auto;
     return .none;
 }
 

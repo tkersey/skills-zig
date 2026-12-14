@@ -48,17 +48,30 @@ fn skipBalancedWrapper(content: []const u8, start: usize, tag: WrapperTag) ?usiz
     std.debug.assert(std.mem.startsWith(u8, content[start..], tag.open));
     var scan = start + tag.open.len;
     var depth: usize = 1;
+    var next_open = std.mem.indexOfPos(u8, content, scan, tag.open);
+    var next_close = std.mem.indexOfPos(u8, content, scan, tag.close) orelse return null;
     while (depth > 0) {
-        const next_close = std.mem.indexOfPos(u8, content, scan, tag.close) orelse return null;
-        if (std.mem.indexOfPos(u8, content, scan, tag.open)) |next_open| {
-            if (next_open < next_close) {
+        if (next_open) |open_pos| {
+            if (open_pos < next_close) {
                 depth += 1;
-                scan = next_open + tag.open.len;
+                scan = open_pos + tag.open.len;
+                next_open = std.mem.indexOfPos(u8, content, scan, tag.open);
+                if (next_close < scan) {
+                    next_close = std.mem.indexOfPos(u8, content, scan, tag.close) orelse
+                        return null;
+                }
                 continue;
             }
         }
         depth -= 1;
         scan = next_close + tag.close.len;
+        if (depth == 0) break;
+        next_close = std.mem.indexOfPos(u8, content, scan, tag.close) orelse return null;
+        if (next_open) |open_pos| {
+            if (open_pos < scan) {
+                next_open = std.mem.indexOfPos(u8, content, scan, tag.open);
+            }
+        }
     }
     return scan;
 }
@@ -986,6 +999,25 @@ test "extractUserRequest handles unclosed prompt SKILL, nested SKILL, and traili
 
     const unwrapped_quote = "Please explain <USER_REQUEST>foo</USER_REQUEST> tags";
     try std.testing.expectEqualStrings(unwrapped_quote, extractUserRequest(unwrapped_quote));
+}
+
+test "skipBalancedWrapper handles deeply nested sibling wrappers in linear time" {
+    const allocator = std.testing.allocator;
+    const depth: usize = 4096;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    for (0..depth) |_| try buf.appendSlice(allocator, "<SKILL>");
+    try buf.appendSlice(allocator, "<USER_REQUEST>ignored</USER_REQUEST>");
+    for (0..depth) |_| try buf.appendSlice(allocator, "</SKILL>");
+    try buf.appendSlice(allocator, "\n<USER_REQUEST>real body</USER_REQUEST>");
+    try std.testing.expectEqualStrings("real body", extractUserRequest(buf.items));
+
+    var unclosed: std.ArrayList(u8) = .empty;
+    defer unclosed.deinit(allocator);
+    for (0..depth) |_| try unclosed.appendSlice(allocator, "<SKILL>");
+    try unclosed.appendSlice(allocator, "<USER_REQUEST>still unclosed</USER_REQUEST>");
+    for (0..depth - 1) |_| try unclosed.appendSlice(allocator, "</SKILL>");
+    try std.testing.expectEqualStrings(unclosed.items, extractUserRequest(unclosed.items));
 }
 
 test "errored turn transitions clear stale error, completed_at, and duration_ms" {
