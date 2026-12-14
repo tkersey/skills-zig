@@ -2121,7 +2121,9 @@ const StreamingGraphState = struct {
                     item.identity.source_mtime_ns,
                     .{
                         .claude = item.identity.sidecar_mtime_ns,
+                        .agy_subagent_state = item.identity.antigravity_subagent_state,
                         .agy_subagent = item.identity.antigravity_subagent_mtime_ns,
+                        .agy_annotation_state = item.identity.antigravity_annotation_state,
                         .agy_annotation = item.identity.antigravity_annotation_mtime_ns,
                         .agy_ancestry_mtime = item.identity.antigravity_ancestry_mtime_digest,
                     },
@@ -2168,7 +2170,9 @@ const StreamingGraphState = struct {
             .source_mtime_ns = parsed.source_mtime_ns,
             .sidecars = .{
                 .claude = parsed.sidecar_mtime_ns,
+                .agy_subagent_state = parsed.antigravity_subagent_state,
                 .agy_subagent = parsed.antigravity_subagent_mtime_ns,
+                .agy_annotation_state = parsed.antigravity_annotation_state,
                 .agy_annotation = parsed.antigravity_annotation_mtime_ns,
                 .agy_child_sidecars_mtime = parsed.antigravity_child_sidecars_mtime_digest,
                 .agy_ancestry_mtime = parsed.antigravity_ancestry_mtime_digest,
@@ -3006,7 +3010,9 @@ fn admitTraceSession(
         parsed.source_mtime_ns,
         .{
             .claude = parsed.sidecar_mtime_ns,
+            .agy_subagent_state = parsed.antigravity_subagent_state,
             .agy_subagent = parsed.antigravity_subagent_mtime_ns,
+            .agy_annotation_state = parsed.antigravity_annotation_state,
             .agy_annotation = parsed.antigravity_annotation_mtime_ns,
             .agy_child_sidecars_mtime = parsed.antigravity_child_sidecars_mtime_digest,
             .agy_ancestry_mtime = parsed.antigravity_ancestry_mtime_digest,
@@ -3430,7 +3436,9 @@ fn validateSelectedSelectors(
 
 const SidecarMtimes = struct {
     claude: ?i128 = null,
+    agy_subagent_state: u8 = 0,
     agy_subagent: ?i128 = null,
+    agy_annotation_state: u8 = 0,
     agy_annotation: ?i128 = null,
     agy_child_sidecars_mtime: ?[71]u8 = null,
     agy_ancestry_mtime: ?[71]u8 = null,
@@ -3461,15 +3469,27 @@ const SourceMetadataHasher = struct {
             self.hasher.update("\x00claude-sidecar\x00");
             self.hasher.update(&modified);
         }
-        if (sidecars.agy_subagent) |sidecar| {
-            std.mem.writeInt(i128, &modified, sidecar, .big);
+        if (sidecars.agy_subagent_state != 0 or sidecars.agy_subagent != null) {
             self.hasher.update("\x00agy-subagent-sidecar\x00");
-            self.hasher.update(&modified);
+            self.hasher.update(&.{sidecars.agy_subagent_state});
+            if (sidecars.agy_subagent) |sidecar| {
+                std.mem.writeInt(i128, &modified, sidecar, .big);
+                self.hasher.update(&.{1});
+                self.hasher.update(&modified);
+            } else {
+                self.hasher.update(&.{0});
+            }
         }
-        if (sidecars.agy_annotation) |sidecar| {
-            std.mem.writeInt(i128, &modified, sidecar, .big);
+        if (sidecars.agy_annotation_state != 0 or sidecars.agy_annotation != null) {
             self.hasher.update("\x00agy-annotation\x00");
-            self.hasher.update(&modified);
+            self.hasher.update(&.{sidecars.agy_annotation_state});
+            if (sidecars.agy_annotation) |sidecar| {
+                std.mem.writeInt(i128, &modified, sidecar, .big);
+                self.hasher.update(&.{1});
+                self.hasher.update(&modified);
+            } else {
+                self.hasher.update(&.{0});
+            }
         }
         if (sidecars.agy_child_sidecars_mtime) |digest_bytes| {
             self.hasher.update("\x00agy-child-sidecars\x00");
@@ -5573,4 +5593,145 @@ test "runObserve validates selectors, parameters, and UTF-8 before antigravity r
             "--definition", def_path, "--projection", "rows", "--source", "antigravity",
         }),
     );
+}
+
+const empty_test_bindings: definition_core.parameters.Bindings = .{
+    .items = &.{},
+    .values_digest = @splat('0'),
+};
+
+const tight_edges_repo_def =
+    \\{"schema":"seq-observation-definition/v1","id":"test/agy-edges-repo",
+    \\ "requires":{"abi":"seq-observation-abi/v1","operators":["scan"]},
+    \\ "parameters":{},"selectors":["root","repo"],"inputs":[],
+    \\ "relations":[{"name":"session_edges","fields":["parent_session_id"]}],
+    \\ "pipeline":[{"op":"scan","relation":"session_edges","as":"e"}],
+    \\ "projections":{"rows":{"relation":"e","schema":"test-rows/v1",
+    \\   "fields":["parent_session_id"],"renderers":["json"]}},
+    \\ "bounds":{"max_rows":10,"max_output_bytes":4096,"max_fold_states":4,"max_input_bytes":512}}
+;
+
+test "deferred repo session_edges skips child sidecars of unmatched Antigravity roots" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ok_id = "91000000-0000-4000-8000-000000000001";
+    const other_id = "91000000-0000-4000-8000-000000000002";
+    const child_id = "91000000-0000-4000-8000-000000000003";
+    const ok_line = "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"invoke_subagent\",\"args\":{}}]}\n" ++
+        "{\"step_index\":1,\"source\":\"SYSTEM\",\"type\":\"GENERIC\",\"status\":\"DONE\"," ++
+        "\"content\":\"{\\\"conversationId\\\":\\\"" ++ child_id ++ "\\\"," ++
+        "\\\"workspaceUris\\\":[\\\"file:///repo-wanted\\\"]}\"}\n";
+    const other_line = "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"invoke_subagent\",\"args\":{}}]}\n" ++
+        "{\"step_index\":1,\"source\":\"SYSTEM\",\"type\":\"GENERIC\",\"status\":\"DONE\"," ++
+        "\"content\":\"{\\\"conversationId\\\":\\\"" ++ child_id ++ "\\\"," ++
+        "\\\"workspaceUris\\\":[\\\"file:///repo-other\\\"]}\"}\n";
+    try tmp.dir.createDirPath(io, "brain/" ++ ok_id ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "brain/" ++ other_id ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "brain/" ++ other_id ++ "/.system_generated/subagents");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ ok_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = ok_line,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ other_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = other_line,
+    });
+    const big_pad: [400]u8 = @splat('x');
+    const sidecar_body = try std.fmt.allocPrint(
+        a,
+        "{{\"conversationId\":\"{s}\",\"role\":\"{s}\"}}\n",
+        .{ child_id, big_pad },
+    );
+    defer a.free(sidecar_body);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ other_id ++ "/.system_generated/subagents/" ++ child_id ++ ".json",
+        .data = sidecar_body,
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "edges.json", .data = tight_edges_repo_def });
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var plans = try loadDefinition(io, tmp.dir, a, &env, "edges.json", .{});
+    defer plans.deinit(a);
+    var program = try seq.execution.compile(
+        a,
+        &plans.definition_plan,
+        &plans.native_plan,
+        &empty_test_bindings,
+        "rows",
+    );
+    defer program.deinit(a);
+    var args = testObservation(.{ .root = "brain", .repo = "/repo-wanted", .environment = &env });
+    args.projection = "rows";
+    const out = try a.alloc(seq.execution.Value, 10);
+    defer a.free(out);
+    var linear = try executeObservation(io, tmp.dir, a, &args, &plans, &program, out);
+    defer linear.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), linear.result.row_count);
+    try std.testing.expectEqual(@as(usize, 1), linear.corpus_files);
+    try std.testing.expectEqual(other_line.len, linear.discovery_bytes_read);
+}
+
+test "source_metadata_digest distinguishes unreadable annotations and sibling probes from absent" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s_id = "92000000-0000-4000-8000-000000000001";
+    const u_id = "92000000-0000-4000-8000-000000000002";
+    try tmp.dir.createDirPath(io, "app/brain/" ++ s_id ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "app/brain/" ++ u_id ++ "/.system_generated");
+    try tmp.dir.createDirPath(io, "ext_dir");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "app/brain/" ++ s_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+            "\"status\":\"DONE\",\"content\":\"hi\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = tight_sessions_bound_def });
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var plans = try loadDefinition(io, tmp.dir, a, &env, "def.json", .{});
+    defer plans.deinit(a);
+    var program = try seq.execution.compile(
+        a,
+        &plans.definition_plan,
+        &plans.native_plan,
+        &empty_test_bindings,
+        "rows",
+    );
+    defer program.deinit(a);
+    var args = testObservation(.{ .root = "app/brain", .environment = &env });
+    args.projection = "rows";
+    const out = try a.alloc(seq.execution.Value, 10);
+    defer a.free(out);
+
+    var clean = try executeObservation(io, tmp.dir, a, &args, &plans, &program, out);
+    defer clean.deinit(a);
+
+    try tmp.dir.symLink(io, "../ext_dir", "app/annotations", .{});
+    var bad_ann = try executeObservation(io, tmp.dir, a, &args, &plans, &program, out);
+    defer bad_ann.deinit(a);
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        &clean.source_metadata_digest,
+        &bad_ann.source_metadata_digest,
+    ));
+
+    try tmp.dir.deleteFile(io, "app/annotations");
+    try tmp.dir.symLink(
+        io,
+        "../../../../ext_dir",
+        "app/brain/" ++ u_id ++ "/.system_generated/subagents",
+        .{},
+    );
+    var bad_sib = try executeObservation(io, tmp.dir, a, &args, &plans, &program, out);
+    defer bad_sib.deinit(a);
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        &clean.source_metadata_digest,
+        &bad_sib.source_metadata_digest,
+    ));
 }

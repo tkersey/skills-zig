@@ -165,6 +165,13 @@ pub fn extractSystemMessageBody(content: []const u8) []const u8 {
     return std.mem.trim(u8, slice, " \t\r\n");
 }
 
+pub const TurnUsageTarget = union(enum) {
+    none,
+    turn: usize,
+    pending_opener,
+    active_or_pending,
+};
+
 const PendingOpener = struct {
     step_index: i64,
     timestamp: ?[]u8 = null,
@@ -214,6 +221,7 @@ pub const Machine = struct {
     }
 
     pub fn openTurnPos(self: *const Machine) ?usize {
+        if (self.pending_opener != null) return null;
         if (self.state == .idle or self.state == .completed) return null;
         return self.current_turn;
     }
@@ -222,15 +230,28 @@ pub const Machine = struct {
         if (self.pending_opener) |*opener| opener.occ_idx = occ_idx;
     }
 
-    pub fn markPendingOpenerInvalidUsage(self: *Machine) void {
-        if (self.pending_opener) |*opener| opener.invalid_usage = true;
-    }
-
-    pub fn invalidateTurnUsage(self: *Machine, turn_pos: ?usize) void {
+    pub fn invalidateTurnUsage(self: *Machine, target: TurnUsageTarget) void {
         if (self.summary) return;
-        const pos = turn_pos orelse self.openTurnPos() orelse return;
-        if (pos < self.turn_summers.items.len) {
-            self.turn_summers.items[pos].invalid = true;
+        switch (target) {
+            .none => {},
+            .turn => |pos| {
+                if (pos < self.turn_summers.items.len) {
+                    self.turn_summers.items[pos].invalid = true;
+                }
+            },
+            .pending_opener => {
+                if (self.pending_opener) |*opener| opener.invalid_usage = true;
+            },
+            .active_or_pending => {
+                if (self.pending_opener) |*opener| {
+                    opener.invalid_usage = true;
+                    return;
+                }
+                const pos = self.openTurnPos() orelse return;
+                if (pos < self.turn_summers.items.len) {
+                    self.turn_summers.items[pos].invalid = true;
+                }
+            },
         }
     }
 

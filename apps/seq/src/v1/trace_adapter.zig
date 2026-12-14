@@ -28,6 +28,7 @@ pub const Options = struct {
     sidecar_dir: ?std.Io.Dir = null,
     claude_discovery: ?*const trace_core.claude_parser.Discovery = null,
     antigravity_discovery: ?*const trace_core.antigravity_parser.Discovery = null,
+    antigravity_edge_repo_filter: ?[]const u8 = null,
     admission: ?*const trace_core.Admission = null,
     discovery_failure_bytes: ?*?usize = null,
 };
@@ -69,7 +70,9 @@ pub const SessionIdentity = struct {
     repo_matches: bool = true,
     cwd_known: bool = false,
     sidecar_mtime_ns: ?i128 = null,
+    antigravity_subagent_state: u8 = 0,
     antigravity_subagent_mtime_ns: ?i128 = null,
+    antigravity_annotation_state: u8 = 0,
     antigravity_annotation_mtime_ns: ?i128 = null,
     antigravity_ancestry_mtime_digest: ?[71]u8 = null,
 
@@ -105,10 +108,18 @@ fn buildSessionIdentity(
             summary.antigravity_discovery_bytes,
         .source = summary.source,
         .sidecar_mtime_ns = discoveryMtime(summary.claude_discovery),
+        .antigravity_subagent_state = if (summary.antigravity_discovery) |d|
+            @backingInt(d.subagent_state)
+        else
+            0,
         .antigravity_subagent_mtime_ns = if (summary.antigravity_discovery) |d|
             d.subagent_mtime_ns
         else
             null,
+        .antigravity_annotation_state = if (summary.antigravity_discovery) |d|
+            @backingInt(d.annotation_state)
+        else
+            0,
         .antigravity_annotation_mtime_ns = if (summary.antigravity_discovery) |d|
             d.annotation_mtime_ns
         else
@@ -202,7 +213,9 @@ pub const ParsedTrace = struct {
     corpus_digest: [71]u8,
     source_mtime_ns: i128,
     sidecar_mtime_ns: ?i128 = null,
+    antigravity_subagent_state: u8 = 0,
     antigravity_subagent_mtime_ns: ?i128 = null,
+    antigravity_annotation_state: u8 = 0,
     antigravity_annotation_mtime_ns: ?i128 = null,
     antigravity_child_sidecars_mtime_digest: ?[71]u8 = null,
     antigravity_ancestry_mtime_digest: ?[71]u8 = null,
@@ -405,6 +418,9 @@ fn admitSelectedInput(
         if (preselection.discovery) |*facts| body_options.claude_discovery = facts;
     }
     if (preselection.antigravity_discovery) |*facts| body_options.antigravity_discovery = facts;
+    if (preselection.deferred_antigravity_repo) {
+        if (selection) |selected| body_options.antigravity_edge_repo_filter = selected.repo;
+    }
     const effective_bound = if (preselection.deferred_antigravity_repo)
         options.repo_probe_max_input_bytes orelse options.max_input_bytes
     else
@@ -487,10 +503,18 @@ fn buildParsedTrace(
         .corpus_digest = corpus_digest,
         .source_mtime_ns = source_mtime_ns,
         .sidecar_mtime_ns = discoveryMtime(trace.claude_discovery),
+        .antigravity_subagent_state = if (trace.antigravity_discovery) |d|
+            @backingInt(d.subagent_state)
+        else
+            0,
         .antigravity_subagent_mtime_ns = if (trace.antigravity_discovery) |d|
             d.subagent_mtime_ns
         else
             null,
+        .antigravity_annotation_state = if (trace.antigravity_discovery) |d|
+            @backingInt(d.annotation_state)
+        else
+            0,
         .antigravity_annotation_mtime_ns = if (trace.antigravity_discovery) |d|
             d.annotation_mtime_ns
         else
@@ -769,6 +793,7 @@ pub fn relationParseOptions(
         .sidecar_dir = options.sidecar_dir,
         .claude_discovery = options.claude_discovery,
         .antigravity_discovery = options.antigravity_discovery,
+        .antigravity_edge_repo_filter = options.antigravity_edge_repo_filter,
         .admission = options.admission,
         .max_input_bytes = options.max_input_bytes,
         .include_occurrences = false,
@@ -2151,6 +2176,7 @@ pub fn traceParseOptions(
         .sidecar_dir = options.sidecar_dir,
         .claude_discovery = options.claude_discovery,
         .antigravity_discovery = options.antigravity_discovery,
+        .antigravity_edge_repo_filter = options.antigravity_edge_repo_filter,
         .admission = options.admission,
         .max_input_bytes = options.max_input_bytes,
         .include_raw = relation == .source_events and
@@ -2240,6 +2266,7 @@ const CorpusHasher = struct {
                 @intFromBool(facts.parent_cycle),
                 @intFromBool(facts.sibling_probe_unreadable),
                 @intFromBool(facts.sibling_ambiguous),
+                @intFromBool(facts.sibling_worker_evidence),
                 @intFromBool(facts.ancestor_unreadable),
             });
             self.hasher.update(&facts.subagent_digest);

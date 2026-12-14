@@ -77,6 +77,7 @@ pub const TraceParseOptions = struct {
     discovery_prefix: bool = false,
     claude_discovery: ?*const claude_parser.Discovery = null,
     antigravity_discovery: ?*const antigravity_parser.Discovery = null,
+    antigravity_edge_repo_filter: ?[]const u8 = null,
     admission: ?*const Admission = null,
 };
 

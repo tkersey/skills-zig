@@ -136,6 +136,7 @@ pub const Discovery = struct {
     parent_cycle: bool = false,
     sibling_probe_unreadable: bool = false,
     sibling_ambiguous: bool = false,
+    sibling_worker_evidence: bool = false,
     ancestor_unreadable: bool = false,
     parent_transcript_absent: bool = false,
     annotation_state: SidecarState = .absent,
@@ -168,6 +169,7 @@ pub const Discovery = struct {
             .parent_cycle = self.parent_cycle,
             .sibling_probe_unreadable = self.sibling_probe_unreadable,
             .sibling_ambiguous = self.sibling_ambiguous,
+            .sibling_worker_evidence = self.sibling_worker_evidence,
             .ancestor_unreadable = self.ancestor_unreadable,
             .parent_transcript_absent = self.parent_transcript_absent,
             .annotation_state = self.annotation_state,
@@ -337,6 +339,7 @@ const SidecarRead = struct {
     digest: [71]u8 = empty_digest,
     mtime_ns: ?i128 = null,
     bytes: ?[]u8 = null,
+    bytes_read: usize = 0,
 
     fn deinit(self: *SidecarRead, allocator: std.mem.Allocator) void {
         freeOpt(allocator, self.bytes);
@@ -644,12 +647,18 @@ fn readBoundedFileInChain(
     const read_limit = @min(sidecar_bytes_max, budget.remaining());
     const bytes = reader.interface.allocRemaining(
         allocator,
-        .limited(read_limit +| 1),
+        .limited(read_limit),
     ) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.StreamTooLong => {
             if (budget_bound) return error.SessionInputByteBoundExceeded;
-            return .{ .state = .unreadable, .mtime_ns = opened.stat.mtime.nanoseconds };
+            const consumed = read_limit +| 1;
+            try budget.charge(consumed);
+            return .{
+                .state = .unreadable,
+                .mtime_ns = opened.stat.mtime.nanoseconds,
+                .bytes_read = consumed,
+            };
         },
         else => {
             if (reader.err) |io_err| {
@@ -659,16 +668,13 @@ fn readBoundedFileInChain(
         },
     };
     errdefer allocator.free(bytes);
-    if (bytes.len > sidecar_bytes_max) {
-        allocator.free(bytes);
-        return .{ .state = .unreadable, .mtime_ns = opened.stat.mtime.nanoseconds };
-    }
     try budget.charge(bytes.len);
     return .{
         .state = .parsed,
         .digest = digestOf(bytes),
         .mtime_ns = opened.stat.mtime.nanoseconds,
         .bytes = bytes,
+        .bytes_read = bytes.len,
     };
 }
 
@@ -750,7 +756,7 @@ fn readChildSidecarForParentBounded(
         .state = raw.state,
         .digest = raw.digest,
         .mtime_ns = raw.mtime_ns,
-        .bytes_len = if (raw.bytes) |b| b.len else 0,
+        .bytes_len = raw.bytes_read,
     };
     if (raw.state != .parsed) return out;
     var info = (try parseSubagentSidecarAlloc(allocator, raw.bytes.?)) orelse {
@@ -840,9 +846,9 @@ fn readAnnotationInto(
     defer raw.deinit(allocator);
     result.annotation_state = raw.state;
     result.annotation_mtime_ns = raw.mtime_ns;
+    result.annotation_bytes = raw.bytes_read;
     if (raw.state != .parsed) return;
     result.annotation_digest = raw.digest;
-    result.annotation_bytes = raw.bytes.?.len;
     result.title = try parseAnnotationTitleAlloc(allocator, raw.bytes.?);
 }
 
@@ -887,6 +893,8 @@ fn probeParentSidecar(
 const SiblingMatch = struct {
     kind: enum { absent, found, ambiguous, unreadable } = .absent,
     parent_id: ?[]u8 = null,
+    worker_evidence: bool = false,
+    saw_unreadable: bool = false,
     conflict_digest: ?[71]u8 = null,
     conflict_mtime_digest: ?[71]u8 = null,
 
@@ -895,6 +903,19 @@ const SiblingMatch = struct {
         self.* = undefined;
     }
 };
+
+fn unreadableSiblingMatch(tag: []const u8, child_id: []const u8) SiblingMatch {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(tag);
+    hasher.update(child_id);
+    const digest = digestOfSha256(&hasher);
+    return .{
+        .kind = .unreadable,
+        .saw_unreadable = true,
+        .conflict_digest = digest,
+        .conflict_mtime_digest = digest,
+    };
+}
 
 fn lessThanSlice(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
@@ -931,7 +952,7 @@ fn findSiblingParentBoundedAlloc(
         dir.openDir(io, brain_base, .{ .iterate = true })) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return .{ .kind = .absent },
         error.Canceled => return err,
-        else => return .{ .kind = .unreadable },
+        else => return unreadableSiblingMatch("\x00sibling-brain-open\x00", child_id),
     };
     defer brain_dir.close(io);
     var candidates: std.ArrayList([]u8) = .empty;
@@ -943,18 +964,167 @@ fn findSiblingParentBoundedAlloc(
     var iter = brain_dir.iterate();
     while (iter.next(io) catch |err| switch (err) {
         error.Canceled => return err,
-        else => return .{ .kind = .unreadable },
+        else => return unreadableSiblingMatch("\x00sibling-brain-iter\x00", child_id),
     }) |entry| {
         entries_seen += 1;
-        if (entries_seen > entries_max) return .{ .kind = .unreadable };
-        if (entry.kind != .directory or !claude_parser.isUuid(entry.name)) continue;
-        if (candidates.items.len >= parent_probe_max) return .{ .kind = .unreadable };
+        if (entries_seen > entries_max) {
+            return unreadableSiblingMatch("\x00sibling-entries-cap\x00", child_id);
+        }
+        if (!claude_parser.isUuid(entry.name)) continue;
+        const kind = if (entry.kind == .unknown)
+            (statPathKindNoSymlink(io, brain_dir, entry.name) catch |err| switch (err) {
+                error.Canceled => return err,
+                else => return unreadableSiblingMatch("\x00sibling-entry-stat\x00", child_id),
+            }) orelse continue
+        else
+            entry.kind;
+        if (kind != .directory) continue;
+        if (candidates.items.len >= parent_probe_max) {
+            return unreadableSiblingMatch("\x00sibling-probe-cap\x00", child_id);
+        }
         try candidates.ensureUnusedCapacity(allocator, 1);
         candidates.appendAssumeCapacity(try allocator.dupe(u8, entry.name));
     }
     std.mem.sort([]u8, candidates.items, {}, lessThanSlice);
     return statSiblingCandidates(io, brain_dir, allocator, candidates.items, child_id);
 }
+
+const SiblingScan = struct {
+    first_parent: ?[]const u8 = null,
+    first_mtime: i128 = 0,
+    match_count: usize = 0,
+    saw_unreadable: bool = false,
+    saw_direct_child_entry: bool = false,
+    content_hasher: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
+    mtime_hasher: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
+
+    fn noteUnreadable(
+        self: *SiblingScan,
+        tag: []const u8,
+        cand: []const u8,
+        mtime_ns: ?i128,
+        direct_child: bool,
+    ) void {
+        self.saw_unreadable = true;
+        if (direct_child) self.saw_direct_child_entry = true;
+        self.content_hasher.update(tag);
+        self.content_hasher.update(cand);
+        self.mtime_hasher.update(tag);
+        self.mtime_hasher.update(cand);
+        hashOptMtime(&self.mtime_hasher, mtime_ns);
+    }
+
+    fn noteMatch(self: *SiblingScan, cand: []const u8, mtime_ns: i128) void {
+        self.match_count += 1;
+        if (self.match_count == 1) {
+            self.first_parent = cand;
+            self.first_mtime = mtime_ns;
+            return;
+        }
+        if (self.match_count == 2) {
+            hashSiblingConflict(
+                &self.content_hasher,
+                &self.mtime_hasher,
+                self.first_parent.?,
+                self.first_mtime,
+            );
+        }
+        hashSiblingConflict(&self.content_hasher, &self.mtime_hasher, cand, mtime_ns);
+    }
+
+    fn probeCandidate(
+        self: *SiblingScan,
+        io: std.Io,
+        brain_dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        cand: []const u8,
+        file_name: []const u8,
+    ) !void {
+        var subagents_dir = switch (try openSubdirChainFromDir(
+            io,
+            brain_dir,
+            &.{ cand, ".system_generated", "subagents" },
+            false,
+        )) {
+            .absent => return,
+            .non_canonical, .unreadable => {
+                self.noteUnreadable("\x00sibling-dir-unreadable\x00", cand, null, false);
+                return;
+            },
+            .opened => |d| d,
+        };
+        defer subagents_dir.close(io);
+        const st = subagents_dir.statFile(io, file_name, .{ .follow_symlinks = false }) catch |err|
+            switch (err) {
+                error.FileNotFound, error.NotDir => return,
+                error.Canceled => return err,
+                else => {
+                    self.noteUnreadable("\x00sibling-stat-unreadable\x00", cand, null, false);
+                    return;
+                },
+            };
+        if (st.kind != .file) {
+            self.noteUnreadable("\x00sibling-non-regular\x00", cand, st.mtime.nanoseconds, true);
+            return;
+        }
+        const exact = realPathMatchesTail(
+            io,
+            subagents_dir,
+            allocator,
+            file_name,
+            &.{ cand, ".system_generated", "subagents", file_name },
+        ) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => return err,
+            else => {
+                self.noteUnreadable(
+                    "\x00sibling-realpath-err\x00",
+                    cand,
+                    st.mtime.nanoseconds,
+                    true,
+                );
+                return;
+            },
+        };
+        if (!exact) {
+            self.noteUnreadable("\x00sibling-wrong-case\x00", cand, st.mtime.nanoseconds, true);
+            return;
+        }
+        self.noteMatch(cand, st.mtime.nanoseconds);
+    }
+
+    fn finish(self: *SiblingScan, allocator: std.mem.Allocator) !SiblingMatch {
+        if (self.match_count >= 2) {
+            return .{
+                .kind = .ambiguous,
+                .worker_evidence = true,
+                .saw_unreadable = self.saw_unreadable,
+                .conflict_digest = digestOfSha256(&self.content_hasher),
+                .conflict_mtime_digest = digestOfSha256(&self.mtime_hasher),
+            };
+        }
+        if (self.saw_unreadable) {
+            if (self.match_count == 1) {
+                hashSiblingConflict(
+                    &self.content_hasher,
+                    &self.mtime_hasher,
+                    self.first_parent.?,
+                    self.first_mtime,
+                );
+            }
+            return .{
+                .kind = .unreadable,
+                .worker_evidence = self.match_count >= 1 or self.saw_direct_child_entry,
+                .saw_unreadable = true,
+                .conflict_digest = digestOfSha256(&self.content_hasher),
+                .conflict_mtime_digest = digestOfSha256(&self.mtime_hasher),
+            };
+        }
+        if (self.match_count == 1) {
+            return .{ .kind = .found, .parent_id = try allocator.dupe(u8, self.first_parent.?) };
+        }
+        return .{ .kind = .absent };
+    }
+};
 
 fn statSiblingCandidates(
     io: std.Io,
@@ -965,61 +1135,11 @@ fn statSiblingCandidates(
 ) !SiblingMatch {
     const file_name = try std.fmt.allocPrint(allocator, "{s}.json", .{child_id});
     defer allocator.free(file_name);
-    var first_parent: ?[]const u8 = null;
-    var first_mtime: i128 = 0;
-    var match_count: usize = 0;
-    var content_hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    var mtime_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var scan = SiblingScan{};
     for (candidates) |cand| {
-        var subagents_dir = switch (try openSubdirChainFromDir(
-            io,
-            brain_dir,
-            &.{ cand, ".system_generated", "subagents" },
-            false,
-        )) {
-            .absent => continue,
-            .non_canonical, .unreadable => return .{ .kind = .unreadable },
-            .opened => |d| d,
-        };
-        defer subagents_dir.close(io);
-        const st = subagents_dir.statFile(io, file_name, .{ .follow_symlinks = false }) catch |err|
-            switch (err) {
-                error.FileNotFound, error.NotDir => continue,
-                error.Canceled => return err,
-                else => return .{ .kind = .unreadable },
-            };
-        if (st.kind != .file) return .{ .kind = .unreadable };
-        const exact = realPathMatchesTail(
-            io,
-            subagents_dir,
-            allocator,
-            file_name,
-            &.{ cand, ".system_generated", "subagents", file_name },
-        ) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => return err,
-            else => return .{ .kind = .unreadable },
-        };
-        if (!exact) return .{ .kind = .unreadable };
-        match_count += 1;
-        if (match_count == 1) {
-            first_parent = cand;
-            first_mtime = st.mtime.nanoseconds;
-        } else {
-            if (match_count == 2) {
-                hashSiblingConflict(&content_hasher, &mtime_hasher, first_parent.?, first_mtime);
-            }
-            hashSiblingConflict(&content_hasher, &mtime_hasher, cand, st.mtime.nanoseconds);
-        }
+        try scan.probeCandidate(io, brain_dir, allocator, cand, file_name);
     }
-    if (match_count == 0) return .{ .kind = .absent };
-    if (match_count == 1) {
-        return .{ .kind = .found, .parent_id = try allocator.dupe(u8, first_parent.?) };
-    }
-    return .{
-        .kind = .ambiguous,
-        .conflict_digest = digestOfSha256(&content_hasher),
-        .conflict_mtime_digest = digestOfSha256(&mtime_hasher),
-    };
+    return scan.finish(allocator);
 }
 
 fn hashSiblingConflict(
@@ -1050,9 +1170,16 @@ fn probeSiblingParents(
     defer match.deinit(allocator);
     switch (match.kind) {
         .absent => {},
-        .unreadable => result.sibling_probe_unreadable = true,
+        .unreadable => {
+            result.sibling_probe_unreadable = true;
+            result.sibling_worker_evidence = match.worker_evidence;
+            result.ancestry_digest = match.conflict_digest;
+            result.ancestry_mtime_digest = match.conflict_mtime_digest;
+        },
         .ambiguous => {
             result.sibling_ambiguous = true;
+            result.sibling_probe_unreadable = match.saw_unreadable;
+            result.sibling_worker_evidence = true;
             result.parent_cycle = true;
             result.ancestry_digest = match.conflict_digest;
             result.ancestry_mtime_digest = match.conflict_mtime_digest;
@@ -1104,6 +1231,7 @@ const AncestryHashers = struct {
         self.content.update(&hint.digest);
         self.mtime.update("\x00hop-hint\x00");
         self.mtime.update(conv_id);
+        self.mtime.update(&.{@backingInt(hint.kind)});
         hashOptMtime(&self.mtime, hint.mtime_ns);
     }
 
@@ -1124,6 +1252,7 @@ const AncestryHashers = struct {
         self.mtime.update(parent_id);
         self.mtime.update("\x00");
         self.mtime.update(child_id);
+        self.mtime.update(&.{@backingInt(read.state)});
         hashOptMtime(&self.mtime, read.mtime_ns);
     }
 
@@ -1251,6 +1380,8 @@ fn resolveSiblingHop(
         },
         .unreadable => {
             hashers.noteTag("\x00hop-sibling-unreadable\x00", current);
+            if (sib.conflict_digest) |d| hashers.content.update(&d);
+            if (sib.conflict_mtime_digest) |m| hashers.mtime.update(&m);
             return .{
                 .action = .conflict,
                 .unreadable = true,
@@ -1503,31 +1634,55 @@ const HeaderLineReader = struct {
     end: usize = 0,
     bytes_consumed: usize = 0,
 
+    fn fillBuf(
+        self: *HeaderLineReader,
+        payload_len: usize,
+        max_line_payload: usize,
+        max_total_bytes: ?usize,
+    ) !usize {
+        const payload_rem = max_line_payload -| payload_len;
+        var want = @min(self.buf.len, payload_rem +| 2);
+        if (max_total_bytes) |total_lim| {
+            const total_rem = total_lim -| self.bytes_consumed;
+            want = @min(want, total_rem +| 1);
+        }
+        const n = try self.reader.readSliceShort(self.buf[0..want]);
+        self.start = 0;
+        self.end = n;
+        return n;
+    }
+
     fn nextLineAlloc(
         self: *HeaderLineReader,
         allocator: std.mem.Allocator,
-        max_total: usize,
+        max_line_payload: usize,
+        max_total_bytes: ?usize,
     ) !?[]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
-        while (self.bytes_consumed <= max_total) {
+        while (out.items.len <= max_line_payload) {
+            if (max_total_bytes) |total_lim| {
+                if (self.bytes_consumed > total_lim) return error.ByteBudgetExceeded;
+            }
             if (self.start == self.end) {
-                const rem = max_total -| self.bytes_consumed;
-                const want = @min(self.buf.len, rem +| 1);
-                const n = try self.reader.readSliceShort(self.buf[0..want]);
+                const n = try self.fillBuf(out.items.len, max_line_payload, max_total_bytes);
                 if (n == 0) {
                     if (out.items.len == 0) return null;
                     return try out.toOwnedSlice(allocator);
                 }
-                self.start = 0;
-                self.end = n;
             }
             const avail = self.buf[self.start..self.end];
             if (std.mem.indexOfScalar(u8, avail, '\n')) |nl| {
                 const take = avail[0..nl];
                 const step = take.len + 1;
-                if (self.bytes_consumed +| step > max_total) {
-                    self.bytes_consumed = max_total +| 1;
+                if (max_total_bytes) |total_lim| {
+                    if (self.bytes_consumed +| step > total_lim) {
+                        self.bytes_consumed = total_lim +| 1;
+                        return error.ByteBudgetExceeded;
+                    }
+                }
+                if (out.items.len +| take.len > max_line_payload) {
+                    self.bytes_consumed +|= step;
                     return error.LineTooLong;
                 }
                 try out.appendSlice(allocator, take);
@@ -1535,8 +1690,14 @@ const HeaderLineReader = struct {
                 self.bytes_consumed += step;
                 return try out.toOwnedSlice(allocator);
             }
-            if (self.bytes_consumed +| avail.len > max_total) {
-                self.bytes_consumed = max_total +| 1;
+            if (max_total_bytes) |total_lim| {
+                if (self.bytes_consumed +| avail.len > total_lim) {
+                    self.bytes_consumed = total_lim +| 1;
+                    return error.ByteBudgetExceeded;
+                }
+            }
+            if (out.items.len +| avail.len > max_line_payload) {
+                self.bytes_consumed +|= avail.len;
                 return error.LineTooLong;
             }
             try out.appendSlice(allocator, avail);
@@ -1577,25 +1738,25 @@ fn readFirstRecordHintsAlloc(
     mtime_ns: i128,
     budget: *ByteBudget,
 ) !TranscriptHint {
-    const budget_bound = budget.limit != null and budget.remaining() <= parent_header_line_max;
-    const read_limit = @min(parent_header_line_max, budget.remaining());
+    const max_total: ?usize = if (budget.limit != null) budget.remaining() else null;
+    const input_cap = max_total orelse (64 * 1024 * 1024 * 1024);
     var raw = file.reader(io, &.{});
-    var input = try core.SessionInput.init(allocator, log_path, &raw.interface, read_limit);
+    var input = try core.SessionInput.init(allocator, log_path, &raw.interface, input_cap);
     defer input.deinit(allocator);
     var reader = HeaderLineReader{ .reader = input.reader() };
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var saw_neutral_first = false;
     var line_end_offset: usize = 0;
     var line_num: usize = 0;
-    while (line_num <= read_limit) : (line_num += 1) {
-        const line = reader.nextLineAlloc(allocator, read_limit) catch |err| {
+    const max_line = parent_header_line_max;
+    while (line_num <= input_cap) : (line_num += 1) {
+        const line = reader.nextLineAlloc(allocator, max_line, max_total) catch |err| {
             return handleHeaderReadError(
                 err,
                 raw.err,
                 &input,
                 budget,
-                budget_bound,
-                read_limit,
+                max_total,
                 &hasher,
                 mtime_ns,
                 reader.bytes_consumed,
@@ -1657,8 +1818,7 @@ fn handleHeaderReadError(
     raw_err: ?anyerror,
     input: *const core.SessionInput,
     budget: *ByteBudget,
-    budget_bound: bool,
-    read_limit: usize,
+    max_total: ?usize,
     hasher: *std.crypto.hash.sha2.Sha256,
     mtime_ns: i128,
     bytes_consumed: usize,
@@ -1666,12 +1826,11 @@ fn handleHeaderReadError(
     if (err == error.OutOfMemory) return error.OutOfMemory;
     if (raw_err) |io_err| if (io_err == error.Canceled) return error.Canceled;
     const mapped = input.sourceError(err);
-    if ((err == error.LineTooLong or mapped == error.CompressedSessionInputByteBoundExceeded) and
-        budget_bound)
-    {
+    if (err == error.ByteBudgetExceeded) return error.SessionInputByteBoundExceeded;
+    if (mapped == error.CompressedSessionInputByteBoundExceeded and max_total != null) {
         return error.SessionInputByteBoundExceeded;
     }
-    const charged = @min(bytes_consumed, read_limit);
+    const charged = if (max_total) |lim| @min(bytes_consumed, lim) else bytes_consumed;
     try budget.charge(charged);
     return .{
         .kind = .unreadable,
@@ -2548,4 +2707,143 @@ test "ancestor header parity accepts >256 skipped lines before EOF and rejects l
     try std.testing.expect(d_late.ancestor_unreadable);
     try std.testing.expect(d_late.root_session_id == null);
     try std.testing.expectEqual(jsonl_core.default_max_line_bytes, parent_header_line_max);
+}
+
+test "sibling probe preserves worker evidence and binds unreadable state into ancestry mtime" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p1 = "61000000-0000-4000-8000-000000000001";
+    const p2 = "61000000-0000-4000-8000-000000000002";
+    const c_id = "61000000-0000-4000-8000-000000000009";
+    const s_id = "61000000-0000-4000-8000-00000000000a";
+    try tmp.dir.createDirPath(io, "brain/" ++ p1 ++ "/.system_generated/subagents");
+    try tmp.dir.createDirPath(io, "brain/" ++ p2 ++ "/.system_generated");
+    try tmp.dir.createDirPath(io, "brain/" ++ c_id ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "brain/" ++ s_id ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "ext_subs");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p1 ++ "/.system_generated/subagents/" ++ c_id ++ ".json",
+        .data = "{\"conversationId\":\"" ++ c_id ++ "\"}\n",
+    });
+    const c_log = "brain/" ++ c_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    const s_log = "brain/" ++ s_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    const no_sender_line = "{\"step_index\":0,\"source\":\"MODEL\"," ++
+        "\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"hi\"}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = c_log, .data = no_sender_line });
+    try tmp.dir.writeFile(io, .{ .sub_path = s_log, .data = no_sender_line });
+
+    const s_id_path = PathIdentity.read(s_log);
+    const c_id_path = PathIdentity.read(c_log);
+    var clean_s = try readDiscovery(io, tmp.dir, allocator, s_id_path, null, false, null);
+    defer clean_s.deinit(allocator);
+    try std.testing.expect(clean_s.ancestry_mtime_digest == null);
+
+    try tmp.dir.symLink(
+        io,
+        "../../../ext_subs",
+        "brain/" ++ p2 ++ "/.system_generated/subagents",
+        .{},
+    );
+    var bad_c = try readDiscovery(io, tmp.dir, allocator, c_id_path, null, false, null);
+    defer bad_c.deinit(allocator);
+    try std.testing.expect(bad_c.sibling_probe_unreadable);
+    try std.testing.expect(bad_c.sibling_worker_evidence);
+    try std.testing.expect(bad_c.ancestry_mtime_digest != null);
+
+    var parsed_c = try core.parseSessionTrace(io, tmp.dir, allocator, c_log, .{});
+    defer parsed_c.deinit(allocator);
+    try std.testing.expect(parsed_c.session.is_external_worker);
+    try std.testing.expectEqualStrings("subagent", parsed_c.session.parent_relation.?);
+    try std.testing.expect(parsed_c.session.lineage_conflict);
+
+    var bad_s = try readDiscovery(io, tmp.dir, allocator, s_id_path, null, false, null);
+    defer bad_s.deinit(allocator);
+    try std.testing.expect(bad_s.sibling_probe_unreadable);
+    try std.testing.expect(!bad_s.sibling_worker_evidence);
+    try std.testing.expect(bad_s.ancestry_mtime_digest != null);
+}
+
+test "readBoundedFileInChain enforces exact sidecar byte limit and budget boundary" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "annotations");
+    const exact_buf = try allocator.alloc(u8, sidecar_bytes_max);
+    defer allocator.free(exact_buf);
+    @memset(exact_buf, 'a');
+    try tmp.dir.writeFile(io, .{ .sub_path = "annotations/exact.pbtxt", .data = exact_buf });
+
+    var exact_budget = ByteBudget{ .limit = sidecar_bytes_max };
+    var ok = try readBoundedFileInChain(
+        io,
+        tmp.dir,
+        allocator,
+        ".",
+        &.{"annotations"},
+        "exact.pbtxt",
+        &exact_budget,
+    );
+    defer ok.deinit(allocator);
+    try std.testing.expectEqual(SidecarState.parsed, ok.state);
+    try std.testing.expectEqual(sidecar_bytes_max, ok.bytes_read);
+    try std.testing.expectEqual(sidecar_bytes_max, exact_budget.used);
+
+    var short_budget = ByteBudget{ .limit = sidecar_bytes_max - 1 };
+    try std.testing.expectError(
+        error.SessionInputByteBoundExceeded,
+        readBoundedFileInChain(
+            io,
+            tmp.dir,
+            allocator,
+            ".",
+            &.{"annotations"},
+            "exact.pbtxt",
+            &short_budget,
+        ),
+    );
+}
+
+test "HeaderLineReader separates per-line payload cap excluding newline from total budget" {
+    const allocator = std.testing.allocator;
+    {
+        var fixed: std.Io.Reader = .fixed("0123456789abcdef\n");
+        var hr = HeaderLineReader{ .reader = &fixed };
+        const line = (try hr.nextLineAlloc(allocator, 16, null)).?;
+        defer allocator.free(line);
+        try std.testing.expectEqualStrings("0123456789abcdef", line);
+        try std.testing.expectEqual(@as(usize, 17), hr.bytes_consumed);
+    }
+    {
+        var fixed: std.Io.Reader = .fixed("0123456789abcdefX\n");
+        var hr = HeaderLineReader{ .reader = &fixed };
+        try std.testing.expectError(error.LineTooLong, hr.nextLineAlloc(allocator, 16, null));
+    }
+    {
+        var fixed: std.Io.Reader = .fixed("0123456789abcdef\n");
+        var hr = HeaderLineReader{ .reader = &fixed };
+        try std.testing.expectError(
+            error.ByteBudgetExceeded,
+            hr.nextLineAlloc(allocator, 16, 16),
+        );
+    }
+    {
+        var fixed: std.Io.Reader = .fixed("0123456789abcdef\n");
+        var hr = HeaderLineReader{ .reader = &fixed };
+        const line = (try hr.nextLineAlloc(allocator, 16, 17)).?;
+        defer allocator.free(line);
+        try std.testing.expectEqualStrings("0123456789abcdef", line);
+    }
+    {
+        var fixed: std.Io.Reader = .fixed("0123456789ab\n0123456789ab\n");
+        var hr = HeaderLineReader{ .reader = &fixed };
+        const l1 = (try hr.nextLineAlloc(allocator, 16, null)).?;
+        defer allocator.free(l1);
+        const l2 = (try hr.nextLineAlloc(allocator, 16, null)).?;
+        defer allocator.free(l2);
+        try std.testing.expectEqualStrings("0123456789ab", l1);
+        try std.testing.expectEqualStrings("0123456789ab", l2);
+    }
 }

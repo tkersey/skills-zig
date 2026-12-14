@@ -141,6 +141,114 @@ pub fn validateDefaultRootsUtf8(
     try candidates.validateUtf8();
 }
 
+fn realDirPathAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+) !?[]u8 {
+    var opened = discovery_mod.openSearchDir(io, dir, path, true) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return null,
+    };
+    defer opened.close(io);
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = opened.realPath(io, &buf) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return null,
+    };
+    return try allocator.dupe(u8, buf[0..len]);
+}
+
+fn sameCanonicalDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    left: []const u8,
+    right: []const u8,
+) !bool {
+    const left_real = (try realDirPathAlloc(allocator, io, dir, left)) orelse return false;
+    defer allocator.free(left_real);
+    const right_real = (try realDirPathAlloc(allocator, io, dir, right)) orelse return false;
+    defer allocator.free(right_real);
+    return std.mem.eql(u8, left_real, right_real);
+}
+
+fn matchesStandardAppDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    custom_app: []const u8,
+    home_abs: []const u8,
+) !bool {
+    const gemini_dir = try std.fs.path.join(allocator, &.{ home_abs, ".gemini" });
+    defer allocator.free(gemini_dir);
+    const cli_app = try std.fs.path.join(allocator, &.{ gemini_dir, "antigravity-cli" });
+    defer allocator.free(cli_app);
+    const app_app = try std.fs.path.join(allocator, &.{ gemini_dir, "antigravity" });
+    defer allocator.free(app_app);
+    if (try sameCanonicalDir(allocator, io, dir, custom_app, cli_app)) return true;
+    if (try sameCanonicalDir(allocator, io, dir, custom_app, app_app)) return true;
+    const base_name = std.fs.path.basename(custom_app);
+    if (!std.mem.eql(u8, base_name, "antigravity") and
+        !std.mem.eql(u8, base_name, "antigravity-cli")) return false;
+    const custom_parent = std.fs.path.dirname(custom_app) orelse return false;
+    return sameCanonicalDir(allocator, io, dir, custom_parent, gemini_dir);
+}
+
+fn resolveStandardRootsAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    home_display: []const u8,
+    app_brain: []const u8,
+    cli_brain: []const u8,
+) !Roots {
+    const cli_ok = try dirExists(io, dir, cli_brain);
+    const app_ok = try dirExists(io, dir, app_brain);
+    if (!cli_ok and !app_ok) return error.SessionRootUnavailable;
+    if (cli_ok and !app_ok) return singleBrainRoots(allocator, cli_brain);
+    if (app_ok and !cli_ok) return singleBrainRoots(allocator, app_brain);
+    const display = try allocator.dupe(u8, home_display);
+    errdefer allocator.free(display);
+    const list = try allocator.alloc([]u8, 2);
+    errdefer allocator.free(list);
+    list[0] = try allocator.dupe(u8, app_brain);
+    errdefer allocator.free(list[0]);
+    list[1] = try allocator.dupe(u8, cli_brain);
+    return .{ .display_root = display, .brain_roots = list };
+}
+
+fn resolveCustomStandardFallbackAlloc(
+    allocator: std.mem.Allocator,
+    environment: ?*const std.process.Environ.Map,
+    io: std.Io,
+    dir: std.Io.Dir,
+    custom_brain: []const u8,
+) !?Roots {
+    const home_raw = envValue(environment, "HOME") orelse return null;
+    const custom_app = std.fs.path.dirname(custom_brain) orelse return null;
+    const home_abs = try native.absolutePathAlloc(allocator, environment, home_raw, io, dir);
+    defer allocator.free(home_abs);
+    if (!try matchesStandardAppDir(allocator, io, dir, custom_app, home_abs)) return null;
+    const home_display = try std.fs.path.join(allocator, &.{ home_abs, ".gemini" });
+    defer allocator.free(home_display);
+    const app_brain = try std.fs.path.join(allocator, &.{ home_display, "antigravity", "brain" });
+    defer allocator.free(app_brain);
+    const cli_brain = try std.fs.path.join(
+        allocator,
+        &.{ home_display, "antigravity-cli", "brain" },
+    );
+    defer allocator.free(cli_brain);
+    if (!std.unicode.utf8ValidateSlice(home_display) or
+        !std.unicode.utf8ValidateSlice(app_brain) or
+        !std.unicode.utf8ValidateSlice(cli_brain))
+    {
+        return error.ObservationSelectionNotUtf8;
+    }
+    return try resolveStandardRootsAlloc(allocator, io, dir, home_display, app_brain, cli_brain);
+}
+
 pub fn resolveRootsAlloc(
     allocator: std.mem.Allocator,
     environment: ?*const std.process.Environ.Map,
@@ -150,24 +258,26 @@ pub fn resolveRootsAlloc(
     var candidates = try resolveCandidateRootsAlloc(allocator, environment, io, dir);
     defer candidates.deinit(allocator);
     if (candidates.custom_brain) |custom_brain| {
+        if (try resolveCustomStandardFallbackAlloc(
+            allocator,
+            environment,
+            io,
+            dir,
+            custom_brain,
+        )) |std_roots| {
+            return std_roots;
+        }
         if (!try dirExists(io, dir, custom_brain)) return error.SessionRootUnavailable;
         return singleBrainRoots(allocator, custom_brain);
     }
-    const cli_brain = candidates.cli_brain.?;
-    const app_brain = candidates.app_brain.?;
-    const cli_ok = try dirExists(io, dir, cli_brain);
-    const app_ok = try dirExists(io, dir, app_brain);
-    if (!cli_ok and !app_ok) return error.SessionRootUnavailable;
-    if (cli_ok and !app_ok) return singleBrainRoots(allocator, cli_brain);
-    if (app_ok and !cli_ok) return singleBrainRoots(allocator, app_brain);
-    const display = try allocator.dupe(u8, candidates.home_display.?);
-    errdefer allocator.free(display);
-    const list = try allocator.alloc([]u8, 2);
-    errdefer allocator.free(list);
-    list[0] = try allocator.dupe(u8, app_brain);
-    errdefer allocator.free(list[0]);
-    list[1] = try allocator.dupe(u8, cli_brain);
-    return .{ .display_root = display, .brain_roots = list };
+    return resolveStandardRootsAlloc(
+        allocator,
+        io,
+        dir,
+        candidates.home_display.?,
+        candidates.app_brain.?,
+        candidates.cli_brain.?,
+    );
 }
 
 pub fn probeDirectCandidatesAlloc(
@@ -242,6 +352,15 @@ fn isCanonicalLogsDir(root: []const u8, rel_parent: []const u8) bool {
         isUuid(prev2);
 }
 
+fn resolveEntryKind(
+    io: std.Io,
+    parent: std.Io.Dir,
+    entry: std.Io.Dir.Entry,
+) !?std.Io.File.Kind {
+    if (entry.kind != .unknown) return entry.kind;
+    return statPathKindNoSymlink(io, parent, entry.name);
+}
+
 fn dirHasAntigravityConversation(
     io: std.Io,
     brain_dir: std.Io.Dir,
@@ -252,7 +371,9 @@ fn dirHasAntigravityConversation(
     while (try iter.next(io)) |entry| {
         visited.* += 1;
         if (visited.* > entry_visit_max) return error.SessionTraversalBoundExceeded;
-        if (entry.kind != .directory or !isUuid(entry.name)) continue;
+        if (!isUuid(entry.name)) continue;
+        const kind = (try resolveEntryKind(io, brain_dir, entry)) orelse continue;
+        if (kind != .directory) continue;
         var child = discovery_mod.openSearchDir(io, brain_dir, entry.name, false) catch |err|
             switch (err) {
                 error.FileNotFound, error.NotDir, error.SymLinkLoop => continue,
@@ -558,7 +679,8 @@ fn stepWalkFrame(
     };
     visited.* += 1;
     if (visited.* > entry_visit_max) return error.SessionTraversalBoundExceeded;
-    if (entry.kind == .directory) {
+    const kind = (try resolveEntryKind(io, top.dir, entry)) orelse return;
+    if (kind == .directory) {
         if (!shouldDescendDirectory(entry.name, top.role)) return;
         try pushChildFrame(
             allocator,
@@ -575,7 +697,7 @@ fn stepWalkFrame(
         );
         return;
     }
-    if (entry.kind != .file or !isSessionSourcePath(entry.name)) return;
+    if (kind != .file or !isSessionSourcePath(entry.name)) return;
     try handleWalkFile(allocator, root, top, entry.name, candidate_max, paths);
 }
 
@@ -592,9 +714,12 @@ fn pushChildFrame(
     child_name: []const u8,
     stack: *std.ArrayList(WalkFrame),
 ) !void {
-    var child_dir = parent_dir.openDir(io, child_name, .{ .iterate = true }) catch |err|
+    var child_dir = parent_dir.openDir(io, child_name, .{
+        .follow_symlinks = false,
+        .iterate = true,
+    }) catch |err|
         switch (err) {
-            error.FileNotFound, error.NotDir => return,
+            error.FileNotFound, error.NotDir, error.SymLinkLoop => return,
             else => return err,
         };
     errdefer child_dir.close(io);
@@ -854,6 +979,7 @@ pub fn familyPathsAlloc(
     if (!pid.canonical_layout) return null;
     const brain_base = pid.brain_base orelse return null;
     const selected_id = pid.conversation_id orelse return null;
+    try verifyCanonicalSelectedPath(allocator, io, dir, brain_base, selected_id, selected);
     var identity = (try probeAntigravityIdentity(
         allocator,
         io,
@@ -862,7 +988,6 @@ pub fn familyPathsAlloc(
         discovery,
     )) orelse return null;
     defer identity.deinit(allocator);
-    try verifyCanonicalSelectedPath(allocator, io, dir, brain_base, selected_id, selected);
     if (identity.root_session_id) |root| {
         if (isUuid(root)) {
             return try collectFamilyBfs(
@@ -974,6 +1099,19 @@ const FamilyState = struct {
         };
     }
 
+    fn subagentSidecarStem(
+        self: *const FamilyState,
+        opened: std.Io.Dir,
+        entry: std.Io.Dir.Entry,
+    ) !?[]const u8 {
+        if (!std.mem.endsWith(u8, entry.name, ".json")) return null;
+        const stem = entry.name[0 .. entry.name.len - ".json".len];
+        if (!isUuid(stem)) return null;
+        const kind = (try resolveEntryKind(self.io, opened, entry)) orelse return null;
+        if (kind != .file) return error.SessionPathNonCanonical;
+        return stem;
+    }
+
     fn hasUnvisitedSubagentChild(self: *FamilyState, conv_id: []const u8) !bool {
         var opened = (try self.openSubagentsDir(conv_id)) orelse return false;
         defer opened.close(self.io);
@@ -983,11 +1121,7 @@ const FamilyState = struct {
             if (self.visited_entries > self.entry_visit_max) {
                 return error.SessionTraversalBoundExceeded;
             }
-            if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
-            const stem = entry.name[0 .. entry.name.len - ".json".len];
-            if (!isUuid(stem)) continue;
-            if (entry.kind == .sym_link) return error.SessionPathNonCanonical;
-            if (entry.kind != .file) continue;
+            const stem = (try self.subagentSidecarStem(opened, entry)) orelse continue;
             if (!self.visited.contains(stem)) return true;
         }
         return false;
@@ -1002,11 +1136,7 @@ const FamilyState = struct {
             if (self.visited_entries > self.entry_visit_max) {
                 return error.SessionTraversalBoundExceeded;
             }
-            if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
-            const stem = entry.name[0 .. entry.name.len - ".json".len];
-            if (!isUuid(stem)) continue;
-            if (entry.kind == .sym_link) return error.SessionPathNonCanonical;
-            if (entry.kind != .file) continue;
+            const stem = (try self.subagentSidecarStem(opened, entry)) orelse continue;
             try enqueueFamilyId(
                 self.allocator,
                 &self.visited,
@@ -1916,6 +2046,8 @@ test "familyPathsAlloc fails closed on symlinked or wrong-case canonical paths" 
         error.SessionPathNonCanonical,
         familyPathsAlloc(allocator, io, tmp.dir, sym_root, &reads, 64, 256),
     );
+    try std.testing.expectEqual(@as(usize, 0), reads.bytes);
+    try std.testing.expectEqual(@as(usize, 0), reads.opened);
 
     try tmp.dir.symLink(
         io,
@@ -1969,4 +2101,97 @@ test "familyPathsAlloc rejects wrong-case canonical UUID paths on case-insensiti
         if (case_insensitive) error.SessionPathNonCanonical else error.FileNotFound,
         familyPathsAlloc(allocator, io, tmp.dir, upper_root, &reads, 64, 256),
     );
+    try std.testing.expectEqual(@as(usize, 0), reads.bytes);
+}
+
+test "familyPathsAlloc rejects symlinked non-Antigravity target and non-regular subagent json" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const r_id = "b4000000-0000-4000-8000-000000000001";
+    const c_id = "b4000000-0000-4000-8000-000000000002";
+    const s_id = "b4000000-0000-4000-8000-000000000003";
+    try tmp.dir.createDirPath(io, "brain/" ++ r_id ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "brain/" ++ s_id ++ "/.system_generated/logs");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "codex.jsonl",
+        .data = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-1\"}}\n",
+    });
+    try tmp.dir.symLink(
+        io,
+        "../../../../codex.jsonl",
+        "brain/" ++ s_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .{},
+    );
+    const abs = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(abs);
+    const sym_codex = try std.fs.path.join(allocator, &.{
+        abs, "brain", s_id, ".system_generated", "logs", "transcript_full.jsonl",
+    });
+    defer allocator.free(sym_codex);
+    var reads = native.DiscoveryReads{};
+    try std.testing.expectError(
+        error.SessionPathNonCanonical,
+        familyPathsAlloc(allocator, io, tmp.dir, sym_codex, &reads, 64, 256),
+    );
+    try std.testing.expectEqual(@as(usize, 0), reads.bytes);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ r_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+            "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"r\"}\n",
+    });
+    try tmp.dir.createDirPath(
+        io,
+        "brain/" ++ r_id ++ "/.system_generated/subagents/" ++ c_id ++ ".json",
+    );
+    const real_root = try std.fs.path.join(allocator, &.{
+        abs, "brain", r_id, ".system_generated", "logs", "transcript_full.jsonl",
+    });
+    defer allocator.free(real_root);
+    try std.testing.expectError(
+        error.SessionPathNonCanonical,
+        familyPathsAlloc(allocator, io, tmp.dir, real_root, &reads, 64, 256),
+    );
+}
+
+test "resolveRootsAlloc matches canonicalized ANTIGRAVITY_APP_DATA_DIR to standard dual roots" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real_home/.gemini/antigravity/brain");
+    try tmp.dir.createDirPath(io, "real_home/.gemini/antigravity-cli/brain");
+    try tmp.dir.symLink(io, "real_home", "link_home", .{});
+    const abs = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(abs);
+    const link_home = try std.fs.path.join(allocator, &.{ abs, "link_home" });
+    defer allocator.free(link_home);
+    const real_app = try std.fs.path.join(
+        allocator,
+        &.{ abs, "real_home", ".gemini", "antigravity" },
+    );
+    defer allocator.free(real_app);
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", link_home);
+    try env.put("ANTIGRAVITY_APP_DATA_DIR", real_app);
+    var both = try resolveRootsAlloc(allocator, &env, io, tmp.dir);
+    defer both.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), both.brain_roots.len);
+    try std.testing.expect(std.mem.endsWith(u8, both.display_root, "/link_home/.gemini"));
+
+    try tmp.dir.deleteTree(io, "real_home/.gemini/antigravity-cli");
+    const missing_cli = try std.fs.path.join(
+        allocator,
+        &.{ abs, "real_home", ".gemini", "antigravity-cli" },
+    );
+    defer allocator.free(missing_cli);
+    try env.put("ANTIGRAVITY_APP_DATA_DIR", missing_cli);
+    var fallback = try resolveRootsAlloc(allocator, &env, io, tmp.dir);
+    defer fallback.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), fallback.brain_roots.len);
+    try std.testing.expect(std.mem.endsWith(u8, fallback.brain_roots[0], "/antigravity/brain"));
 }
