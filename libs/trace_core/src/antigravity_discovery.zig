@@ -2458,19 +2458,20 @@ test "search-only chmod 111 directories work for discovery and canonical log loo
         "brain/" ++ p_id ++ "/.system_generated",
     };
     var handles: [lock_paths.len]std.Io.Dir = undefined;
-    for (lock_paths, 0..) |lp, idx| {
-        handles[idx] = try tmp.dir.openDir(io, lp, .{});
-        try handles[idx].setPermissions(io, .fromMode(0o111));
-    }
+    var opened_count: usize = 0;
     defer {
-        var idx = lock_paths.len;
-        while (idx > 0) {
-            idx -= 1;
-            handles[idx].setPermissions(io, .fromMode(0o700)) catch |err| {
+        while (opened_count > 0) {
+            opened_count -= 1;
+            handles[opened_count].setPermissions(io, .fromMode(0o700)) catch |err| {
                 std.debug.panic("restore permissions: {t}", .{err});
             };
-            handles[idx].close(io);
+            handles[opened_count].close(io);
         }
+    }
+    for (lock_paths, 0..) |lp, idx| {
+        handles[idx] = try tmp.dir.openDir(io, lp, .{ .iterate = true });
+        opened_count = idx + 1;
+        try handles[idx].setPermissions(io, .fromMode(0o111));
     }
     const c_layout = PathIdentity.read(
         "brain/" ++ c_id ++ "/.system_generated/logs/transcript_full.jsonl",

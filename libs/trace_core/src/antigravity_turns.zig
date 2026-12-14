@@ -171,6 +171,7 @@ const PendingOpener = struct {
     origin: []const u8,
     body: []u8,
     occ_idx: ?usize = null,
+    invalid_usage: bool = false,
 
     fn deinit(self: *PendingOpener, allocator: std.mem.Allocator) void {
         freeOpt(allocator, self.timestamp);
@@ -219,6 +220,18 @@ pub const Machine = struct {
 
     pub fn setPendingOpenerOccurrence(self: *Machine, occ_idx: ?usize) void {
         if (self.pending_opener) |*opener| opener.occ_idx = occ_idx;
+    }
+
+    pub fn markPendingOpenerInvalidUsage(self: *Machine) void {
+        if (self.pending_opener) |*opener| opener.invalid_usage = true;
+    }
+
+    pub fn invalidateTurnUsage(self: *Machine, turn_pos: ?usize) void {
+        if (self.summary) return;
+        const pos = turn_pos orelse self.openTurnPos() orelse return;
+        if (pos < self.turn_summers.items.len) {
+            self.turn_summers.items[pos].invalid = true;
+        }
     }
 
     pub fn onUserInput(
@@ -399,6 +412,7 @@ pub const Machine = struct {
         }
         if (self.pending_opener) |*opener| {
             const opener_occ = opener.occ_idx;
+            const opener_invalid_usage = opener.invalid_usage;
             defer self.clearPendingOpener();
             const pos = try self.openTurn(
                 opener.step_index,
@@ -407,6 +421,9 @@ pub const Machine = struct {
                 opener.body,
             );
             if (!self.summary) {
+                if (opener_invalid_usage and pos < self.turn_summers.items.len) {
+                    self.turn_summers.items[pos].invalid = true;
+                }
                 if (opener_occ) |idx| {
                     if (idx < self.trace.occurrences.items.len) {
                         self.trace.occurrences.items[idx].turn_index = @intCast(pos + 1);

@@ -137,7 +137,7 @@ pub const AntigravityParser = struct {
         if (source == null or !isAntigravitySource(source.?)) {
             try self.warn(line_number, "Unknown Antigravity record source");
             const occ_idx = try self.appendOccurrence(ctx, null, rec_type, null, null, true, false);
-            try self.recordUnaccountableUsage(occ_idx, null, ctx, false);
+            _ = try self.recordUnaccountableUsage(occ_idx, null, ctx, false);
             return;
         }
         try self.checkTruncatedFields(root, line_number);
@@ -170,10 +170,11 @@ pub const AntigravityParser = struct {
         turn_pos: ?usize,
         ctx: RecordContext,
         always_emit: bool,
-    ) !void {
+    ) !bool {
         const quantity = usage_mod.read(ctx.root);
         if (quantity.present) {
             self.session_summer.invalid = true;
+            self.turns.invalidateTurnUsage(turn_pos);
             self.token_observation_count += 1;
         }
         if ((always_emit or quantity.present) and !self.summary and
@@ -186,6 +187,7 @@ pub const AntigravityParser = struct {
                 null;
             try self.recordTokenRow(occurrence_index, turn_pos, null, .final, model, quantity);
         }
+        return quantity.present;
     }
 
     fn handleMissingStepIndex(
@@ -196,7 +198,7 @@ pub const AntigravityParser = struct {
         try self.warn(ctx.line_number, "Antigravity record missing or negative step_index");
         const occ_idx = try self.appendOccurrence(ctx, null, ctx.rec_type, null, null, true, false);
         const is_planner = valid_source and std.mem.eql(u8, ctx.rec_type, "PLANNER_RESPONSE");
-        try self.recordUnaccountableUsage(occ_idx, null, ctx, is_planner);
+        _ = try self.recordUnaccountableUsage(occ_idx, null, ctx, is_planner);
     }
 
     fn dispatchRecord(self: *AntigravityParser, ctx: RecordContext) !void {
@@ -217,7 +219,7 @@ pub const AntigravityParser = struct {
             true,
             false,
         );
-        try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, false);
+        _ = try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, false);
     }
 
     pub fn finish(
@@ -297,7 +299,7 @@ pub const AntigravityParser = struct {
             false,
             visible,
         );
-        try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, false);
+        _ = try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, false);
     }
 
     fn applyPlanner(self: *AntigravityParser, ctx: RecordContext) !void {
@@ -367,7 +369,7 @@ pub const AntigravityParser = struct {
             true,
             false,
         );
-        try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, false);
+        _ = try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, false);
         try self.tools.finalizeNext(
             ctx.step_index.?,
             ctx.line_number,
@@ -396,7 +398,11 @@ pub const AntigravityParser = struct {
             false,
         );
         if (turn_pos == null) self.turns.setPendingOpenerOccurrence(occ_idx);
-        try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, false);
+        if (try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, false) and
+            turn_pos == null and ctx.content != null)
+        {
+            self.turns.markPendingOpenerInvalidUsage();
+        }
     }
 
     fn applyCheckpoint(self: *AntigravityParser, ctx: RecordContext) !void {
@@ -442,7 +448,7 @@ pub const AntigravityParser = struct {
             true,
             false,
         );
-        try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, false);
+        _ = try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, false);
     }
 
     fn appendOccurrence(
@@ -674,9 +680,14 @@ pub const AntigravityParser = struct {
     fn emitTokenEvents(self: *AntigravityParser) !void {
         const conflict = self.trace.session.lineage_conflict;
         for (self.pending_tokens.items) |row| {
+            const resolved_turn = row.turn_index orelse
+                if (row.occurrence_index < self.trace.occurrences.items.len)
+                    self.trace.occurrences.items[row.occurrence_index].turn_index
+                else
+                    null;
             var event = core.TokenEventRecord{
                 .occurrence_index = row.occurrence_index,
-                .turn_index = row.turn_index,
+                .turn_index = resolved_turn,
                 .has_total_usage = false,
                 .has_last_usage = row.quantity.present,
                 .usage_model = "per-request",
@@ -1835,4 +1846,67 @@ test "default parseSessionTrace without admission flags deleted parent transcrip
     try std.testing.expect(trace.session.lineage_conflict);
     try std.testing.expect(trace.antigravity_limitations.worker_parent_missing);
     try std.testing.expectEqualStrings("unplaced", trace.token_events.items[0].request_record.?);
+}
+
+test "unaccountable usage voids affected turn totals including pending opener and mid-turn" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const mid_turn =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"go\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":10,\"output_tokens\":5," ++
+        "\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"true\"}}]}\n" ++
+        "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"GENERIC\"," ++
+        "\"status\":\"DONE\",\"content\":\"ok\",\"input_tokens\":50,\"output_tokens\":2}\n" ++
+        "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":4,\"output_tokens\":1,\"content\":\"done\"}\n";
+    var t1 = try core.parseSessionTraceBytes(
+        io,
+        allocator,
+        "turn-void-generic.jsonl",
+        mid_turn,
+        0,
+        .{ .include_token_events = true },
+    );
+    defer t1.deinit(allocator);
+    try std.testing.expect(t1.session.total_tokens == null);
+    try std.testing.expect(t1.turns.items[0].total_tokens == null);
+
+    const missing_step_mid =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"go\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"RUNNING\",\"input_tokens\":10,\"output_tokens\":5}\n" ++
+        "{\"step_index\":-1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":3,\"output_tokens\":1}\n";
+    var t2 = try core.parseSessionTraceBytes(
+        io,
+        allocator,
+        "turn-void-unkeyed.jsonl",
+        missing_step_mid,
+        0,
+        .{ .include_token_events = true },
+    );
+    defer t2.deinit(allocator);
+    try std.testing.expect(t2.session.total_tokens == null);
+    try std.testing.expect(t2.turns.items[0].total_tokens == null);
+
+    const opener_usage =
+        "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"wake\",\"input_tokens\":7,\"output_tokens\":1}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":10,\"output_tokens\":5,\"content\":\"done\"}\n";
+    var t3 = try core.parseSessionTraceBytes(
+        io,
+        allocator,
+        "turn-void-opener.jsonl",
+        opener_usage,
+        0,
+        .{ .include_token_events = true },
+    );
+    defer t3.deinit(allocator);
+    try std.testing.expect(t3.session.total_tokens == null);
+    try std.testing.expect(t3.turns.items[0].total_tokens == null);
+    try std.testing.expectEqual(@as(?i64, 1), t3.token_events.items[0].turn_index);
 }
