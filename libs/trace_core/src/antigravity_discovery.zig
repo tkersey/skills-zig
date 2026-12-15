@@ -391,7 +391,7 @@ pub fn statPathKindNoSymlink(io: std.Io, dir: std.Io.Dir, path: []const u8) !?st
     return stat.kind;
 }
 
-fn pathTailMatches(real: []const u8, expected: []const []const u8) bool {
+pub fn pathTailMatches(real: []const u8, expected: []const []const u8) bool {
     var cur: []const u8 = real;
     var idx = expected.len;
     while (idx > 0) {
@@ -514,12 +514,20 @@ fn openSubdirChainFromDir(
         const next = opened catch |err| switch (err) {
             error.Canceled => return err,
             else => {
-                if (owns_cur) cur.close(io);
-                return switch (err) {
+                const res: PinnedDirResult = switch (err) {
                     error.FileNotFound => .absent,
                     error.NotDir, error.SymLinkLoop => .non_canonical,
+                    error.AccessDenied, error.PermissionDenied => blk: {
+                        const status = try checkChildExactCase(io, cur, seg);
+                        break :blk if (status == .mismatch)
+                            .non_canonical
+                        else
+                            .{ .unreadable = err };
+                    },
                     else => .{ .unreadable = err },
                 };
+                if (owns_cur) cur.close(io);
+                return res;
             },
         };
         if (owns_cur) cur.close(io);
@@ -550,11 +558,63 @@ pub fn openCanonicalSubdirChainFromDir(
     return openSubdirChainFromDir(io, start_dir, segments, iterate_leaf);
 }
 
+pub const ExactCaseStatus = enum { match, mismatch, unknown };
+
+pub fn scanChildExactCase(
+    io: std.Io,
+    dir: std.Io.Dir,
+    file_name: []const u8,
+) !ExactCaseStatus {
+    var opened = dir.openDir(io, ".", .{ .iterate = true }) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return .unknown,
+    };
+    defer opened.close(io);
+    var iter = opened.iterate();
+    var seen: usize = 0;
+    var saw_case_fold = false;
+    while (iter.next(io) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return .unknown,
+    }) |entry| {
+        if (std.mem.eql(u8, entry.name, file_name)) return .match;
+        if (std.ascii.eqlIgnoreCase(entry.name, file_name)) saw_case_fold = true;
+        seen += 1;
+        if (seen >= parent_probe_entries_max) return .unknown;
+    }
+    return if (saw_case_fold) .mismatch else .unknown;
+}
+
+pub fn checkChildExactCase(
+    io: std.Io,
+    dir: std.Io.Dir,
+    file_name: []const u8,
+) !ExactCaseStatus {
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = dir.realPath(io, &dir_buf) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return scanChildExactCase(io, dir, file_name),
+    };
+    const need_sep: usize = if (dir_len > 0 and dir_buf[dir_len - 1] != '/') 1 else 0;
+    if (dir_len + need_sep + file_name.len >= dir_buf.len) {
+        return scanChildExactCase(io, dir, file_name);
+    }
+    if (need_sep == 1) dir_buf[dir_len] = '/';
+    @memcpy(dir_buf[dir_len + need_sep ..][0..file_name.len], file_name);
+    const abs = dir_buf[0 .. dir_len + need_sep + file_name.len];
+    var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const real_len = std.Io.Dir.realPathFileAbsolute(io, abs, &real_buf) catch |err|
+        switch (err) {
+            error.Canceled => return err,
+            else => return scanChildExactCase(io, dir, file_name),
+        };
+    return if (pathTailMatches(real_buf[0..real_len], &.{file_name})) .match else .mismatch;
+}
+
 pub fn hasExactCaseChildDir(io: std.Io, parent: std.Io.Dir, name: []const u8) !bool {
     const kind = (try statPathKindNoSymlink(io, parent, name)) orelse return false;
     if (kind != .directory) return false;
-    if (try preOpenCaseMismatch(io, parent, name)) return false;
-    return true;
+    return (try checkChildExactCase(io, parent, name)) == .match;
 }
 
 pub fn openCanonicalSubdirChain(
@@ -589,25 +649,6 @@ const ByteBudget = struct {
     }
 };
 
-fn preOpenCaseMismatch(io: std.Io, dir: std.Io.Dir, file_name: []const u8) !bool {
-    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const dir_len = dir.realPath(io, &dir_buf) catch |err| switch (err) {
-        error.Canceled => return err,
-        else => return false,
-    };
-    const need_sep: usize = if (dir_len > 0 and dir_buf[dir_len - 1] != '/') 1 else 0;
-    if (dir_len + need_sep + file_name.len > dir_buf.len) return false;
-    if (need_sep == 1) dir_buf[dir_len] = '/';
-    @memcpy(dir_buf[dir_len + need_sep ..][0..file_name.len], file_name);
-    const abs = dir_buf[0 .. dir_len + need_sep + file_name.len];
-    var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const real_len = std.Io.Dir.realPathFileAbsolute(io, abs, &real_buf) catch |err| switch (err) {
-        error.Canceled => return err,
-        else => return false,
-    };
-    return !pathTailMatches(real_buf[0..real_len], &.{file_name});
-}
-
 fn openRegularInPinnedDir(
     io: std.Io,
     dir: std.Io.Dir,
@@ -620,7 +661,7 @@ fn openRegularInPinnedDir(
             else => return .{ .unreadable = null },
         };
     if (pre.kind != .file) return .{ .non_regular = pre.mtime.nanoseconds };
-    if (try preOpenCaseMismatch(io, dir, file_name)) {
+    if ((try checkChildExactCase(io, dir, file_name)) == .mismatch) {
         return .{ .non_regular = pre.mtime.nanoseconds };
     }
     const file = dir.openFile(io, file_name, .{
@@ -1356,6 +1397,19 @@ fn hashOptMtime(hasher: *std.crypto.hash.sha2.Sha256, mtime_ns: ?i128) void {
     }
 }
 
+fn finishUnresolvedRoot(
+    allocator: std.mem.Allocator,
+    hashers: *AncestryHashers,
+    ancestors: []const []const u8,
+    unreadable: bool,
+    result: *Discovery,
+) !void {
+    hashers.apply(result);
+    result.parent_cycle = true;
+    if (unreadable) result.ancestor_unreadable = true;
+    try copyAncestors(allocator, &result.ancestor_ids, ancestors);
+}
+
 fn resolveRootSession(
     io: std.Io,
     dir: std.Io.Dir,
@@ -1379,9 +1433,7 @@ fn resolveRootSession(
     for (0..ancestry_depth_max) |_| {
         if (containsSlice(visited.items, current)) {
             hashers.noteTag("\x00hop-cycle\x00", current);
-            hashers.apply(result);
-            result.parent_cycle = true;
-            return;
+            return finishUnresolvedRoot(allocator, &hashers, visited.items[1..], false, result);
         }
         try visited.ensureUnusedCapacity(allocator, 1);
         visited.appendAssumeCapacity(try allocator.dupe(u8, current));
@@ -1399,12 +1451,13 @@ fn resolveRootSession(
         if (next_step.transcript_absent) result.parent_transcript_absent = true;
         switch (next_step.action) {
             .reached_root => break,
-            .conflict => {
-                hashers.apply(result);
-                result.parent_cycle = true;
-                if (next_step.unreadable) result.ancestor_unreadable = true;
-                return;
-            },
+            .conflict => return finishUnresolvedRoot(
+                allocator,
+                &hashers,
+                visited.items[1..],
+                next_step.unreadable,
+                result,
+            ),
             .ascend => {
                 const next_copy = try allocator.dupe(u8, next_step.next_parent.?);
                 allocator.free(current);
@@ -1413,9 +1466,11 @@ fn resolveRootSession(
         }
     } else {
         hashers.noteTag("\x00hop-depth-limit\x00", current);
-        hashers.apply(result);
-        result.parent_cycle = true;
-        return;
+        if (!containsSlice(visited.items, current)) {
+            try visited.ensureUnusedCapacity(allocator, 1);
+            visited.appendAssumeCapacity(try allocator.dupe(u8, current));
+        }
+        return finishUnresolvedRoot(allocator, &hashers, visited.items[1..], false, result);
     }
     hashers.apply(result);
     try copyAncestors(allocator, &result.ancestor_ids, visited.items[1..]);
@@ -1834,7 +1889,8 @@ fn finishUnreadableHint(
 
 fn headerLineCap(line_num: usize, line_end_offset: usize) usize {
     if (line_num == 0) return parent_header_line_max;
-    return claude_parser.prefix_bytes_max -| line_end_offset;
+    if (line_num >= claude_parser.prefix_lines_max) return 0;
+    return claude_parser.prefix_bytes_max -| line_end_offset -| 1;
 }
 
 fn finishDecidedHint(
@@ -1864,6 +1920,7 @@ fn readFirstRecordHintsAlloc(
 ) !TranscriptHint {
     const max_total: ?usize = if (budget.limit != null) budget.remaining() else null;
     const input_cap = headerInputCap(max_total);
+    const budget_bound = max_total != null and max_total.? <= parent_header_line_max +| 1;
     var raw = file.reader(io, &.{});
     var input = try core.SessionInput.init(allocator, log_path, &raw.interface, input_cap);
     defer input.deinit(allocator);
@@ -1873,7 +1930,7 @@ fn readFirstRecordHintsAlloc(
     var saw_neutral_first = false;
     var line_end_offset: usize = 0;
     var line_num: usize = 0;
-    while (line_num <= input_cap) : (line_num += 1) {
+    while (line_num <= claude_parser.prefix_lines_max) : (line_num += 1) {
         const max_line = headerLineCap(line_num, line_end_offset);
         const line = reader.nextLineAlloc(allocator, max_line, max_total) catch |err| {
             return handleHeaderReadError(
@@ -1882,6 +1939,7 @@ fn readFirstRecordHintsAlloc(
                 &input,
                 budget,
                 max_total,
+                budget_bound,
                 &hasher,
                 mtime_ns,
                 reader.bytes_consumed,
@@ -1894,19 +1952,12 @@ fn readFirstRecordHintsAlloc(
         defer allocator.free(owned.bytes);
         hashFramedLine(&hasher, owned.bytes, owned.had_newline);
         line_end_offset +|= owned.bytes.len + 1;
-        if (line_num >= 1 and line_end_offset > claude_parser.prefix_bytes_max) {
+        if (!claude_parser.withinPrefix(line_num + 1, line_end_offset)) {
             return finishUnreadableHint(budget, &hasher, mtime_ns, reader.bytes_consumed);
         }
         const trimmed = std.mem.trim(u8, owned.bytes, " \t\r\n");
         if (trimmed.len == 0) continue;
-        const within = claude_parser.withinPrefix(line_num + 1, line_end_offset);
-        switch (try classifyHintLineAlloc(
-            allocator,
-            trimmed,
-            line_num + 1,
-            within,
-            saw_neutral_first,
-        )) {
+        switch (try classifyHintLineAlloc(allocator, trimmed, line_num + 1, saw_neutral_first)) {
             .skip => {},
             .neutral => saw_neutral_first = true,
             .unreadable => {
@@ -1945,6 +1996,7 @@ fn handleHeaderReadError(
     input: *const core.SessionInput,
     budget: *ByteBudget,
     max_total: ?usize,
+    budget_bound: bool,
     hasher: *std.crypto.hash.sha2.Sha256,
     mtime_ns: i128,
     bytes_consumed: usize,
@@ -1953,7 +2005,7 @@ fn handleHeaderReadError(
     if (raw_err) |io_err| if (io_err == error.Canceled) return error.Canceled;
     const mapped = input.sourceError(err);
     if (err == error.ByteBudgetExceeded) return error.SessionInputByteBoundExceeded;
-    if (mapped == error.CompressedSessionInputByteBoundExceeded) {
+    if (mapped == error.CompressedSessionInputByteBoundExceeded and budget_bound) {
         return error.SessionInputByteBoundExceeded;
     }
     const charged = if (max_total) |lim| @min(bytes_consumed, lim) else bytes_consumed;
@@ -1971,7 +2023,6 @@ fn classifyHintLineAlloc(
     allocator: std.mem.Allocator,
     trimmed: []const u8,
     line_number: usize,
-    within_prefix: bool,
     saw_neutral_first: bool,
 ) !LineHintResult {
     var parsed = std.json.parseFromSlice(
@@ -1981,11 +2032,10 @@ fn classifyHintLineAlloc(
         .{},
     ) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return if (within_prefix) .neutral else .unreadable,
+        else => return .neutral,
     };
     defer parsed.deinit();
     const obj = valueObject(parsed.value) orelse return .skip;
-    if (!within_prefix) return .unreadable;
     const sig = claude_parser.signature(obj, line_number);
     switch (sig) {
         .codex, .claude, .pi => return .unreadable,
@@ -2775,7 +2825,66 @@ test "search-only chmod 111 directories work for discovery and canonical log loo
     }
 }
 
-test "ancestor header parity accepts >256 skipped lines before EOF and rejects late objects" {
+fn writeThreeLevelStub(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    r_id: []const u8,
+    m_id: []const u8,
+    g_id: []const u8,
+) !void {
+    for ([_][]const u8{ r_id, m_id, g_id }) |id| {
+        const logs = try std.fmt.allocPrint(allocator, "brain/{s}/.system_generated/logs", .{id});
+        defer allocator.free(logs);
+        try dir.createDirPath(io, logs);
+        const subs = try std.fmt.allocPrint(
+            allocator,
+            "brain/{s}/.system_generated/subagents",
+            .{id},
+        );
+        defer allocator.free(subs);
+        try dir.createDirPath(io, subs);
+    }
+    const r_log = try std.fmt.allocPrint(
+        allocator,
+        "brain/{s}/.system_generated/logs/transcript_full.jsonl",
+        .{r_id},
+    );
+    defer allocator.free(r_log);
+    try dir.writeFile(io, .{
+        .sub_path = r_log,
+        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+            "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"root\"}\n",
+    });
+    const r_sub = try std.fmt.allocPrint(
+        allocator,
+        "brain/{s}/.system_generated/subagents/{s}.json",
+        .{ r_id, m_id },
+    );
+    defer allocator.free(r_sub);
+    const r_sub_body = try std.fmt.allocPrint(
+        allocator,
+        "{{\"conversationId\":\"{s}\"}}\n",
+        .{m_id},
+    );
+    defer allocator.free(r_sub_body);
+    try dir.writeFile(io, .{ .sub_path = r_sub, .data = r_sub_body });
+    const m_sub = try std.fmt.allocPrint(
+        allocator,
+        "brain/{s}/.system_generated/subagents/{s}.json",
+        .{ m_id, g_id },
+    );
+    defer allocator.free(m_sub);
+    const m_sub_body = try std.fmt.allocPrint(
+        allocator,
+        "{{\"conversationId\":\"{s}\"}}\n",
+        .{g_id},
+    );
+    defer allocator.free(m_sub_body);
+    try dir.writeFile(io, .{ .sub_path = m_sub, .data = m_sub_body });
+}
+
+test "ancestor header parity rejects >256 skipped lines and exact 4 MiB unterminated blanks" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -2783,56 +2892,45 @@ test "ancestor header parity accepts >256 skipped lines before EOF and rejects l
     const r_id = "60000000-0000-4000-8000-0000000000c1";
     const m_id = "60000000-0000-4000-8000-0000000000c2";
     const g_id = "60000000-0000-4000-8000-0000000000c3";
-    for ([_][]const u8{ r_id, m_id, g_id }) |id| {
-        const logs = try std.fmt.allocPrint(allocator, "brain/{s}/.system_generated/logs", .{id});
-        defer allocator.free(logs);
-        try tmp.dir.createDirPath(io, logs);
-        const subs = try std.fmt.allocPrint(
-            allocator,
-            "brain/{s}/.system_generated/subagents",
-            .{id},
-        );
-        defer allocator.free(subs);
-        try tmp.dir.createDirPath(io, subs);
-    }
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "brain/" ++ r_id ++ "/.system_generated/logs/transcript_full.jsonl",
-        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
-            "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"root\"}\n",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "brain/" ++ r_id ++ "/.system_generated/subagents/" ++ m_id ++ ".json",
-        .data = "{\"conversationId\":\"" ++ m_id ++ "\"}\n",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "brain/" ++ m_id ++ "/.system_generated/subagents/" ++ g_id ++ ".json",
-        .data = "{\"conversationId\":\"" ++ g_id ++ "\"}\n",
-    });
+    try writeThreeLevelStub(io, tmp.dir, allocator, r_id, m_id, g_id);
     const m_log = "brain/" ++ m_id ++ "/.system_generated/logs/transcript_full.jsonl";
     const g_layout = PathIdentity.read(
         "brain/" ++ g_id ++ "/.system_generated/logs/transcript_full.jsonl",
     );
-    var lines_260: [3 * 260]u8 = undefined;
-    for (0..260) |i| @memcpy(lines_260[i * 3 .. i * 3 + 3], "[]\n");
-    try tmp.dir.writeFile(io, .{ .sub_path = m_log, .data = &lines_260 });
-    var d_ok = try readDiscovery(io, tmp.dir, allocator, g_layout, m_id, false, null);
-    defer d_ok.deinit(allocator);
-    try std.testing.expect(!d_ok.parent_cycle);
-    try std.testing.expectEqualStrings(r_id, d_ok.root_session_id.?);
+    var lines_257: [3 * (claude_parser.prefix_lines_max + 1)]u8 = undefined;
+    for (0..claude_parser.prefix_lines_max + 1) |i| @memcpy(lines_257[i * 3 .. i * 3 + 3], "[]\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = m_log, .data = &lines_257 });
+    var d_257 = try readDiscovery(io, tmp.dir, allocator, g_layout, m_id, false, null);
+    defer d_257.deinit(allocator);
+    try std.testing.expect(d_257.parent_cycle and d_257.ancestor_unreadable);
+    var t_257 = try core.parseSessionTrace(io, tmp.dir, allocator, m_log, .{});
+    defer t_257.deinit(allocator);
+    try std.testing.expect(t_257.session.lineage_conflict);
+    try std.testing.expect(t_257.antigravity_limitations.worker_parent_unread);
 
-    const late_obj = try std.fmt.allocPrint(
-        allocator,
-        "{s}{{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
-            "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"late\"}}\n",
-        .{lines_260[0 .. 3 * claude_parser.prefix_lines_max]},
-    );
-    defer allocator.free(late_obj);
-    try tmp.dir.writeFile(io, .{ .sub_path = m_log, .data = late_obj });
-    var d_late = try readDiscovery(io, tmp.dir, allocator, g_layout, m_id, false, null);
-    defer d_late.deinit(allocator);
-    try std.testing.expect(d_late.parent_cycle);
-    try std.testing.expect(d_late.ancestor_unreadable);
-    try std.testing.expect(d_late.root_session_id == null);
+    const exact_unterm = try allocator.alloc(u8, claude_parser.prefix_bytes_max);
+    defer allocator.free(exact_unterm);
+    exact_unterm[0] = '\n';
+    @memset(exact_unterm[1..], ' ');
+    try tmp.dir.writeFile(io, .{ .sub_path = m_log, .data = exact_unterm });
+    var d_unterm = try readDiscovery(io, tmp.dir, allocator, g_layout, m_id, false, null);
+    defer d_unterm.deinit(allocator);
+    try std.testing.expect(d_unterm.parent_cycle and d_unterm.ancestor_unreadable);
+    var t_unterm = try core.parseSessionTrace(io, tmp.dir, allocator, m_log, .{});
+    defer t_unterm.deinit(allocator);
+    try std.testing.expect(t_unterm.session.lineage_conflict);
+    try std.testing.expect(t_unterm.antigravity_limitations.worker_parent_unread);
+
+    exact_unterm[exact_unterm.len - 1] = '\n';
+    try tmp.dir.writeFile(io, .{ .sub_path = m_log, .data = exact_unterm });
+    var d_term = try readDiscovery(io, tmp.dir, allocator, g_layout, m_id, false, null);
+    defer d_term.deinit(allocator);
+    try std.testing.expect(!d_term.parent_cycle);
+    try std.testing.expectEqualStrings(r_id, d_term.root_session_id.?);
+    var t_term = try core.parseSessionTrace(io, tmp.dir, allocator, m_log, .{});
+    defer t_term.deinit(allocator);
+    try std.testing.expect(!t_term.session.lineage_conflict);
+    try std.testing.expectEqualStrings(r_id, t_term.session.root_session_id.?);
     try std.testing.expectEqual(jsonl_core.default_max_line_bytes, parent_header_line_max);
 }
 
@@ -3187,4 +3285,142 @@ test "ancestor header digest distinguishes blanks, NUL framing, and variant file
     try std.testing.expect(
         !std.mem.eql(u8, &d_full.ancestry_digest.?, &d_compact.ancestry_digest.?),
     );
+}
+
+test "headerLineCap stays within prefix budget and handleHeaderReadError checks budget_bound" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const big = try allocator.alloc(u8, claude_parser.prefix_bytes_max + 4096);
+    defer allocator.free(big);
+    big[0] = '\n';
+    @memset(big[1..], 'a');
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.jsonl", .data = big });
+    var file = try tmp.dir.openFile(io, "big.jsonl", .{});
+    defer file.close(io);
+    var exact_budget = ByteBudget{ .limit = claude_parser.prefix_bytes_max };
+    var hint = try readFirstRecordHintsAlloc(io, allocator, "big.jsonl", file, 0, &exact_budget);
+    defer hint.deinit(allocator);
+    try std.testing.expect(hint.kind == .unreadable);
+    try std.testing.expectEqual(claude_parser.prefix_bytes_max, exact_budget.used);
+
+    var dummy_src = std.Io.Reader.fixed("");
+    var input = try core.SessionInput.init(allocator, "c.jsonl.zst", &dummy_src, 1024);
+    defer input.deinit(allocator);
+    input.compressed.?.err = error.CompressedSessionInputByteBoundExceeded;
+    var unbounded = ByteBudget{ .limit = null };
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var deg = try handleHeaderReadError(
+        error.ReadFailed,
+        null,
+        &input,
+        &unbounded,
+        null,
+        false,
+        &hasher,
+        0,
+        64,
+    );
+    defer deg.deinit(allocator);
+    try std.testing.expect(deg.kind == .unreadable);
+    var tight = ByteBudget{ .limit = 1024 };
+    try std.testing.expectError(
+        error.SessionInputByteBoundExceeded,
+        handleHeaderReadError(
+            error.ReadFailed,
+            null,
+            &input,
+            &tight,
+            1024,
+            true,
+            &hasher,
+            0,
+            64,
+        ),
+    );
+}
+
+test "resolveRootSession preserves ancestor_ids on cycles and conflicts for Admission" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const r_id = "66000000-0000-4000-8000-000000000001";
+    const m_id = "66000000-0000-4000-8000-000000000002";
+    const g_id = "66000000-0000-4000-8000-000000000003";
+    try writeThreeLevelStub(io, tmp.dir, allocator, r_id, m_id, g_id);
+    const r_log = "brain/" ++ r_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    const m_log = "brain/" ++ m_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    const g_log = "brain/" ++ g_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ m_id ++ "/.system_generated/subagents/" ++ r_id ++ ".json",
+        .data = "{\"conversationId\":\"" ++ r_id ++ "\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = r_log,
+        .data = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+            "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ m_id ++ " content=x\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = m_log,
+        .data = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+            "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ r_id ++ " content=x\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = g_log,
+        .data = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+            "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ m_id ++ " content=x\"}\n",
+    });
+    var adm = try core.Admission.initAlloc(allocator, &.{ m_log, g_log });
+    defer adm.deinit(allocator);
+    var trace = try core.parseSessionTrace(io, tmp.dir, allocator, g_log, .{ .admission = &adm });
+    defer trace.deinit(allocator);
+    try std.testing.expect(trace.session.lineage_conflict);
+    try std.testing.expect(trace.antigravity_limitations.worker_parent_missing);
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        trace.antigravity_discovery.?.ancestor_ids.items.len,
+    );
+}
+
+test "openCanonicalSubdirChainFromDir maps unreadable wrong-case dir to non_canonical" {
+    if (builtin.os.tag == .windows) return;
+    if (std.c.geteuid() == 0) return;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "Logs");
+    const case_insensitive = (try statPathKindNoSymlink(io, tmp.dir, "logs")) == .directory;
+    if (!case_insensitive) return;
+    var dir = try tmp.dir.openDir(io, "Logs", .{ .iterate = true });
+    defer {
+        dir.setPermissions(io, .fromMode(0o700)) catch |err| {
+            std.debug.panic("restore permissions: {t}", .{err});
+        };
+        dir.close(io);
+    }
+    try dir.setPermissions(io, .fromMode(0o000));
+    const res = try openCanonicalSubdirChainFromDir(io, tmp.dir, &.{"logs"}, false);
+    switch (res) {
+        .non_canonical => {},
+        .opened => |d| {
+            var opened = d;
+            opened.close(io);
+            return error.TestUnexpectedResult;
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try dir.setPermissions(io, .fromMode(0o111));
+    const iter_res = try openCanonicalSubdirChainFromDir(io, tmp.dir, &.{"logs"}, true);
+    switch (iter_res) {
+        .non_canonical => {},
+        .opened => |d| {
+            var opened = d;
+            opened.close(io);
+            return error.TestUnexpectedResult;
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(!(try hasExactCaseChildDir(io, tmp.dir, "logs")));
 }

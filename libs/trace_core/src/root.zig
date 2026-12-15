@@ -115,6 +115,7 @@ pub const Admission = struct {
 pub const StreamMetrics = struct {
     bytes_read: usize = 0,
     lines_seen: usize = 0,
+    prefix_exhausted: bool = false,
 };
 
 pub const RawTraceEvent = struct {
@@ -965,7 +966,6 @@ pub const DiscoveryPrefix = struct {
     bytes: []u8,
     parse_len: usize,
     prefix_exhausted: bool = false,
-    bytes_exhausted: bool = false,
 
     pub fn deinit(self: *DiscoveryPrefix, allocator: std.mem.Allocator) void {
         allocator.free(self.bytes);
@@ -995,7 +995,6 @@ pub fn readDiscoveryPrefixAlloc(
     var offset: usize = 0;
     var parse_end: usize = 0;
     var prefix_exhausted = false;
-    var bytes_exhausted = false;
     var claude_seen = false;
     var lines_left = claude_parser.prefix_lines_max + 1;
     while (lines_left > 0) : (lines_left -= 1) {
@@ -1003,7 +1002,6 @@ pub fn readDiscoveryPrefixAlloc(
         const next = lines.next() catch |err| switch (err) {
             error.LineTooLong => if (lines.line_number == 0) return err else {
                 prefix_exhausted = true;
-                bytes_exhausted = true;
                 break;
             },
             else => return err,
@@ -1012,9 +1010,6 @@ pub fn readDiscoveryPrefixAlloc(
         offset +|= record.bytes.len + 1;
         if (!claude_parser.withinPrefix(record.number, offset)) {
             prefix_exhausted = true;
-            if (record.number > 1 and offset > claude_parser.prefix_bytes_max) {
-                bytes_exhausted = true;
-            }
             break;
         }
         parse_end = offset;
@@ -1041,7 +1036,6 @@ pub fn readDiscoveryPrefixAlloc(
         .bytes = bytes,
         .parse_len = parse_len,
         .prefix_exhausted = prefix_exhausted,
-        .bytes_exhausted = bytes_exhausted,
     };
 }
 
@@ -1108,7 +1102,7 @@ pub fn parseSessionTraceReaderWithVisitorMetrics(
             io,
             source_mtime_ns,
             metrics.bytes_read,
-            metrics.lines_seen,
+            metrics.prefix_exhausted,
         ),
         .codex, .none => {
             try suppressCoveredSnapshots(allocator, &trace.token_events);
@@ -1266,12 +1260,14 @@ fn parseSessionLines(
     var scratch = ParseScratch.init(allocator);
     defer scratch.deinit();
     var line_end_offset: usize = 0;
+    var prefix_exhausted = false;
     var lines = try jsonl_stream.Stream.init(allocator, reader, .{});
     defer lines.deinit();
     while (try lines.next()) |record| {
         defer scratch.reset();
         try visit(context, record.bytes, record.number);
         line_end_offset +|= record.bytes.len + 1;
+        if (!claude_parser.withinPrefix(record.number, line_end_offset)) prefix_exhausted = true;
         const line = std.mem.trim(u8, record.bytes, " \t\r\n");
         if (line.len == 0) continue;
         if (state.decided == .codex and state.codex_vote and
@@ -1300,8 +1296,22 @@ fn parseSessionLines(
         state.decided = .codex;
         try sinks.replay(parser, &state);
     }
-    metrics.* = .{ .bytes_read = lines.bytes_read, .lines_seen = lines.line_number };
-    return resolveFinalSource(trace, &state);
+    return finishParsedLines(trace, &state, metrics, &lines, prefix_exhausted);
+}
+
+fn finishParsedLines(
+    trace: *CanonicalSessionTrace,
+    state: *const SourceState,
+    metrics: *StreamMetrics,
+    lines: *const jsonl_stream.Stream,
+    prefix_exhausted: bool,
+) !TraceSource {
+    metrics.* = .{
+        .bytes_read = lines.bytes_read,
+        .lines_seen = lines.line_number,
+        .prefix_exhausted = prefix_exhausted,
+    };
+    return resolveFinalSource(trace, state);
 }
 
 fn dispatchParsedLine(
@@ -2680,7 +2690,7 @@ pub fn parseSessionSummaryTraceReaderWithVisitorMetrics(
             io,
             source_mtime_ns,
             metrics.bytes_read,
-            metrics.lines_seen,
+            metrics.prefix_exhausted,
         ),
         .codex, .none => try parser.finish(io, source_mtime_ns, options),
     }

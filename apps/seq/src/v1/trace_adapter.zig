@@ -1050,9 +1050,6 @@ fn parseDiscoveryLine(
     stat: std.Io.File.Stat,
     options: Options,
 ) !trace_core.CanonicalSessionTrace {
-    const prefix_bytes_exhausted = prefix.bytes_exhausted or
-        (prefix.prefix_exhausted and !SessionInput.isCompressed(path) and
-            stat.size > trace_core.claude_parser.prefix_bytes_max);
     var reader = std.Io.Reader.fixed(prefix.parsed());
     return trace_core.parseSessionSummaryTraceReader(
         io,
@@ -1070,7 +1067,7 @@ fn parseDiscoveryLine(
             .max_input_bytes = options.discovery_prefix_limit,
             .include_session_edges = false,
             .discovery_prefix = true,
-            .discovery_prefix_exhausted = prefix_bytes_exhausted,
+            .discovery_prefix_exhausted = prefix.prefix_exhausted,
         },
     ) catch |err| return switch (err) {
         error.SessionInputByteBoundExceeded => error.ObservationDiscoveryByteBoundExceeded,

@@ -1001,3 +1001,87 @@ test "familyPathsAlloc agrees symmetrically on corrupt and blank-exhausted middl
     try testing.expectEqual(@as(usize, 2), fam_m2.items.len);
     try testing.expectEqual(@as(usize, 2), fam_g2.items.len);
 }
+
+fn zstdRepeatedNewlinesAlloc(alloc: std.mem.Allocator, count: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, &.{ 0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x58 });
+    var rem = count;
+    while (rem > 0) {
+        const block_len: usize = @min(rem, 128 * 1024);
+        rem -= block_len;
+        const last: u24 = if (rem == 0) 1 else 0;
+        const header: u24 = (@as(u24, @intCast(block_len)) << 3) | (1 << 1) | last;
+        try out.appendSlice(alloc, &.{
+            @truncate(header),
+            @truncate(header >> 8),
+            @truncate(header >> 16),
+            '\n',
+        });
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test "discovery prefix agrees with full parse on line-257 malformed and compressed >4MiB blanks" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFixtureFile(tmp.dir, root_rel, fx_root);
+    try writeFixtureFile(tmp.dir, root_sidecar_rel, fx_root_sidecar);
+    try writeFixtureFile(tmp.dir, worker_sidecar_rel, fx_worker_sidecar);
+    try writeFixtureFile(tmp.dir, sub_rel, fx_sub);
+
+    var late_bad: [trace_core.claude_parser.prefix_lines_max + 9]u8 = @splat('\n');
+    @memcpy(late_bad[trace_core.claude_parser.prefix_lines_max..], "not-json\n");
+    try writeFixtureFile(tmp.dir, worker_rel, &late_bad);
+    var id_plain = try trace_adapter.discoverSessionIdentity(
+        testing.io,
+        tmp.dir,
+        allocator,
+        worker_rel,
+        .{},
+        null,
+    );
+    defer id_plain.deinit(allocator);
+    try testing.expect(id_plain.lineage_conflict);
+    try testing.expect(id_plain.root_session_id == null);
+    var reads_m = native.DiscoveryReads{};
+    var fam_m = (try native.antigravityFamilyPathsAlloc(
+        allocator,
+        testing.io,
+        tmp.dir,
+        worker_rel,
+        &reads_m,
+    )).?;
+    defer native.freePaths(allocator, &fam_m);
+    try testing.expectEqual(@as(usize, 2), fam_m.items.len);
+
+    try tmp.dir.deleteFile(testing.io, worker_rel);
+    const worker_zst = worker_rel ++ ".zst";
+    const zst_blanks = try zstdRepeatedNewlinesAlloc(
+        allocator,
+        trace_core.claude_parser.prefix_bytes_max + 4096,
+    );
+    defer allocator.free(zst_blanks);
+    try writeFixtureFile(tmp.dir, worker_zst, zst_blanks);
+    var id_zst = try trace_adapter.discoverSessionIdentity(
+        testing.io,
+        tmp.dir,
+        allocator,
+        worker_zst,
+        .{},
+        null,
+    );
+    defer id_zst.deinit(allocator);
+    try testing.expect(id_zst.lineage_conflict);
+    try testing.expect(id_zst.root_session_id == null);
+    var reads_z = native.DiscoveryReads{};
+    var fam_z = (try native.antigravityFamilyPathsAlloc(
+        allocator,
+        testing.io,
+        tmp.dir,
+        worker_zst,
+        &reads_z,
+    )).?;
+    defer native.freePaths(allocator, &fam_z);
+    try testing.expectEqual(@as(usize, 2), fam_z.items.len);
+}

@@ -197,7 +197,11 @@ pub const AntigravityParser = struct {
                 self.trace.session.model
             else
                 null;
-            try self.recordTokenRow(occurrence_index, turn_pos, null, .final, model, quantity);
+            const emit_qty = if (quantity.present)
+                quantity
+            else
+                usage_mod.Quantity{ .present = false, .state = .invalid };
+            try self.recordTokenRow(occurrence_index, turn_pos, null, .final, model, emit_qty);
         }
     }
 
@@ -295,15 +299,13 @@ pub const AntigravityParser = struct {
         io: std.Io,
         source_mtime_ns: i128,
         transcript_bytes_read: usize,
-        transcript_lines_seen: usize,
+        transcript_prefix_exhausted: bool,
     ) !void {
         const layout = PathIdentity.read(self.trace.session.path);
         const header_unreadable = layout.canonical_layout and self.trace.source_unparsed and
             (self.trace.warnings.items.len > 0 or
                 self.options.discovery_prefix_exhausted or
-                (transcript_lines_seen > 1 and
-                    transcript_bytes_read > claude_parser.prefix_bytes_max) or
-                transcript_bytes_read > discovery_mod.parent_header_line_max);
+                transcript_prefix_exhausted);
         if (layout.is_compact) {
             try self.warn(1, "Antigravity compact transcript.jsonl may contain truncated fields");
         }
@@ -398,7 +400,10 @@ pub const AntigravityParser = struct {
         const model = stringField(ctx.root, "model");
         if (model) |m| try replaceOpt(self.allocator, &self.trace.session.model, m);
         const quantity = usage_mod.read(ctx.root);
-        const sum_qty = summerQuantity(finality, quantity);
+        const sum_qty: usage_mod.Quantity = if (finality == .unknown or !quantity.usable())
+            .{ .present = true, .state = .invalid }
+        else
+            quantity;
         self.session_summer.add(sum_qty);
         const tool_calls: []const std.json.Value = if (ctx.root.get("tool_calls")) |raw|
             if (valueArray(raw)) |arr| arr.items else &.{}
@@ -2293,7 +2298,8 @@ test "usage-bearing GENERIC taints queued pending_opener and usageless unkeyed p
     defer unkeyed.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), unkeyed.token_events.items.len);
     try std.testing.expect(unkeyed.token_events.items[1].request_key == null);
-    try std.testing.expectEqualStrings("missing", unkeyed.token_events.items[1].quantity_state.?);
+    try std.testing.expect(!unkeyed.token_events.items[1].has_last_usage);
+    try std.testing.expectEqualStrings("invalid", unkeyed.token_events.items[1].quantity_state.?);
     try std.testing.expect(unkeyed.session.total_tokens == null);
     try std.testing.expect(unkeyed.turns.items[0].total_tokens == null);
 }
@@ -2357,4 +2363,59 @@ test "multi-level deleted root ancestor and corrupt unparsed canonical transcrip
     try std.testing.expect(m_bad.session.lineage_conflict);
     try std.testing.expect(m_bad.antigravity_limitations.worker_parent_unread);
     try std.testing.expect(m_bad.session.root_session_id == null);
+}
+
+test "keyed usageless PLANNER_RESPONSE voids totals while usageless CHECKPOINT keeps them" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const missing_planner =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"go\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":5,\"cache_read_tokens\":15,\"output_tokens\":10," ++
+        "\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"true\"}}]}\n" ++
+        "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"GENERIC\",\"status\":\"DONE\"}\n" ++
+        "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"content\":\"Worker finished.\"}\n";
+    var mp = try core.parseSessionTraceBytes(io, allocator, "mp.jsonl", missing_planner, 0, .{
+        .include_token_events = true,
+    });
+    defer mp.deinit(allocator);
+    try std.testing.expect(mp.session.total_tokens == null);
+    try std.testing.expect(mp.turns.items[0].total_tokens == null);
+    try std.testing.expectEqual(@as(usize, 2), mp.token_events.items.len);
+    try std.testing.expect(!mp.token_events.items[1].has_last_usage);
+    try std.testing.expectEqualStrings("missing", mp.token_events.items[1].quantity_state.?);
+
+    const dup_usageless =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"go\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":10,\"output_tokens\":5}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"content\":\"dup\"}\n";
+    var dup = try core.parseSessionTraceBytes(io, allocator, "dup-u.jsonl", dup_usageless, 0, .{
+        .include_token_events = true,
+    });
+    defer dup.deinit(allocator);
+    try std.testing.expect(dup.session.total_tokens == null);
+    try std.testing.expect(dup.turns.items[0].total_tokens == null);
+    try std.testing.expectEqual(@as(usize, 2), dup.token_events.items.len);
+    try std.testing.expect(dup.token_events.items[1].request_key == null);
+    try std.testing.expect(!dup.token_events.items[1].has_last_usage);
+    try std.testing.expectEqualStrings("invalid", dup.token_events.items[1].quantity_state.?);
+
+    const bare_ckpt =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"go\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":10,\"output_tokens\":5}\n" ++
+        "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\"}\n";
+    var ck = try core.parseSessionTraceBytes(io, allocator, "ck.jsonl", bare_ckpt, 0, .{
+        .include_token_events = true,
+    });
+    defer ck.deinit(allocator);
+    try std.testing.expectEqual(@as(?i64, 15), ck.session.total_tokens);
+    try std.testing.expectEqual(@as(?i64, 15), ck.turns.items[0].total_tokens);
+    try std.testing.expectEqual(@as(usize, 1), ck.token_events.items.len);
 }
