@@ -2081,6 +2081,9 @@ const StreamingGraphState = struct {
             const read = parsed < self.corpus_entries.items.len and
                 self.corpus_entries.items[parsed].path_index == item.path_index;
             if (read or !item.identity.repo_matches) continue;
+            if (seq.trace_adapter.adapterIdForSource(item.identity.source)) |vote| {
+                try self.metrics.admitVote(vote, item.identity.source_unparsed);
+            }
             const facts = item.identity.claude_limitations;
             try self.metrics.claude.add(.{
                 .worker_parent_unread = facts.worker_parent_unread,
@@ -5734,4 +5737,70 @@ test "source_metadata_digest distinguishes unreadable annotations and sibling pr
         &clean.source_metadata_digest,
         &bad_sib.source_metadata_digest,
     ));
+}
+
+test "streaming graph observation rejects mixed-adapter unread seeds under session-id" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agy_id = "93000000-0000-4000-8000-000000000001";
+    try tmp.dir.createDirPath(io, "mixed");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "mixed/" ++ agy_id ++ ".jsonl",
+        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+            "\"status\":\"DONE\",\"content\":\"hi\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "mixed/codex.jsonl",
+        .data = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-other\"}}\n",
+    });
+    const stream_graph_def =
+        \\{"schema":"seq-observation-definition/v1","id":"test/streaming-mixed-unread",
+        \\ "requires":{"abi":"seq-observation-abi/v1","operators":["join","scan"]},
+        \\ "parameters":{},"selectors":["root","session-id"],"inputs":[],
+        \\ "relations":[{"name":"sessions","fields":["session_id","parent_session_id"]},
+        \\   {"name":"messages","fields":["session_id","text"]}],
+        \\ "pipeline":[{"op":"scan","relation":"sessions","as":"s"},
+        \\   {"op":"scan","relation":"messages","as":"m"},
+        \\   {"op":"join","inputs":["m","m","s"],"as":"out",
+        \\    "on":{"kind":"anti","keys":[{"left":"text","right":"text"}],
+        \\      "lineage":{"left":"session_id","right":"session_id","node":"session_id",
+        \\        "parent":"parent_session_id"}},
+        \\    "fields":[{"source":0,"field":"session_id","name":"session_id","type":"string",
+        \\      "nullable":false}]}],
+        \\ "projections":{"rows":{"relation":"out","schema":"test-rows/v1",
+        \\   "fields":["session_id"],"renderers":["json"]}},
+        \\ "bounds":{"max_rows":32,"max_output_bytes":4096,"max_fold_states":4,
+        \\   "max_input_bytes":1048576,"max_graph_nodes":32,"max_graph_depth":8}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = stream_graph_def });
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var plans = try loadDefinition(io, tmp.dir, a, &env, "def.json", .{});
+    defer plans.deinit(a);
+    const sched = (try seq.relation_graph.streamingLineagePlan(
+        a,
+        &plans.definition_plan,
+        &plans.native_plan,
+        "rows",
+    )).?;
+    var args = testObservation(.{
+        .root = "mixed",
+        .session_id = agy_id,
+        .environment = &env,
+    });
+    args.projection = "rows";
+    try std.testing.expectError(
+        error.MixedPhysicalSourceAdapters,
+        executeStreamingGraphObservation(
+            io,
+            tmp.dir,
+            a,
+            &args,
+            &plans,
+            &empty_test_bindings,
+            sched,
+        ),
+    );
 }

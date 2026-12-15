@@ -69,7 +69,10 @@ pub const Summer = struct {
 
     pub fn add(self: *Summer, quantity: Quantity) void {
         switch (quantity.state) {
-            .missing => return,
+            .missing => {
+                if (quantity.present) self.invalid = true;
+                return;
+            },
             .invalid, .unsupported => {
                 self.invalid = true;
                 return;
@@ -195,7 +198,7 @@ test "antigravity summer accumulates checked sums and guards overflow" {
         .output = 2,
         .total = 12,
     });
-    sum.add(.{ .present = true, .state = .missing });
+    sum.add(.{ .present = false, .state = .missing });
     sum.add(.{
         .present = true,
         .state = .usable,
@@ -266,4 +269,34 @@ test "antigravity summer voids session and turn totals on invalid usage" {
     try std.testing.expect(neg_sum.invalid);
     neg_sum.applySession(&session);
     try std.testing.expect(session.total_tokens == null);
+}
+
+test "antigravity summer voids session and turn totals on partial usage" {
+    const allocator = std.testing.allocator;
+    var sum = Summer{};
+    sum.add(try quantityFromJson(
+        "{\"input_tokens\":100,\"cache_read_tokens\":20,\"output_tokens\":10}",
+    ));
+    const partial = try quantityFromJson("{\"input_tokens\":10}");
+    try std.testing.expect(partial.present);
+    try std.testing.expectEqual(QuantityState.missing, partial.state);
+    sum.add(partial);
+    try std.testing.expect(sum.invalid);
+
+    var session = try core.SessionRecord.init(allocator, "partial-usage.jsonl");
+    defer session.deinit(allocator);
+    sum.applySession(&session);
+    try std.testing.expect(session.input_tokens == null);
+    try std.testing.expect(session.total_tokens == null);
+
+    var turn = core.TurnRecord{
+        .path = try allocator.dupe(u8, "partial-usage.jsonl"),
+        .turn_id = try allocator.dupe(u8, "step-0"),
+        .turn_index = 1,
+        .status = .complete,
+    };
+    defer turn.deinit(allocator);
+    sum.applyTurn(&turn);
+    try std.testing.expect(turn.input_tokens == null);
+    try std.testing.expect(turn.total_tokens == null);
 }

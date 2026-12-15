@@ -280,8 +280,8 @@ pub const Machine = struct {
         if (self.state == .awaiting_model or self.state == .awaiting_tools) {
             return self.current_turn;
         }
-        self.clearPendingOpener();
         const text = content orelse return null;
+        self.clearPendingOpener();
         const origin: []const u8 = if (extractSystemMessageSender(text) != null)
             "peer"
         else
@@ -298,13 +298,10 @@ pub const Machine = struct {
         return null;
     }
 
-    pub fn onCheckpoint(
-        self: *Machine,
-        step_index: i64,
-        timestamp: ?[]const u8,
-        quantity: usage.Quantity,
-    ) !usize {
-        const pos = try self.ensureOpenTurn(step_index, timestamp);
+    pub fn onCheckpoint(self: *Machine, quantity: usage.Quantity) ?usize {
+        if (self.pending_opener != null) return null;
+        if (self.state != .awaiting_model and self.state != .awaiting_tools) return null;
+        const pos = self.current_turn orelse return null;
         if (!self.summary) {
             self.trace.turns.items[pos].has_compaction = true;
             self.turn_summers.items[pos].add(quantity);
@@ -1095,4 +1092,68 @@ test "errored turn transitions clear stale error, completed_at, and duration_ms"
     try std.testing.expect(t3.@"error" == null);
     try std.testing.expect(t3.completed_at == null);
     try std.testing.expect(t3.duration_ms == null);
+}
+
+test "inter-turn and post-turn checkpoints do not fabricate open turns or consume opener" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var trace = core.CanonicalSessionTrace{
+        .session = try core.SessionRecord.init(allocator, "checkpoint-turns.jsonl"),
+    };
+    defer trace.deinit(allocator);
+    var m = Machine.init(allocator, &trace, .{ .as_of_ns = 10 * std.time.ns_per_s }, false);
+    defer m.deinit();
+
+    try std.testing.expect(m.onCheckpoint(.{}) == null);
+    try std.testing.expectEqual(@as(usize, 0), trace.turns.items.len);
+
+    _ = try m.onSystemMessage(
+        0,
+        "2026-12-07T10:00:00Z",
+        "[Message] sender=0a8b36b3-5fd2-47c6-98e4-908d21452104 content=peer task",
+    );
+    try std.testing.expect(m.onCheckpoint(.{}) == null);
+    try std.testing.expectEqual(@as(usize, 0), trace.turns.items.len);
+    try std.testing.expect(m.pending_opener != null);
+
+    _ = try m.onPlannerResponse(1, 2, "2026-12-07T10:00:01Z", "DONE", "g", "done", null, 0, .{});
+    try std.testing.expectEqual(@as(usize, 1), trace.turns.items.len);
+    try std.testing.expectEqualStrings("peer", trace.turns.items[0].origin.?);
+
+    try std.testing.expect(m.onCheckpoint(.{}) == null);
+    try std.testing.expectEqual(@as(usize, 1), trace.turns.items.len);
+    try m.finish(io, 10 * std.time.ns_per_s);
+    try std.testing.expect(!trace.session.is_ongoing);
+    try std.testing.expectEqual(core.TurnStatus.complete, trace.turns.items[0].status);
+}
+
+test "content-less SYSTEM_MESSAGE preserves queued pending_opener and its taint" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var trace = core.CanonicalSessionTrace{
+        .session = try core.SessionRecord.init(allocator, "contentless-sys.jsonl"),
+    };
+    defer trace.deinit(allocator);
+    var m = Machine.init(allocator, &trace, .{ .as_of_ns = 10 * std.time.ns_per_s }, false);
+    defer m.deinit();
+
+    _ = try m.onSystemMessage(
+        0,
+        "2026-12-07T10:00:00Z",
+        "[Message] sender=0a8b36b3-5fd2-47c6-98e4-908d21452104 content=peer hello",
+    );
+    m.invalidateTurnUsage(.pending_opener);
+    try std.testing.expect(try m.onSystemMessage(1, "2026-12-07T10:00:01Z", null) == null);
+    try std.testing.expect(m.pending_opener != null);
+    _ = try m.onPlannerResponse(2, 3, "2026-12-07T10:00:02Z", "DONE", "g", "ok", null, 0, .{
+        .present = true,
+        .state = .usable,
+        .input = 10,
+        .output = 5,
+        .total = 15,
+    });
+    try m.finish(io, 10 * std.time.ns_per_s);
+    try std.testing.expectEqualStrings("peer", trace.turns.items[0].origin.?);
+    try std.testing.expectEqualStrings("peer hello", trace.turns.items[0].user_message.?);
+    try std.testing.expect(trace.turns.items[0].total_tokens == null);
 }

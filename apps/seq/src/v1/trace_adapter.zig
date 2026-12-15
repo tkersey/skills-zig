@@ -55,6 +55,7 @@ pub const SessionIdentity = struct {
     root_session_id: ?[]u8 = null,
     start_time: ?[]u8 = null,
     source: trace_core.TraceSource = .none,
+    source_unparsed: bool = false,
     claude_discovery: ?trace_core.claude_parser.Discovery = null,
     antigravity_discovery: ?trace_core.antigravity_parser.Discovery = null,
     control_parent_session_id: ?[]u8 = null,
@@ -107,6 +108,7 @@ fn buildSessionIdentity(
         .bytes_read = prefix_len +| summary.claude_discovery_bytes +|
             summary.antigravity_discovery_bytes,
         .source = summary.source,
+        .source_unparsed = summary.source_unparsed,
         .sidecar_mtime_ns = discoveryMtime(summary.claude_discovery),
         .antigravity_subagent_state = if (summary.antigravity_discovery) |d|
             @backingInt(d.subagent_state)
@@ -226,14 +228,18 @@ pub const ParsedTrace = struct {
     }
 };
 
-pub fn adapterId(trace: *const trace_core.CanonicalSessionTrace) ?[]const u8 {
-    return switch (trace.source) {
+pub fn adapterIdForSource(source: trace_core.TraceSource) ?[]const u8 {
+    return switch (source) {
         .pi => "pi-session-jsonl/v1",
         .claude => trace_core.claude_parser.adapter_id,
         .antigravity => trace_core.antigravity_parser.adapter_id,
         .codex => codex_adapter_id,
         .none => null,
     };
+}
+
+pub fn adapterId(trace: *const trace_core.CanonicalSessionTrace) ?[]const u8 {
+    return adapterIdForSource(trace.source);
 }
 
 pub fn parseFile(
@@ -3110,8 +3116,10 @@ test "stale antigravity_discovery cache adopts refreshed preselection without do
         .sub_path = "brain/" ++ p_id ++ "/.system_generated/subagents/" ++ c_id ++ ".json",
         .data = sub,
     });
+    const pad: [256]u8 = @splat('x');
     const c_body = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
-        "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ p_id ++ " content=go\"}\n";
+        "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ p_id ++
+        " content=" ++ &pad ++ "\"}\n";
     const c_path = "brain/" ++ c_id ++ "/.system_generated/logs/transcript_full.jsonl";
     try tmp.dir.writeFile(io, .{ .sub_path = c_path, .data = c_body });
 
@@ -3123,26 +3131,23 @@ test "stale antigravity_discovery cache adopts refreshed preselection without do
         allocator,
         &.{.sessions},
         c_path,
-        .{
-            .max_input_bytes = exact_budget,
-            .antigravity_discovery = &stale,
-        },
+        .{ .max_input_bytes = exact_budget, .antigravity_discovery = &stale },
         .{ .repo = "/repo-fresh" },
     );
     defer if (selected.parsed) |*parsed| parsed.deinit(allocator);
     try std.testing.expect(selected.parsed != null);
     try std.testing.expectEqual(exact_budget, selected.parsed.?.metrics.bytes_read);
 
-    var identity = try discoverSessionIdentity(
-        io,
-        tmp.dir,
-        allocator,
-        c_path,
-        .{ .discovery_prefix_limit = c_body.len - 1 },
-        null,
-    );
+    const limit_ok = Options{ .discovery_prefix_limit = c_body.len - 1 };
+    var identity = try discoverSessionIdentity(io, tmp.dir, allocator, c_path, limit_ok, null);
     defer identity.deinit(allocator);
     try std.testing.expectEqualStrings(p_id, identity.root_session_id.?);
+
+    const limit_short = Options{ .discovery_prefix_limit = ann.len + sub.len + p_body.len - 1 };
+    try std.testing.expectError(
+        error.ObservationDiscoveryByteBoundExceeded,
+        discoverSessionIdentity(io, tmp.dir, allocator, c_path, limit_short, null),
+    );
 }
 
 pub fn discoveryMtime(discovery: ?trace_core.claude_parser.Discovery) ?i128 {
