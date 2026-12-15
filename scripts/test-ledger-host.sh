@@ -596,4 +596,39 @@ capture "$wide/repo" wide-source 33
     --workspace "$wide/repo" --ensure-owner --definition "$definition" --owner-manifest "$manifest"
 )
 
+printf '%s\n' 'host CLI: check the entire live family beyond the legacy migration limit'
+(
+  ulimit -S -n 1024
+  count=142
+  family="$scratch/large"
+  make_repo "$family/repo"
+  context --catalog-root "$family/home" --workspace "$family/repo" --initialize
+  store_id=$("$json" -r '.store_id' "$scratch/result.json")
+  store_root=$("$json" -r '.store_root' "$scratch/result.json")
+  request=(--catalog-root "$family/home" --workspace "$family/repo"
+    --definition "$definition" --owner-manifest "$manifest")
+  for ((index=1; index<count; index++)); do
+    printf -v last '%s/work-%04d' "$family" "$index"
+    git -C "$family/repo" worktree add -q --detach "$last"
+  done
+  blocked OwnerPreparationRequired context "${request[@]}" --read-only
+  context "${request[@]}" --ensure-owner
+  assert_json '.source_coverage == "checked" and .source_coordination_mutated == true'
+  test "$("$json" -r '.store_id' "$scratch/result.json")" = "$store_id"
+  test "$(project --store-root "$store_root" --store-id "$store_id")" = '[]'
+  test -f "$last/.ledger/example/events.jsonl.cas.lock.advisory"
+  mv "$last" "$family/absent"
+  blocked UnavailableWorktree context "${request[@]}" --ensure-owner
+  test "$("$json" -r '.source_failure.source_root' "$scratch/result.json")" = "$last"
+  mv "$family/absent" "$last"
+  context "${request[@]}" --ensure-owner
+  assert_json '.source_coverage == "checked" and .storage_mutated == false'
+  capture "$last" late-source "$count"
+  project --repo "$last" >"$scratch/last-before.json"
+  blocked PreparationSourceBoundExceeded context "${request[@]}" --ensure-owner
+  project --repo "$last" >"$scratch/last-after.json"
+  cmp "$scratch/last-before.json" "$scratch/last-after.json"
+  test "$(project --store-root "$store_root" --store-id "$store_id")" = '[]'
+)
+
 printf '%s\n' 'host CLI regression checks passed'

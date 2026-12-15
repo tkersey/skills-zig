@@ -4,6 +4,8 @@ const catalog = @import("host_catalog.zig");
 const migration_copy = @import("host_migration_copy.zig");
 const migration_archive = @import("host_migration_archive.zig");
 
+pub const worktrees_max = 128;
+
 pub const Limits = struct {
     max_files: usize = 100000,
     max_bytes: u64 = 2 * 1024 * 1024 * 1024,
@@ -68,7 +70,7 @@ pub fn inventory(
     limits: Limits,
 ) !Inventory {
     if (roots.len == 0 or
-        roots.len > 128 or
+        roots.len > worktrees_max or
         limits.max_files == 0 or
         limits.max_files > 100000 or
         limits.max_bytes > 2 * 1024 * 1024 * 1024)

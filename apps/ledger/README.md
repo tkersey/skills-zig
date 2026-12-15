@@ -132,6 +132,13 @@ nonempty history without qualified coordination still requires actual quiescence
 These guards exclude participating native writers, not unsupported writers that
 ignore them. A retained pending identity survives interrupted preparation.
 
+Owner discovery checks up to 512 live worktrees and up to 128 selected archive
+trees independently. It rejects an oversized list in full. Each live worktree
+requires Git identity checks and file descriptors for retained custody. The
+process needs enough descriptors for the entire family. Legacy migration
+inventory remains limited to 128 worktrees. If history needs copying, native
+preparation still accepts at most 32 sources, including empty sources.
+
 Discovery errors include `source_failure.source_root` and `error_code` when the
 failing worktree is known. Unknown missing history remains unknown; ensure never
 prunes the worktree or substitutes empty history.
