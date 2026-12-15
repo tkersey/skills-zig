@@ -167,7 +167,7 @@ fn gitTrees(
         defer dir.close(io);
         const canonical = dir.realPathFileAlloc(io, ".", owned) catch |err|
             return diagnosticError(allocator, diagnostic, path, err);
-        const verified = workspace.verifiedGit(
+        const verified = listedGitIdentity(
             scratch.allocator(),
             io,
             environment,
@@ -179,6 +179,37 @@ fn gitTrees(
         entry.* = canonical;
     }
     return paths;
+}
+
+// Every listed root must itself be the Git top level. Query both paths from
+// that directory in one process, including during catalog-locked rechecks.
+fn listedGitIdentity(
+    scratch: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    root: []const u8,
+) !workspace.GitPaths {
+    const output = try workspace.git(scratch, io, environment, root, &.{
+        "rev-parse",
+        "--is-inside-work-tree",
+        "--show-toplevel",
+        "--path-format=absolute",
+        "--git-common-dir",
+    });
+    // rev-parse separates answers with LF. Query paths individually when
+    // embedded newlines make the combined response ambiguous.
+    if (std.mem.count(u8, output, "\n") > 3)
+        return workspace.verifiedGit(scratch, io, environment, root);
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    if (!std.mem.eql(u8, lines.first(), "true")) return error.GitContextUnavailable;
+    const top = lines.next() orelse return error.GitContextUnavailable;
+    const common = lines.next() orelse return error.GitContextUnavailable;
+    if (!std.fs.path.isAbsolute(top) or !std.fs.path.isAbsolute(common) or
+        !std.mem.endsWith(u8, output, "\n")) return error.GitContextUnavailable;
+    return .{
+        .root = try std.Io.Dir.cwd().realPathFileAlloc(io, top, scratch),
+        .common = try std.Io.Dir.cwd().realPathFileAlloc(io, common, scratch),
+    };
 }
 
 fn worktreePaths(

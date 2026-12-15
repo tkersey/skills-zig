@@ -609,6 +609,7 @@ printf '%s\n' 'host CLI: check the entire live family beyond the legacy migratio
     --definition "$definition" --owner-manifest "$manifest")
   for ((index=1; index<count; index++)); do
     printf -v last '%s/work-%04d' "$family" "$index"
+    if ((index == 1)); then last+=$'\nlinked'; fi
     git -C "$family/repo" worktree add -q --detach "$last"
   done
   blocked OwnerPreparationRequired context "${request[@]}" --read-only
@@ -620,6 +621,10 @@ printf '%s\n' 'host CLI: check the entire live family beyond the legacy migratio
   mv "$last" "$family/absent"
   blocked UnavailableWorktree context "${request[@]}" --ensure-owner
   test "$("$json" -r '.source_failure.source_root' "$scratch/result.json")" = "$last"
+  git init -q "$last"
+  blocked WorktreeGitIdentityChanged context "${request[@]}" --ensure-owner
+  test "$("$json" -r '.source_failure.source_root' "$scratch/result.json")" = "$last"
+  mv "$last" "$family/unrelated"
   mv "$family/absent" "$last"
   context "${request[@]}" --ensure-owner
   assert_json '.source_coverage == "checked" and .storage_mutated == false'

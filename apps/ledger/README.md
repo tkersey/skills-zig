@@ -135,9 +135,12 @@ ignore them. A retained pending identity survives interrupted preparation.
 Owner discovery checks up to 512 live worktrees and up to 128 selected archive
 trees independently. It rejects an oversized list in full. Each live worktree
 requires Git identity checks and file descriptors for retained custody. The
-process needs enough descriptors for the entire family. Legacy migration
-inventory remains limited to 128 worktrees. If history needs copying, native
-preparation still accepts at most 32 sources, including empty sources.
+process needs enough descriptors for the entire family. First-time initialization
+rechecks the family while holding the catalog lock. On large or slow families,
+a concurrent initializer can receive `CatalogLockBusy` after the bounded wait
+and can retry when the holder finishes. Legacy migration inventory remains
+limited to 128 worktrees. If history needs copying, native preparation still
+accepts at most 32 sources, including empty sources.
 
 Discovery errors include `source_failure.source_root` and `error_code` when the
 failing worktree is known. Unknown missing history remains unknown; ensure never
