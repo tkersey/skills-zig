@@ -39,7 +39,8 @@ pub const Diagnostic = struct {
 };
 
 const Marker = struct { schema: []const u8, store_id: []const u8 };
-const max_sources = 128;
+const archive_sources_max = 128;
+const owner_worktrees_max = 512;
 
 pub fn trees(
     allocator: std.mem.Allocator,
@@ -47,17 +48,7 @@ pub fn trees(
     environment: *const std.process.Environ.Map,
     selected: []const u8,
 ) !Trees {
-    return treesForTarget(allocator, io, environment, selected, null);
-}
-
-pub fn treesForTarget(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    environment: *const std.process.Environ.Map,
-    selected: []const u8,
-    target: ?host.ContextValue,
-) !Trees {
-    return treesForTargetObserved(allocator, io, environment, selected, target, null);
+    return listTrees(allocator, io, environment, selected, null, null, legacy.worktrees_max);
 }
 
 pub fn treesForTargetObserved(
@@ -67,6 +58,18 @@ pub fn treesForTargetObserved(
     selected: []const u8,
     target: ?host.ContextValue,
     diagnostic: ?*Diagnostic,
+) !Trees {
+    return listTrees(allocator, io, environment, selected, target, diagnostic, owner_worktrees_max);
+}
+
+fn listTrees(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    selected: []const u8,
+    target: ?host.ContextValue,
+    diagnostic: ?*Diagnostic,
+    worktrees_max: usize,
 ) !Trees {
     if (diagnostic) |value| value.deinit(allocator);
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -85,34 +88,26 @@ pub fn treesForTargetObserved(
         environment,
         canonical,
     ) catch |err| return diagnosticError(allocator, diagnostic, canonical, err);
-    var result: Trees = .{
-        .arena = arena,
-        .roots = undefined,
-        .workspace_root = canonical,
-        .git_common_dir = null,
-    };
-    var found: std.ArrayList([]const u8) = .empty;
-    if (paths) |git| {
-        result.workspace_root = git.root;
-        result.git_common_dir = git.common;
+    const roots = if (paths) |git| blk: {
         const root_dir = catalog.openDirectory(io, git.root, false) catch |err|
             return diagnosticError(allocator, diagnostic, git.root, err);
         defer root_dir.close(io);
         admitSelectedRoot(allocator, io, root_dir, git.root, target) catch |err|
             return diagnosticError(allocator, diagnostic, git.root, err);
-        try appendGitTrees(owned, allocator, io, environment, git, &found, diagnostic);
-    } else {
-        try found.append(owned, canonical);
-    }
-    for (found.items) |root| {
+        break :blk try gitTrees(owned, allocator, io, environment, git, diagnostic, worktrees_max);
+    } else try owned.dupe([]const u8, &.{canonical});
+    for (roots) |root| {
         const control = try std.fs.path.join(owned, &.{ root, ".ledger" });
         _ = noSymlinks(io, control) catch |err|
             return diagnosticError(allocator, diagnostic, root, err);
     }
-    std.mem.sort([]const u8, found.items, {}, lessString);
-    result.roots = try found.toOwnedSlice(owned);
-    result.arena = arena;
-    return result;
+    std.mem.sort([]const u8, roots, {}, lessString);
+    return .{
+        .arena = arena,
+        .roots = roots,
+        .workspace_root = if (paths) |git| git.root else canonical,
+        .git_common_dir = if (paths) |git| git.common else null,
+    };
 }
 
 fn admitSelectedRoot(
@@ -142,15 +137,15 @@ fn targetOwnsControl(
     return @import("durable_store").sameDirectoryObject(io, control, source);
 }
 
-fn appendGitTrees(
+fn gitTrees(
     owned: std.mem.Allocator,
     allocator: std.mem.Allocator,
     io: std.Io,
     environment: *const std.process.Environ.Map,
     git: workspace.GitPaths,
-    found: *std.ArrayList([]const u8),
     diagnostic: ?*Diagnostic,
-) !void {
+    worktrees_max: usize,
+) ![][]const u8 {
     const output = try workspace.git(
         owned,
         io,
@@ -158,11 +153,12 @@ fn appendGitTrees(
         git.root,
         &.{ "worktree", "list", "--porcelain", "-z" },
     );
-    var fields = std.mem.splitScalar(u8, output, 0);
-    while (fields.next()) |field| {
-        if (!std.mem.startsWith(u8, field, "worktree ")) continue;
-        if (found.items.len == max_sources) return error.WorkspaceDiscoveryBoundExceeded;
-        const path = field["worktree ".len..];
+    const paths = try worktreePaths(owned, output, worktrees_max);
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    for (paths) |*entry| {
+        const path = entry.*;
+        defer _ = scratch.reset(.retain_capacity);
         const dir = catalog.openDirectory(io, path, false) catch |err|
             return diagnosticError(allocator, diagnostic, path, switch (err) {
                 error.FileNotFound => error.UnavailableWorktree,
@@ -171,14 +167,66 @@ fn appendGitTrees(
         defer dir.close(io);
         const canonical = dir.realPathFileAlloc(io, ".", owned) catch |err|
             return diagnosticError(allocator, diagnostic, path, err);
-        const verified = workspace.verifiedGit(owned, io, environment, canonical) catch |err|
-            return diagnosticError(allocator, diagnostic, path, err);
+        const verified = listedGitIdentity(
+            scratch.allocator(),
+            io,
+            environment,
+            canonical,
+        ) catch |err| return diagnosticError(allocator, diagnostic, path, err);
         if (!std.mem.eql(u8, verified.root, canonical) or
             !std.mem.eql(u8, verified.common, git.common))
             return diagnosticError(allocator, diagnostic, path, error.WorktreeGitIdentityChanged);
-        try found.append(owned, canonical);
+        entry.* = canonical;
     }
-    if (found.items.len == 0) return error.IncompleteWorkspaceDiscovery;
+    return paths;
+}
+
+// Every listed root must itself be the Git top level. Query both paths from
+// that directory in one process, including during catalog-locked rechecks.
+fn listedGitIdentity(
+    scratch: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    root: []const u8,
+) !workspace.GitPaths {
+    const output = try workspace.git(scratch, io, environment, root, &.{
+        "rev-parse",
+        "--is-inside-work-tree",
+        "--show-toplevel",
+        "--path-format=absolute",
+        "--git-common-dir",
+    });
+    // rev-parse separates answers with LF. Query paths individually when
+    // embedded newlines make the combined response ambiguous.
+    if (std.mem.count(u8, output, "\n") > 3)
+        return workspace.verifiedGit(scratch, io, environment, root);
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    if (!std.mem.eql(u8, lines.first(), "true")) return error.GitContextUnavailable;
+    const top = lines.next() orelse return error.GitContextUnavailable;
+    const common = lines.next() orelse return error.GitContextUnavailable;
+    if (!std.fs.path.isAbsolute(top) or !std.fs.path.isAbsolute(common) or
+        !std.mem.endsWith(u8, output, "\n")) return error.GitContextUnavailable;
+    return .{
+        .root = try std.Io.Dir.cwd().realPathFileAlloc(io, top, scratch),
+        .common = try std.Io.Dir.cwd().realPathFileAlloc(io, common, scratch),
+    };
+}
+
+fn worktreePaths(
+    allocator: std.mem.Allocator,
+    output: []const u8,
+    worktrees_max: usize,
+) ![][]const u8 {
+    var paths: std.ArrayList([]const u8) = .empty;
+    errdefer paths.deinit(allocator);
+    var fields = std.mem.splitScalar(u8, output, 0);
+    while (fields.next()) |field| {
+        if (!std.mem.startsWith(u8, field, "worktree ")) continue;
+        if (paths.items.len == worktrees_max) return error.WorkspaceDiscoveryBoundExceeded;
+        try paths.append(allocator, field["worktree ".len..]);
+    }
+    if (paths.items.len == 0) return error.IncompleteWorkspaceDiscovery;
+    return paths.toOwnedSlice(allocator);
 }
 
 pub fn discover(
@@ -267,7 +315,6 @@ pub fn discoverObserved(
             io,
             current.store_root,
             slot,
-            roots.len,
             &result,
         );
     }
@@ -332,7 +379,6 @@ fn appendArchives(
     io: std.Io,
     root: []const u8,
     slot: []const u8,
-    tree_count: usize,
     sources: *std.ArrayList(preparation.Source),
 ) !void {
     const path = try std.fs.path.join(allocator, &.{ root, "legacy-archive" });
@@ -364,7 +410,6 @@ fn appendArchives(
             selected_slot,
             binding,
             path,
-            tree_count,
             &selected,
         );
     }
@@ -383,7 +428,6 @@ fn appendArchives(
             selected_slot,
             binding,
             trees_root,
-            tree_count,
             &selected,
         );
     }
@@ -455,7 +499,6 @@ fn selectArchiveTrees(
     selected_slot: []const u8,
     binding: []const u8,
     trees_root: []const u8,
-    tree_count: usize,
     selected: *std.StringHashMapUnmanaged(void),
 ) ![]const preparation.ArchiveTree {
     const inventory = try preparation.archiveTrees(allocator, value, layout);
@@ -466,7 +509,7 @@ fn selectArchiveTrees(
             "{s}/worktree-{s}",
             .{ trees_root, tree.index },
         );
-        try admitArchiveTree(allocator, io, original, tree_count, selected);
+        try admitArchiveTree(allocator, io, original, selected);
     }
     return inventory;
 }
@@ -483,12 +526,11 @@ fn admitArchiveTree(
     allocator: std.mem.Allocator,
     io: std.Io,
     original: []const u8,
-    tree_count: usize,
     selected: *std.StringHashMapUnmanaged(void),
 ) !void {
     _ = try noSymlinks(io, original);
     try selected.put(allocator, original, {});
-    if (selected.count() + tree_count > max_sources) return error.PreparationSourceBoundExceeded;
+    if (selected.count() > archive_sources_max) return error.PreparationSourceBoundExceeded;
 }
 
 fn lessString(_: void, left: []const u8, right: []const u8) bool {
@@ -519,6 +561,52 @@ fn testGit(
         arguments,
     );
     defer std.testing.allocator.free(bytes);
+}
+
+test "discovery counts complete worktree fields against the selected operation's limit" {
+    const allocator = std.testing.allocator;
+    const row = "worktree /tmp/path with\nnewline\x00branch refs/heads/test\x00\x00";
+    const rows: [owner_worktrees_max + 1][row.len]u8 = @splat(row.*);
+    const listing = std.mem.asBytes(&rows);
+    try std.testing.expectError(
+        error.IncompleteWorkspaceDiscovery,
+        worktreePaths(allocator, "HEAD abc\x00", owner_worktrees_max),
+    );
+    for ([_]usize{ legacy.worktrees_max, owner_worktrees_max }) |limit| {
+        for ([_]usize{ limit - 1, limit }) |count| {
+            const paths = try worktreePaths(allocator, listing[0 .. count * row.len], limit);
+            defer allocator.free(paths);
+            try std.testing.expectEqual(count, paths.len);
+            try std.testing.expectEqualStrings("/tmp/path with\nnewline", paths[count - 1]);
+        }
+        try std.testing.expectError(
+            error.WorkspaceDiscoveryBoundExceeded,
+            worktreePaths(allocator, listing[0 .. (limit + 1) * row.len], limit),
+        );
+    }
+}
+
+test "selected archive capacity is independent of live worktree discovery" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    var selected: std.StringHashMapUnmanaged(void) = .empty;
+    for (0..archive_sources_max + 1) |index| {
+        const path = try std.fmt.allocPrint(allocator, "{s}/worktree-{d}", .{ root, index });
+        if (index == archive_sources_max) {
+            try std.testing.expectError(
+                error.PreparationSourceBoundExceeded,
+                admitArchiveTree(allocator, io, path, &selected),
+            );
+        } else {
+            try admitArchiveTree(allocator, io, path, &selected);
+            try std.testing.expectEqual(index + 1, selected.count());
+        }
+    }
 }
 
 test "host sources discovery is read only and retired evidence blocks native preparation" {
@@ -757,7 +845,7 @@ fn testCopiedSourceIdentity(
     try std.testing.expectEqualStrings(target.store_id, copied.sources[0].store_id.?);
     try std.testing.expectError(
         error.ManagedRootRequiresRegistration,
-        treesForTarget(allocator, io, environment, linked, target),
+        treesForTargetObserved(allocator, io, environment, linked, target, null),
     );
 }
 
@@ -987,7 +1075,7 @@ fn archiveGenerations(
         if (flat) |inventory| {
             if (flatArchiveMember(inventory, entry.name)) continue;
         }
-        if (generations.items.len == max_sources) return error.ArchiveManifestBoundExceeded;
+        if (generations.items.len == archive_sources_max) return error.ArchiveManifestBoundExceeded;
         const generation = try archive_dir.openDir(io, entry.name, .{ .follow_symlinks = false });
         generation.close(io);
         try generations.append(allocator, try allocator.dupe(u8, entry.name));
