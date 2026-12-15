@@ -184,11 +184,11 @@ pub const AntigravityParser = struct {
         always_emit: bool,
     ) !void {
         const quantity = usage_mod.read(ctx.root);
-        if (quantity.present) {
+        if (quantity.present or always_emit) {
             self.session_summer.invalid = true;
             self.turns.invalidateTurnUsage(target);
-            self.token_observation_count += 1;
         }
+        if (quantity.present) self.token_observation_count += 1;
         if ((always_emit or quantity.present) and !self.summary and
             self.options.include_token_events)
         {
@@ -295,8 +295,15 @@ pub const AntigravityParser = struct {
         io: std.Io,
         source_mtime_ns: i128,
         transcript_bytes_read: usize,
+        transcript_lines_seen: usize,
     ) !void {
         const layout = PathIdentity.read(self.trace.session.path);
+        const header_unreadable = layout.canonical_layout and self.trace.source_unparsed and
+            (self.trace.warnings.items.len > 0 or
+                self.options.discovery_prefix_exhausted or
+                (transcript_lines_seen > 1 and
+                    transcript_bytes_read > claude_parser.prefix_bytes_max) or
+                transcript_bytes_read > discovery_mod.parent_header_line_max);
         if (layout.is_compact) {
             try self.warn(1, "Antigravity compact transcript.jsonl may contain truncated fields");
         }
@@ -305,7 +312,7 @@ pub const AntigravityParser = struct {
         if (layout.conversation_id) |cid| {
             try replaceOpt(self.allocator, &self.trace.session.session_id, cid);
         }
-        try self.applyDiscoveryAndLineage(io, layout, transcript_bytes_read);
+        try self.applyDiscoveryAndLineage(io, layout, transcript_bytes_read, header_unreadable);
         try self.applyDerivedCwd();
         try self.backfillMetadata();
         self.trace.session.token_usage_observation_count = self.token_observation_count;
@@ -367,7 +374,10 @@ pub const AntigravityParser = struct {
             false,
             visible,
         );
-        const target: turns_mod.TurnUsageTarget = if (turn_pos) |pos| .{ .turn = pos } else .none;
+        const target: turns_mod.TurnUsageTarget = if (turn_pos) |pos|
+            .{ .turn = pos }
+        else
+            .pending_opener;
         try self.recordUnaccountableUsage(occ_idx, turn_pos, target, ctx, false);
         return turn_pos;
     }
@@ -448,7 +458,10 @@ pub const AntigravityParser = struct {
             true,
             false,
         );
-        const target: turns_mod.TurnUsageTarget = if (turn_pos) |pos| .{ .turn = pos } else .none;
+        const target: turns_mod.TurnUsageTarget = if (turn_pos) |pos|
+            .{ .turn = pos }
+        else
+            .pending_opener;
         try self.recordUnaccountableUsage(occ_idx, turn_pos, target, ctx, false);
         try self.tools.finalizeNext(
             ctx.step_index.?,
@@ -614,20 +627,21 @@ pub const AntigravityParser = struct {
         try self.pending_tokens.append(self.allocator, row);
     }
 
-    fn applyDiscoveryAndLineage(
+    fn loadDiscoveryFacts(
         self: *AntigravityParser,
         io: std.Io,
         layout: PathIdentity,
         transcript_bytes_read: usize,
-    ) !void {
-        if (!self.options.discovery_prefix and
-            transcript_bytes_read > self.options.max_input_bytes)
-        {
-            return error.SessionInputByteBoundExceeded;
-        }
+        header_unreadable: bool,
+    ) !discovery_mod.Discovery {
         const dir = self.options.sidecar_dir orelse std.Io.Dir.cwd();
         const reuse_cached = if (self.options.antigravity_discovery) |given|
-            cachedDiscoveryMatches(given.*, self.sender_parent, self.first_line_is_user_input)
+            cachedDiscoveryMatches(
+                given.*,
+                self.sender_parent,
+                self.first_line_is_user_input,
+                header_unreadable,
+            )
         else
             false;
         const discovery_budget: usize = if (self.options.discovery_prefix)
@@ -636,6 +650,14 @@ pub const AntigravityParser = struct {
             self.options.max_input_bytes -| transcript_bytes_read;
         const facts = if (reuse_cached)
             try self.options.antigravity_discovery.?.clone(self.allocator)
+        else if (header_unreadable)
+            try discovery_mod.readHeaderUnreadableDiscovery(
+                io,
+                dir,
+                self.allocator,
+                layout,
+                discovery_budget,
+            )
         else
             try discovery_mod.readDiscovery(
                 io,
@@ -646,15 +668,39 @@ pub const AntigravityParser = struct {
                 self.first_line_is_user_input,
                 discovery_budget,
             );
-        self.trace.antigravity_discovery = facts;
-        if (!reuse_cached) {
-            self.trace.antigravity_discovery_bytes = facts.totalBytes();
+        if (!reuse_cached) self.trace.antigravity_discovery_bytes = facts.totalBytes();
+        return facts;
+    }
+
+    fn applyDiscoveryAndLineage(
+        self: *AntigravityParser,
+        io: std.Io,
+        layout: PathIdentity,
+        transcript_bytes_read: usize,
+        header_unreadable: bool,
+    ) !void {
+        if (!self.options.discovery_prefix and
+            transcript_bytes_read > self.options.max_input_bytes)
+        {
+            return error.SessionInputByteBoundExceeded;
         }
+        const facts = try self.loadDiscoveryFacts(
+            io,
+            layout,
+            transcript_bytes_read,
+            header_unreadable,
+        );
+        self.trace.antigravity_discovery = facts;
         if (facts.annotation_state == .unreadable) {
             self.trace.antigravity_limitations.annotation_unreadable = true;
         }
         if (facts.title) |title| {
             try replaceOpt(self.allocator, &self.trace.session.thread_name, title);
+        }
+        if (header_unreadable) {
+            self.trace.session.lineage_conflict = true;
+            self.trace.antigravity_limitations.worker_parent_unread = true;
+            return;
         }
         if (facts.parent_cycle or facts.ancestor_unreadable or facts.sibling_probe_unreadable) {
             self.trace.session.lineage_conflict = true;
@@ -685,6 +731,34 @@ pub const AntigravityParser = struct {
         try self.applyWorkerParentLineage(layout, facts, parent_id);
     }
 
+    fn ancestorsAdmitted(
+        self: *AntigravityParser,
+        layout: PathIdentity,
+        facts: discovery_mod.Discovery,
+        parent_id: []const u8,
+    ) !bool {
+        const admission = self.options.admission orelse return true;
+        if (facts.ancestor_ids.items.len == 0) {
+            return discovery_mod.parentTranscriptPresent(
+                self.allocator,
+                layout,
+                parent_id,
+                admission,
+            );
+        }
+        for (facts.ancestor_ids.items) |anc_id| {
+            if (!try discovery_mod.parentTranscriptPresent(
+                self.allocator,
+                layout,
+                anc_id,
+                admission,
+            )) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     fn applyWorkerParentLineage(
         self: *AntigravityParser,
         layout: PathIdentity,
@@ -700,15 +774,8 @@ pub const AntigravityParser = struct {
         if (facts.cwd) |cwd| {
             try replaceOpt(self.allocator, &self.trace.session.cwd, cwd);
         }
-        const parent_missing = if (self.options.admission != null)
-            !try discovery_mod.parentTranscriptPresent(
-                self.allocator,
-                layout,
-                parent_id,
-                self.options.admission,
-            )
-        else
-            facts.parent_transcript_absent;
+        const parent_missing = facts.parent_transcript_absent or
+            !try self.ancestorsAdmitted(layout, facts, parent_id);
         if (parent_missing) {
             self.trace.session.lineage_conflict = true;
             self.trace.antigravity_limitations.worker_parent_missing = true;
@@ -963,8 +1030,10 @@ fn cachedDiscoveryMatches(
     given: discovery_mod.Discovery,
     sender_parent: ?[]const u8,
     first_line_is_user_input: bool,
+    header_unreadable: bool,
 ) bool {
     if (!given.queried) return false;
+    if (given.queried_header_unreadable != header_unreadable) return false;
     if (given.queried_first_line_is_user_input != first_line_is_user_input) return false;
     if (sender_parent) |expected| {
         const actual = given.queried_sender_parent orelse return false;
@@ -2186,4 +2255,106 @@ test "content-less SYSTEM_MESSAGE preserves pending_opener occurrence and propag
     try std.testing.expect(trace.occurrences.items[1].turn_index == null);
     try std.testing.expect(trace.session.total_tokens == null);
     try std.testing.expect(trace.turns.items[0].total_tokens == null);
+}
+
+test "usage-bearing GENERIC taints queued pending_opener and usageless unkeyed planner voids" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const gen_body =
+        "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"wake up\"}\n" ++
+        "{\"step_index\":1,\"source\":\"SYSTEM\",\"type\":\"GENERIC\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":7,\"output_tokens\":2}\n" ++
+        "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":10,\"output_tokens\":5,\"content\":\"ok\"}\n";
+    var gen = try core.parseSessionTraceBytes(io, allocator, "gen-pend.jsonl", gen_body, 0, .{
+        .include_token_events = true,
+    });
+    defer gen.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), gen.turns.items.len);
+    try std.testing.expect(gen.session.total_tokens == null);
+    try std.testing.expect(gen.turns.items[0].total_tokens == null);
+
+    const unkeyed_body =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"go\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"RUNNING\",\"input_tokens\":10,\"output_tokens\":5}\n" ++
+        "{\"step_index\":-1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"content\":\"done\"}\n";
+    var unkeyed = try core.parseSessionTraceBytes(
+        io,
+        allocator,
+        "unkeyed.jsonl",
+        unkeyed_body,
+        0,
+        .{ .include_token_events = true },
+    );
+    defer unkeyed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), unkeyed.token_events.items.len);
+    try std.testing.expect(unkeyed.token_events.items[1].request_key == null);
+    try std.testing.expectEqualStrings("missing", unkeyed.token_events.items[1].quantity_state.?);
+    try std.testing.expect(unkeyed.session.total_tokens == null);
+    try std.testing.expect(unkeyed.turns.items[0].total_tokens == null);
+}
+
+test "multi-level deleted root ancestor and corrupt unparsed canonical transcript fail closed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const r_id = "95000000-0000-4000-8000-000000000001";
+    const m_id = "95000000-0000-4000-8000-000000000002";
+    const g_id = "95000000-0000-4000-8000-000000000003";
+    try tmp.dir.createDirPath(io, "brain/" ++ r_id ++ "/.system_generated/subagents");
+    try tmp.dir.createDirPath(io, "brain/" ++ m_id ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "brain/" ++ m_id ++ "/.system_generated/subagents");
+    try tmp.dir.createDirPath(io, "brain/" ++ g_id ++ "/.system_generated/logs");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ r_id ++ "/.system_generated/subagents/" ++ m_id ++ ".json",
+        .data = "{\"conversationId\":\"" ++ m_id ++ "\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ m_id ++ "/.system_generated/subagents/" ++ g_id ++ ".json",
+        .data = "{\"conversationId\":\"" ++ g_id ++ "\"}\n",
+    });
+    const m_log = "brain/" ++ m_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    const g_log = "brain/" ++ g_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = m_log,
+        .data = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+            "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ r_id ++ " content=go\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = g_log,
+        .data = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+            "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ m_id ++ " content=go\"}\n" ++
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+            "\"status\":\"DONE\",\"input_tokens\":5,\"output_tokens\":2,\"content\":\"ok\"}\n",
+    });
+    var g_no_adm = try core.parseSessionTrace(io, tmp.dir, allocator, g_log, .{
+        .include_token_events = true,
+    });
+    defer g_no_adm.deinit(allocator);
+    try std.testing.expect(g_no_adm.session.lineage_conflict);
+    try std.testing.expect(g_no_adm.antigravity_limitations.worker_parent_missing);
+    try std.testing.expectEqualStrings("unplaced", g_no_adm.token_events.items[0].request_record.?);
+
+    var adm = try core.Admission.initAlloc(allocator, &.{ m_log, g_log });
+    defer adm.deinit(allocator);
+    var g_adm = try core.parseSessionTrace(io, tmp.dir, allocator, g_log, .{
+        .include_token_events = true,
+        .admission = &adm,
+    });
+    defer g_adm.deinit(allocator);
+    try std.testing.expect(g_adm.session.lineage_conflict);
+    try std.testing.expect(g_adm.antigravity_limitations.worker_parent_missing);
+    try std.testing.expectEqualStrings("unplaced", g_adm.token_events.items[0].request_record.?);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = m_log, .data = "not-json\n" });
+    var m_bad = try core.parseSessionTrace(io, tmp.dir, allocator, m_log, .{});
+    defer m_bad.deinit(allocator);
+    try std.testing.expect(m_bad.session.lineage_conflict);
+    try std.testing.expect(m_bad.antigravity_limitations.worker_parent_unread);
+    try std.testing.expect(m_bad.session.root_session_id == null);
 }

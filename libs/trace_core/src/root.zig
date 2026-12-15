@@ -75,6 +75,7 @@ pub const TraceParseOptions = struct {
     max_tools: ?usize = null,
     sidecar_dir: ?std.Io.Dir = null,
     discovery_prefix: bool = false,
+    discovery_prefix_exhausted: bool = false,
     claude_discovery: ?*const claude_parser.Discovery = null,
     antigravity_discovery: ?*const antigravity_parser.Discovery = null,
     antigravity_edge_repo_filter: ?[]const u8 = null,
@@ -963,6 +964,8 @@ fn appendMalformedWarning(
 pub const DiscoveryPrefix = struct {
     bytes: []u8,
     parse_len: usize,
+    prefix_exhausted: bool = false,
+    bytes_exhausted: bool = false,
 
     pub fn deinit(self: *DiscoveryPrefix, allocator: std.mem.Allocator) void {
         allocator.free(self.bytes);
@@ -991,17 +994,29 @@ pub fn readDiscoveryPrefixAlloc(
     defer scratch.deinit();
     var offset: usize = 0;
     var parse_end: usize = 0;
+    var prefix_exhausted = false;
+    var bytes_exhausted = false;
     var claude_seen = false;
     var lines_left = claude_parser.prefix_lines_max + 1;
     while (lines_left > 0) : (lines_left -= 1) {
         defer scratch.reset();
         const next = lines.next() catch |err| switch (err) {
-            error.LineTooLong => if (lines.line_number == 0) return err else break,
+            error.LineTooLong => if (lines.line_number == 0) return err else {
+                prefix_exhausted = true;
+                bytes_exhausted = true;
+                break;
+            },
             else => return err,
         };
         const record = next orelse break;
         offset +|= record.bytes.len + 1;
-        if (!claude_parser.withinPrefix(record.number, offset)) break;
+        if (!claude_parser.withinPrefix(record.number, offset)) {
+            prefix_exhausted = true;
+            if (record.number > 1 and offset > claude_parser.prefix_bytes_max) {
+                bytes_exhausted = true;
+            }
+            break;
+        }
         parse_end = offset;
         const budget = claude_parser.prefix_bytes_max -| offset;
         lines.max_line_bytes = @max(@min(max_line_bytes, budget), 1);
@@ -1022,7 +1037,12 @@ pub fn readDiscoveryPrefixAlloc(
     }
     const bytes = try consumed.toOwnedSlice(allocator);
     const parse_len = @min(parse_end, bytes.len);
-    return .{ .bytes = bytes, .parse_len = parse_len };
+    return .{
+        .bytes = bytes,
+        .parse_len = parse_len,
+        .prefix_exhausted = prefix_exhausted,
+        .bytes_exhausted = bytes_exhausted,
+    };
 }
 
 const ConsumedBytes = struct {
@@ -1084,7 +1104,12 @@ pub fn parseSessionTraceReaderWithVisitorMetrics(
     switch (trace.source) {
         .pi => try pi_parser.finish(io, source_mtime_ns),
         .claude => try claude.finish(io, source_mtime_ns),
-        .antigravity => try antigravity.finish(io, source_mtime_ns, metrics.bytes_read),
+        .antigravity => try antigravity.finish(
+            io,
+            source_mtime_ns,
+            metrics.bytes_read,
+            metrics.lines_seen,
+        ),
         .codex, .none => {
             try suppressCoveredSnapshots(allocator, &trace.token_events);
             try finalizeTrace(io, allocator, &trace, source_mtime_ns, options);
@@ -2651,7 +2676,12 @@ pub fn parseSessionSummaryTraceReaderWithVisitorMetrics(
     switch (trace.source) {
         .pi => try pi_parser.finish(io, source_mtime_ns),
         .claude => try claude.finish(io, source_mtime_ns),
-        .antigravity => try antigravity.finish(io, source_mtime_ns, metrics.bytes_read),
+        .antigravity => try antigravity.finish(
+            io,
+            source_mtime_ns,
+            metrics.bytes_read,
+            metrics.lines_seen,
+        ),
         .codex, .none => try parser.finish(io, source_mtime_ns, options),
     }
     return trace;

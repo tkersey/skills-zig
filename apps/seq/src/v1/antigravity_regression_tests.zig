@@ -825,3 +825,179 @@ test "pruning preserves non-Antigravity sources and prunes nested appDataDir roo
     defer native.freePaths(allocator, &current_in_wrapper);
     try testing.expectEqual(@as(usize, 1), current_in_wrapper.items.len);
 }
+
+test "native resolveTargets enforces canonical Antigravity --path hardening" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const real_id = "a0000000-0000-4000-8000-000000000097";
+    const alias_id = "a0000000-0000-4000-8000-000000000098";
+    const upper_id = "A0000000-0000-4000-8000-000000000097";
+    const real_log = "brain/" ++ real_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    try writeFixtureFile(tmp.dir, real_log, fx_root);
+    try tmp.dir.symLink(testing.io, real_id, "brain/" ++ alias_id, .{});
+    const alias_log = "brain/" ++ alias_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    try testing.expectError(
+        error.SessionPathNonCanonical,
+        native.resolveTargetPaths(allocator, testing.io, tmp.dir, .{ .path = alias_log }, true),
+    );
+    var admitted: trace_core.Admission = .{};
+    defer admitted.deinit(allocator);
+    try testing.expectError(
+        error.SessionPathNonCanonical,
+        native.resolveAdmittedTargets(
+            allocator,
+            testing.io,
+            tmp.dir,
+            .{ .path = alias_log },
+            true,
+            &admitted,
+        ),
+    );
+    const sym_file_id = "a0000000-0000-4000-8000-000000000099";
+    try tmp.dir.createDirPath(testing.io, "brain/" ++ sym_file_id ++ "/.system_generated/logs");
+    try tmp.dir.symLink(
+        testing.io,
+        "../../../" ++ real_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        "brain/" ++ sym_file_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .{},
+    );
+    try testing.expectError(
+        error.SessionPathNonCanonical,
+        native.resolveTargetPaths(
+            allocator,
+            testing.io,
+            tmp.dir,
+            .{ .path = "brain/" ++ sym_file_id ++ "/.system_generated/logs/transcript_full.jsonl" },
+            true,
+        ),
+    );
+    const upper_log = "brain/" ++ upper_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    const case_fold = (tmp.dir.statFile(testing.io, upper_log, .{ .follow_symlinks = false }) catch
+        null) != null;
+    try testing.expectError(
+        if (case_fold) error.SessionPathNonCanonical else error.FileNotFound,
+        native.resolveTargetPaths(allocator, testing.io, tmp.dir, .{ .path = upper_log }, true),
+    );
+}
+
+test "direct --session-id admits multi-level ancestors and fails closed when root is deleted" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFixtureFile(tmp.dir, "app/" ++ root_rel, fx_root);
+    try writeFixtureFile(tmp.dir, "app/" ++ root_sidecar_rel, fx_root_sidecar);
+    try writeFixtureFile(tmp.dir, "app/" ++ worker_rel, fx_worker);
+    try writeFixtureFile(tmp.dir, "app/" ++ worker_sidecar_rel, fx_worker_sidecar);
+    try writeFixtureFile(tmp.dir, "app/" ++ sub_rel, fx_sub);
+    const app_abs = try tmp.dir.realPathFileAlloc(testing.io, "app", allocator);
+    defer allocator.free(app_abs);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("ANTIGRAVITY_APP_DATA_DIR", app_abs);
+    const opts = native.Options{
+        .source = .antigravity,
+        .session_id = sub_id,
+        .environment = &env,
+    };
+
+    var adm_ok: trace_core.Admission = .{};
+    defer adm_ok.deinit(allocator);
+    var paths_ok = try native.resolveAdmittedTargets(
+        allocator,
+        testing.io,
+        std.Io.Dir.cwd(),
+        opts,
+        true,
+        &adm_ok,
+    );
+    defer native.freePaths(allocator, &paths_ok);
+    var ok_trace = try trace_core.parseSessionTrace(
+        testing.io,
+        std.Io.Dir.cwd(),
+        allocator,
+        paths_ok.items[0],
+        .{ .include_token_events = true, .admission = &adm_ok },
+    );
+    defer ok_trace.deinit(allocator);
+    try testing.expect(!ok_trace.session.lineage_conflict);
+    try testing.expectEqualStrings("here", ok_trace.token_events.items[0].request_record.?);
+
+    try tmp.dir.deleteFile(testing.io, "app/" ++ root_rel);
+    var adm_bad: trace_core.Admission = .{};
+    defer adm_bad.deinit(allocator);
+    var paths_bad = try native.resolveAdmittedTargets(
+        allocator,
+        testing.io,
+        std.Io.Dir.cwd(),
+        opts,
+        true,
+        &adm_bad,
+    );
+    defer native.freePaths(allocator, &paths_bad);
+    var bad_trace = try trace_core.parseSessionTrace(
+        testing.io,
+        std.Io.Dir.cwd(),
+        allocator,
+        paths_bad.items[0],
+        .{ .include_token_events = true, .admission = &adm_bad },
+    );
+    defer bad_trace.deinit(allocator);
+    try testing.expect(bad_trace.session.lineage_conflict);
+    try testing.expect(bad_trace.antigravity_limitations.worker_parent_missing);
+    try testing.expectEqualStrings("unplaced", bad_trace.token_events.items[0].request_record.?);
+}
+
+test "familyPathsAlloc agrees symmetrically on corrupt and blank-exhausted middle transcripts" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFixtureFile(tmp.dir, root_rel, fx_root);
+    try writeFixtureFile(tmp.dir, root_sidecar_rel, fx_root_sidecar);
+    try writeFixtureFile(tmp.dir, worker_rel, "not-json\n");
+    try writeFixtureFile(tmp.dir, worker_sidecar_rel, fx_worker_sidecar);
+    try writeFixtureFile(tmp.dir, sub_rel, fx_sub);
+    var reads_m = native.DiscoveryReads{};
+    var fam_m = (try native.antigravityFamilyPathsAlloc(
+        allocator,
+        testing.io,
+        tmp.dir,
+        worker_rel,
+        &reads_m,
+    )).?;
+    defer native.freePaths(allocator, &fam_m);
+    var reads_g = native.DiscoveryReads{};
+    var fam_g = (try native.antigravityFamilyPathsAlloc(
+        allocator,
+        testing.io,
+        tmp.dir,
+        sub_rel,
+        &reads_g,
+    )).?;
+    defer native.freePaths(allocator, &fam_g);
+    try testing.expectEqual(@as(usize, 2), fam_m.items.len);
+    try testing.expectEqual(@as(usize, 2), fam_g.items.len);
+    for (fam_m.items, fam_g.items) |a, b| try testing.expectEqualStrings(a, b);
+
+    const blanks = try allocator.alloc(u8, trace_core.claude_parser.prefix_bytes_max + 4096);
+    defer allocator.free(blanks);
+    @memset(blanks, '\n');
+    try writeFixtureFile(tmp.dir, worker_rel, blanks);
+    var reads_m2 = native.DiscoveryReads{};
+    var fam_m2 = (try native.antigravityFamilyPathsAlloc(
+        allocator,
+        testing.io,
+        tmp.dir,
+        worker_rel,
+        &reads_m2,
+    )).?;
+    defer native.freePaths(allocator, &fam_m2);
+    var reads_g2 = native.DiscoveryReads{};
+    var fam_g2 = (try native.antigravityFamilyPathsAlloc(
+        allocator,
+        testing.io,
+        tmp.dir,
+        sub_rel,
+        &reads_g2,
+    )).?;
+    defer native.freePaths(allocator, &fam_g2);
+    try testing.expectEqual(@as(usize, 2), fam_m2.items.len);
+    try testing.expectEqual(@as(usize, 2), fam_g2.items.len);
+}

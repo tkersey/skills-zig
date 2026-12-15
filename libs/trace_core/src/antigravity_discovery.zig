@@ -122,12 +122,14 @@ pub const Discovery = struct {
     queried: bool = false,
     queried_sender_parent: ?[]u8 = null,
     queried_first_line_is_user_input: bool = false,
+    queried_header_unreadable: bool = false,
     subagent_state: SidecarState = .absent,
     subagent_digest: [71]u8 = empty_digest,
     subagent_mtime_ns: ?i128 = null,
     subagent_bytes: usize = 0,
     parent_id: ?[]u8 = null,
     root_session_id: ?[]u8 = null,
+    ancestor_ids: std.ArrayList([]u8) = .empty,
     cwd: ?[]u8 = null,
     agent_type: ?[]u8 = null,
     agent_role: ?[]u8 = null,
@@ -161,6 +163,7 @@ pub const Discovery = struct {
         var copy = Discovery{
             .queried = self.queried,
             .queried_first_line_is_user_input = self.queried_first_line_is_user_input,
+            .queried_header_unreadable = self.queried_header_unreadable,
             .subagent_state = self.subagent_state,
             .subagent_digest = self.subagent_digest,
             .subagent_mtime_ns = self.subagent_mtime_ns,
@@ -188,6 +191,7 @@ pub const Discovery = struct {
         copy.queried_sender_parent = try dupOpt(allocator, self.queried_sender_parent);
         copy.parent_id = try dupOpt(allocator, self.parent_id);
         copy.root_session_id = try dupOpt(allocator, self.root_session_id);
+        try copyAncestors(allocator, &copy.ancestor_ids, self.ancestor_ids.items);
         copy.cwd = try dupOpt(allocator, self.cwd);
         copy.agent_type = try dupOpt(allocator, self.agent_type);
         copy.agent_role = try dupOpt(allocator, self.agent_role);
@@ -200,6 +204,8 @@ pub const Discovery = struct {
         freeOpt(allocator, self.queried_sender_parent);
         freeOpt(allocator, self.parent_id);
         freeOpt(allocator, self.root_session_id);
+        for (self.ancestor_ids.items) |anc| allocator.free(anc);
+        self.ancestor_ids.deinit(allocator);
         freeOpt(allocator, self.cwd);
         freeOpt(allocator, self.agent_type);
         freeOpt(allocator, self.agent_role);
@@ -208,6 +214,16 @@ pub const Discovery = struct {
         self.* = undefined;
     }
 };
+
+fn copyAncestors(
+    allocator: std.mem.Allocator,
+    dst: *std.ArrayList([]u8),
+    src: []const []const u8,
+) !void {
+    if (src.len == 0) return;
+    try dst.ensureUnusedCapacity(allocator, src.len);
+    for (src) |anc| dst.appendAssumeCapacity(try allocator.dupe(u8, anc));
+}
 
 pub fn decodeFileUriAlloc(allocator: std.mem.Allocator, uri: []const u8) !?[]u8 {
     const raw_path = if (std.mem.startsWith(u8, uri, "file:///"))
@@ -525,6 +541,22 @@ fn openSubdirChainFromDir(
     return .{ .opened = cur };
 }
 
+pub fn openCanonicalSubdirChainFromDir(
+    io: std.Io,
+    start_dir: std.Io.Dir,
+    segments: []const []const u8,
+    iterate_leaf: bool,
+) !PinnedDirResult {
+    return openSubdirChainFromDir(io, start_dir, segments, iterate_leaf);
+}
+
+pub fn hasExactCaseChildDir(io: std.Io, parent: std.Io.Dir, name: []const u8) !bool {
+    const kind = (try statPathKindNoSymlink(io, parent, name)) orelse return false;
+    if (kind != .directory) return false;
+    if (try preOpenCaseMismatch(io, parent, name)) return false;
+    return true;
+}
+
 pub fn openCanonicalSubdirChain(
     io: std.Io,
     dir: std.Io.Dir,
@@ -792,6 +824,26 @@ fn readChildSidecarForParentBounded(
     }
     out.info = info;
     return out;
+}
+
+pub fn readHeaderUnreadableDiscovery(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    layout: PathIdentity,
+    max_bytes: ?usize,
+) !Discovery {
+    var result = Discovery{
+        .queried = true,
+        .queried_header_unreadable = true,
+    };
+    errdefer result.deinit(allocator);
+    if (!layout.canonical_layout) return result;
+    const conv_id = layout.conversation_id orelse return result;
+    const brain_base = layout.brain_base orelse return result;
+    var budget = ByteBudget{ .limit = max_bytes };
+    try readAnnotationInto(io, dir, allocator, brain_base, conv_id, &budget, &result);
+    return result;
 }
 
 pub fn readDiscovery(
@@ -1324,7 +1376,7 @@ fn resolveRootSession(
     var current = try allocator.dupe(u8, parent_id);
     defer allocator.free(current);
     var hashers = AncestryHashers{};
-    for (0..ancestry_depth_max) |hops| {
+    for (0..ancestry_depth_max) |_| {
         if (containsSlice(visited.items, current)) {
             hashers.noteTag("\x00hop-cycle\x00", current);
             hashers.apply(result);
@@ -1344,9 +1396,7 @@ fn resolveRootSession(
             result,
         );
         defer next_step.deinit(allocator);
-        if (hops == 0 and next_step.transcript_absent) {
-            result.parent_transcript_absent = true;
-        }
+        if (next_step.transcript_absent) result.parent_transcript_absent = true;
         switch (next_step.action) {
             .reached_root => break,
             .conflict => {
@@ -1368,6 +1418,7 @@ fn resolveRootSession(
         return;
     }
     hashers.apply(result);
+    try copyAncestors(allocator, &result.ancestor_ids, visited.items[1..]);
     result.root_session_id = try allocator.dupe(u8, current);
 }
 
@@ -1654,12 +1705,26 @@ fn peekTranscriptHintsAlloc(
     return .{ .kind = .absent };
 }
 
+const HeaderLine = struct {
+    bytes: []u8,
+    had_newline: bool,
+};
+
 const HeaderLineReader = struct {
     reader: *std.Io.Reader,
     buf: [4096]u8 = undefined,
     start: usize = 0,
     end: usize = 0,
     bytes_consumed: usize = 0,
+
+    fn checkBudget(self: *HeaderLineReader, step: usize, max_total_bytes: ?usize) !void {
+        if (max_total_bytes) |total_lim| {
+            if (self.bytes_consumed +| step > total_lim) {
+                self.bytes_consumed = total_lim +| 1;
+                return error.ByteBudgetExceeded;
+            }
+        }
+    }
 
     fn fillBuf(
         self: *HeaderLineReader,
@@ -1668,7 +1733,7 @@ const HeaderLineReader = struct {
         max_total_bytes: ?usize,
     ) !usize {
         const payload_rem = max_line_payload -| payload_len;
-        var want = @min(self.buf.len, payload_rem +| 2);
+        var want = @min(self.buf.len, payload_rem +| 1);
         if (max_total_bytes) |total_lim| {
             const total_rem = total_lim -| self.bytes_consumed;
             want = @min(want, total_rem +| 1);
@@ -1684,7 +1749,7 @@ const HeaderLineReader = struct {
         allocator: std.mem.Allocator,
         max_line_payload: usize,
         max_total_bytes: ?usize,
-    ) !?[]u8 {
+    ) !?HeaderLine {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         while (out.items.len <= max_line_payload) {
@@ -1695,38 +1760,31 @@ const HeaderLineReader = struct {
                 const n = try self.fillBuf(out.items.len, max_line_payload, max_total_bytes);
                 if (n == 0) {
                     if (out.items.len == 0) return null;
-                    return try out.toOwnedSlice(allocator);
+                    return .{
+                        .bytes = try out.toOwnedSlice(allocator),
+                        .had_newline = false,
+                    };
                 }
             }
+            const payload_rem = max_line_payload -| out.items.len;
             const avail = self.buf[self.start..self.end];
-            if (std.mem.indexOfScalar(u8, avail, '\n')) |nl| {
-                const take = avail[0..nl];
-                const step = take.len + 1;
-                if (max_total_bytes) |total_lim| {
-                    if (self.bytes_consumed +| step > total_lim) {
-                        self.bytes_consumed = total_lim +| 1;
-                        return error.ByteBudgetExceeded;
-                    }
-                }
-                if (out.items.len +| take.len > max_line_payload) {
-                    self.bytes_consumed +|= step;
-                    return error.LineTooLong;
-                }
-                try out.appendSlice(allocator, take);
+            const window = avail[0..@min(avail.len, payload_rem +| 1)];
+            if (std.mem.indexOfScalar(u8, window, '\n')) |nl| {
+                const step = nl + 1;
+                try self.checkBudget(step, max_total_bytes);
+                try out.appendSlice(allocator, window[0..nl]);
                 self.start += step;
                 self.bytes_consumed += step;
-                return try out.toOwnedSlice(allocator);
+                return .{ .bytes = try out.toOwnedSlice(allocator), .had_newline = true };
             }
-            if (max_total_bytes) |total_lim| {
-                if (self.bytes_consumed +| avail.len > total_lim) {
-                    self.bytes_consumed = total_lim +| 1;
-                    return error.ByteBudgetExceeded;
-                }
-            }
-            if (out.items.len +| avail.len > max_line_payload) {
-                self.bytes_consumed +|= avail.len;
+            if (avail.len > payload_rem) {
+                const need = payload_rem +| 1;
+                try self.checkBudget(need, max_total_bytes);
+                self.start += need;
+                self.bytes_consumed +|= need;
                 return error.LineTooLong;
             }
+            try self.checkBudget(avail.len, max_total_bytes);
             try out.appendSlice(allocator, avail);
             self.start = self.end;
             self.bytes_consumed += avail.len;
@@ -1734,6 +1792,23 @@ const HeaderLineReader = struct {
         return error.LineTooLong;
     }
 };
+
+fn hashFramedSlice(hasher: *std.crypto.hash.sha2.Sha256, tag: u8, bytes: []const u8) void {
+    var header: [9]u8 = undefined;
+    header[0] = tag;
+    std.mem.writeInt(u64, header[1..9], @intCast(bytes.len), .big);
+    hasher.update(&header);
+    hasher.update(bytes);
+}
+
+fn hashFramedLine(hasher: *std.crypto.hash.sha2.Sha256, bytes: []const u8, had_newline: bool) void {
+    hashFramedSlice(hasher, if (had_newline) 'N' else 'E', bytes);
+}
+
+fn headerInputCap(max_total: ?usize) usize {
+    const header_cap = parent_header_line_max +| 1;
+    return if (max_total) |lim| @min(lim, header_cap) else header_cap;
+}
 
 const LineHintResult = union(enum) {
     skip,
@@ -1788,12 +1863,13 @@ fn readFirstRecordHintsAlloc(
     budget: *ByteBudget,
 ) !TranscriptHint {
     const max_total: ?usize = if (budget.limit != null) budget.remaining() else null;
-    const input_cap = max_total orelse (parent_header_line_max +| 1);
+    const input_cap = headerInputCap(max_total);
     var raw = file.reader(io, &.{});
     var input = try core.SessionInput.init(allocator, log_path, &raw.interface, input_cap);
     defer input.deinit(allocator);
     var reader = HeaderLineReader{ .reader = input.reader() };
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hashFramedSlice(&hasher, 'V', std.fs.path.basename(log_path));
     var saw_neutral_first = false;
     var line_end_offset: usize = 0;
     var line_num: usize = 0;
@@ -1815,15 +1891,14 @@ fn readFirstRecordHintsAlloc(
             try budget.charge(reader.bytes_consumed);
             return finishHeaderEof(saw_neutral_first, &hasher, mtime_ns, reader.bytes_consumed);
         };
-        defer allocator.free(owned);
-        line_end_offset +|= owned.len + 1;
+        defer allocator.free(owned.bytes);
+        hashFramedLine(&hasher, owned.bytes, owned.had_newline);
+        line_end_offset +|= owned.bytes.len + 1;
         if (line_num >= 1 and line_end_offset > claude_parser.prefix_bytes_max) {
             return finishUnreadableHint(budget, &hasher, mtime_ns, reader.bytes_consumed);
         }
-        const trimmed = std.mem.trim(u8, owned, " \t\r\n");
+        const trimmed = std.mem.trim(u8, owned.bytes, " \t\r\n");
         if (trimmed.len == 0) continue;
-        hasher.update("\x00");
-        hasher.update(trimmed);
         const within = claude_parser.withinPrefix(line_num + 1, line_end_offset);
         switch (try classifyHintLineAlloc(
             allocator,
@@ -1883,6 +1958,7 @@ fn handleHeaderReadError(
     }
     const charged = if (max_total) |lim| @min(bytes_consumed, lim) else bytes_consumed;
     try budget.charge(charged);
+    hashFramedSlice(hasher, 'X', @errorName(mapped));
     return .{
         .kind = .unreadable,
         .digest = digestOfSha256(hasher),
@@ -2863,8 +2939,8 @@ test "HeaderLineReader separates per-line payload cap excluding newline from tot
         var fixed: std.Io.Reader = .fixed("0123456789abcdef\n");
         var hr = HeaderLineReader{ .reader = &fixed };
         const line = (try hr.nextLineAlloc(allocator, 16, null)).?;
-        defer allocator.free(line);
-        try std.testing.expectEqualStrings("0123456789abcdef", line);
+        defer allocator.free(line.bytes);
+        try std.testing.expectEqualStrings("0123456789abcdef", line.bytes);
         try std.testing.expectEqual(@as(usize, 17), hr.bytes_consumed);
     }
     {
@@ -2884,18 +2960,18 @@ test "HeaderLineReader separates per-line payload cap excluding newline from tot
         var fixed: std.Io.Reader = .fixed("0123456789abcdef\n");
         var hr = HeaderLineReader{ .reader = &fixed };
         const line = (try hr.nextLineAlloc(allocator, 16, 17)).?;
-        defer allocator.free(line);
-        try std.testing.expectEqualStrings("0123456789abcdef", line);
+        defer allocator.free(line.bytes);
+        try std.testing.expectEqualStrings("0123456789abcdef", line.bytes);
     }
     {
         var fixed: std.Io.Reader = .fixed("0123456789ab\n0123456789ab\n");
         var hr = HeaderLineReader{ .reader = &fixed };
         const l1 = (try hr.nextLineAlloc(allocator, 16, null)).?;
-        defer allocator.free(l1);
+        defer allocator.free(l1.bytes);
         const l2 = (try hr.nextLineAlloc(allocator, 16, null)).?;
-        defer allocator.free(l2);
-        try std.testing.expectEqualStrings("0123456789ab", l1);
-        try std.testing.expectEqualStrings("0123456789ab", l2);
+        defer allocator.free(l2.bytes);
+        try std.testing.expectEqualStrings("0123456789ab", l1.bytes);
+        try std.testing.expectEqualStrings("0123456789ab", l2.bytes);
     }
 }
 
@@ -3021,4 +3097,94 @@ test "mode-000 wrong-case transcript_full falls back to compact transcript on ca
     try std.testing.expect(!d.parent_cycle);
     try std.testing.expect(!d.ancestor_unreadable);
     try std.testing.expectEqualStrings(r_id, d.root_session_id.?);
+}
+
+test "HeaderLineReader enforces max_line_payload before lookahead byte budget and clamps cap" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(
+        parent_header_line_max +| 1,
+        headerInputCap(64 * 1024 * 1024 * 1024),
+    );
+    try std.testing.expectEqual(@as(usize, 512), headerInputCap(512));
+
+    var exact_src = std.Io.Reader.fixed("0123456789abcdefXY\n");
+    var exact_reader = HeaderLineReader{ .reader = &exact_src };
+    try std.testing.expectError(
+        error.LineTooLong,
+        exact_reader.nextLineAlloc(allocator, 16, 17),
+    );
+    try std.testing.expectEqual(@as(usize, 17), exact_reader.bytes_consumed);
+
+    var tight_src = std.Io.Reader.fixed("0123456789abcdefXY\n");
+    var tight_reader = HeaderLineReader{ .reader = &tight_src };
+    try std.testing.expectError(
+        error.ByteBudgetExceeded,
+        tight_reader.nextLineAlloc(allocator, 16, 16),
+    );
+
+    const multi = "line1\n" ++
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n";
+    var multi_src = std.Io.Reader.fixed(multi);
+    var multi_reader = HeaderLineReader{ .reader = &multi_src };
+    const first = (try multi_reader.nextLineAlloc(allocator, 64, 10)).?;
+    defer allocator.free(first.bytes);
+    try std.testing.expect(first.had_newline);
+    try std.testing.expectEqual(@as(usize, 6), multi_reader.bytes_consumed);
+    try std.testing.expectError(
+        error.LineTooLong,
+        multi_reader.nextLineAlloc(allocator, 0, 10),
+    );
+    try std.testing.expectEqual(@as(usize, 7), multi_reader.bytes_consumed);
+}
+
+test "ancestor header digest distinguishes blanks, NUL framing, and variant filename" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p_id = "65000000-0000-4000-8000-000000000001";
+    const c_id = "65000000-0000-4000-8000-000000000002";
+    try tmp.dir.createDirPath(io, "brain/" ++ p_id ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "brain/" ++ p_id ++ "/.system_generated/subagents");
+    try tmp.dir.createDirPath(io, "brain/" ++ c_id ++ "/.system_generated/logs");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p_id ++ "/.system_generated/subagents/" ++ c_id ++ ".json",
+        .data = "{\"conversationId\":\"" ++ c_id ++ "\"}\n",
+    });
+    const full_log = "brain/" ++ p_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    const compact_log = "brain/" ++ p_id ++ "/.system_generated/logs/transcript.jsonl";
+    const c_layout = PathIdentity.read(
+        "brain/" ++ c_id ++ "/.system_generated/logs/transcript_full.jsonl",
+    );
+
+    try tmp.dir.writeFile(io, .{ .sub_path = full_log, .data = "" });
+    var d_empty = try readDiscovery(io, tmp.dir, allocator, c_layout, p_id, false, null);
+    defer d_empty.deinit(allocator);
+    try tmp.dir.writeFile(io, .{ .sub_path = full_log, .data = "\n\n\n\n" });
+    var d_blanks = try readDiscovery(io, tmp.dir, allocator, c_layout, p_id, false, null);
+    defer d_blanks.deinit(allocator);
+    try std.testing.expect(
+        !std.mem.eql(u8, &d_empty.ancestry_digest.?, &d_blanks.ancestry_digest.?),
+    );
+
+    try tmp.dir.writeFile(io, .{ .sub_path = full_log, .data = "bad\x00a\nb\n" });
+    var d_nul1 = try readDiscovery(io, tmp.dir, allocator, c_layout, p_id, false, null);
+    defer d_nul1.deinit(allocator);
+    try tmp.dir.writeFile(io, .{ .sub_path = full_log, .data = "bad\na\x00b\n" });
+    var d_nul2 = try readDiscovery(io, tmp.dir, allocator, c_layout, p_id, false, null);
+    defer d_nul2.deinit(allocator);
+    try std.testing.expect(!std.mem.eql(u8, &d_nul1.ancestry_digest.?, &d_nul2.ancestry_digest.?));
+
+    const valid = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+        "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"root\"}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = full_log, .data = valid });
+    var d_full = try readDiscovery(io, tmp.dir, allocator, c_layout, p_id, false, null);
+    defer d_full.deinit(allocator);
+    try tmp.dir.deleteFile(io, full_log);
+    try tmp.dir.writeFile(io, .{ .sub_path = compact_log, .data = valid });
+    var d_compact = try readDiscovery(io, tmp.dir, allocator, c_layout, p_id, false, null);
+    defer d_compact.deinit(allocator);
+    try std.testing.expect(
+        !std.mem.eql(u8, &d_full.ancestry_digest.?, &d_compact.ancestry_digest.?),
+    );
 }

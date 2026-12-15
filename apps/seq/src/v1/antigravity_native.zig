@@ -363,17 +363,25 @@ const TailComponents = struct {
     last: ?[]const u8 = null,
 };
 
+fn pushPathComponents(tail: *TailComponents, part: []const u8) void {
+    var idx: usize = 0;
+    while (idx < part.len) {
+        while (idx < part.len and std.fs.path.isSep(part[idx])) idx += 1;
+        const start = idx;
+        while (idx < part.len and !std.fs.path.isSep(part[idx])) idx += 1;
+        if (idx == start) break;
+        const comp = part[start..idx];
+        if (std.mem.eql(u8, comp, ".")) continue;
+        tail.prev2 = tail.prev;
+        tail.prev = tail.last;
+        tail.last = comp;
+    }
+}
+
 fn lastThreeComponents(root: []const u8, rel_parent: []const u8) TailComponents {
     var tail: TailComponents = .{};
-    for ([_][]const u8{ root, rel_parent }) |part| {
-        var iter = std.mem.tokenizeAny(u8, part, "/\\");
-        while (iter.next()) |comp| {
-            if (std.mem.eql(u8, comp, ".")) continue;
-            tail.prev2 = tail.prev;
-            tail.prev = tail.last;
-            tail.last = comp;
-        }
-    }
+    pushPathComponents(&tail, root);
+    pushPathComponents(&tail, rel_parent);
     return tail;
 }
 
@@ -425,27 +433,35 @@ fn dirHasAntigravityConversation(
     return false;
 }
 
+fn isStandardAppName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "antigravity") or
+        std.mem.eql(u8, name, "antigravity-cli");
+}
+
 fn hasSystemGeneratedDir(io: std.Io, handle: std.Io.Dir) !bool {
-    const kind = (try statPathKindNoSymlink(io, handle, ".system_generated")) orelse return false;
-    return kind == .directory;
+    return discovery_mod.hasExactCaseChildDir(io, handle, ".system_generated");
 }
 
 fn isAntigravityAppDir(
     io: std.Io,
     handle: std.Io.Dir,
     prune_mode: PruneMode,
+    is_standard_app: bool,
     visited: *usize,
     entry_visit_max: usize,
 ) !bool {
     if (prune_mode == .none) return false;
-    const kind = (try statPathKindNoSymlink(io, handle, "brain")) orelse return false;
-    if (kind != .directory) return false;
-    var brain = handle.openDir(io, "brain", .{
-        .follow_symlinks = false,
-        .iterate = true,
-    }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir, error.SymLinkLoop => return false,
-        else => return err,
+    if (!try discovery_mod.hasExactCaseChildDir(io, handle, "brain")) return false;
+    if (prune_mode == .antigravity or is_standard_app) return true;
+    var brain = switch (try discovery_mod.openCanonicalSubdirChainFromDir(
+        io,
+        handle,
+        &.{"brain"},
+        true,
+    )) {
+        .opened => |d| d,
+        .absent, .non_canonical => return false,
+        .unreadable => |err| return err,
     };
     defer brain.close(io);
     return try dirHasAntigravityConversation(io, brain, visited, entry_visit_max);
@@ -458,16 +474,19 @@ fn isGeminiContainerDir(
 ) !bool {
     if (prune_mode == .none) return false;
     for ([_][]const u8{ "antigravity", "antigravity-cli" }) |app_name| {
-        const kind = (try statPathKindNoSymlink(io, handle, app_name)) orelse continue;
-        if (kind != .directory) continue;
-        var app_dir = discovery_mod.openSearchDir(io, handle, app_name, false) catch |err|
-            switch (err) {
-                error.FileNotFound, error.NotDir, error.SymLinkLoop => continue,
-                else => return err,
-            };
+        if (!try discovery_mod.hasExactCaseChildDir(io, handle, app_name)) continue;
+        var app_dir = switch (try discovery_mod.openCanonicalSubdirChainFromDir(
+            io,
+            handle,
+            &.{app_name},
+            false,
+        )) {
+            .opened => |d| d,
+            .absent, .non_canonical => continue,
+            .unreadable => |err| return err,
+        };
         defer app_dir.close(io);
-        const brain_kind = (try statPathKindNoSymlink(io, app_dir, "brain")) orelse continue;
-        if (brain_kind == .directory) return true;
+        if (try discovery_mod.hasExactCaseChildDir(io, app_dir, "brain")) return true;
     }
     return false;
 }
@@ -567,14 +586,25 @@ fn resolveDirRole(
     const tail = lastThreeComponents(root, rel_dir);
     if (tail.last) |last| {
         if (isUuid(last) and try hasSystemGeneratedDir(io, handle)) return .conv_root;
+        const is_standard_brain = tail.prev != null and tail.prev2 != null and
+            isStandardAppName(tail.prev.?) and std.mem.eql(u8, tail.prev2.?, ".gemini");
         if (std.mem.eql(u8, last, "brain") and
-            (prune_mode == .antigravity or
+            (prune_mode == .antigravity or is_standard_brain or
                 try dirHasAntigravityConversation(io, handle, visited, entry_visit_max)))
         {
             return .brain_root;
         }
     }
-    if (try isAntigravityAppDir(io, handle, prune_mode, visited, entry_visit_max)) {
+    const is_standard_app = tail.last != null and tail.prev != null and
+        isStandardAppName(tail.last.?) and std.mem.eql(u8, tail.prev.?, ".gemini");
+    if (try isAntigravityAppDir(
+        io,
+        handle,
+        prune_mode,
+        is_standard_app,
+        visited,
+        entry_visit_max,
+    )) {
         return .app_root;
     }
     if (tail.last) |last| {
@@ -600,8 +630,7 @@ fn shouldDescendDirectory(name: []const u8, role: DirRole) bool {
         .conv_root => std.mem.eql(u8, name, ".system_generated"),
         .brain_root => isUuid(name),
         .app_root => std.mem.eql(u8, name, "brain"),
-        .gemini_root => std.mem.eql(u8, name, "antigravity") or
-            std.mem.eql(u8, name, "antigravity-cli"),
+        .gemini_root => isStandardAppName(name),
         .unrestricted => true,
     };
 }
@@ -1071,6 +1100,19 @@ fn verifyCanonicalSelectedPath(
         &.{ selected_id, ".system_generated", "logs", base_name },
     );
     if (!exact) return error.SessionPathNonCanonical;
+}
+
+pub fn verifyCanonicalSelectedPathIfCanonical(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    selected: []const u8,
+) !void {
+    const pid = PathIdentity.read(selected);
+    if (!pid.canonical_layout) return;
+    const brain_base = pid.brain_base orelse return;
+    const selected_id = pid.conversation_id orelse return;
+    try verifyCanonicalSelectedPath(allocator, io, dir, brain_base, selected_id, selected);
 }
 
 pub fn familyPathsAlloc(
@@ -2410,4 +2452,133 @@ test "pruned walk confines empty or standalone .gemini and rejects non-canonical
         if (case_fold) error.SessionPathNonCanonical else error.SessionRootUnavailable,
         collectPrunedJsonlPaths(allocator, io, tmp.dir, upper_root, true, .auto, 64, 4096),
     );
+}
+
+test "role probes match exact on-disk casing and preserve mixed-case or backslash trees" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "b6000000-0000-4000-8000-000000000001";
+    try tmp.dir.createDirPath(io, "mixed/Brain/" ++ id ++ "/.system_generated/logs");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "mixed/Brain/" ++ id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = "{}\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mixed/codex.jsonl", .data = "{}\n" });
+    var mixed = try collectPrunedJsonlPaths(allocator, io, tmp.dir, "mixed", true, .auto, 64, 4096);
+    defer native.freePaths(allocator, &mixed);
+    try std.testing.expectEqual(@as(usize, 2), mixed.items.len);
+
+    try tmp.dir.createDirPath(io, "claude/" ++ id ++ "/.System_Generated");
+    try tmp.dir.createDirPath(io, "claude/" ++ id ++ "/subagents");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "claude/" ++ id ++ "/subagents/agent-1.jsonl",
+        .data = "{}\n",
+    });
+    var cl = try collectPrunedJsonlPaths(
+        allocator,
+        io,
+        tmp.dir,
+        "claude/" ++ id,
+        true,
+        .auto,
+        64,
+        4096,
+    );
+    defer native.freePaths(allocator, &cl);
+    try std.testing.expectEqual(@as(usize, 1), cl.items.len);
+
+    if (@import("builtin").os.tag != .windows) {
+        const bs_dir = "bs/foo\\" ++ id;
+        try tmp.dir.createDirPath(io, bs_dir ++ "/.system_generated");
+        try tmp.dir.writeFile(io, .{ .sub_path = bs_dir ++ "/rollout.jsonl", .data = "{}\n" });
+        var bs = try collectPrunedJsonlPaths(allocator, io, tmp.dir, bs_dir, true, .auto, 64, 4096);
+        defer native.freePaths(allocator, &bs);
+        try std.testing.expectEqual(@as(usize, 1), bs.items.len);
+        const bs_logs = "bs/" ++ id ++ "\\.system_generated\\logs";
+        try tmp.dir.createDirPath(io, bs_logs);
+        try tmp.dir.writeFile(io, .{ .sub_path = bs_logs ++ "/c.jsonl", .data = "{}\n" });
+        var bs2 = try collectPrunedJsonlPaths(
+            allocator,
+            io,
+            tmp.dir,
+            bs_logs,
+            true,
+            .auto,
+            64,
+            4096,
+        );
+        defer native.freePaths(allocator, &bs2);
+        try std.testing.expectEqual(@as(usize, 1), bs2.items.len);
+    }
+}
+
+test "standard .gemini sub-roots stay confined in auto mode and app dir keeps standalone" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "b7000000-0000-4000-8000-000000000001";
+    const id2 = "b7000000-0000-4000-8000-000000000002";
+    try tmp.dir.createDirPath(io, ".gemini/antigravity-cli/brain/" ++ id2 ++ "/scratch");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".gemini/antigravity-cli/brain/" ++ id ++ ".jsonl",
+        .data = "{}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".gemini/antigravity-cli/brain/stray.jsonl",
+        .data = "bad\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".gemini/antigravity-cli/brain/" ++ id2 ++ "/scratch/s.jsonl",
+        .data = "bad\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".gemini/antigravity-cli/history.jsonl",
+        .data = "bad\n",
+    });
+    var brain_auto = try collectPrunedJsonlPaths(
+        allocator,
+        io,
+        tmp.dir,
+        ".gemini/antigravity-cli/brain",
+        true,
+        .auto,
+        64,
+        4096,
+    );
+    defer native.freePaths(allocator, &brain_auto);
+    try std.testing.expectEqual(@as(usize, 1), brain_auto.items.len);
+
+    var app_auto = try collectPrunedJsonlPaths(
+        allocator,
+        io,
+        tmp.dir,
+        ".gemini/antigravity-cli",
+        true,
+        .auto,
+        64,
+        4096,
+    );
+    defer native.freePaths(allocator, &app_auto);
+    try std.testing.expectEqual(@as(usize, 1), app_auto.items.len);
+
+    try tmp.dir.createDirPath(io, id2 ++ "/brain");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = id2 ++ "/brain/" ++ id ++ ".jsonl",
+        .data = "{}\n",
+    });
+    var app_agy = try collectPrunedJsonlPaths(
+        allocator,
+        io,
+        tmp.dir,
+        id2,
+        true,
+        .antigravity,
+        64,
+        4096,
+    );
+    defer native.freePaths(allocator, &app_agy);
+    try std.testing.expectEqual(@as(usize, 1), app_agy.items.len);
 }

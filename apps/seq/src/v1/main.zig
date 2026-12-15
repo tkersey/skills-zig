@@ -1365,6 +1365,7 @@ fn resolveGraphPaths(
     errdefer seq.native.freePaths(allocator, &paths);
     const selected_path = args.selectors.path orelse return paths;
     std.debug.assert(std.fs.path.isAbsolute(selected_path));
+    try seq.native.verifyCanonicalAntigravityPath(allocator, io, dir, selected_path);
     for (paths.items) |path| {
         if (std.mem.eql(u8, path, selected_path)) return paths;
     }

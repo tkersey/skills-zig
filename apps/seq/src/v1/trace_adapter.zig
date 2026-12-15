@@ -187,8 +187,8 @@ pub fn discoverSessionIdentity(
         io,
         allocator,
         path,
-        prefix.parsed(),
-        stat.mtime.nanoseconds,
+        prefix,
+        stat,
         discovery_options,
     );
     defer summary.deinit(allocator);
@@ -410,7 +410,7 @@ fn admitSelectedInput(
             io,
             allocator,
             path,
-            stat.mtime.nanoseconds,
+            stat,
             options,
             selected,
             prefix,
@@ -1046,17 +1046,20 @@ fn parseDiscoveryLine(
     io: std.Io,
     allocator: std.mem.Allocator,
     path: []const u8,
-    prefix: []const u8,
-    source_mtime_ns: i128,
+    prefix: trace_core.DiscoveryPrefix,
+    stat: std.Io.File.Stat,
     options: Options,
 ) !trace_core.CanonicalSessionTrace {
-    var reader = std.Io.Reader.fixed(prefix);
+    const prefix_bytes_exhausted = prefix.bytes_exhausted or
+        (prefix.prefix_exhausted and !SessionInput.isCompressed(path) and
+            stat.size > trace_core.claude_parser.prefix_bytes_max);
+    var reader = std.Io.Reader.fixed(prefix.parsed());
     return trace_core.parseSessionSummaryTraceReader(
         io,
         allocator,
         path,
         &reader,
-        source_mtime_ns,
+        stat.mtime.nanoseconds,
         .{
             .ongoing_threshold_secs = options.ongoing_threshold_secs,
             .as_of_ns = options.as_of_ns,
@@ -1067,6 +1070,7 @@ fn parseDiscoveryLine(
             .max_input_bytes = options.discovery_prefix_limit,
             .include_session_edges = false,
             .discovery_prefix = true,
+            .discovery_prefix_exhausted = prefix_bytes_exhausted,
         },
     ) catch |err| return switch (err) {
         error.SessionInputByteBoundExceeded => error.ObservationDiscoveryByteBoundExceeded,
@@ -1078,7 +1082,7 @@ fn preselectSession(
     io: std.Io,
     allocator: std.mem.Allocator,
     path: []const u8,
-    source_mtime_ns: i128,
+    stat: std.Io.File.Stat,
     options: Options,
     selection: SessionSelection,
     discovery: trace_core.DiscoveryPrefix,
@@ -1090,8 +1094,8 @@ fn preselectSession(
         io,
         allocator,
         path,
-        discovery.parsed(),
-        source_mtime_ns,
+        discovery,
+        stat,
         options,
     );
     defer summary.deinit(allocator);
