@@ -1322,6 +1322,17 @@ fn bindGraphSelectionRoot(
     graph.selection_archive_override = archive;
 }
 
+fn singlePathListAlloc(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+) !std.ArrayList([]u8) {
+    var single: std.ArrayList([]u8) = .empty;
+    errdefer seq.native.freePaths(allocator, &single);
+    try single.ensureUnusedCapacity(allocator, 1);
+    single.appendAssumeCapacity(try allocator.dupe(u8, path));
+    return single;
+}
+
 fn resolveGraphPaths(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1337,11 +1348,18 @@ fn resolveGraphPaths(
         selectors.discovery_reads = discovery;
         return seq.native.resolveTargetPaths(allocator, io, dir, selectors, false);
     }
-    const canonical_agy_path: ?[]const u8 = if (args.selectors.path) |p| blk: {
-        const allow_agy = args.selectors.root == null and
-            (args.selectors.source == null or args.selectors.source == .antigravity);
-        break :blk if (allow_agy and seq.native.antigravityBrainBase(p) != null) p else null;
-    } else null;
+    const allow_agy = args.selectors.root == null and
+        (args.selectors.source == null or args.selectors.source == .antigravity);
+    const canonical_agy_path: ?[]const u8 = if (args.selectors.path) |p|
+        if (allow_agy and seq.native.antigravityBrainBase(p) != null) p else null
+    else
+        null;
+    if (canonical_agy_path == null and allow_agy) {
+        if (args.selectors.path) |selected_path| {
+            try args.selection().validateText();
+            try seq.native.verifyCanonicalAntigravityPath(allocator, io, dir, selected_path);
+        }
+    }
     if (graph) |g| try bindGraphSelectionRoot(io, dir, args, g, canonical_agy_path);
     if (canonical_agy_path) |selected_path| {
         if (try seq.native.antigravityFamilyPathsAlloc(
@@ -1350,22 +1368,20 @@ fn resolveGraphPaths(
             dir,
             selected_path,
             discovery,
-        )) |admitted| {
-            return admitted;
+        )) |admitted| return admitted;
+        return singlePathListAlloc(allocator, selected_path);
+    }
+    if (args.selectors.path) |selected_path| {
+        std.debug.assert(std.fs.path.isAbsolute(selected_path));
+        if (!allow_agy) {
+            try seq.native.verifyCanonicalAntigravityPath(allocator, io, dir, selected_path);
         }
-        var single: std.ArrayList([]u8) = .empty;
-        errdefer seq.native.freePaths(allocator, &single);
-        try single.ensureUnusedCapacity(allocator, 1);
-        single.appendAssumeCapacity(try allocator.dupe(u8, selected_path));
-        return single;
     }
     var corpus_selectors = graphDiscoverySelectors(args);
     corpus_selectors.discovery_reads = discovery;
     var paths = try seq.native.resolveTargetPaths(allocator, io, dir, corpus_selectors, false);
     errdefer seq.native.freePaths(allocator, &paths);
     const selected_path = args.selectors.path orelse return paths;
-    std.debug.assert(std.fs.path.isAbsolute(selected_path));
-    try seq.native.verifyCanonicalAntigravityPath(allocator, io, dir, selected_path);
     for (paths.items) |path| {
         if (std.mem.eql(u8, path, selected_path)) return paths;
     }
@@ -3552,34 +3568,43 @@ fn loadDefinition(
     path: []const u8,
     request: seq.compiled_plan.Request,
 ) !seq.compiled_plan.PlanSet {
-    const absolute = try resolveCanonicalDefinitionPathAlloc(
-        io,
-        dir,
-        allocator,
-        environment,
-        path,
-    );
-    defer allocator.free(absolute);
-    const package_location =
-        try definition_core.closure.admittedPackageLocation(
-            io,
-            absolute,
-            "skills",
-        );
-    const cwd = if (package_location == null)
-        try dir.realPathFileAlloc(
-            io,
-            ".",
-            allocator,
-        )
+    const expanded = try expandHomePathAlloc(allocator, environment, path);
+    defer allocator.free(expanded);
+    const cwd_for_rel = if (!std.fs.path.isAbsolute(expanded))
+        try dir.realPathFileAlloc(io, ".", allocator)
     else
         null;
-    defer if (cwd) |owned| allocator.free(owned);
-    const location = package_location orelse
+    defer if (cwd_for_rel) |owned| allocator.free(owned);
+    const lexical_abs = if (cwd_for_rel) |cwd_path|
+        try std.fs.path.resolve(allocator, &.{ cwd_path, expanded })
+    else
+        try std.fs.path.resolve(allocator, &.{expanded});
+    defer allocator.free(lexical_abs);
+    const package_location = try definition_core.closure.admittedPackageLocation(
+        io,
+        lexical_abs,
+        "skills",
+    );
+    const canonical_pkg_root = if (package_location) |pkg|
+        try dir.realPathFileAlloc(io, pkg.root, allocator)
+    else
+        null;
+    defer if (canonical_pkg_root) |owned| allocator.free(owned);
+    const cwd_for_admit = if (package_location == null and cwd_for_rel == null)
+        try dir.realPathFileAlloc(io, ".", allocator)
+    else
+        null;
+    defer if (cwd_for_admit) |owned| allocator.free(owned);
+    const location = if (package_location) |pkg|
+        definition_core.closure.AdmittedLocation{
+            .root = canonical_pkg_root.?,
+            .entry = pkg.entry,
+        }
+    else
         try definition_core.closure.admittedLocation(
             io,
-            absolute,
-            cwd.?,
+            lexical_abs,
+            cwd_for_rel orelse cwd_for_admit.?,
             "skills",
         );
     const cache_dir = try seqCacheDirAlloc(io, dir, allocator, environment);
@@ -3612,25 +3637,6 @@ fn expandHomePathAlloc(
         return std.fs.path.join(allocator, &.{ home, path[2..] });
     }
     return allocator.dupe(u8, path);
-}
-
-fn resolveCanonicalDefinitionPathAlloc(
-    io: std.Io,
-    dir: std.Io.Dir,
-    allocator: std.mem.Allocator,
-    environment: *const std.process.Environ.Map,
-    path: []const u8,
-) ![]u8 {
-    const expanded = try expandHomePathAlloc(allocator, environment, path);
-    defer allocator.free(expanded);
-    const leaf_stat = try dir.statFile(io, expanded, .{ .follow_symlinks = false });
-    if (leaf_stat.kind == .sym_link) return error.SymlinkDefinitionPath;
-    if (leaf_stat.kind != .file) return error.DefinitionNotRegularFile;
-    const parent = std.fs.path.dirname(expanded) orelse ".";
-    const base = std.fs.path.basename(expanded);
-    const canonical_parent = try dir.realPathFileAlloc(io, parent, allocator);
-    defer allocator.free(canonical_parent);
-    return std.fs.path.join(allocator, &.{ canonical_parent, base });
 }
 
 fn canonicalizeExistingAncestorAlloc(
@@ -4946,6 +4952,48 @@ test "symlinked parent definition roots canonicalize while leaf symlinks stay re
     );
 }
 
+test "loadDefinition rejects interior directory symlinks in skills packages and cwd" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const real_def = try setupSymlinkedSkillFixture(allocator, io, tmp.dir, root);
+    defer allocator.free(real_def);
+    try tmp.dir.createDirPath(io, "outside/seq");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/seq/obs.json", .data = phase0_sessions_def });
+    const outside_seq = try std.fs.path.join(allocator, &.{ root, "outside/seq" });
+    defer allocator.free(outside_seq);
+    try tmp.dir.symLink(
+        io,
+        outside_seq,
+        "real/skills/pkg/definitions/seq-link",
+        .{ .is_directory = true },
+    );
+    try tmp.dir.symLink(io, outside_seq, "sub-link", .{ .is_directory = true });
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    const home_dir = try std.fs.path.join(allocator, &.{ root, "home" });
+    defer allocator.free(home_dir);
+    try env.put("HOME", home_dir);
+    const real_interior = try std.fs.path.join(
+        allocator,
+        &.{ root, "real/skills/pkg/definitions/seq-link/obs.json" },
+    );
+    defer allocator.free(real_interior);
+    for ([_][]const u8{
+        real_interior,
+        "~/.claude/skills/pkg/definitions/seq-link/obs.json",
+        "sub-link/obs.json",
+    }) |escaped| {
+        try std.testing.expectError(
+            error.SymlinkDefinitionPath,
+            loadDefinition(io, tmp.dir, allocator, &env, escaped, .{}),
+        );
+    }
+}
+
 test "filtered-out sessions do not vote for mixed adapters or consume corpus bytes" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -5407,6 +5455,67 @@ test "graph --path validates deferred fallback root UTF-8 before reading corpus"
     try std.testing.expectError(
         error.ObservationSelectionNotUtf8,
         executeStreamingGraphObservation(io, tmp.dir, a, &bad_agy, &plans, &b, sched),
+    );
+}
+
+test "graph --path rejects wrong-case Antigravity structural paths before default root binding" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "94000000-0000-4000-8000-000000000001";
+    const log_dir = "app/brain/" ++ id ++ "/.system_generated/logs";
+    try tmp.dir.createDirPath(io, log_dir);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = log_dir ++ "/transcript_full.jsonl",
+        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+            "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"ok\"}\n",
+    });
+    const probe_stat = tmp.dir.statFile(
+        io,
+        "app/brain/" ++ id ++ "/.System_Generated",
+        .{ .follow_symlinks = false },
+    ) catch null;
+    if (probe_stat == null or probe_stat.?.kind != .directory) return;
+    try tmp.dir.writeFile(io, .{ .sub_path = "lineage.json", .data = phase0_lineage_repo_def });
+    var empty_env = std.process.Environ.Map.init(a);
+    defer empty_env.deinit();
+    var plans = try loadDefinition(io, tmp.dir, a, &empty_env, "lineage.json", .{});
+    defer plans.deinit(a);
+    const b: definition_core.parameters.Bindings = .{ .items = &.{}, .values_digest = @splat('0') };
+    const sched = (try seq.relation_graph.streamingLineagePlan(
+        a,
+        &plans.definition_plan,
+        &plans.native_plan,
+        "rows",
+    )).?;
+    const abs_root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(abs_root);
+    for ([_][]const u8{
+        "app/brain/" ++ id ++ "/.System_Generated/logs/transcript_full.jsonl",
+        "app/brain/" ++ id ++ "/.system_generated/Logs/transcript_full.jsonl",
+        "app/brain/" ++ id ++ "/.system_generated/logs/Transcript_Full.jsonl",
+    }) |rel_alias| {
+        const alias = try std.fs.path.join(a, &.{ abs_root, rel_alias });
+        defer a.free(alias);
+        var args = testObservation(.{ .path = alias, .environment = &empty_env });
+        args.projection = "rows";
+        try std.testing.expectError(
+            error.SessionPathNonCanonical,
+            executeStreamingGraphObservation(io, tmp.dir, a, &args, &plans, &b, sched),
+        );
+        try std.testing.expectError(
+            error.SessionPathNonCanonical,
+            executeMaterializedGraphObservation(io, tmp.dir, a, &args, &plans, &b),
+        );
+    }
+    const bad_utf8_alias = "/tmp/caf\xe9/brain/" ++ id ++
+        "/.System_Generated/logs/transcript_full.jsonl";
+    var bad_utf8 = testObservation(.{ .path = bad_utf8_alias, .environment = &empty_env });
+    bad_utf8.projection = "rows";
+    try std.testing.expectError(
+        error.ObservationSelectionNotUtf8,
+        executeStreamingGraphObservation(io, tmp.dir, a, &bad_utf8, &plans, &b, sched),
     );
 }
 

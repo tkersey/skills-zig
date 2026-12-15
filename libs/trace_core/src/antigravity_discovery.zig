@@ -495,6 +495,19 @@ noinline fn openDarwinSearchDir(
     }
 }
 
+fn dirTailMismatches(
+    io: std.Io,
+    dir: std.Io.Dir,
+    segments: []const []const u8,
+) !bool {
+    var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = dir.realPath(io, &real_buf) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return false,
+    };
+    return !pathTailMatches(real_buf[0..len], segments);
+}
+
 fn openSubdirChainFromDir(
     io: std.Io,
     start_dir: std.Io.Dir,
@@ -518,6 +531,9 @@ fn openSubdirChainFromDir(
                     error.FileNotFound => .absent,
                     error.NotDir, error.SymLinkLoop => .non_canonical,
                     error.AccessDenied, error.PermissionDenied => blk: {
+                        if (idx > 0 and try dirTailMismatches(io, cur, segments[0..idx])) {
+                            break :blk .non_canonical;
+                        }
                         const status = try checkChildExactCase(io, cur, seg);
                         break :blk if (status == .mismatch)
                             .non_canonical
@@ -3384,15 +3400,36 @@ test "resolveRootSession preserves ancestor_ids on cycles and conflicts for Admi
     );
 }
 
+fn expectChainResultTag(
+    io: std.Io,
+    res: PinnedDirResult,
+    expected: std.meta.Tag(PinnedDirResult),
+) !void {
+    defer switch (res) {
+        .opened => |d| {
+            var opened = d;
+            opened.close(io);
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(expected, std.meta.activeTag(res));
+}
+
+fn dirMode000Enforced(io: std.Io, parent: std.Io.Dir, name: []const u8) bool {
+    if (parent.openDir(io, name, .{ .iterate = true })) |probe| {
+        var opened = probe;
+        opened.close(io);
+        return false;
+    } else |_| return true;
+}
+
 test "openCanonicalSubdirChainFromDir maps unreadable wrong-case dir to non_canonical" {
     if (builtin.os.tag == .windows) return;
-    if (std.c.geteuid() == 0) return;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "Logs");
-    const case_insensitive = (try statPathKindNoSymlink(io, tmp.dir, "logs")) == .directory;
-    if (!case_insensitive) return;
+    if ((try statPathKindNoSymlink(io, tmp.dir, "logs")) != .directory) return;
     var dir = try tmp.dir.openDir(io, "Logs", .{ .iterate = true });
     defer {
         dir.setPermissions(io, .fromMode(0o700)) catch |err| {
@@ -3401,26 +3438,62 @@ test "openCanonicalSubdirChainFromDir maps unreadable wrong-case dir to non_cano
         dir.close(io);
     }
     try dir.setPermissions(io, .fromMode(0o000));
-    const res = try openCanonicalSubdirChainFromDir(io, tmp.dir, &.{"logs"}, false);
-    switch (res) {
-        .non_canonical => {},
-        .opened => |d| {
-            var opened = d;
-            opened.close(io);
-            return error.TestUnexpectedResult;
-        },
-        else => return error.TestUnexpectedResult,
-    }
+    if (!dirMode000Enforced(io, tmp.dir, "Logs")) return;
+    try expectChainResultTag(
+        io,
+        try openCanonicalSubdirChainFromDir(io, tmp.dir, &.{"logs"}, false),
+        .non_canonical,
+    );
     try dir.setPermissions(io, .fromMode(0o111));
-    const iter_res = try openCanonicalSubdirChainFromDir(io, tmp.dir, &.{"logs"}, true);
-    switch (iter_res) {
-        .non_canonical => {},
-        .opened => |d| {
-            var opened = d;
-            opened.close(io);
-            return error.TestUnexpectedResult;
-        },
-        else => return error.TestUnexpectedResult,
-    }
+    try expectChainResultTag(
+        io,
+        try openCanonicalSubdirChainFromDir(io, tmp.dir, &.{"logs"}, true),
+        .non_canonical,
+    );
     try std.testing.expect(!(try hasExactCaseChildDir(io, tmp.dir, "logs")));
+}
+
+test "openCanonicalSubdirChainFromDir checks ancestor case on unreadable exact-case leaf" {
+    if (builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".System_Generated/logs");
+    if ((try statPathKindNoSymlink(io, tmp.dir, ".system_generated")) != .directory) return;
+    var logs = try tmp.dir.openDir(io, ".System_Generated/logs", .{ .iterate = true });
+    defer {
+        logs.setPermissions(io, .fromMode(0o700)) catch |err| {
+            std.debug.panic("restore permissions: {t}", .{err});
+        };
+        logs.close(io);
+    }
+    try logs.setPermissions(io, .fromMode(0o000));
+    if (!dirMode000Enforced(io, tmp.dir, ".System_Generated/logs")) return;
+    const segs = [_][]const u8{ ".system_generated", "logs" };
+    try expectChainResultTag(
+        io,
+        try openCanonicalSubdirChainFromDir(io, tmp.dir, &segs, false),
+        .non_canonical,
+    );
+    try logs.setPermissions(io, .fromMode(0o111));
+    try expectChainResultTag(
+        io,
+        try openCanonicalSubdirChainFromDir(io, tmp.dir, &segs, true),
+        .non_canonical,
+    );
+    try tmp.dir.createDirPath(io, "exact/.system_generated/logs");
+    var exact_logs = try tmp.dir.openDir(io, "exact/.system_generated/logs", .{ .iterate = true });
+    defer {
+        exact_logs.setPermissions(io, .fromMode(0o700)) catch |err| {
+            std.debug.panic("restore permissions: {t}", .{err});
+        };
+        exact_logs.close(io);
+    }
+    try exact_logs.setPermissions(io, .fromMode(0o000));
+    const exact_segs = [_][]const u8{ "exact", ".system_generated", "logs" };
+    try expectChainResultTag(
+        io,
+        try openCanonicalSubdirChainFromDir(io, tmp.dir, &exact_segs, false),
+        .unreadable,
+    );
 }

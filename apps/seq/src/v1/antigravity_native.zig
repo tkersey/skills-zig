@@ -648,20 +648,55 @@ fn isCaseFoldMismatch(lex: ?[]const u8, on_disk: ?[]const u8) bool {
     return std.ascii.eqlIgnoreCase(l, d) and !std.mem.eql(u8, l, d);
 }
 
+fn isStandardAppNameIgnoreCase(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "antigravity") or
+        std.ascii.eqlIgnoreCase(name, "antigravity-cli");
+}
+
+fn isStructuralCaseMismatch(lex: ?[]const u8, on_disk: ?[]const u8, canonical: []const u8) bool {
+    return isCaseFoldMismatch(lex, on_disk) and std.ascii.eqlIgnoreCase(on_disk.?, canonical);
+}
+
+fn isStandardAppCaseMismatch(lex: ?[]const u8, on_disk: ?[]const u8) bool {
+    return isCaseFoldMismatch(lex, on_disk) and isStandardAppNameIgnoreCase(on_disk.?);
+}
+
+fn isUuidCaseMismatch(lex: ?[]const u8, on_disk: ?[]const u8) bool {
+    return isCaseFoldMismatch(lex, on_disk) and (isUuid(lex.?) or isUuid(on_disk.?));
+}
+
+fn anyTailCaseFoldMismatch(root: []const u8, root_real: []const u8) bool {
+    const lex = lastThreeComponents(root, "");
+    const real = lastThreeComponents(root_real, "");
+    return isCaseFoldMismatch(lex.last, real.last) or
+        isCaseFoldMismatch(lex.prev, real.prev) or
+        isCaseFoldMismatch(lex.prev2, real.prev2);
+}
+
 fn structuralRootTailCaseMismatch(root: []const u8, root_real: []const u8, role: DirRole) bool {
     const lex = lastThreeComponents(root, "");
     const real = lastThreeComponents(root_real, "");
-    if (isCaseFoldMismatch(lex.last, real.last)) return true;
     return switch (role) {
-        .app_root => real.prev != null and std.mem.eql(u8, real.prev.?, ".gemini") and
-            isCaseFoldMismatch(lex.prev, real.prev),
-        .brain_root => real.prev != null and real.prev2 != null and
-            isStandardAppName(real.prev.?) and std.mem.eql(u8, real.prev2.?, ".gemini") and
-            (isCaseFoldMismatch(lex.prev, real.prev) or isCaseFoldMismatch(lex.prev2, real.prev2)),
-        .system_generated => isCaseFoldMismatch(lex.prev, real.prev),
-        .canonical_logs => isCaseFoldMismatch(lex.prev, real.prev) or
-            isCaseFoldMismatch(lex.prev2, real.prev2),
-        else => false,
+        .unrestricted => false,
+        .gemini_root => isStructuralCaseMismatch(lex.last, real.last, ".gemini"),
+        .app_root => real.last != null and isStandardAppNameIgnoreCase(real.last.?) and
+            real.prev != null and std.ascii.eqlIgnoreCase(real.prev.?, ".gemini") and
+            (isStandardAppCaseMismatch(lex.last, real.last) or
+                isStructuralCaseMismatch(lex.prev, real.prev, ".gemini")),
+        .brain_root => isStructuralCaseMismatch(lex.last, real.last, "brain") or
+            (real.last != null and std.ascii.eqlIgnoreCase(real.last.?, "brain") and
+                real.prev != null and isStandardAppNameIgnoreCase(real.prev.?) and
+                real.prev2 != null and std.ascii.eqlIgnoreCase(real.prev2.?, ".gemini") and
+                (isStandardAppCaseMismatch(lex.prev, real.prev) or
+                    isStructuralCaseMismatch(lex.prev2, real.prev2, ".gemini"))),
+        .conv_root => isUuidCaseMismatch(lex.last, real.last) or
+            isStructuralCaseMismatch(lex.prev, real.prev, "brain"),
+        .system_generated => isStructuralCaseMismatch(lex.last, real.last, ".system_generated") or
+            isUuidCaseMismatch(lex.prev, real.prev) or
+            isStructuralCaseMismatch(lex.prev2, real.prev2, "brain"),
+        .canonical_logs => isStructuralCaseMismatch(lex.last, real.last, "logs") or
+            isStructuralCaseMismatch(lex.prev, real.prev, ".system_generated") or
+            isUuidCaseMismatch(lex.prev2, real.prev2),
     };
 }
 
@@ -772,6 +807,7 @@ fn checkWrongCaseRootAlias(
     io: std.Io,
     root_dir: std.Io.Dir,
     root: []const u8,
+    root_role: DirRole,
     prune_mode: PruneMode,
     visited: *usize,
     entry_visit_max: usize,
@@ -782,6 +818,13 @@ fn checkWrongCaseRootAlias(
         else => return,
     };
     const root_real = real_buf[0..len];
+    if (!anyTailCaseFoldMismatch(root, root_real)) return;
+    if (structuralRootTailCaseMismatch(root, root_real, root_role)) {
+        return error.SessionPathNonCanonical;
+    }
+    if (root_role != .unrestricted and !(prune_mode == .antigravity and root_role == .brain_root)) {
+        return;
+    }
     const real_role = try resolveDirRole(
         io,
         root_dir,
@@ -830,8 +873,16 @@ fn openAndVerifyWalkRoot(
         visited,
         entry_visit_max,
     );
-    if (root_role == .unrestricted and prune_mode != .none) {
-        try checkWrongCaseRootAlias(io, root_dir, root, prune_mode, visited, entry_visit_max);
+    if (prune_mode != .none) {
+        try checkWrongCaseRootAlias(
+            io,
+            root_dir,
+            root,
+            root_role,
+            prune_mode,
+            visited,
+            entry_visit_max,
+        );
     }
     if (verifyCanonicalRootTail(io, dir, root, root_role)) |maybe_verified| {
         if (maybe_verified) |verified| {
@@ -2941,4 +2992,75 @@ test "wrong-case structural segment aliases fail closed on case-insensitive host
             collectPrunedJsonlPaths(allocator, io, tmp.dir, bad_root, true, .auto, 64, 4096),
         );
     }
+}
+
+test "wrong-case populated standard and antigravity roots fail closed while custom wrappers pass" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "b9000000-0000-4000-8000-000000000001";
+    const row = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+        "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"ok\"}\n";
+    const std_log = ".gemini/antigravity-cli/brain/" ++ id ++ "/.system_generated/logs";
+    try tmp.dir.createDirPath(io, std_log);
+    try tmp.dir.writeFile(io, .{ .sub_path = std_log ++ "/transcript_full.jsonl", .data = row });
+    const wrap_log = "mywrapper/brain/" ++ id ++ "/.system_generated/logs";
+    try tmp.dir.createDirPath(io, wrap_log);
+    try tmp.dir.writeFile(io, .{ .sub_path = wrap_log ++ "/transcript_full.jsonl", .data = row });
+    const upper_log = "custom/Brain/" ++ id ++ "/.system_generated/logs";
+    try tmp.dir.createDirPath(io, upper_log);
+    try tmp.dir.writeFile(io, .{ .sub_path = upper_log ++ "/transcript_full.jsonl", .data = row });
+    if ((try statPathKindNoSymlink(io, tmp.dir, ".Gemini")) != .directory) return;
+    for ([_][]const u8{
+        ".Gemini",
+        ".gemini/Antigravity-Cli",
+        ".Gemini/antigravity-cli",
+        ".gemini/Antigravity-Cli/brain",
+        ".Gemini/antigravity-cli/brain",
+        ".gemini/antigravity-cli/Brain",
+        "custom/brain",
+    }) |bad_root| {
+        try std.testing.expectError(
+            error.SessionPathNonCanonical,
+            collectPrunedJsonlPaths(allocator, io, tmp.dir, bad_root, true, .auto, 64, 4096),
+        );
+        try std.testing.expectError(
+            error.SessionPathNonCanonical,
+            collectPrunedJsonlPaths(
+                allocator,
+                io,
+                tmp.dir,
+                bad_root,
+                true,
+                .antigravity,
+                64,
+                4096,
+            ),
+        );
+    }
+    var custom_ok = try collectPrunedJsonlPaths(
+        allocator,
+        io,
+        tmp.dir,
+        "MyWrapper",
+        true,
+        .auto,
+        64,
+        4096,
+    );
+    defer native.freePaths(allocator, &custom_ok);
+    try std.testing.expectEqual(@as(usize, 1), custom_ok.items.len);
+    var custom_agy = try collectPrunedJsonlPaths(
+        allocator,
+        io,
+        tmp.dir,
+        "MyWrapper/brain",
+        true,
+        .antigravity,
+        64,
+        4096,
+    );
+    defer native.freePaths(allocator, &custom_agy);
+    try std.testing.expectEqual(@as(usize, 1), custom_agy.items.len);
 }
