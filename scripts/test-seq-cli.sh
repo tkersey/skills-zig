@@ -490,6 +490,10 @@ agy_root_path="$agy_app/brain/$agy_root_id/.system_generated/logs/transcript_ful
 touch -t 202501010000 "$agy_root_path"
 agy_restored=$(agy_env sessions --source antigravity --since 2026-11-10T10:00:00Z --format json)
 jq -e --arg root "$agy_root_id" 'any(.[]; .session_id == $root)' <<<"$agy_restored" >/dev/null
+agy_late=$(agy_env query --source antigravity --since 2026-11-10T10:00:04Z \
+  --spec '{"dataset":"source_events","select":["session_id","native_id"],"format":"json"}')
+jq -e --arg root "$agy_root_id" \
+  'map(select(.session_id == $root) | .native_id) == ["step-4","step-5"]' <<<"$agy_late" >/dev/null
 agy_worker_path="$agy_app/brain/$agy_worker_id/.system_generated/logs/transcript_full.jsonl"
 agy_explicit=$(agy_env session-detail --root "$agy_app/brain" --path "$agy_worker_path" --format json)
 jq -e --arg root "$agy_root_id" '.session.control_parent_session_id == $root and
@@ -505,6 +509,16 @@ if grep -Fq 'SECRET_THINKING' <<<"$agy_payloads"; then exit 1; fi
 agy_raw=$(agy_env query --path "$agy_root_path" \
   --spec '{"dataset":"source_events","select":["raw_json"],"limit":20,"format":"json"}')
 grep -Fq 'SECRET_THINKING' <<<"$agy_raw"
+for fmt in json jsonl; do
+  agy_default=$(agy_env query --path "$agy_root_path" \
+    --spec '{"dataset":"source_events","limit":20,"format":"'"$fmt"'"}')
+  jq -se 'flatten | length == 6 and all(.[]; has("raw_json") and .raw_json == null)' \
+    <<<"$agy_default" >/dev/null
+  if grep -Fq 'SECRET_THINKING' <<<"$agy_default"; then exit 1; fi
+done
+agy_hidden=$(agy_env query --path "$agy_root_path" \
+  --spec '{"dataset":"source_events","select":["native_id"],"where":[{"field":"raw_json","op":"contains","value":"SECRET_THINKING"}],"format":"json"}')
+jq -e 'length == 0' <<<"$agy_hidden" >/dev/null
 agy_structured=$(agy_env query --path "$agy_root_path" \
   --spec '{"dataset":"structured_values","select":["json_pointer","scalar_value"],"limit":20,"format":"json"}')
 jq -e 'any(.[]; .json_pointer == "/status" and .scalar_value == "ok") and

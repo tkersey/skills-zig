@@ -145,6 +145,7 @@ pub const Source = enum {
 
 pub const Options = struct {
     antigravity_brains: ?[]const []const u8 = null,
+    row_time_filter: bool = false,
     root: ?[]const u8 = null,
     source: ?Source = null,
     discovery_reads: ?*DiscoveryReads = null,
@@ -651,7 +652,7 @@ fn runRelation(
         allocator,
         io,
         dir,
-        options,
+        relationTargets(options, relation),
         require_single,
         &admitted,
     );
@@ -699,6 +700,12 @@ fn runRelation(
         );
     }
     try writer.writeAll("]\n");
+}
+
+fn relationTargets(options: Options, relation: physical.Relation) Options {
+    var targets = options;
+    targets.row_time_filter = relation != .sessions;
+    return targets;
 }
 
 fn relationRowSelection(
@@ -1137,6 +1144,7 @@ const QueryCompilation = struct {
     output_names: [][]const u8,
     relation: physical.Relation,
     format: QueryFormat,
+    explicit_raw: bool,
 
     fn deinit(self: *QueryCompilation, allocator: std.mem.Allocator) void {
         self.program.deinit(allocator);
@@ -1148,6 +1156,7 @@ const QueryCompilation = struct {
 const Demand = struct {
     relation: physical.Relation,
     physical_indices: [256]u16 = undefined,
+    explicit_raw: bool = false,
     count: usize = 0,
 
     fn add(self: *Demand, name: []const u8) !u16 {
@@ -1233,7 +1242,7 @@ fn runQueryObject(
         allocator,
         io,
         dir,
-        query_options,
+        relationTargets(query_options, compilation.relation),
         false,
         &admitted,
     );
@@ -1281,11 +1290,12 @@ fn feedQueryPath(
             runner,
         );
     }
-    const trace_options = trace_adapter.traceParseOptions(
+    var trace_options = trace_adapter.traceParseOptions(
         compilation.relation,
         compilation.program.source_field_indices,
         .{ .admission = admission },
     );
+    trace_options.implicit_raw = !compilation.explicit_raw;
     var trace = (if (compilation.relation == .sessions)
         trace_core.parseSessionSummaryTrace(io, dir, allocator, path, trace_options)
     else
@@ -1556,6 +1566,7 @@ fn appendQueryOutputFields(
             }
             try names.append(allocator, name);
             try fields.append(allocator, try demand.add(name));
+            if (std.mem.eql(u8, name, "raw_json")) demand.explicit_raw = true;
         }
         return;
     }
@@ -1758,6 +1769,7 @@ fn finishQueryCompilation(
             .max_rows = operation_set.max_rows,
         },
         .output_names = owned_output_names,
+        .explicit_raw = demand.explicit_raw,
         .relation = relation,
         .format = format,
     };
@@ -2286,7 +2298,7 @@ pub fn physicalAdmission(
     return admission;
 }
 
-fn probeAntigravityId(
+fn resolveAntigravityId(
     allocator: std.mem.Allocator,
     brains: []const []const u8,
     io: std.Io,
@@ -2294,7 +2306,7 @@ fn probeAntigravityId(
     options: Options,
     wanted: []const u8,
     admitted: ?*trace_core.Admission,
-) !?std.ArrayList([]u8) {
+) !std.ArrayList([]u8) {
     var candidates = try antigravity_native.probeDirectCandidatesAlloc(
         allocator,
         io,
@@ -2303,19 +2315,49 @@ fn probeAntigravityId(
         wanted,
     );
     defer freePaths(allocator, &candidates);
-    if (candidates.items.len == 0) return null;
+    if (try verifiedAntigravityPath(allocator, io, dir, candidates.items, wanted, options)) |hit| {
+        return singleAntigravityTarget(allocator, hit, admitted);
+    }
+    var walked = try collectAntigravityDefaultPaths(allocator, io, dir, brains);
+    defer freePaths(allocator, &walked);
+    const hit = try verifiedAntigravityPath(allocator, io, dir, walked.items, wanted, options);
+    return singleAntigravityTarget(allocator, hit orelse return error.SessionNotFound, admitted);
+}
+
+fn namesConversation(path: []const u8, wanted: []const u8) bool {
+    const identity = trace_core.antigravity_parser.PathIdentity.read(path);
+    return std.mem.eql(u8, identity.conversation_id orelse return false, wanted);
+}
+
+fn verifiedAntigravityPath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    candidates: []const []const u8,
+    wanted: []const u8,
+    options: Options,
+) !?[]const u8 {
     var matched: ?[]const u8 = null;
-    for (candidates.items) |candidate| {
-        switch (try summaryPathVerdict(io, dir, allocator, candidate, wanted, options)) {
+    for (candidates) |path| {
+        if (!namesConversation(path, wanted)) continue;
+        const verdict = try summaryPathVerdict(io, dir, allocator, path, wanted, options, true);
+        switch (verdict) {
             .drop => continue,
             .failed => |err| return err,
             .keep => {
                 if (matched != null) return error.AmbiguousSessionTarget;
-                matched = candidate;
+                matched = path;
             },
         }
     }
-    const direct = matched orelse return null;
+    return matched;
+}
+
+fn singleAntigravityTarget(
+    allocator: std.mem.Allocator,
+    direct: []const u8,
+    admitted: ?*trace_core.Admission,
+) !std.ArrayList([]u8) {
     var single: std.ArrayList([]u8) = .empty;
     errdefer freePaths(allocator, &single);
     try single.ensureUnusedCapacity(allocator, 1);
@@ -2408,8 +2450,7 @@ fn resolveTargets(
     const brains = if (use_brains) options.antigravity_brains orelse owned.?.brain_roots else null;
     if (brains != null and exact_session_id != null) {
         const id = exact_session_id.?;
-        const direct = try probeAntigravityId(allocator, brains.?, io, dir, options, id, admitted);
-        if (direct) |paths| return paths;
+        return resolveAntigravityId(allocator, brains.?, io, dir, options, id, admitted);
     }
     const root = if (use_brains)
         null
@@ -2540,7 +2581,7 @@ fn antigravityPathPassesWindow(
     options: Options,
     facts: RootFacts,
 ) !bool {
-    if (!facts.antigravity_candidates) return true;
+    if (!facts.antigravity_candidates or options.row_time_filter) return true;
     if (!trace_core.antigravity_parser.PathIdentity.read(path).canonical_layout) return true;
     const since_rejects = facts.live_antigravity_root and
         modifiedBefore(io, dir, path, options.since_ms);
@@ -2868,7 +2909,11 @@ fn retainSessionId(
     const probes = try allocator.alloc(?NamedProbe, paths.items.len);
     defer allocator.free(probes);
     @memset(probes, null);
-    if (try retainNamedClaudeSession(io, dir, allocator, paths, wanted, reads, probes)) return;
+    const check_all = options.root != null and for (paths.items) |path| {
+        if (namesConversation(path, wanted)) break true;
+    } else false;
+    if (!check_all and
+        try retainNamedClaudeSession(io, dir, allocator, paths, wanted, reads, probes)) return;
     const verdicts = try allocator.alloc(PathVerdict, paths.items.len);
     defer allocator.free(verdicts);
     for (paths.items, probes, verdicts) |path, probe, *verdict| {
@@ -2928,7 +2973,7 @@ fn sessionPathVerdict(
     return switch (known) {
         .match => .keep,
         .other_claude => .drop,
-        .not_claude => summaryPathVerdict(io, dir, allocator, path, wanted, options),
+        .not_claude => summaryPathVerdict(io, dir, allocator, path, wanted, options, false),
     };
 }
 
@@ -2939,12 +2984,14 @@ fn summaryPathVerdict(
     path: []const u8,
     wanted: []const u8,
     options: Options,
+    antigravity_only: bool,
 ) !PathVerdict {
     const summary_options = traceOptions(.sessions, null);
     const parsed = trace_core.parseSessionSummaryTrace(io, dir, allocator, path, summary_options);
     var trace = parsed catch |err|
         return .{ .failed = sourceFailure(options, path, err) };
     defer trace.deinit(allocator);
+    if (antigravity_only and trace.source != .antigravity) return .drop;
     const actual = trace.session.session_id orelse return .drop;
     return if (std.mem.eql(u8, actual, wanted)) .keep else .drop;
 }
@@ -4243,11 +4290,19 @@ test "default Codex discovery includes archives while explicit roots retain thei
 }
 
 pub const DiscoveryReads = struct {
+    const AncestryHashers = trace_core.antigravity_discovery.AncestryHashers;
+
     bytes: usize = 0,
     opened: usize = 0,
     ancestor_opened: usize = 0,
+    family_hashers: ?AncestryHashers = null,
     /// Claude Code workflow journals that corpus resolution excluded.
     workflow_journals_excluded: usize = 0,
+
+    pub fn family(self: *DiscoveryReads) *AncestryHashers {
+        if (self.family_hashers == null) self.family_hashers = .{};
+        return &self.family_hashers.?;
+    }
 
     pub fn charge(self: *DiscoveryReads, bytes: usize) !void {
         try self.chargeBytes(bytes);

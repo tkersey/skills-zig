@@ -80,6 +80,28 @@ pub const SessionIdentity = struct {
     antigravity_annotation_mtime_ns: ?i128 = null,
     antigravity_ancestry_mtime_digest: ?[71]u8 = null,
 
+    const lineage_fields = .{
+        "session_id",             "parent_session_id", "control_parent_session_id",
+        "forked_from_session_id", "parent_relation",
+    };
+
+    pub fn validateReopened(self: *const SessionIdentity, trace: *const Trace) !void {
+        const late_codex_vote = self.source == .none and trace.source == .codex;
+        if (self.source != trace.source and !late_codex_vote) return error.ObservationSourceChanged;
+        inline for (lineage_fields) |field| {
+            const expected = @field(self, field);
+            const actual = @field(trace.session, field);
+            if ((expected == null) != (actual == null) or
+                (expected != null and !std.mem.eql(u8, expected.?, actual.?)))
+            {
+                return error.ObservationSourceChanged;
+            }
+        }
+        if (self.subagent_history_start_ordinal != trace.session.subagent_history_start_ordinal) {
+            return error.ObservationSourceChanged;
+        }
+    }
+
     pub fn deinit(self: *SessionIdentity, allocator: std.mem.Allocator) void {
         if (self.session_id) |value| allocator.free(value);
         if (self.parent_session_id) |value| allocator.free(value);
@@ -147,11 +169,7 @@ fn buildSessionIdentity(
     if (summary.antigravity_discovery) |facts| {
         identity.antigravity_discovery = try facts.clone(allocator);
     }
-    inline for (.{
-        "session_id",             "parent_session_id", "control_parent_session_id",
-        "forked_from_session_id", "parent_relation",   "root_session_id",
-        "start_time",
-    }) |field| {
+    inline for (SessionIdentity.lineage_fields ++ .{ "root_session_id", "start_time" }) |field| {
         if (@field(summary.session, field)) |value| {
             @field(identity, field) = try allocator.dupe(u8, value);
         }
@@ -186,7 +204,7 @@ pub fn discoverSessionIdentity(
         options.discovery_prefix_limit,
     );
     defer input.deinit(allocator);
-    var prefix = readDiscoveryPrefixAlloc(allocator, input.reader(), options) catch |err|
+    var prefix = readDiscoveryPrefixAlloc(allocator, path, input.reader(), options) catch |err|
         return input.sourceError(err);
     defer prefix.deinit(allocator);
     var discovery_options = options;
@@ -391,7 +409,6 @@ fn parseAdmittedFile(
         max_read,
     );
     defer input.deinit(allocator);
-    var limited = input.reader().limited(.limited(max_read +| 1), &.{});
     var local: usize = 0;
     const opened = options.antigravity_ancestor_opened orelse &local;
     const before = opened.*;
@@ -401,11 +418,18 @@ fn parseAdmittedFile(
         allocator,
         path,
         stat,
-        if (filter != null) input.reader() else &limited.interface,
+        &input,
         admitted_options,
         filter,
         parser,
     ) catch |err| return input.sourceError(err);
+    if (result.deferred_antigravity_repo) {
+        const parsed = &result.parsed.?;
+        errdefer parsed.deinit(allocator);
+        if (pathMatchesRepo(parsed.trace.session.cwd, filter.?.repo.?)) {
+            try input.restrictEncodedBytes(options.max_input_bytes);
+        }
+    }
     result.ancestor_opened = opened.* - before;
     return result;
 }
@@ -415,14 +439,16 @@ fn admitSelectedInput(
     allocator: std.mem.Allocator,
     path: []const u8,
     stat: std.Io.File.Stat,
-    source: *std.Io.Reader,
+    input: *SessionInput,
     options: Options,
     filter: ?SessionSelection,
     parser: anytype,
 ) !SelectedParse {
+    var limited = input.reader().limited(.limited(options.max_input_bytes +| 1), &.{});
+    const source = if (filter != null) input.reader() else &limited.interface;
     const inspect = filter != null or options.antigravity_discovery != null;
     var prefix: trace_core.DiscoveryPrefix = if (inspect)
-        try readDiscoveryPrefixAlloc(allocator, source, options)
+        try readDiscoveryPrefixAlloc(allocator, path, source, options)
     else
         .{ .bytes = &.{}, .parse_len = 0 };
     defer prefix.deinit(allocator);
@@ -447,9 +473,8 @@ fn admitSelectedInput(
         options.repo_probe_max_input_bytes orelse options.max_input_bytes
     else
         options.max_input_bytes;
-    if (preselection.discovery_bytes > effective_bound) {
+    if (preselection.discovery_bytes > effective_bound)
         return error.ObservationInputByteBoundExceeded;
-    }
     const parse_max_bytes = effective_bound - preselection.discovery_bytes;
     body_options.max_input_bytes = parse_max_bytes;
     if (prefix.bytes.len > parse_max_bytes or
@@ -457,6 +482,7 @@ fn admitSelectedInput(
     {
         return error.ObservationInputByteBoundExceeded;
     }
+    try input.restrictEncodedBytes(effective_bound);
     var remainder = source.limited(.limited((parse_max_bytes +| 1) -| prefix.bytes.len), &.{});
     var replay_reader = PrefixReader.init(prefix.bytes, &remainder.interface);
     var parsed = try parser.parse(
@@ -651,6 +677,7 @@ test "a discovery read admits exactly the first lines the parser's line limit ad
         var reader = std.Io.Reader.fixed(source.items);
         const result = readDiscoveryPrefixAlloc(
             allocator,
+            "test.jsonl",
             &reader,
             .{ .discovery_prefix_limit = limit },
         );
@@ -765,6 +792,56 @@ test "identity discovery releases copies on every allocation failure" {
     );
 }
 
+test "selection bounds encoded bytes fetched before and after the first decoded chunk" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = "session.jsonl.zst";
+    const decoded = 64 * 1024;
+    const encoded_limit = 2 * decoded + 1024 * 1024;
+    const header = "\x28\xb5\x2f\xfd\x00\x40\x01\x00\x08";
+    const record = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"selected\"}}\n";
+    const bytes = try allocator.alloc(u8, encoded_limit + 1);
+    defer allocator.free(bytes);
+    for ([_]bool{ true, false }) |skip_first| {
+        for ([_]usize{ encoded_limit, encoded_limit + 1 }) |size| {
+            const frame_len = header.len + decoded;
+            const frame = bytes[if (skip_first) size - frame_len else 0..][0..frame_len];
+            const skip = bytes[if (skip_first) 0 else frame_len..][0 .. size - frame_len];
+            @memset(bytes, ' ');
+            @memcpy(frame[0..header.len], header);
+            @memcpy(frame[header.len..][0..record.len], record);
+            @memcpy(skip[0..4], "\x50\x2a\x4d\x18");
+            std.mem.writeInt(u32, skip[4..8], @intCast(skip.len - 8), .little);
+            try tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes[0..size] });
+            for ([_][]const u8{ "other", "selected" }, 0..) |id, index| {
+                const over = index == 1 and size > encoded_limit;
+                var result = parseRelationsFileSelected(
+                    io,
+                    tmp.dir,
+                    allocator,
+                    &.{.sessions},
+                    path,
+                    .{ .max_input_bytes = decoded },
+                    .{ .session_id = id },
+                ) catch |err| {
+                    if (over and err == error.CompressedSessionInputByteBoundExceeded) continue;
+                    return err;
+                };
+                defer if (result.parsed) |*parsed| parsed.deinit(allocator);
+                try std.testing.expect(!over);
+                if (index == 0) {
+                    try std.testing.expect(result.parsed == null);
+                    try std.testing.expectEqual(decoded, result.discovery_bytes_read);
+                } else {
+                    try std.testing.expectEqual(decoded, result.parsed.?.metrics.bytes_read);
+                }
+            }
+        }
+    }
+}
+
 test "compressed discovery and execution count decoded bytes" {
     const source = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"compressed\"}}\n";
     const block: u24 = source.len * 8 + 1;
@@ -863,11 +940,13 @@ test "token event parsing omits unused occurrence payload copies" {
 
 fn readDiscoveryPrefixAlloc(
     allocator: std.mem.Allocator,
+    path: []const u8,
     source: *std.Io.Reader,
     options: Options,
 ) !trace_core.DiscoveryPrefix {
     const limit = options.discovery_prefix_limit;
-    return trace_core.readDiscoveryPrefixAlloc(allocator, source, limit) catch |err| switch (err) {
+    const read = trace_core.readSessionDiscoveryPrefixAlloc;
+    return read(allocator, path, source, limit) catch |err| switch (err) {
         error.LineTooLong => error.ObservationDiscoveryByteBoundExceeded,
         else => err,
     };
@@ -1058,6 +1137,7 @@ fn parseDiscoveryLine(
             .include_session_edges = false,
             .discovery_prefix = true,
             .discovery_prefix_exhausted = prefix.prefix_exhausted,
+            .discovery_object_free_eof = prefix.object_free_eof,
         },
     ) catch |err| return switch (err) {
         error.SessionInputByteBoundExceeded => error.ObservationDiscoveryByteBoundExceeded,
@@ -1228,6 +1308,7 @@ pub fn resolveSessionRepoMatch(
     path: []const u8,
     options: Options,
     repo: []const u8,
+    identity: *const SessionIdentity,
 ) !RepoMatchResolution {
     const selected = try parseAdmittedFile(io, dir, allocator, path, options, null, ProgramParser{
         .fields = &.{},
@@ -1235,6 +1316,7 @@ pub fn resolveSessionRepoMatch(
     });
     var parsed = selected.parsed orelse unreachable;
     defer parsed.deinit(allocator);
+    try identity.validateReopened(&parsed.trace);
     const session = parsed.trace.session;
     return .{
         .repo_matches = pathMatchesRepo(session.cwd, repo),
@@ -3153,3 +3235,45 @@ pub fn discoveryMtime(discovery: ?trace_core.claude_parser.Discovery) ?i128 {
     return facts.sidecarMtime();
 }
 pub const ClaudeLimitations = trace_core.claude_parser.Limitations;
+
+test "canonical exhausted discovery defers late records and replays every consumed byte" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "brain/50000000-0000-4000-8000-000000000005/.system_generated/logs";
+    const path = base ++ "/transcript_full.jsonl";
+    const event = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, base);
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(allocator);
+    for ([_]usize{ 256, 257, 65538, trace_core.claude_parser.prefix_bytes_max }) |count| {
+        data.clearRetainingCapacity();
+        try data.append(allocator, '\n');
+        const byte_bound = count == trace_core.claude_parser.prefix_bytes_max;
+        try data.appendNTimes(allocator, if (byte_bound) ' ' else '\n', count - 1);
+        if (count != 256) try data.appendSlice(allocator, "malformed\n[]\n");
+        try data.appendSlice(allocator, event);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = data.items });
+        var identity = try discoverSessionIdentity(io, tmp.dir, allocator, path, .{}, null);
+        defer identity.deinit(allocator);
+        try std.testing.expectEqual(trace_core.TraceSource.none, identity.source);
+        try std.testing.expect(identity.antigravity_discovery == null);
+        try std.testing.expect(identity.session_id == null);
+        try std.testing.expectEqual(data.items.len, identity.bytes_read);
+        var selected = try parseRelationsFileSelected(
+            io,
+            tmp.dir,
+            allocator,
+            &.{.sessions},
+            path,
+            .{},
+            .{ .exclude_session_id = "skip" },
+        );
+        defer selected.parsed.?.deinit(allocator);
+        const parsed = selected.parsed.?;
+        try std.testing.expectEqual(trace_core.TraceSource.codex, parsed.trace.source);
+        try std.testing.expectEqual(data.items.len, parsed.metrics.bytes_read);
+        try std.testing.expectEqual(0, selected.discovery_bytes_read);
+    }
+}

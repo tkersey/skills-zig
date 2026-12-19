@@ -240,13 +240,11 @@ pub const SpawnedChild = struct {
 };
 
 const PendingCall = struct {
-    call_id: []u8,
-    tool_name: []u8,
+    ordinal: usize,
+    tool_offset: ?usize = null,
     spawn: ?PendingSpawn = null,
 
     fn deinit(self: *PendingCall, allocator: std.mem.Allocator) void {
-        allocator.free(self.call_id);
-        allocator.free(self.tool_name);
         if (self.spawn) |*s| s.deinit(allocator);
     }
 };
@@ -258,6 +256,8 @@ pub const Queue = struct {
     summary: bool,
     pending: std.ArrayList(PendingCall) = .empty,
     pending_head: usize = 0,
+    result_ordinal: usize = 0,
+    retained_in_batch: usize = 0,
     spawned: std.ArrayList(SpawnedChild) = .empty,
 
     pub fn init(
@@ -289,50 +289,50 @@ pub const Queue = struct {
         turn_pos: ?usize,
         tool_calls: []const std.json.Value,
     ) !void {
-        self.expirePending();
+        std.debug.assert(self.pending.items.len == 0);
         for (tool_calls, 0..) |raw_call, ordinal| {
             const call_obj = valueObject(raw_call) orelse continue;
             const name = stringField(call_obj, "name") orelse "unknown";
-            const args = objectField(call_obj, "args");
+            const is_spawn = std.mem.eql(u8, name, "invoke_subagent");
+            if (self.summary and !is_spawn) continue;
             const call_id = try std.fmt.allocPrint(
                 self.allocator,
                 "step-{d}:call-{d}",
                 .{ step_index, ordinal },
             );
-            errdefer self.allocator.free(call_id);
-            const name_copy = try self.allocator.dupe(u8, name);
-            errdefer self.allocator.free(name_copy);
-            var spawn: ?PendingSpawn = null;
-            errdefer if (spawn) |*s| s.deinit(self.allocator);
-            if (std.mem.eql(u8, name, "invoke_subagent")) {
-                spawn = try self.buildPendingSpawn(call_id, turn_pos, timestamp, call_obj);
+            defer self.allocator.free(call_id);
+            var pending = PendingCall{ .ordinal = ordinal };
+            errdefer pending.deinit(self.allocator);
+            if (is_spawn) {
+                pending.spawn = try self.buildPendingSpawn(call_id, turn_pos, timestamp, call_obj);
             }
             if (!self.summary) {
-                try self.appendDeclaredTool(call_id, name, args, line_number, timestamp, turn_pos);
+                pending.tool_offset = try self.appendDeclaredTool(
+                    call_id,
+                    name,
+                    objectField(call_obj, "args"),
+                    line_number,
+                    timestamp,
+                    turn_pos,
+                );
             }
-            try self.pending.append(self.allocator, .{
-                .call_id = call_id,
-                .tool_name = name_copy,
-                .spawn = spawn,
-            });
+            try self.pending.append(self.allocator, pending);
         }
     }
 
     fn takeNext(self: *Queue) ?PendingCall {
         if (self.pending_head == self.pending.items.len) return null;
         const pending = self.pending.items[self.pending_head];
+        std.debug.assert(self.result_ordinal <= pending.ordinal);
+        defer self.result_ordinal += 1;
+        if (self.result_ordinal != pending.ordinal) return null;
         self.pending_head += 1;
-        if (self.pending_head == self.pending.items.len) {
-            self.pending.clearRetainingCapacity();
-            self.pending_head = 0;
-        }
         return pending;
     }
 
-    pub fn rejectNext(self: *Queue) bool {
-        var pending = self.takeNext() orelse return false;
+    pub fn rejectNext(self: *Queue) void {
+        var pending = self.takeNext() orelse return;
         pending.deinit(self.allocator);
-        return true;
     }
 
     pub fn finalizeNext(
@@ -360,10 +360,10 @@ pub const Queue = struct {
                     }
                 }
             }
-            if (!self.summary) {
+            if (pending.tool_offset) |offset| {
+                const batch_start = self.trace.tools.items.len - self.retained_in_batch;
                 try self.applyResultToTool(
-                    pending.call_id,
-                    pending.tool_name,
+                    &self.trace.tools.items[batch_start + offset],
                     line_number,
                     timestamp,
                     status,
@@ -388,10 +388,9 @@ pub const Queue = struct {
         try self.trace.tools.append(self.allocator, tool);
         owned = false;
         if (turn_pos) |pos| self.trace.turns.items[pos].tool_count += 1;
-        try core.retainNewestTools(self.allocator, self.trace, self.options.max_tools);
+        _ = try self.retainAppended(inferred_id) orelse return;
         try self.applyResultToTool(
-            inferred_id,
-            "unknown",
+            &self.trace.tools.items[self.trace.tools.items.len - 1],
             line_number,
             timestamp,
             status,
@@ -411,18 +410,11 @@ pub const Queue = struct {
     }
 
     pub fn expirePending(self: *Queue) void {
-        for (self.pending.items[self.pending_head..]) |*item| {
-            if (!self.summary) {
-                if (self.findTool(item.call_id)) |pos| {
-                    if (self.trace.tools.items[pos].lifecycle_status == .declared) {
-                        self.trace.tools.items[pos].lifecycle_status = .unresolved;
-                    }
-                }
-            }
-            item.deinit(self.allocator);
-        }
+        for (self.pending.items[self.pending_head..]) |*item| item.deinit(self.allocator);
         self.pending.clearRetainingCapacity();
         self.pending_head = 0;
+        self.result_ordinal = 0;
+        self.retained_in_batch = 0;
     }
 
     fn buildPendingSpawn(
@@ -507,7 +499,7 @@ pub const Queue = struct {
         line_number: usize,
         timestamp: ?[]const u8,
         turn_pos: ?usize,
-    ) !void {
+    ) !?usize {
         var tool = try self.newToolRecord(call_id, turn_pos);
         var owned = true;
         errdefer if (owned) tool.deinit(self.allocator);
@@ -528,7 +520,15 @@ pub const Queue = struct {
         tool.declared_line = @intCast(line_number);
         try self.trace.tools.append(self.allocator, tool);
         owned = false;
+        if (turn_pos) |pos| self.trace.turns.items[pos].tool_count += 1;
+        return self.retainAppended(call_id);
+    }
+
+    fn retainAppended(self: *Queue, call_id: []const u8) !?usize {
         try core.retainNewestTools(self.allocator, self.trace, self.options.max_tools);
+        if (self.trace.omitted_tool_call_ids.contains(call_id)) return null;
+        self.retained_in_batch += 1;
+        return self.retained_in_batch - 1;
     }
 
     fn populateToolRequestFields(
@@ -557,8 +557,7 @@ pub const Queue = struct {
 
     fn applyResultToTool(
         self: *Queue,
-        call_id: []const u8,
-        tool_name: []const u8,
+        tool: *core.ToolLifecycleRecord,
         line_number: usize,
         timestamp: ?[]const u8,
         status: []const u8,
@@ -566,9 +565,6 @@ pub const Queue = struct {
         err_text: ?[]const u8,
         occurrence_index: ?usize,
     ) !void {
-        if (self.trace.omitted_tool_call_ids.contains(call_id)) return;
-        const pos = self.findTool(call_id) orelse return;
-        const tool = &self.trace.tools.items[pos];
         tool.finalized_line = @intCast(line_number);
         const env_created = if (envelope) |env| env.created_at else null;
         const env_completed = if (envelope) |env| env.completed_at else null;
@@ -602,7 +598,7 @@ pub const Queue = struct {
         } else {
             if (tool.lifecycle_status != .inferred) tool.lifecycle_status = .completed;
             if (env_body) |body| {
-                if (std.mem.eql(u8, tool_name, "run_command")) {
+                if (claude_parser.eql(tool.tool_name, "run_command")) {
                     const unwrapped = unwrapCommandOutput(body);
                     tool.exit_code = unwrapped.exit_code;
                     try replaceOpt(self.allocator, &tool.output_text, unwrapped.output_text);
@@ -647,16 +643,6 @@ pub const Queue = struct {
         }, .{});
         errdefer self.allocator.free(part_json);
         try tool.output_parts.append(self.allocator, part_json);
-    }
-
-    fn findTool(self: *const Queue, call_id: []const u8) ?usize {
-        var pos = self.trace.tools.items.len;
-        while (pos > 0) {
-            pos -= 1;
-            const existing = self.trace.tools.items[pos].call_id orelse continue;
-            if (std.mem.eql(u8, existing, call_id)) return pos;
-        }
-        return null;
     }
 };
 

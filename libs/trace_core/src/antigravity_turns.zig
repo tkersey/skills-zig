@@ -133,34 +133,55 @@ pub fn extractUserRequest(content: []const u8) []const u8 {
     return std.mem.trim(u8, content, " \t\r\n");
 }
 
-pub fn extractSystemMessageSender(content: []const u8) ?[]const u8 {
-    const start = content[trimLeadingWs(content)..];
-    const wrapper = "<SYSTEM_MESSAGE>";
-    const frame = if (std.mem.startsWith(u8, start, wrapper)) start[wrapper.len..] else start;
-    const header = frame[0 .. std.mem.indexOfScalar(u8, frame, '<') orelse frame.len];
-    var fields = std.mem.tokenizeAny(u8, header, " \t\r\n");
-    if (!std.mem.eql(u8, fields.next() orelse return null, "[Message]")) return null;
-    const key = "sender=";
-    while (fields.next()) |field| {
-        if (std.mem.startsWith(u8, field, "content=")) return null;
-        if (std.mem.indexOfScalar(u8, field, '=') == null) return null;
-        if (!std.mem.startsWith(u8, field, key)) continue;
-        const candidate = field[key.len..];
-        return if (claude_parser.isUuid(candidate)) candidate else null;
+const SystemMessage = struct {
+    sender: ?[]const u8 = null,
+    body: []const u8,
+
+    fn parse(content: []const u8) SystemMessage {
+        const space = " \t\r\n";
+        const text = std.mem.trim(u8, content, space);
+        const open = "<SYSTEM_MESSAGE>";
+        const close = "</SYSTEM_MESSAGE>";
+        const wrapped = std.mem.startsWith(u8, text, open);
+        const frame = if (wrapped) text[open.len..] else text;
+        const header = frame[0 .. std.mem.indexOfScalar(u8, frame, '<') orelse frame.len];
+        var fields = std.mem.tokenizeAny(u8, header, space);
+        var result = SystemMessage{ .body = text };
+        const marker = "content=";
+        const first = fields.next() orelse return result;
+        if (!std.mem.eql(u8, first, "[Message]")) {
+            if (!wrapped or !std.mem.startsWith(u8, first, marker)) return result;
+            fields.reset();
+        }
+        var saw_sender = false;
+        const key = "sender=";
+        while (fields.next()) |field| {
+            if (std.mem.startsWith(u8, field, marker)) {
+                const offset = fields.index - field.len + marker.len;
+                const body = frame[offset..];
+                const end = if (wrapped)
+                    std.mem.lastIndexOf(u8, body, close) orelse body.len
+                else
+                    body.len;
+                result.body = std.mem.trim(u8, body[0..end], space);
+                break;
+            }
+            if (std.mem.indexOfScalar(u8, field, '=') == null) break;
+            if (saw_sender or !std.mem.startsWith(u8, field, key)) continue;
+            saw_sender = true;
+            const candidate = field[key.len..];
+            if (claude_parser.isUuid(candidate)) result.sender = candidate;
+        }
+        return result;
     }
-    return null;
+};
+
+pub fn extractSystemMessageSender(content: []const u8) ?[]const u8 {
+    return SystemMessage.parse(content).sender;
 }
 
 pub fn extractSystemMessageBody(content: []const u8) []const u8 {
-    const marker = "content=";
-    var slice = content;
-    if (std.mem.indexOf(u8, content, marker)) |idx| {
-        slice = content[idx + marker.len ..];
-    }
-    if (std.mem.lastIndexOf(u8, slice, "</SYSTEM_MESSAGE>")) |close_idx| {
-        slice = slice[0..close_idx];
-    }
-    return std.mem.trim(u8, slice, " \t\r\n");
+    return SystemMessage.parse(content).body;
 }
 
 pub const TurnUsageTarget = union(enum) {
@@ -286,11 +307,9 @@ pub const Machine = struct {
         if (self.awaitingResponse()) return self.current_turn;
         const text = content orelse return null;
         self.clearPendingOpener();
-        const origin: []const u8 = if (extractSystemMessageSender(text) != null)
-            "peer"
-        else
-            "system";
-        const body = try self.allocator.dupe(u8, extractSystemMessageBody(text));
+        const message = SystemMessage.parse(text);
+        const origin: []const u8 = if (message.sender != null) "peer" else "system";
+        const body = try self.allocator.dupe(u8, message.body);
         errdefer self.allocator.free(body);
         const ts = try dupOpt(self.allocator, timestamp);
         self.pending_opener = .{
@@ -353,6 +372,11 @@ pub const Machine = struct {
         }
         try self.markAwaitingModel(pos, content);
         return pos;
+    }
+
+    pub fn expirePendingTools(self: *Machine) void {
+        self.pending_tools = 0;
+        if (self.state == .awaiting_tools) self.state = .awaiting_model;
     }
 
     pub fn onGeneric(self: *Machine, status: []const u8) ?usize {
@@ -580,11 +604,6 @@ pub const Machine = struct {
         if (!self.summary) {
             const turn = &self.trace.turns.items[pos];
             turn.status = .ongoing;
-            turn.tool_count = std.math.add(
-                i64,
-                turn.tool_count,
-                @intCast(count),
-            ) catch turn.tool_count;
             self.resetTransientCompletion(turn);
             try self.updateInterimPreview(turn, content);
         }
@@ -1181,4 +1200,39 @@ test "a sender is a header field and never a quoted message or a key suffix" {
         " \r\n" ++ msg,
         " \t<SYSTEM_MESSAGE>\n" ++ msg ++ "</SYSTEM_MESSAGE>",
     }) |text| try std.testing.expectEqualStrings(id, extractSystemMessageSender(text).?);
+}
+
+test "system messages unwrap only the content field of a leading header" {
+    const id = "10000000-0000-4000-8000-000000000001";
+    const header = "[Message] sender=" ++ id ++ " content=";
+    const quote = "<SYSTEM_MESSAGE>" ++ header ++ "quoted</SYSTEM_MESSAGE>";
+    for ([_][]const u8{
+        "Do not set content=debug",
+        "Quoted " ++ quote ++ " is literal",
+        "Quoted " ++ quote,
+        "content=debug",
+        "Before </SYSTEM_MESSAGE> after",
+        "[Message] not_content=keep",
+        "[Message] please keep content=literal",
+    }) |text| {
+        try std.testing.expectEqualStrings(text, extractSystemMessageBody(text));
+        try std.testing.expect(extractSystemMessageSender(text) == null);
+    }
+    const prompt = "Read " ++ quote ++ " content=verbatim";
+    try std.testing.expectEqualStrings(
+        prompt,
+        extractSystemMessageBody("<SYSTEM_MESSAGE>content=" ++ prompt ++ "</SYSTEM_MESSAGE>"),
+    );
+    for ([_][]const u8{
+        header ++ prompt,
+        "<SYSTEM_MESSAGE>\n" ++ header ++ prompt ++ "\n</SYSTEM_MESSAGE>",
+        "[Message] sender=" ++ id ++ " not_content=skip content=" ++ prompt,
+    }) |text| {
+        try std.testing.expectEqualStrings(id, extractSystemMessageSender(text).?);
+        try std.testing.expectEqualStrings(prompt, extractSystemMessageBody(text));
+    }
+    try std.testing.expectEqualStrings(
+        "Do not set content=debug",
+        extractSystemMessageBody("[Message] sender=scheduler content=Do not set content=debug"),
+    );
 }

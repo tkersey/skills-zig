@@ -58,10 +58,13 @@ fn classifyStatusFinality(status: []const u8) UsageFinality {
 }
 
 const PendingTokenRow = struct {
+    const Kind = enum { planner, checkpoint, other };
+
     occurrence_index: usize,
     turn_index: ?i64,
     step_index: ?i64,
     finality: UsageFinality,
+    kind: Kind,
     model: ?[]u8 = null,
     quantity: usage_mod.Quantity,
 
@@ -137,6 +140,11 @@ pub const AntigravityParser = struct {
             .content = stringField(root, "content"),
             .err_text = stringField(root, "error"),
         };
+        const boundaries = &.{ "PLANNER_RESPONSE", "USER_INPUT", "ERROR_MESSAGE" };
+        if (claude_parser.oneOf(rec_type, boundaries)) {
+            self.tools.expirePending();
+            self.turns.expirePendingTools();
+        }
         try self.checkTruncatedFields(root, line_number);
         const step = ctx.step_index orelse {
             try self.warn(line_number, "Antigravity record missing or negative step_index");
@@ -207,16 +215,19 @@ pub const AntigravityParser = struct {
         self.turns.invalidateTurnUsage(target);
         if (quantity.present) self.token_observation_count += 1;
         if (!self.summary and self.options.include_token_events) {
-            const is_checkpoint = std.mem.eql(u8, ctx.rec_type, "CHECKPOINT");
-            const model = stringField(ctx.root, "model") orelse if (is_checkpoint)
-                self.trace.session.model
-            else
-                null;
             const emit_qty = if (quantity.present)
                 quantity
             else
                 usage_mod.Quantity{ .present = false, .state = .invalid };
-            try self.recordTokenRow(occurrence_index, turn_pos, null, .final, model, emit_qty);
+            try self.recordTokenRow(
+                occurrence_index,
+                turn_pos,
+                null,
+                .final,
+                if (std.mem.eql(u8, ctx.rec_type, "CHECKPOINT")) .checkpoint else .other,
+                stringField(ctx.root, "model"),
+                emit_qty,
+            );
         }
     }
 
@@ -249,7 +260,8 @@ pub const AntigravityParser = struct {
             false,
         );
         try self.recordUnaccountableUsage(occ_idx, null, ctx, duplicate_step);
-        if (std.mem.eql(u8, ctx.rec_type, "GENERIC") and self.tools.rejectNext()) {
+        if (std.mem.eql(u8, ctx.rec_type, "GENERIC") and self.turns.pending_tools > 0) {
+            self.tools.rejectNext();
             _ = self.turns.onGeneric(ctx.status);
         }
     }
@@ -355,7 +367,6 @@ pub const AntigravityParser = struct {
     }
 
     fn applyUserInput(self: *AntigravityParser, ctx: RecordContext) !?usize {
-        self.tools.expirePending();
         const turn_pos = try self.turns.onUserInput(ctx.step_index.?, ctx.created_at, ctx.content);
         const visible = ctx.content != null and ctx.content.?.len > 0;
         const occ_idx = try self.appendOccurrence(
@@ -378,6 +389,20 @@ pub const AntigravityParser = struct {
         return quantity;
     }
 
+    fn readToolCalls(self: *AntigravityParser, ctx: RecordContext) ![]const std.json.Value {
+        const raw = ctx.root.get("tool_calls") orelse return &.{};
+        const calls = valueArray(raw) orelse {
+            try self.warn(ctx.line_number, "Antigravity tool_calls is not an array");
+            return &.{};
+        };
+        for (calls.items) |item| {
+            if (item == .object) continue;
+            try self.warn(ctx.line_number, "Antigravity tool_calls contains a non-object");
+            break;
+        }
+        return calls.items;
+    }
+
     fn applyPlanner(self: *AntigravityParser, ctx: RecordContext) !?usize {
         const step = ctx.step_index.?;
         const finality = classifyStatusFinality(ctx.status);
@@ -392,11 +417,7 @@ pub const AntigravityParser = struct {
         else
             quantity;
         self.session_summer.add(sum_qty);
-        const tool_calls: []const std.json.Value = if (ctx.root.get("tool_calls")) |raw|
-            if (valueArray(raw)) |arr| arr.items else &.{}
-        else
-            &.{};
-        const valid_tool_count = countValidToolCalls(tool_calls);
+        const tool_calls = try self.readToolCalls(ctx);
         const turn_pos = try self.turns.onPlannerResponse(
             step,
             ctx.line_number,
@@ -405,12 +426,12 @@ pub const AntigravityParser = struct {
             model,
             ctx.content,
             ctx.err_text,
-            valid_tool_count,
+            tool_calls.len,
             sum_qty,
         );
         const is_terminal_failure = std.mem.eql(u8, ctx.status, "CANCELED") or
             std.mem.eql(u8, ctx.status, "ERROR");
-        if (!is_terminal_failure and valid_tool_count > 0) {
+        if (!is_terminal_failure and tool_calls.len > 0) {
             try self.tools.declareBatch(
                 step,
                 ctx.line_number,
@@ -418,8 +439,6 @@ pub const AntigravityParser = struct {
                 turn_pos,
                 tool_calls,
             );
-        } else {
-            self.tools.expirePending();
         }
         const trimmed_content = if (ctx.content) |raw| std.mem.trim(u8, raw, " \t\r\n") else "";
         const has_text = trimmed_content.len > 0;
@@ -434,7 +453,7 @@ pub const AntigravityParser = struct {
         );
         if (quantity.present) self.token_observation_count += 1;
         if (!self.summary and self.options.include_token_events) {
-            try self.recordTokenRow(occ_idx, turn_pos, step, finality, model, quantity);
+            try self.recordTokenRow(occ_idx, turn_pos, step, finality, .planner, model, quantity);
         }
         return turn_pos;
     }
@@ -508,15 +527,21 @@ pub const AntigravityParser = struct {
         if (quantity.present) {
             self.token_observation_count += 1;
             if (!self.summary and self.options.include_token_events) {
-                const model = stringField(ctx.root, "model") orelse self.trace.session.model;
-                try self.recordTokenRow(occ_idx, turn_pos, step, finality, model, quantity);
+                try self.recordTokenRow(
+                    occ_idx,
+                    turn_pos,
+                    step,
+                    finality,
+                    .checkpoint,
+                    stringField(ctx.root, "model"),
+                    quantity,
+                );
             }
         }
         return turn_pos;
     }
 
     fn applyErrorMessage(self: *AntigravityParser, ctx: RecordContext) !?usize {
-        self.tools.expirePending();
         const turn_pos = try self.turns.onErrorMessage(
             ctx.step_index.?,
             ctx.created_at,
@@ -595,6 +620,7 @@ pub const AntigravityParser = struct {
         turn_pos: ?usize,
         step_index: ?i64,
         finality: UsageFinality,
+        kind: PendingTokenRow.Kind,
         model: ?[]const u8,
         quantity: usage_mod.Quantity,
     ) !void {
@@ -604,6 +630,7 @@ pub const AntigravityParser = struct {
             .turn_index = if (turn_pos) |pos| @intCast(pos + 1) else null,
             .step_index = step_index,
             .finality = finality,
+            .kind = kind,
             .model = try dupOpt(self.allocator, model),
             .quantity = quantity,
         };
@@ -624,8 +651,8 @@ pub const AntigravityParser = struct {
                 return given.cloneWithoutEdges(self.allocator);
             }
         }
-        const discovery_budget: usize = if (self.options.discovery_prefix)
-            self.options.max_input_bytes
+        const discovery_budget: ?usize = if (self.options.discovery_prefix)
+            null
         else
             self.options.max_input_bytes -| transcript_bytes_read;
         const facts = if (header_unreadable)
@@ -816,7 +843,10 @@ pub const AntigravityParser = struct {
 
     fn emitTokenEvents(self: *AntigravityParser) !void {
         const conflict = self.trace.session.lineage_conflict;
-        for (self.pending_tokens.items) |row| {
+        var planner_model: ?[]u8 = null;
+        for (self.pending_tokens.items) |*row| {
+            if (row.kind == .planner and row.model != null) planner_model = row.model;
+            const inherit = row.kind == .checkpoint and row.model == null;
             const resolved_turn = row.turn_index orelse
                 if (row.occurrence_index < self.trace.occurrences.items.len)
                     self.trace.occurrences.items[row.occurrence_index].turn_index
@@ -833,9 +863,11 @@ pub const AntigravityParser = struct {
                 .quantity_state = @tagName(row.quantity.state),
                 .cache_creation_input_tokens = null,
                 .reasoning_output_tokens = null,
+                .model = if (inherit) planner_model else row.model,
+                .model_borrowed = inherit and planner_model != null,
             };
+            row.model = null;
             errdefer event.deinit(self.allocator);
-            event.model = try dupOpt(self.allocator, row.model);
             event.request_key = if (row.step_index) |step| blk: {
                 const key_prefix = self.trace.session.session_id orelse self.trace.session.path;
                 break :blk try std.fmt.allocPrint(
@@ -955,11 +987,10 @@ pub const AntigravityParser = struct {
         var total_bytes: usize = 0;
         for (unique_ids.items) |cid| {
             const prefix_used = self.trace.antigravity_discovery_bytes +| total_bytes;
-            const used = if (self.options.discovery_prefix)
-                prefix_used
+            const remaining: ?usize = if (self.options.discovery_prefix)
+                null
             else
-                transcript_bytes_read +| prefix_used;
-            const remaining: usize = self.options.max_input_bytes -| used;
+                self.options.max_input_bytes -| transcript_bytes_read -| prefix_used;
             var read = try discovery_mod.readChildSidecarForParent(
                 io,
                 dir,
@@ -998,14 +1029,6 @@ pub const AntigravityParser = struct {
 
 fn lessThanSlice(_: void, left: []const u8, right: []const u8) bool {
     return std.mem.order(u8, left, right) == .lt;
-}
-
-fn countValidToolCalls(tool_calls: []const std.json.Value) usize {
-    var count: usize = 0;
-    for (tool_calls) |raw_call| {
-        if (claude_parser.valueObject(raw_call) != null) count += 1;
-    }
-    return count;
 }
 
 fn cachedDiscoveryMatches(
@@ -1474,12 +1497,92 @@ test "antigravity empty canonical transcript and compact warnings are classified
     try std.testing.expectEqual(@as(usize, 2), compact.warnings.items.len);
 }
 
+fn checkpointAllocationCost(model: []const u8, count: usize) !usize {
+    const allocator = std.testing.allocator;
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(allocator);
+    try input.print(
+        allocator,
+        "{{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+            "\"status\":\"DONE\",\"model\":\"{s}\",\"input_tokens\":1,\"output_tokens\":1}}\n",
+        .{model},
+    );
+    for (0..count) |i| {
+        try input.print(
+            allocator,
+            "{{\"step_index\":{d},\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\"," ++
+                "\"status\":\"DONE\",\"input_tokens\":1,\"output_tokens\":1}}\n",
+            .{i + 1},
+        );
+    }
+    var counted = std.testing.FailingAllocator.init(allocator, .{ .resize_fail_index = 0 });
+    var trace = try core.parseSessionTraceBytes(
+        std.testing.io,
+        counted.allocator(),
+        "models.jsonl",
+        input.items,
+        0,
+        .{ .include_token_events = true, .include_occurrence_payloads = false },
+    );
+    defer trace.deinit(counted.allocator());
+    try std.testing.expectEqual(count + 1, trace.token_events.items.len);
+    try std.testing.expectEqual(@as(i64, @intCast(2 * (count + 1))), trace.session.total_tokens.?);
+    for (trace.token_events.items) |event| {
+        try std.testing.expectEqualStrings(model, event.model.?);
+    }
+    return counted.allocated_bytes;
+}
+
+test "checkpoint allocation cost is independent of inherited model length" {
+    const short = "m";
+    const long: [16 * 1024]u8 = @splat('m');
+    const short_growth = try checkpointAllocationCost(short, 64) -
+        try checkpointAllocationCost(short, 0);
+    const long_growth = try checkpointAllocationCost(&long, 64) -
+        try checkpointAllocationCost(&long, 0);
+    try std.testing.expect(long_growth <= short_growth + long.len);
+}
+
+test "only explicit accepted planner models change checkpoint inheritance" {
+    const checkpoint = ",\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\"," ++
+        "\"input_tokens\":1,\"output_tokens\":1";
+    const planner = ",\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\"";
+    const sample = "{\"step_index\":0" ++ checkpoint ++ "}\n" ++
+        "{\"step_index\":1" ++ planner ++ ",\"model\":\"first\"}\n" ++
+        "{\"step_index\":2" ++ checkpoint ++ "}\n" ++
+        "{\"step_index\":3" ++ checkpoint ++ ",\"model\":\"own\"}\n" ++
+        "{\"step_index\":4" ++ planner ++ "}\n" ++
+        "{\"step_index\":4" ++ planner ++ ",\"model\":\"rejected\"}\n" ++
+        "{\"step_index\":4" ++ checkpoint ++ "}\n" ++
+        "{\"step_index\":5" ++ checkpoint ++ "}\n" ++
+        "{\"step_index\":6" ++ planner ++ ",\"model\":\"next\"}\n" ++
+        "{\"step_index\":7" ++ checkpoint ++ "}\n";
+    const expected = [_]?[]const u8{
+        null, "first", "first", "own", null, "rejected", "first", "first", "next", "next",
+    };
+    var trace = try core.parseSessionTraceBytes(
+        std.testing.io,
+        std.testing.allocator,
+        "models.jsonl",
+        sample,
+        0,
+        .{ .include_token_events = true },
+    );
+    defer trace.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("next", trace.session.model.?);
+    try std.testing.expectEqual(expected.len, trace.token_events.items.len);
+    for (trace.token_events.items, expected) |event, model| {
+        try std.testing.expectEqualDeep(model, event.model);
+    }
+}
+
 fn exerciseAntigravityOom(allocator: std.mem.Allocator) !void {
     const sample =
         \\{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-07T10:00:00Z","content":"<USER_REQUEST>oom</USER_REQUEST>"}
         \\{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-07T10:00:01Z","model":"gemini-3","input_tokens":10,"cache_read_tokens":5,"output_tokens":3,"thinking":"hide","content":"","tool_calls":[{"name":"run_command","args":{"CommandLine":"true"}}]}
         \\{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-07T10:00:02Z","content":"Created At: 2026-12-07T10:00:01Z\nCompleted At: 2026-12-07T10:00:02Z\nCommand exited with code 0.\n\nCommand output:\nok\n"}
         \\{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-07T10:00:03Z","model":"gemini-3","input_tokens":4,"cache_read_tokens":2,"output_tokens":1,"content":"done"}
+        \\{"step_index":4,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","input_tokens":2,"output_tokens":1}
         \\
     ;
     var trace = try core.parseSessionTraceBytes(
@@ -2722,6 +2825,170 @@ test "rejected generic occupies exactly one result position without fabricating 
             }
         }
     }
+}
+
+test "rejected batch boundaries expire pending calls while interleaves preserve them" {
+    const allocator = std.testing.allocator;
+    const planner =
+        \\{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"invoke_subagent"}]}
+    ;
+    const invalid = [_][]const u8{
+        "\"step_index\":0,\"source\":\"MODEL\"",
+        "\"step_index\":-1,\"source\":\"MODEL\"",
+        "\"source\":\"MODEL\"",
+        "\"step_index\":1,\"source\":\"OTHER\"",
+        "\"step_index\":1",
+    };
+    for (invalid) |bad| {
+        for ([_][]const u8{
+            "PLANNER_RESPONSE", "USER_INPUT", "ERROR_MESSAGE", "CHECKPOINT", "SYSTEM_MESSAGE",
+        }) |kind| {
+            const keep = claude_parser.oneOf(kind, &.{ "CHECKPOINT", "SYSTEM_MESSAGE" });
+            const body = try std.mem.concat(allocator, u8, &.{
+                planner ++ "\n{",
+                bad,
+                ",\"type\":\"",
+                kind,
+                "\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"read_file\"}]}\n",
+                spawn_result,
+            });
+            defer allocator.free(body);
+            inline for (test_readers, 0..) |read, mode| {
+                var reader: std.Io.Reader = .fixed(body);
+                var trace = try read(std.testing.io, allocator, "batch.jsonl", &reader, 0, .{});
+                defer trace.deinit(allocator);
+                const count: i64 = @intFromBool(keep);
+                try std.testing.expectEqual(count, trace.session.spawned_worker_count);
+                try std.testing.expectEqual(keep, trace.session.cwd != null);
+                if (mode == 0) {
+                    const tools = trace.tools.items;
+                    try std.testing.expectEqual(@as(usize, if (keep) 1 else 2), tools.len);
+                    if (keep) {
+                        try std.testing.expectEqual(.completed, tools[0].lifecycle_status);
+                    } else {
+                        try std.testing.expectEqual(.unresolved, tools[0].lifecycle_status);
+                        try std.testing.expect(tools[0].finalized_line == null);
+                        try std.testing.expectEqual(.inferred, tools[1].lifecycle_status);
+                        try std.testing.expectEqualStrings("step-3:inferred", tools[1].call_id.?);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "malformed tool slots keep each result at its declared ordinal" {
+    const allocator = std.testing.allocator;
+    const result =
+        \\{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","content":"no child"}
+    ;
+    const call = "{\"name\":\"invoke_subagent\"}";
+    for ([_][]const u8{ "null", "0", "[]", "false", "\"bad\"" }) |hole| {
+        for ([_]bool{ true, false }) |spawn_second| {
+            const body = try std.mem.concat(allocator, u8, &.{
+                "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+                    "\"status\":\"DONE\",\"tool_calls\":[",
+                if (spawn_second) hole else call,
+                ",",
+                if (spawn_second) call else hole,
+                "]}\n",
+                result ++ "\n",
+                spawn_result,
+            });
+            defer allocator.free(body);
+            inline for (test_readers, 0..) |read, mode| {
+                var reader: std.Io.Reader = .fixed(body);
+                var trace = try read(std.testing.io, allocator, "slots.jsonl", &reader, 0, .{});
+                defer trace.deinit(allocator);
+                const count: i64 = @intFromBool(spawn_second);
+                try std.testing.expectEqual(count, trace.session.spawned_worker_count);
+                try std.testing.expectEqual(spawn_second, trace.session.cwd != null);
+                try std.testing.expect(trace.warnings.items.len > 0);
+                if (mode == 0) {
+                    const tools = trace.tools.items;
+                    try std.testing.expectEqual(@as(usize, 2), tools.len);
+                    try std.testing.expectEqual(@as(i64, 2), trace.turns.items[0].tool_count);
+                    try std.testing.expectEqual(.completed, tools[0].lifecycle_status);
+                    try std.testing.expectEqual(@as(?i64, 2 + count), tools[0].finalized_line);
+                    const id = if (spawn_second) "step-0:call-1" else "step-0:call-0";
+                    try std.testing.expectEqualStrings(id, tools[0].call_id.?);
+                    try std.testing.expectEqual(.inferred, tools[1].lifecycle_status);
+                    try std.testing.expectEqual(@as(?i64, 3 - count), tools[1].finalized_line);
+                }
+            }
+        }
+    }
+}
+
+test "tool retention preserves pending ordinals across inferred results and evictions" {
+    const allocator = std.testing.allocator;
+    const body =
+        \\{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"a"},{"name":"b"},{"name":"c"}]}
+        \\{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"next"}
+        \\{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[null,{"name":"invoke_subagent"},[],{"name":"run_command"}]}
+        \\{"step_index":4,"source":"SYSTEM","type":"GENERIC","status":"DONE","content":"first"}
+        \\
+    ;
+    const rest =
+        \\{"step_index":-1,"source":"SYSTEM","type":"GENERIC","status":"DONE","content":"reject"}
+        \\{"step_index":5,"source":"SYSTEM","type":"GENERIC","status":"DONE","content":"Command exited with code 4.\n\nCommand output:\nlast"}
+    ;
+    for (0..7) |limit| {
+        var trace = try core.parseSessionTraceBytes(
+            std.testing.io,
+            allocator,
+            "bounded.jsonl",
+            body ++ spawn_result ++ "\n" ++ rest,
+            0,
+            .{ .max_tools = limit },
+        );
+        defer trace.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 1), trace.session.spawned_worker_count);
+        try std.testing.expectEqual(@as(i64, 3), trace.turns.items[1].tool_count);
+        const tools = trace.tools.items;
+        try std.testing.expectEqual(limit, tools.len);
+        const rows = tools[limit -| 3..];
+        if (limit >= 1) {
+            try std.testing.expectEqualStrings("step-2:call-1", rows[0].call_id.?);
+            try std.testing.expectEqual(@as(?i64, 5), rows[0].finalized_line);
+        }
+        if (limit >= 2) {
+            try std.testing.expectEqualStrings("step-2:call-3", rows[1].call_id.?);
+            try std.testing.expectEqual(@as(?i64, 4), rows[1].exit_code);
+            try std.testing.expectEqualStrings("last", rows[1].output_text.?);
+        }
+        if (limit >= 3) {
+            try std.testing.expectEqualStrings("step-4:inferred", rows[2].call_id.?);
+            try std.testing.expectEqualStrings("first", rows[2].output_text.?);
+        }
+    }
+}
+
+fn exerciseToolSlotsOom(allocator: std.mem.Allocator) !void {
+    const body =
+        \\{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[null,{"name":"invoke_subagent","args":{"Role":"reader"}},{"name":"invoke_subagent"}]}
+        \\{"step_index":1,"source":"SYSTEM","type":"GENERIC","status":"DONE","content":"first"}
+        \\
+    ;
+    var trace = try core.parseSessionTraceBytes(
+        std.testing.io,
+        allocator,
+        "slots.jsonl",
+        body ++ spawn_result,
+        0,
+        .{ .max_tools = 1 },
+    );
+    defer trace.deinit(allocator);
+    try std.testing.expectEqual(@as(i64, 1), trace.session.spawned_worker_count);
+    try std.testing.expectEqualStrings("step-0:call-1", trace.tools.items[0].call_id.?);
+}
+
+test "tool retention, pending spawns and inferred slots release every allocation on failure" {
+    try @import("test_support").checkAllAllocationFailures(
+        std.testing.allocator,
+        exerciseToolSlotsOom,
+        .{},
+    );
 }
 
 test "Antigravity discovery cache isolates siblings and sidecar roots with equal hints" {

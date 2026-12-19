@@ -23,7 +23,7 @@ pub const SessionInput = struct {
         errdefer allocator.free(buffer);
         compressed.* = .{
             .source = source,
-            .encoded_limit = max_input_bytes *| 2 +| 1024 * 1024,
+            .encoded_limit = encodedLimit(max_input_bytes),
             .input = .{
                 .vtable = &.{ .stream = Compressed.forward },
                 .buffer = buffer,
@@ -47,6 +47,18 @@ pub const SessionInput = struct {
 
     pub fn reader(self: *SessionInput) *std.Io.Reader {
         return if (self.compressed) |compressed| &compressed.interface else self.source;
+    }
+
+    fn encodedLimit(max_input_bytes: usize) usize {
+        return max_input_bytes *| 2 +| 1024 * 1024;
+    }
+
+    pub fn restrictEncodedBytes(self: *SessionInput, max_input_bytes: usize) !void {
+        const compressed = self.compressed orelse return;
+        compressed.encoded_limit = @min(compressed.encoded_limit, encodedLimit(max_input_bytes));
+        if (compressed.encoded_bytes > compressed.encoded_limit) {
+            return error.CompressedSessionInputByteBoundExceeded;
+        }
     }
 
     pub fn sourceError(self: *const SessionInput, err: anyerror) anyerror {

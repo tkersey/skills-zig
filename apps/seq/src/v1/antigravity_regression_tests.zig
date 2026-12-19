@@ -373,34 +373,97 @@ test "antigravity zst compressed transcript parses session identity and token us
     try testing.expectEqual(@as(i64, 12), zst_tok);
 }
 
+test "metadata fetched during selection preserves the source's encoded allowance" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bound = fx_root.len + fx_ann.len + 1;
+    const bytes = try allocator.alloc(u8, 2 * bound + 1024 * 1024);
+    defer allocator.free(bytes);
+    const header = "\x28\xb5\x2f\xfd\x00\x40";
+    const skip = bytes[0 .. bytes.len - header.len - 3 - fx_root.len];
+    @memset(skip, 0);
+    @memcpy(skip[0..4], "\x50\x2a\x4d\x18");
+    std.mem.writeInt(u32, skip[4..8], @intCast(skip.len - 8), .little);
+    const frame = bytes[skip.len..];
+    @memcpy(frame[0..header.len], header);
+    std.mem.writeInt(u24, frame[header.len..][0..3], fx_root.len * 8 + 1, .little);
+    @memcpy(frame[header.len + 3 ..], fx_root);
+    const path = root_rel ++ ".zst";
+    try writeFixtureFile(tmp.dir, path, bytes);
+    try writeFixtureFile(tmp.dir, ann_rel, fx_ann);
+    const parse = trace_adapter.parseRelationsFileSelected;
+    var probe = try parse(
+        testing.io,
+        tmp.dir,
+        allocator,
+        &.{.sessions},
+        path,
+        .{ .max_input_bytes = 0, .repo_probe_max_input_bytes = bound },
+        .{ .repo = "/other" },
+    );
+    defer probe.parsed.?.deinit(allocator);
+    try testing.expect(probe.deferred_antigravity_repo);
+    try testing.expectEqualStrings("/Users/tk/work dir/repo", probe.parsed.?.trace.session.cwd.?);
+    for ([_]?trace_adapter.SessionSelection{
+        null, .{ .session_id = root_id }, .{ .repo = "/Users/tk" },
+    }) |selection| {
+        var selected = try parse(
+            testing.io,
+            tmp.dir,
+            allocator,
+            &.{.sessions},
+            path,
+            .{ .max_input_bytes = bound },
+            selection,
+        );
+        defer selected.parsed.?.deinit(allocator);
+        const title = selected.parsed.?.trace.session.thread_name.?;
+        try testing.expectEqualStrings("Audit \"seq\" adapter", title);
+        try testing.expectError(
+            error.CompressedSessionInputByteBoundExceeded,
+            parse(
+                testing.io,
+                tmp.dir,
+                allocator,
+                &.{.sessions},
+                path,
+                .{ .max_input_bytes = bound - 1, .repo_probe_max_input_bytes = bound },
+                selection,
+            ),
+        );
+    }
+}
+
 test "resolveSessionRepoMatch enforces max_input_bytes on plain and zst files" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeTreeFixture(tmp.dir);
-    try testing.expectError(
-        error.ObservationInputByteBoundExceeded,
-        trace_adapter.resolveSessionRepoMatch(
-            testing.io,
-            tmp.dir,
-            allocator,
-            root_rel,
-            .{ .max_input_bytes = 32 },
-            "/Users/tk/work dir/repo",
-        ),
-    );
     const zst_rel = "brain/" ++ zst_id ++ "/.system_generated/logs/transcript_full.jsonl.zst";
     try writeFixtureFile(tmp.dir, zst_rel, fx_zst);
-    try testing.expectError(
-        error.ObservationInputByteBoundExceeded,
-        trace_adapter.resolveSessionRepoMatch(
+    const repo = "/Users/tk/work dir/repo";
+    for ([_][]const u8{ root_rel, zst_rel }) |path| {
+        var identity = try trace_adapter.discoverSessionIdentity(
             testing.io,
             tmp.dir,
             allocator,
-            zst_rel,
-            .{ .max_input_bytes = 32 },
-            "/Users/tk/work dir/repo",
-        ),
-    );
+            path,
+            .{},
+            repo,
+        );
+        defer identity.deinit(allocator);
+        try testing.expectError(
+            error.ObservationInputByteBoundExceeded,
+            trace_adapter.resolveSessionRepoMatch(
+                testing.io,
+                tmp.dir,
+                allocator,
+                path,
+                .{ .max_input_bytes = 32 },
+                repo,
+                &identity,
+            ),
+        );
+    }
 }
 
 test "pruned collection prunes antigravity noise when root targets conversation subdirs" {
@@ -610,6 +673,50 @@ test "empty and absent Antigravity ancestors cost identical bytes but distinct o
         defer step.deinit(allocator);
         try testing.expectEqual(0, step.bytes_read);
         try testing.expectEqual(expected, step.ancestor_opened);
+    }
+}
+
+test "ancestor discovery has per-file limits while admission charges every byte" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+    const root_bytes = std.mem.indexOfScalar(u8, fx_root, '\n').? + 1;
+    const worker_bytes = std.mem.indexOfScalar(u8, fx_worker, '\n').? + 1;
+    const ancestry = root_bytes + worker_bytes + fx_root_sidecar.len + fx_worker_sidecar.len;
+    const total = fx_sub.len + ancestry;
+    var options = trace_adapter.Options{
+        .discovery_prefix_limit = @max(root_bytes, worker_bytes) - 1,
+        .max_input_bytes = 0,
+    };
+    var identity = try trace_adapter.discoverSessionIdentity(
+        testing.io,
+        tmp.dir,
+        allocator,
+        sub_rel,
+        options,
+        null,
+    );
+    defer identity.deinit(allocator);
+    try testing.expectEqualStrings(root_id, identity.root_session_id.?);
+    try testing.expectEqual(total, identity.bytes_read);
+    const parse = trace_adapter.parseRelationsFileSelected;
+    const rejected = try parse(testing.io, tmp.dir, allocator, &.{.sessions}, sub_rel, options, .{
+        .repo = "/other",
+    });
+    try testing.expect(rejected.parsed == null);
+    try testing.expectEqual(total, rejected.discovery_bytes_read);
+    try testing.expectEqual(2, rejected.ancestor_opened);
+    for ([_]?trace_adapter.SessionSelection{ null, .{ .repo = "/Users/tk" } }) |filter| {
+        options.max_input_bytes = total;
+        var ok = try parse(testing.io, tmp.dir, allocator, &.{.sessions}, sub_rel, options, filter);
+        defer ok.parsed.?.deinit(allocator);
+        try testing.expectEqual(total, ok.parsed.?.metrics.bytes_read);
+        try testing.expectEqual(2, ok.ancestor_opened);
+        options.max_input_bytes -= 1;
+        try testing.expectError(
+            error.ObservationInputByteBoundExceeded,
+            parse(testing.io, tmp.dir, allocator, &.{.sessions}, sub_rel, options, filter),
+        );
     }
 }
 
@@ -1275,5 +1382,50 @@ test "configured app and brain roots isolate standalone exports from runtime fil
         defer native.freePaths(allocator, &paths);
         try testing.expectEqual(@as(usize, 1), paths.items.len);
         try testing.expect(std.mem.endsWith(u8, paths.items[0], target));
+    }
+}
+
+test "native Antigravity ID resolves verified source and explicit roots retain mixed ambiguity" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const app = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(app);
+    const brain = try std.fs.path.join(allocator, &.{ app, "brain" });
+    defer allocator.free(brain);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("ANTIGRAVITY_APP_DATA_DIR", app);
+    try env.put("ANTIGRAVITY_CONVERSATION_ID", root_id);
+    const codex = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"" ++ root_id ++ "\"}}\n";
+    const id = native.Options{ .source = .antigravity, .session_id = root_id, .environment = &env };
+    const current = native.Options{ .current = true, .environment = &env };
+    const walk = native.Options{ .root = brain, .session_id = root_id, .environment = &env };
+    for ([_][]const u8{ worker_rel, root_rel, "brain/" ++ root_id ++ ".jsonl" }) |relative| {
+        try writeFixtureFile(tmp.dir, relative, codex);
+        for ([_]native.Options{ current, id }) |options| {
+            try testing.expectError(
+                error.SessionNotFound,
+                native.resolveTargetPaths(allocator, testing.io, tmp.dir, options, true),
+            );
+        }
+        var walked = try native.resolveTargetPaths(allocator, testing.io, tmp.dir, walk, true);
+        defer native.freePaths(allocator, &walked);
+        try testing.expect(std.mem.endsWith(u8, walked.items[0], relative));
+        if (std.mem.eql(u8, relative, root_rel)) {
+            try tmp.dir.deleteFile(testing.io, relative);
+            continue;
+        }
+        try writeFixtureFile(tmp.dir, root_rel, fx_root);
+        for ([_]native.Options{ current, id }) |options| {
+            var hit = try native.resolveTargetPaths(allocator, testing.io, tmp.dir, options, true);
+            defer native.freePaths(allocator, &hit);
+            try testing.expect(std.mem.endsWith(u8, hit.items[0], root_rel));
+        }
+        try testing.expectError(
+            error.AmbiguousSessionTarget,
+            native.resolveTargetPaths(allocator, testing.io, tmp.dir, walk, true),
+        );
+        try tmp.dir.deleteFile(testing.io, relative);
+        try tmp.dir.deleteFile(testing.io, root_rel);
     }
 }

@@ -74,7 +74,13 @@ root and is null for an explicit root. `root_explicit` distinguishes default
 discovery from an explicit root selector. An
 external-only observation has no physical selection. Selection paths and the
 session ID must be valid UTF-8; otherwise the observation fails with
-`ObservationSelectionNotUtf8` before any corpus is read. `selection_digest` hashes
+`ObservationSelectionNotUtf8` before any corpus scan. For a lineage `--path`
+that could select either an Antigravity family or the default Codex corpus,
+Seq validates both candidate roots first. If the Codex root is invalid, Seq
+may probe only the selected file's bounded discovery prefix. An Antigravity
+signature or an empty canonical file permits family discovery. Otherwise
+the invalid root stops the observation before any family or corpus scan.
+`selection_digest` hashes
 these resolved values with a versioned, length-framed encoding. Equivalent
 `.`/`..` paths and time-zone spellings have the same selection identity; a
 different window does not reuse the identity merely because it visited the same
@@ -103,11 +109,14 @@ semantic analysis. The owning definition or analyst must assess that question.
 The former `contaminated` boolean is absent from v2.
 
 `bounds.max_input_bytes` applies to aggregate decoded JSONL admitted for parsing.
-Every strategy decides selection from a session's discovery prefix, its first line,
-before charging the file against that bound, so a file whose prefix places it outside
-the selectors cannot exhaust it. Discovery identity comes from the same line, and later
-lines in the same read never decide selection. Every parser takes a session's identity
-and lineage fields from that line too: a `session_meta` or Pi session header on a later
+Every strategy decides selection from a session's discovery prefix
+before charging the file against that bound. A file whose prefix places it outside
+the selectors cannot exhaust it. Codex and Pi identity comes from
+the first line. If a canonical Antigravity path reaches the detection limit
+without a JSON object, discovery checks for an object or EOF within the
+per-file byte limit. That check distinguishes an unresolved prefix from an
+empty transcript and never supplies late session fields. Every parser takes a session's identity
+and lineage fields from its adapter's prefix. A `session_meta` or Pi session header on a later
 line establishes none (a Codex `session_meta` there adds a warning), so that file is a
 session without an identity on every strategy. A prefix that omits a selected field,
 such as a legacy first line without `cwd` or a timestamp, cannot exclude its file,
@@ -128,7 +137,7 @@ corpus with compressed files is parsed sequentially, and each file may read the
 decoded budget that is neither admitted nor reserved by a later file. Growth
 beyond the spare fails with `ObservationInputByteBoundExceeded`; a failed read
 never yields a partial success. Each discovery read (a session identity or
-selection prefix) reads a file's first line under the parser's line limit: at most
+selection prefix) uses the parser's line limit of at most
 256 MiB of decoded bytes per file, not counting its newline. Discovery has no separate fixed
 total: it is bounded by that per-file limit and the native
 candidate limit of 1,000,000 session files. `stats.files_opened` counts source
@@ -646,6 +655,11 @@ pointing to either standard `$HOME/.gemini/antigravity-cli` or
 `$HOME/.gemini/antigravity`, it reads every existing standard `brain/` root so
 results remain caller-invariant across harnesses.
 
+Native Antigravity `--session-id` and `--current` lookups require a matching
+conversation UUID and a verified Antigravity transcript. A different adapter
+claiming that ID cannot satisfy the lookup. Explicit `--root` searches use
+content across adapters and report `AmbiguousSessionTarget` for duplicate IDs.
+
 ```bash
 seq sessions --source antigravity --last 1d --format json
 seq turns --source antigravity --session-id <conversation-uuid> --format json
@@ -658,7 +672,9 @@ and root `history.jsonl`, preferring `transcript_full.jsonl(.zst)` over compact
 `transcript.jsonl(.zst)`. Compact transcripts and records carrying
 `truncated_fields` emit parser warnings. `PLANNER_RESPONSE.thinking` is omitted
 from `messages` and `source_events.payload_json`, remaining available only in
-an explicit `raw_json` selection. Antigravity `tail` leaves `raw_json` null.
+an explicit `raw_json` selection. Antigravity `tail` and queries without
+an explicit `raw_json` projection leave that field null. Event and turn time
+filters use row timestamps even if a restored transcript has an older mtime.
 Across sources, `tail --limit N` returns the final N events in file order.
 An empty canonical Antigravity transcript supplies a weak format hint.
 For a nonempty file, recognized records determine its format. Combining an empty

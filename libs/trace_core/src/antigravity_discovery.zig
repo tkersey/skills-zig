@@ -55,25 +55,37 @@ pub const PathIdentity = struct {
         const name = std.fs.path.basename(path);
         const stem = stripTranscriptExtension(name) orelse return .{};
         if (std.mem.eql(u8, stem, "transcript_full") or std.mem.eql(u8, stem, "transcript")) {
-            const logs_dir = std.fs.path.dirname(path) orelse return .{};
+            const logs_dir = parentDirectory(path) orelse return .{};
             if (!std.mem.eql(u8, std.fs.path.basename(logs_dir), "logs")) return .{};
-            const sys_dir = std.fs.path.dirname(logs_dir) orelse return .{};
+            const sys_dir = parentDirectory(logs_dir) orelse return .{};
             if (!std.mem.eql(u8, std.fs.path.basename(sys_dir), ".system_generated")) return .{};
-            const conv_dir = std.fs.path.dirname(sys_dir) orelse return .{};
+            const conv_dir = parentDirectory(sys_dir) orelse return .{};
             const conv_id = std.fs.path.basename(conv_dir);
             if (!claude_parser.isUuid(conv_id)) return .{};
             return .{
                 .conversation_id = conv_id,
-                .brain_base = std.fs.path.dirname(conv_dir) orelse ".",
+                .brain_base = parentDirectory(conv_dir) orelse ".",
                 .is_compact = std.mem.eql(u8, stem, "transcript"),
                 .is_compressed = core.SessionInput.isCompressed(path),
                 .canonical_layout = true,
             };
         }
         if (claude_parser.isUuid(stem)) {
-            return .{ .conversation_id = stem };
+            return .{
+                .conversation_id = stem,
+                .is_compressed = core.SessionInput.isCompressed(path),
+            };
         }
         return .{};
+    }
+
+    fn parentDirectory(path: []const u8) ?[]const u8 {
+        var parts = std.fs.path.componentIterator(path);
+        _ = parts.last() orelse return null;
+        while (parts.previous()) |part| {
+            if (!std.mem.eql(u8, part.name, ".")) return part.path;
+        }
+        return parts.root();
     }
 
     pub fn layoutNamed(self: PathIdentity) bool {
@@ -278,12 +290,13 @@ fn copyAncestors(
 }
 
 pub fn decodeFileUriAlloc(allocator: std.mem.Allocator, uri: []const u8) !?[]u8 {
-    const raw_path = if (std.mem.startsWith(u8, uri, "file:///"))
+    const suffix = if (std.mem.startsWith(u8, uri, "file:///"))
         uri["file://".len..]
     else if (std.mem.startsWith(u8, uri, "file://localhost/"))
         uri["file://localhost".len..]
     else
         return null;
+    const raw_path = suffix[0 .. std.mem.indexOfAny(u8, suffix, "?#") orelse suffix.len];
     const decoded = try allocator.alloc(u8, raw_path.len);
     defer allocator.free(decoded);
     var rest = raw_path;
@@ -846,6 +859,27 @@ pub fn openTranscriptFileTracked(
     };
 }
 
+fn openPinnedFile(io: std.Io, dir: std.Io.Dir, name: []const u8) !std.Io.File {
+    const threaded = comptime std.Io.Threaded.io(undefined).vtable.dirOpenFile;
+    if ((builtin.os.tag == .macos or builtin.os.tag == .linux) and
+        io.vtable.dirOpenFile == threaded)
+    {
+        try io.checkCancel();
+        if (std.mem.indexOfScalar(u8, name, 0) != null) return error.BadPathName;
+        var flags: std.posix.O = .{
+            .ACCMODE = .RDONLY,
+            .NONBLOCK = true,
+            .CLOEXEC = true,
+            .NOFOLLOW = true,
+            .NOCTTY = true,
+        };
+        if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
+        const fd = try std.posix.openat(dir.handle, name, flags, 0);
+        return .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    }
+    return dir.openFile(io, name, .{ .allow_directory = false, .follow_symlinks = false });
+}
+
 fn openRegularInPinnedDir(
     io: std.Io,
     dir: std.Io.Dir,
@@ -862,10 +896,7 @@ fn openRegularInPinnedDir(
     if ((try checkChildExactCase(io, dir, file_name)) == .mismatch) {
         return .{ .non_regular = pre.mtime.nanoseconds };
     }
-    const file = dir.openFile(io, file_name, .{
-        .allow_directory = false,
-        .follow_symlinks = false,
-    }) catch |err| switch (err) {
+    const file = openPinnedFile(io, dir, file_name) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return .absent,
         error.Canceled => return err,
         else => return .{ .unreadable = .{ .cause = err, .mtime_ns = pre.mtime.nanoseconds } },
@@ -1303,6 +1334,7 @@ fn findSiblingParentBoundedAlloc(
         for (candidates.items) |item| allocator.free(item);
         candidates.deinit(allocator);
     }
+    const overflow_tag = "\x00sibling-probe-cap\x00";
     var entries_seen: usize = 0;
     var iter = brain_dir.iterate();
     while (iter.next(io) catch |err| switch (err) {
@@ -1311,7 +1343,7 @@ fn findSiblingParentBoundedAlloc(
     }) |entry| {
         entries_seen += 1;
         if (entries_seen > entries_max) {
-            return unreadableSiblingMatch("\x00sibling-entries-cap\x00", child_id);
+            return unreadableSiblingMatch(overflow_tag, child_id);
         }
         if (!claude_parser.isUuid(entry.name)) continue;
         const kind = if (entry.kind == .unknown)
@@ -1323,7 +1355,7 @@ fn findSiblingParentBoundedAlloc(
             entry.kind;
         if (kind != .directory and kind != .sym_link) continue;
         if (candidates.items.len >= parent_probe_max) {
-            return unreadableSiblingMatch("\x00sibling-probe-cap\x00", child_id);
+            return unreadableSiblingMatch(overflow_tag, child_id);
         }
         try candidates.ensureUnusedCapacity(allocator, 1);
         candidates.appendAssumeCapacity(try allocator.dupe(u8, entry.name));
@@ -1575,7 +1607,7 @@ const TranscriptHint = struct {
     }
 };
 
-const AncestryHashers = struct {
+pub const AncestryHashers = struct {
     content: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
     mtime: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
     touched: bool = false,
@@ -1592,7 +1624,7 @@ const AncestryHashers = struct {
         hashOptMtime(&self.mtime, hint.mtime_ns);
     }
 
-    fn noteSidecar(
+    pub fn noteSidecar(
         self: *AncestryHashers,
         parent_id: []const u8,
         child_id: []const u8,
@@ -1619,6 +1651,17 @@ const AncestryHashers = struct {
         self.content.update(conv_id);
         self.mtime.update(tag);
         self.mtime.update(conv_id);
+    }
+
+    pub fn noteAscent(
+        self: *AncestryHashers,
+        conv_id: []const u8,
+        digest: [71]u8,
+        mtime_digest: [71]u8,
+    ) void {
+        self.noteTag("\x00family-ascent\x00", conv_id);
+        self.content.update(&digest);
+        self.mtime.update(&mtime_digest);
     }
 
     fn apply(self: *AncestryHashers, result: *Discovery) void {
@@ -1773,6 +1816,7 @@ fn resolveSiblingHop(
             };
         },
         .found => {
+            hashOptMtime(&hashers.mtime, sib.parent_mtime_ns);
             next_parent.* = sib.parent_id;
             sib.parent_id = null;
             return null;
@@ -1852,6 +1896,8 @@ pub const ParentStep = struct {
     parent_id: ?[]u8 = null,
     bytes_read: usize = 0,
     ancestor_opened: usize = 0,
+    digest: [71]u8,
+    mtime_digest: [71]u8,
 
     pub fn deinit(self: *ParentStep, allocator: std.mem.Allocator) void {
         freeOpt(allocator, self.parent_id);
@@ -1895,6 +1941,8 @@ pub fn resolveVerifiedParentStepAlloc(
         .parent_id = parent,
         .bytes_read = scratch.ancestry_bytes,
         .ancestor_opened = opened,
+        .digest = digestOfSha256(&hashers.content),
+        .mtime_digest = digestOfSha256(&hashers.mtime),
     };
 }
 
@@ -2420,7 +2468,13 @@ test "antigravity metadata normalizes both workspace tiers after decoding exactl
         "\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"invoke_subagent\",\"args\":{}}]}\n" ++
         "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"GENERIC\",\"status\":\"DONE\"," ++
         "\"content\":";
-    const paths = [_][]const u8{ "/work/a/%2e%2e/b", "/work/a/../b/", "/work%2Fa%2F.%2E//./b" };
+    const paths = [_][]const u8{
+        "/work/a/%2e%2e/b",
+        "/work/a/../b/",
+        "/work%2Fa%2F.%2E//./b",
+        "/work/b#notes/../../other",
+        "/work/b?path=/../../other#here",
+    };
     for ([_][]const u8{ "file://", "file://localhost" }) |scheme| {
         for (paths) |suffix| {
             const sidecar = try allocator.print(
@@ -2445,6 +2499,9 @@ test "antigravity metadata normalizes both workspace tiers after decoding exactl
     const literal = (try decodeFileUriAlloc(allocator, "file:///../a/%252E%252E/b")).?;
     defer allocator.free(literal);
     try std.testing.expectEqualStrings("/a/%2E%2E/b", literal);
+    const encoded = (try decodeFileUriAlloc(allocator, "file:///repo%23a%3Fb")).?;
+    defer allocator.free(encoded);
+    try std.testing.expectEqualStrings("/repo#a?b", encoded);
 }
 
 test "antigravity metadata preserves protobuf strings across escapes and quoted parts" {
@@ -2717,6 +2774,48 @@ test "PathIdentity.read resolves brain-relative canonical paths to dot" {
     try std.testing.expectEqualStrings(".", pid.brain_base.?);
 }
 
+test "PathIdentity preserves the encoding of UUID exports without inferring a brain" {
+    const id = "60000000-0000-4000-8000-000000000001";
+    for ([_][]const u8{ id ++ ".jsonl", "./" ++ id ++ ".jsonl.zst" }, 0..) |path, i| {
+        const identity = PathIdentity.read(path);
+        try std.testing.expectEqualStrings(id, identity.conversation_id.?);
+        try std.testing.expectEqual(i == 1, identity.is_compressed);
+        try std.testing.expect(!identity.canonical_layout);
+        try std.testing.expect(identity.brain_base == null);
+    }
+}
+
+test "Antigravity annotations follow the brain directory across dot components" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "60000000-0000-4000-8000-000000000001";
+    const log = id ++ "/.system_generated/logs/transcript_full.jsonl";
+    const title = "title: 'One'";
+    try tmp.dir.createDirPath(io, "brain/" ++ id ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "annotations");
+    try tmp.dir.writeFile(io, .{ .sub_path = "annotations/" ++ id ++ ".pbtxt", .data = title });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ log,
+        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+            "\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"hi\"}\n",
+    });
+    for ([_][]const u8{
+        "brain/" ++ log,
+        "brain/./" ++ log,
+        "./brain/././" ++ id ++ "/./.system_generated/./logs/./transcript_full.jsonl",
+    }) |path| {
+        var trace = try core.parseSessionTrace(io, tmp.dir, allocator, path, .{});
+        defer trace.deinit(allocator);
+        const facts = trace.antigravity_discovery.?;
+        try std.testing.expectEqual(.parsed, facts.annotation_state);
+        try std.testing.expectEqualStrings("One", trace.session.thread_name.?);
+        try std.testing.expectEqual(digestOf(title), facts.annotation_digest);
+        try std.testing.expectEqual(title.len, facts.annotation_bytes);
+    }
+}
+
 test "parentTranscriptPresent strictly respects Admission without live-disk bypass" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -2940,6 +3039,53 @@ test "findSiblingParentBoundedAlloc enforces total directory entry cap on non-UU
     var capped = try findSiblingParentBoundedAlloc(io, tmp.dir, allocator, "brain", c_id, 4);
     defer capped.deinit(allocator);
     try std.testing.expectEqual(.unreadable, capped.kind);
+}
+
+test "sibling overflow digests are invariant to directory iteration order" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const child = "61000000-0000-4000-8000-000000000001";
+    const Listing = struct {
+        var reversed: bool = false;
+
+        fn read(
+            _: ?*anyopaque,
+            reader: *std.Io.Dir.Reader,
+            out: []std.Io.Dir.Entry,
+        ) std.Io.Dir.Reader.Error!usize {
+            if (reader.index > parent_probe_max + 1) {
+                reader.state = .finished;
+                return 0;
+            }
+            const i = if (reversed) parent_probe_max + 1 - reader.index else reader.index;
+            reader.index += 1;
+            const name = if (i == 0) "noise" else std.fmt.bufPrint(
+                reader.buffer,
+                "{d:0>8}-0000-4000-8000-000000000000",
+                .{i},
+            ) catch return error.SystemResources;
+            out[0] = .{ .name = name, .kind = .directory, .inode = 0 };
+            return 1;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirRead = Listing.read;
+    const ordered = std.Io{ .userdata = io.userdata, .vtable = &vtable };
+    const limit = parent_probe_max + 1;
+    Listing.reversed = false;
+    var a = try findSiblingParentBoundedAlloc(ordered, tmp.dir, allocator, ".", child, limit);
+    defer a.deinit(allocator);
+    Listing.reversed = true;
+    var b = try findSiblingParentBoundedAlloc(ordered, tmp.dir, allocator, ".", child, limit);
+    defer b.deinit(allocator);
+    try std.testing.expectEqual(.unreadable, a.kind);
+    try std.testing.expectEqual(.unreadable, b.kind);
+    try std.testing.expectEqual(a.conflict_digest.?, b.conflict_digest.?);
+    try std.testing.expectEqual(a.conflict_mtime_digest.?, b.conflict_mtime_digest.?);
 }
 
 test "ancestor hint reader skips non-object JSON and enforces 4 MiB withinPrefix parity" {
@@ -4196,6 +4342,58 @@ test "Antigravity discovery reports a missing or corrupt selected ancestor despi
     }
 }
 
+test "a vanished ancestor sidecar retains its observed mtime separately from content" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = "66000000-0000-4000-8000-000000000020";
+    const parent = "66000000-0000-4000-8000-000000000021";
+    const child = "66000000-0000-4000-8000-000000000022";
+    try writeThreeLevelStub(io, tmp.dir, allocator, root, parent, child);
+    const path = "brain/" ++ child ++ "/.system_generated/logs/transcript_full.jsonl";
+    const layout = PathIdentity.read(path);
+    var original = try readDiscovery(io, tmp.dir, allocator, layout, parent, false, null);
+    defer original.deinit(allocator);
+    try std.testing.expectEqualStrings(root, original.root_session_id.?);
+    const Probe = struct {
+        var seen: usize = 0;
+        var mtime: i96 = 0;
+
+        fn stat(
+            ud: ?*anyopaque,
+            dir: std.Io.Dir,
+            name: []const u8,
+            options: std.Io.Dir.StatFileOptions,
+        ) std.Io.Dir.StatFileError!std.Io.File.Stat {
+            var result = try std.testing.io.vtable.dirStatFile(ud, dir, name, options);
+            if (std.mem.eql(u8, name, parent ++ ".json")) {
+                seen += 1;
+                if (seen == 2) return error.FileNotFound;
+                result.mtime.nanoseconds = mtime;
+            }
+            return result;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirStatFile = Probe.stat;
+    const race = std.Io{ .userdata = io.userdata, .vtable = &vtable };
+    var digests: [2][71]u8 = undefined;
+    var mtimes: [2][71]u8 = undefined;
+    for (0..2) |i| {
+        Probe.seen = 0;
+        Probe.mtime = @intCast(i);
+        var facts = try readDiscovery(race, tmp.dir, allocator, layout, parent, false, null);
+        defer facts.deinit(allocator);
+        try std.testing.expectEqual(2, Probe.seen);
+        try std.testing.expect(facts.ancestor_unreadable and facts.root_session_id == null);
+        digests[i] = facts.ancestry_digest.?;
+        mtimes[i] = facts.ancestry_mtime_digest.?;
+    }
+    try std.testing.expectEqual(digests[0], digests[1]);
+    try std.testing.expect(!std.mem.eql(u8, &mtimes[0], &mtimes[1]));
+}
+
 test "Antigravity discovery keeps worker evidence when a sibling disappears" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -4243,4 +4441,16 @@ test "Antigravity discovery keeps worker evidence when a sibling disappears" {
     try std.testing.expect(trace.session.control_parent_session_id == null);
     try std.testing.expect(trace.antigravity_limitations.worker_parent_unread);
     try std.testing.expect(trace.antigravity_discovery.?.ancestry_digest != null);
+}
+
+test "native pinned file opens remain nonblocking through the kind check" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "sidecar.json", .data = "{}" });
+    const result = try openRegularInPinnedDir(io, tmp.dir, "sidecar.json", null);
+    const file = result.opened.file;
+    defer file.close(io);
+    try std.testing.expect(file.flags.nonblocking);
 }
