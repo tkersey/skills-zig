@@ -1010,7 +1010,7 @@ fn validateCacheEffectParameters(
         const declaration =
             definition_plan.parameter_declarations.find(name) orelse
             return error.CacheStoragePlanMismatch;
-        if (declaration.kind != .digest) {
+        if (!revisionParameterAllowed(effect.kind, declaration)) {
             return error.CacheStoragePlanMismatch;
         }
     }
@@ -2522,6 +2522,7 @@ fn compileEffect(
         allocator,
         definition_plan,
         object,
+        target.kind,
         "expected_revision_param",
     );
     errdefer if (expected_revision_parameter) |name| allocator.free(name);
@@ -2529,6 +2530,7 @@ fn compileEffect(
         allocator,
         definition_plan,
         object,
+        target.kind,
         "idempotency_param",
     );
     errdefer if (idempotency_parameter) |name| allocator.free(name);
@@ -4911,10 +4913,19 @@ fn deinitNames(
     allocator.free(names);
 }
 
+fn revisionParameterAllowed(
+    kind: EffectKind,
+    declaration: *const definition_core.parameters.Declaration,
+) bool {
+    return declaration.kind == .digest or
+        (kind == .compare_append and declaration.kind == .string);
+}
+
 fn optionalParameterName(
     allocator: std.mem.Allocator,
     definition_plan: *const definition.Plan,
     object: std.json.ObjectMap,
+    kind: EffectKind,
     field: []const u8,
 ) !?[]u8 {
     const raw = object.get(field) orelse return null;
@@ -4922,7 +4933,7 @@ fn optionalParameterName(
     const declaration = definition_plan.parameter_declarations.find(name) orelse
         return error.UnknownOperationParameter;
     if (std.mem.eql(u8, field, "expected_revision_param") and
-        declaration.kind != .digest)
+        !revisionParameterAllowed(kind, declaration))
     {
         return error.ExpectedRevisionParameterMustBeDigest;
     }

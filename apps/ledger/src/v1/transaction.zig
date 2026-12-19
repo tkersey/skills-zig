@@ -2847,6 +2847,13 @@ fn validateEffectSlotPreconditions(
     if (effect.expected_revision_parameter) |parameter_name| {
         const expected = parameterText(parameters, parameter_name) orelse
             return error.MissingOperationParameter;
+        // Digest parameters cannot express absence. An append may opt in
+        // with a string, and must still supply a concrete expectation.
+        if (effect.kind == .compare_append and std.mem.eql(u8, expected, "absent")) {
+            if (before_exists) return error.RevisionMismatch;
+            return;
+        }
+        try definition_core.json.digest(expected);
         const actual = before_digest orelse return error.RevisionMismatch;
         if (!std.mem.eql(u8, actual, expected)) {
             return error.RevisionMismatch;
@@ -5026,6 +5033,67 @@ const basic_event_definition =
     "\"max_records\":2,\"max_output_bytes\":4096,\"max_diagnostics\":8," ++
     "\"max_reducer_states\":16}}";
 
+test "conditional append compares absence and revisions against the same log" {
+    const expectError = std.testing.expectError;
+    const allocator = std.testing.allocator;
+    var scope = storage_root.Scope.init(durable_store.Fs.init(std.testing.io, std.Io.Dir.cwd()));
+    const parameter = try std.mem.replaceOwned(
+        u8,
+        allocator,
+        basic_event_definition,
+        "\"safe_identifier\",\"required\":true",
+        "\"string\",\"required\":false",
+    );
+    defer allocator.free(parameter);
+    const source = try std.mem.replaceOwned(
+        u8,
+        allocator,
+        parameter,
+        "\"idempotency_param\"",
+        "\"expected_revision_param\"",
+    );
+    defer allocator.free(source);
+    var plans = try TransactionTestPlans.init(&scope, source, "append.json");
+    defer plans.deinit();
+    const one = &[_]validation.InputDocument{.{
+        .name = "event",
+        .bytes = "{\"kind\":\"one\",\"value\":1}",
+    }};
+    const two = &[_]validation.InputDocument{.{
+        .name = "event",
+        .bytes = "{\"kind\":\"two\",\"value\":2}",
+    }};
+    var missing = try plans.bind(&.{});
+    defer missing.deinit(allocator);
+    try expectError(
+        error.MissingOperationParameter,
+        plans.execute(null, "append", one, &missing),
+    );
+    var invalid = try plans.bind(&.{.{ .name = "request", .raw_value = "Absent" }});
+    defer invalid.deinit(allocator);
+    try expectError(error.InvalidDigest, plans.execute(null, "append", one, &invalid));
+
+    const empty = try definition_core.canonical_json.digestBytesAlloc(allocator, "");
+    defer allocator.free(empty);
+    var present = try plans.bind(&.{.{ .name = "request", .raw_value = empty }});
+    defer present.deinit(allocator);
+    try expectError(error.RevisionMismatch, plans.execute(null, "append", one, &present));
+    var absent = try plans.bind(&.{.{ .name = "request", .raw_value = "absent" }});
+    defer absent.deinit(allocator);
+    var first = try plans.execute(null, "append", one, &absent);
+    defer first.deinit(allocator);
+    try std.testing.expect(first.effects[0].revision_before == null);
+    try expectError(error.RevisionMismatch, plans.execute(null, "append", two, &absent));
+
+    const revision = first.effects[0].revision_after;
+    var current = try plans.bind(&.{.{ .name = "request", .raw_value = revision }});
+    defer current.deinit(allocator);
+    var second = try plans.execute(null, "append", two, &current);
+    defer second.deinit(allocator);
+    try std.testing.expectEqualStrings(revision, second.effects[0].revision_before.?);
+    try expectError(error.RevisionMismatch, plans.execute(null, "append", two, &current));
+}
+
 const BasicAppendResults = struct {
     first: Result,
     second: Result,
@@ -6444,6 +6512,10 @@ test "segmented compare append enforces its expected revision" {
         .raw_value = expected,
     }});
     defer parameters.deinit(std.testing.allocator);
+    try std.testing.expectError(error.InvalidDigest, plans.bind(&.{.{
+        .name = "revision",
+        .raw_value = "absent",
+    }}));
     const operation = plans.storage_plan.findOperation("append").?;
     try std.testing.expectError(
         error.RevisionMismatch,
