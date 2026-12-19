@@ -32,6 +32,7 @@ pub const Options = struct {
     antigravity_edge_repo_filter: ?[]const u8 = null,
     admission: ?*const trace_core.Admission = null,
     discovery_failure_bytes: ?*?usize = null,
+    bind_antigravity_seed: bool = false,
 };
 
 pub const SessionSelection = struct {
@@ -74,11 +75,7 @@ pub const SessionIdentity = struct {
     repo_matches: bool = true,
     cwd_known: bool = false,
     sidecar_mtime_ns: ?i128 = null,
-    antigravity_subagent_state: u8 = 0,
-    antigravity_subagent_mtime_ns: ?i128 = null,
-    antigravity_annotation_state: u8 = 0,
-    antigravity_annotation_mtime_ns: ?i128 = null,
-    antigravity_ancestry_mtime_digest: ?[71]u8 = null,
+    antigravity_seed_digest: ?[71]u8 = null,
 
     const lineage_fields = .{
         "session_id",             "parent_session_id", "control_parent_session_id",
@@ -135,26 +132,6 @@ fn buildSessionIdentity(
         .source = summary.source,
         .source_unparsed = summary.source_unparsed,
         .sidecar_mtime_ns = discoveryMtime(summary.claude_discovery),
-        .antigravity_subagent_state = if (summary.antigravity_discovery) |d|
-            @backingInt(d.subagent_state)
-        else
-            0,
-        .antigravity_subagent_mtime_ns = if (summary.antigravity_discovery) |d|
-            d.subagent_mtime_ns
-        else
-            null,
-        .antigravity_annotation_state = if (summary.antigravity_discovery) |d|
-            @backingInt(d.annotation_state)
-        else
-            0,
-        .antigravity_annotation_mtime_ns = if (summary.antigravity_discovery) |d|
-            d.annotation_mtime_ns
-        else
-            null,
-        .antigravity_ancestry_mtime_digest = if (summary.antigravity_discovery) |d|
-            d.ancestry_mtime_digest
-        else
-            null,
         .file_size = std.math.cast(usize, stat.size) orelse
             return error.ObservationInputByteBoundExceeded,
         .source_mtime_ns = stat.mtime.nanoseconds,
@@ -218,7 +195,20 @@ pub fn discoverSessionIdentity(
         discovery_options,
     );
     defer summary.deinit(allocator);
-    return buildSessionIdentity(allocator, &summary, prefix.bytes.len, stat, repo);
+    var identity = try buildSessionIdentity(allocator, &summary, prefix.bytes.len, stat, repo);
+    if (options.bind_antigravity_seed and identity.repo_matches and
+        identity.source == .antigravity)
+    {
+        var seed = CorpusHasher{};
+        seed.updateOptSlice("\x00antigravity-seed\x00", prefix.parsed());
+        seed.hasher.update(&.{
+            @intFromBool(prefix.prefix_exhausted),
+            @intFromBool(prefix.object_free_eof),
+        });
+        seed.addDiscovery(&summary);
+        identity.antigravity_seed_digest = seed.digest();
+    }
+    return identity;
 }
 
 pub const Observation = struct {
@@ -247,6 +237,13 @@ pub const ParsedTrace = struct {
     antigravity_annotation_mtime_ns: ?i128 = null,
     antigravity_child_sidecars_mtime_digest: ?[71]u8 = null,
     antigravity_ancestry_mtime_digest: ?[71]u8 = null,
+
+    pub fn checkAncestorBudget(self: *const ParsedTrace, limit: usize) !void {
+        const facts = self.trace.antigravity_discovery orelse return;
+        const transcript = self.metrics.bytes_read - facts.totalBytes();
+        if (facts.ancestor_min_budget > limit -| transcript)
+            return error.ObservationInputByteBoundExceeded;
+    }
 
     pub fn deinit(self: *ParsedTrace, allocator: std.mem.Allocator) void {
         self.trace.deinit(allocator);
@@ -428,6 +425,7 @@ fn parseAdmittedFile(
         errdefer parsed.deinit(allocator);
         if (pathMatchesRepo(parsed.trace.session.cwd, filter.?.repo.?)) {
             try input.restrictEncodedBytes(options.max_input_bytes);
+            try parsed.checkAncestorBudget(options.max_input_bytes);
         }
     }
     result.ancestor_opened = opened.* - before;
@@ -468,15 +466,14 @@ fn admitSelectedInput(
     if (preselection.antigravity_discovery) |*facts| body_options.antigravity_discovery = facts;
     if (preselection.deferred_antigravity_repo) {
         body_options.antigravity_edge_repo_filter = filter.?.repo;
+        body_options.max_input_bytes = options.repo_probe_max_input_bytes orelse
+            options.max_input_bytes;
     }
-    const effective_bound = if (preselection.deferred_antigravity_repo)
-        options.repo_probe_max_input_bytes orelse options.max_input_bytes
-    else
-        options.max_input_bytes;
+    const effective_bound = body_options.max_input_bytes;
     if (preselection.discovery_bytes > effective_bound)
         return error.ObservationInputByteBoundExceeded;
     const parse_max_bytes = effective_bound - preselection.discovery_bytes;
-    body_options.max_input_bytes = parse_max_bytes;
+    if (preselection.antigravity_discovery == null) body_options.max_input_bytes = parse_max_bytes;
     if (prefix.bytes.len > parse_max_bytes or
         (!SessionInput.isCompressed(path) and stat.size > parse_max_bytes))
     {
@@ -1299,6 +1296,7 @@ pub const RepoMatchResolution = struct {
     source: trace_core.TraceSource,
     is_external_worker: bool,
     cwd_missing: bool,
+    antigravity_seed_digest: ?[71]u8,
 };
 
 pub fn resolveSessionRepoMatch(
@@ -1318,8 +1316,20 @@ pub fn resolveSessionRepoMatch(
     defer parsed.deinit(allocator);
     try identity.validateReopened(&parsed.trace);
     const session = parsed.trace.session;
+    const matches = pathMatchesRepo(session.cwd, repo);
+    var digest: ?[71]u8 = null;
+    if (matches) {
+        if (identity.antigravity_seed_digest) |*prefix| {
+            var seed = CorpusHasher{};
+            seed.hasher.update("\x00antigravity-repo-seed\x00");
+            seed.hasher.update(prefix);
+            seed.hasher.update(&parsed.corpus_digest);
+            digest = seed.digest();
+        }
+    }
     return .{
-        .repo_matches = pathMatchesRepo(session.cwd, repo),
+        .repo_matches = matches,
+        .antigravity_seed_digest = digest,
         .bytes_read = parsed.metrics.bytes_read - selected.cached_discovery_bytes,
         .source = parsed.trace.source,
         .is_external_worker = session.is_external_worker,

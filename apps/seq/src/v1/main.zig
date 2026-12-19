@@ -1838,6 +1838,8 @@ const DiscoveredSessions = struct {
     ) !DiscoveredSessions {
         var options = args.freshnessOptions();
         options.admission = admission;
+        options.bind_antigravity_seed = args.selectors.path != null or
+            args.selectors.session_id != null;
         var result: DiscoveredSessions = .{
             .items = try allocator.alloc(DiscoveredSession, paths.len),
             .indices = .init(allocator),
@@ -1893,6 +1895,7 @@ const DiscoveredSessions = struct {
                 &item.identity,
             );
             item.identity.repo_matches = resolved.repo_matches;
+            item.identity.antigravity_seed_digest = resolved.antigravity_seed_digest;
             item.identity.cwd_known = true;
             if (resolved.source == .antigravity and
                 !resolved.is_external_worker and
@@ -2097,7 +2100,6 @@ const StreamingGraphState = struct {
 
     const CorpusEntry = struct {
         path_index: usize,
-        path: []const u8,
         digest: [71]u8,
         source_mtime_ns: i128,
         sidecars: SidecarMtimes = .{},
@@ -2144,73 +2146,49 @@ const StreamingGraphState = struct {
         self.paths = paths;
     }
 
-    fn countUnreadSeeds(self: *StreamingGraphState) !void {
-        var parsed: usize = 0;
-        for (self.discovered) |item| {
-            while (parsed < self.corpus_entries.items.len and
-                self.corpus_entries.items[parsed].path_index < item.path_index) parsed += 1;
-            const read = parsed < self.corpus_entries.items.len and
-                self.corpus_entries.items[parsed].path_index == item.path_index;
-            if (read or !item.identity.repo_matches) continue;
-            if (seq.trace_adapter.adapterIdForSource(item.identity.source)) |vote| {
-                try self.metrics.admitVote(vote, item.identity.source_unparsed);
+    fn bindSessions(self: *StreamingGraphState) !void {
+        const parsed = self.corpus_entries.items;
+        var index: usize = 0;
+        for (self.discovered) |*item| {
+            if (!item.identity.repo_matches) continue;
+            const path = self.paths[item.path_index];
+            if (index < parsed.len and parsed[index].path_index == item.path_index) {
+                const entry = &parsed[index];
+                self.digest_set.add(path, &entry.digest);
+                self.metrics.source_metadata.add(path, entry.source_mtime_ns, entry.sidecars);
+                index += 1;
+            } else {
+                try self.bindUnreadSeed(path, &item.identity);
             }
-            const facts = item.identity.claude_limitations;
-            try self.metrics.claude.add(.{
-                .worker_parent_unread = facts.worker_parent_unread,
-                .worker_parent_missing = facts.worker_parent_missing,
-            });
-            try self.metrics.antigravity.add(item.identity.antigravity_limitations);
         }
+        std.debug.assert(index == parsed.len);
     }
 
-    fn bindSourceMetadata(self: *StreamingGraphState) void {
-        var admitted: usize = 0;
-        for (self.discovered) |item| {
-            if (!item.identity.repo_matches) continue;
-            while (admitted < self.corpus_entries.items.len and
-                self.corpus_entries.items[admitted].path_index < item.path_index)
-            {
-                const entry = self.corpus_entries.items[admitted];
-                self.metrics.source_metadata.add(
-                    entry.path,
-                    entry.source_mtime_ns,
-                    entry.sidecars,
-                );
-                admitted += 1;
-            }
-            const parsed = admitted < self.corpus_entries.items.len and
-                self.corpus_entries.items[admitted].path_index == item.path_index;
-            if (parsed) {
-                const entry = self.corpus_entries.items[admitted];
-                self.metrics.source_metadata.add(
-                    entry.path,
-                    entry.source_mtime_ns,
-                    entry.sidecars,
-                );
-                admitted += 1;
-            } else {
-                self.metrics.source_metadata.add(
-                    self.paths[item.path_index],
-                    item.identity.source_mtime_ns,
-                    .{
-                        .claude = item.identity.sidecar_mtime_ns,
-                        .agy_subagent_state = item.identity.antigravity_subagent_state,
-                        .agy_subagent = item.identity.antigravity_subagent_mtime_ns,
-                        .agy_annotation_state = item.identity.antigravity_annotation_state,
-                        .agy_annotation = item.identity.antigravity_annotation_mtime_ns,
-                        .agy_ancestry_mtime = item.identity.antigravity_ancestry_mtime_digest,
-                    },
-                );
-            }
+    fn bindUnreadSeed(
+        self: *StreamingGraphState,
+        path: []const u8,
+        identity: *const seq.trace_adapter.SessionIdentity,
+    ) !void {
+        if (seq.trace_adapter.adapterIdForSource(identity.source)) |vote| {
+            try self.metrics.admitVote(vote, identity.source_unparsed);
         }
-        for (self.corpus_entries.items[admitted..]) |entry| {
-            self.metrics.source_metadata.add(
-                entry.path,
-                entry.source_mtime_ns,
-                entry.sidecars,
-            );
+        try self.metrics.claude.add(.{
+            .worker_parent_unread = identity.claude_limitations.worker_parent_unread,
+            .worker_parent_missing = identity.claude_limitations.worker_parent_missing,
+        });
+        try self.metrics.antigravity.add(identity.antigravity_limitations);
+        var sidecars = SidecarMtimes{ .claude = identity.sidecar_mtime_ns };
+        if (identity.antigravity_discovery) |*facts| {
+            const digest = identity.antigravity_seed_digest orelse
+                return error.ObservationPhysicalParseMissing;
+            self.digest_set.add(path, &digest);
+            sidecars.agy_subagent_state = @backingInt(facts.subagent_state);
+            sidecars.agy_subagent = facts.subagent_mtime_ns;
+            sidecars.agy_annotation_state = @backingInt(facts.annotation_state);
+            sidecars.agy_annotation = facts.annotation_mtime_ns;
+            sidecars.agy_ancestry_mtime = facts.ancestry_mtime_digest;
         }
+        self.metrics.source_metadata.add(path, identity.source_mtime_ns, sidecars);
     }
 
     fn consume(
@@ -2226,13 +2204,14 @@ const StreamingGraphState = struct {
         try recordTraceRead(&self.metrics, selected);
         self.metrics.discovery_bytes -= selected.cached_discovery_bytes;
         self.metrics.bytes_read -= selected.cached_discovery_bytes;
+        const available = self.reservations.readLimit(&self.metrics, task.reserved_bytes);
+        try parsed.checkAncestorBudget(available);
         try self.reservations.admit(&self.metrics, task.reserved_bytes, parsed.metrics.bytes_read);
         try self.metrics.admitTrace(&parsed.trace);
         try countTraceSession(&self.metrics, parsed);
         try self.patchSeed(task, &parsed.trace.session);
         try self.corpus_entries.append(self.graph.allocator, .{
             .path_index = task.path_index,
-            .path = task.path,
             .digest = parsed.corpus_digest,
             .source_mtime_ns = parsed.source_mtime_ns,
             .sidecars = .{
@@ -2290,9 +2269,7 @@ const StreamingGraphState = struct {
     ) !ObservationExecution {
         const graph = self.graph;
         std.mem.sort(CorpusEntry, self.corpus_entries.items, {}, corpusEntryLessThan);
-        try self.countUnreadSeeds();
-        for (self.corpus_entries.items) |entry| self.digest_set.add(entry.path, &entry.digest);
-        self.bindSourceMetadata();
+        try self.bindSessions();
         const owned = try reducer.finish();
         var scans = [_]seq.relation_graph.ScanInput{
             session_seed.*,
@@ -5064,7 +5041,7 @@ test "loadDefinition rejects interior directory symlinks in skills packages and 
     }
 }
 
-test "filtered-out sessions do not vote for mixed adapters or consume corpus bytes" {
+test "filtered-out Pi sessions count toward input bytes without casting an adapter vote" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -5107,6 +5084,9 @@ test "filtered-out sessions do not vote for mixed adapters or consume corpus byt
     defer allocator.free(out);
     var exec = try executeObservation(io, tmp.dir, allocator, &args, &plans, &program, out);
     defer exec.deinit(allocator);
+    const codex = try tmp.dir.statFile(io, "corpus/codex.jsonl", .{});
+    const pi = try tmp.dir.statFile(io, "corpus/pi.jsonl", .{});
+    try std.testing.expectEqual(codex.size + pi.size, exec.bytes_read - exec.discovery_bytes_read);
     try std.testing.expectEqual(@as(usize, 1), exec.corpus_sessions);
     try std.testing.expectEqualStrings("codex-rollout-jsonl/v1", exec.corpus_adapter);
 }
@@ -6068,6 +6048,10 @@ const FamilySidecars = struct {
             "{{\"conversationId\":\"{s}\",\"state\":\"{c}\"}}\n",
             .{ child, state },
         );
+        return stamped(dir, path, body, seconds);
+    }
+
+    fn stamped(dir: std.Io.Dir, path: []const u8, body: []const u8, seconds: i64) !usize {
         try tree.write(dir, path, body);
         const file = try dir.openFile(io, path, .{ .mode = .read_write });
         defer file.close(io);
@@ -6096,6 +6080,212 @@ const FamilySidecars = struct {
         return .{ .corpus = run.corpus_digest, .metadata = run.source_metadata_digest };
     }
 };
+
+const UnreadSeeds = struct {
+    const tree = TranscriptFamily;
+    const f = FamilySidecars;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const epoch = 1_600_000_000;
+    const worker = ReopenedTranscript.moved;
+    const selected = "brain/" ++ tree.mid ++ tree.suffix;
+    const other = "brain/" ++ tree.leaf ++ tree.suffix;
+    const note = "annotations/" ++ tree.leaf ++ ".pbtxt";
+    const title = "title: \"a\"";
+
+    dir: std.Io.Dir,
+    args: ObserveArgs,
+    plans: *const seq.compiled_plan.PlanSet,
+    opens: usize,
+    corpus: usize,
+    discovery: usize,
+
+    fn load(dir: std.Io.Dir, env: *std.process.Environ.Map) !seq.compiled_plan.PlanSet {
+        const source = try std.mem.replaceOwned(
+            u8,
+            a,
+            phase0_lineage_repo_def,
+            "[\"root\",\"repo\"]",
+            "[\"root\",\"repo\",\"path\",\"session-id\"]",
+        );
+        defer a.free(source);
+        try dir.writeFile(io, .{ .sub_path = "graph.json", .data = source });
+        return loadDefinition(io, dir, a, env, "graph.json", .{});
+    }
+
+    fn observe(self: @This(), annotation: usize, unreadable: bool) !f.Digests {
+        var run = try executeGraphObservation(
+            io,
+            self.dir,
+            a,
+            &self.args,
+            self.plans,
+            &empty_test_bindings,
+        );
+        defer run.deinit(a);
+        try tree.check(&run, 1, self.opens, self.corpus);
+        try std.testing.expectEqual(self.discovery + annotation, run.discovery_bytes_read);
+        const unread = run.antigravity_limitations.annotation_unreadable;
+        try std.testing.expectEqual(@intFromBool(unreadable), unread);
+        try std.testing.expectEqual(1, run.corpus_sessions);
+        return .{ .corpus = run.corpus_digest, .metadata = run.source_metadata_digest };
+    }
+
+    fn check(self: @This(), path: []const u8) !void {
+        const before = try self.observe(try f.stamped(self.dir, path, title, epoch), false);
+        const updated = "title: \"b\"";
+        const edited = try self.observe(try f.stamped(self.dir, path, updated, epoch), false);
+        try expectEdit(before, edited);
+        const touched = try self.observe(try f.stamped(self.dir, path, updated, epoch + 1), false);
+        try std.testing.expectEqual(edited.corpus, touched.corpus);
+        try std.testing.expect(!std.mem.eql(u8, &edited.metadata, &touched.metadata));
+        const corrupt = try self.observe(try f.stamped(self.dir, path, "\xff", epoch), true);
+        try std.testing.expect(!std.mem.eql(u8, &before.corpus, &corrupt.corpus));
+        const restored = try self.observe(try f.stamped(self.dir, path, title, epoch), false);
+        try std.testing.expectEqualDeep(before, restored);
+    }
+
+    fn expectEdit(before: f.Digests, after: f.Digests) !void {
+        try std.testing.expectEqual(before.metadata, after.metadata);
+        try std.testing.expect(!std.mem.eql(u8, &before.corpus, &after.corpus));
+    }
+};
+
+test "Antigravity --session-id binds unrelated unread seeds around the parsed path" {
+    const s = UnreadSeeds;
+    const tree = TranscriptFamily;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    var env = std.process.Environ.Map.init(s.a);
+    defer env.deinit();
+    var plans = try s.load(dir, &env);
+    defer plans.deinit(s.a);
+    const args = testObservation(.{ .root = "brain", .session_id = tree.mid, .environment = &env });
+    try tree.write(dir, s.selected, tree.first);
+    inline for (.{ tree.root, tree.leaf }) |id| {
+        const path = "brain/" ++ id ++ tree.suffix;
+        const annotation = "annotations/" ++ id ++ ".pbtxt";
+        try tree.write(dir, path, tree.first);
+        const scope = s{
+            .dir = dir,
+            .args = args,
+            .plans = &plans,
+            .opens = 2,
+            .corpus = tree.first.len,
+            .discovery = 2 * tree.first.len,
+        };
+        try scope.check(annotation);
+        try dir.deleteFile(s.io, path);
+        try dir.deleteFile(s.io, annotation);
+    }
+}
+
+test "Antigravity --path binds an unread sibling annotation with its own mtime" {
+    const s = UnreadSeeds;
+    const tree = TranscriptFamily;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    var env = std.process.Environ.Map.init(s.a);
+    defer env.deinit();
+    var plans = try s.load(dir, &env);
+    defer plans.deinit(s.a);
+    try tree.write(dir, "brain/" ++ tree.root ++ tree.suffix, tree.first);
+    const edge = try s.f.edge(dir, tree.root, tree.leaf, 'a', s.epoch);
+    _ = try s.f.edge(dir, tree.root, tree.mid, 'a', s.epoch);
+    try tree.write(dir, s.selected, s.worker);
+    try tree.write(dir, s.other, s.worker);
+    const path = try dir.realPathFileAlloc(s.io, s.selected, s.a);
+    defer s.a.free(path);
+    const scope = s{
+        .dir = dir,
+        .args = testObservation(.{ .path = path, .environment = &env }),
+        .plans = &plans,
+        .opens = 7,
+        .corpus = s.worker.len + edge + tree.first.len,
+        .discovery = 3 * (tree.first.len + s.worker.len) + 4 * edge,
+    };
+    try scope.check(s.note);
+}
+
+test "Antigravity --session-id binds the unread worker sidecar and discovery prefix" {
+    const s = UnreadSeeds;
+    const tree = TranscriptFamily;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    var env = std.process.Environ.Map.init(s.a);
+    defer env.deinit();
+    var plans = try s.load(dir, &env);
+    defer plans.deinit(s.a);
+    try tree.write(dir, s.selected, tree.first);
+    try tree.write(dir, "brain/" ++ tree.root ++ tree.suffix, tree.first);
+    const edge = try s.f.edge(dir, tree.root, tree.leaf, 'a', s.epoch);
+    _ = try s.f.stamped(dir, s.other, s.worker, s.epoch);
+    const scope = s{
+        .dir = dir,
+        .args = testObservation(.{ .root = "brain", .session_id = tree.mid, .environment = &env }),
+        .plans = &plans,
+        .opens = 4,
+        .corpus = tree.first.len,
+        .discovery = 3 * tree.first.len + s.worker.len + edge,
+    };
+    const first = try scope.observe(0, false);
+    _ = try s.f.edge(dir, tree.root, tree.leaf, 'b', s.epoch);
+    const edited = try scope.observe(0, false);
+    try s.expectEdit(first, edited);
+    _ = try s.f.edge(dir, tree.root, tree.leaf, 'b', s.epoch + 1);
+    const touched = try scope.observe(0, false);
+    try std.testing.expectEqual(edited.corpus, touched.corpus);
+    try std.testing.expect(!std.mem.eql(u8, &edited.metadata, &touched.metadata));
+    const replacement = try std.mem.replaceOwned(u8, s.a, s.worker, "content=go", "content=ok");
+    defer s.a.free(replacement);
+    _ = try s.f.stamped(dir, s.other, replacement, s.epoch);
+    try s.expectEdit(touched, try scope.observe(0, false));
+}
+
+test "Antigravity unread seeds distinguish a repo probe from an unobserved tail" {
+    const s = UnreadSeeds;
+    const body = CachedAdmission.body;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    var env = std.process.Environ.Map.init(s.a);
+    defer env.deinit();
+    var plans = try s.load(dir, &env);
+    defer plans.deinit(s.a);
+    try s.tree.write(dir, s.selected, body);
+    _ = try s.f.stamped(dir, s.other, body, s.epoch);
+    const args = testObservation(.{
+        .root = "brain",
+        .session_id = s.tree.mid,
+        .environment = &env,
+    });
+    const scope = s{
+        .dir = dir,
+        .args = args,
+        .plans = &plans,
+        .opens = 2,
+        .corpus = body.len,
+        .discovery = 2 * body.len,
+    };
+    var probed = scope;
+    probed.args.selectors.repo = "/";
+    probed.opens += 2;
+    probed.discovery += 2 * body.len;
+    const first = try scope.observe(0, false);
+    const read = try probed.observe(0, false);
+    const changed = try std.mem.replaceOwned(u8, s.a, body, "/repo-a", "/repo-b");
+    defer s.a.free(changed);
+    _ = try s.f.stamped(dir, s.other, changed, s.epoch);
+    try std.testing.expectEqualDeep(first, try scope.observe(0, false));
+    try s.expectEdit(read, try probed.observe(0, false));
+    probed.args.selectors.repo = "/repo-a";
+    const excluded = try probed.observe(0, false);
+    const bytes = try s.f.stamped(dir, s.note, "\xff", s.epoch);
+    try std.testing.expectEqualDeep(excluded, try probed.observe(bytes, false));
+}
 
 test "Antigravity graph --path binds family sidecar bytes and mtimes across missing logs" {
     const f = FamilySidecars;
@@ -6159,6 +6349,157 @@ test "Antigravity graph --path binds family sidecar bytes and mtimes across miss
     }
 }
 
+fn writeEncodedRoot(dir: std.Io.Dir, encoded_size: usize) !void {
+    const tree = TranscriptFamily;
+    const a = std.testing.allocator;
+    const bytes = try a.alloc(u8, encoded_size);
+    defer a.free(bytes);
+    const skip = bytes[0 .. bytes.len - 9 - tree.first.len];
+    @memset(skip, 0);
+    @memcpy(skip[0..4], "\x50\x2a\x4d\x18");
+    std.mem.writeInt(u32, skip[4..8], @intCast(skip.len - 8), .little);
+    const frame = bytes[skip.len..];
+    @memcpy(frame[0..6], "\x28\xb5\x2f\xfd\x00\x40");
+    std.mem.writeInt(u24, frame[6..9], tree.first.len * 8 + 1, .little);
+    @memcpy(frame[9..], tree.first);
+    try tree.write(dir, "brain/" ++ tree.root ++ tree.suffix ++ ".zst", bytes);
+}
+
+test "Antigravity cached ancestor headers obey the same encoded cap as direct reads" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const tree = TranscriptFamily;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    const sizes = try tree.generate(dir);
+    try dir.deleteFile(io, "brain/" ++ tree.root ++ tree.suffix);
+    const bound = 4096;
+    const parse = seq.trace_adapter.parseRelationsFileSelected;
+    inline for (1..3) |depth| {
+        const path = "brain/" ++ tree.ids[depth] ++ tree.suffix;
+        const exact = 1024 * 1024 + 2 * (bound - sizes[depth] + tree.first.len);
+        for ([_]usize{ exact, exact + 1, 2 * 1024 * 1024 }) |encoded| {
+            try writeEncodedRoot(dir, encoded);
+            const discover = seq.trace_adapter.discoverSessionIdentity;
+            var identity = try discover(io, dir, a, path, .{}, null);
+            defer identity.deinit(a);
+            try std.testing.expectEqualStrings(tree.root, identity.root_session_id.?);
+            for ([_]bool{ false, true }) |cached| {
+                var opts = seq.trace_adapter.Options{ .max_input_bytes = bound };
+                if (cached) opts.antigravity_discovery = &identity.antigravity_discovery.?;
+                const other = seq.trace_adapter.SessionSelection{ .repo = "/other" };
+                const skip = try parse(io, dir, a, &.{.messages}, path, opts, other);
+                try std.testing.expect(skip.parsed == null);
+                const filters = [_]?seq.trace_adapter.SessionSelection{
+                    null, .{ .repo = "/repo" },
+                };
+                for (filters) |filter| {
+                    var result = parse(io, dir, a, &.{.messages}, path, opts, filter) catch |err| {
+                        if (encoded > exact and err == error.ObservationInputByteBoundExceeded)
+                            continue;
+                        return err;
+                    };
+                    defer result.parsed.?.deinit(a);
+                    try std.testing.expectEqual(exact, encoded);
+                    try std.testing.expectEqual(sizes[depth], result.parsed.?.metrics.bytes_read);
+                    const count: usize = if (cached) 0 else depth;
+                    try std.testing.expectEqual(count, result.ancestor_opened);
+                }
+            }
+        }
+    }
+}
+
+test "Antigravity deferred repo match applies the admitted ancestor cap to the full body" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const tree = TranscriptFamily;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    const path = "brain/" ++ tree.mid ++ tree.suffix;
+    const parent = "brain/" ++ tree.root ++ "/.system_generated/subagents/";
+    const side = "{\"conversationId\":\"" ++ tree.mid ++ "\"}\n";
+    const annotation = "title: \"worker\"\n";
+    const body = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ tree.root ++ " content=x\"}\n" ++
+        CachedAdmission.body[tree.first.len..];
+    try tree.write(dir, path, body);
+    try tree.write(dir, parent ++ tree.mid ++ ".json", side);
+    try tree.write(dir, "annotations/" ++ tree.mid ++ ".pbtxt", annotation);
+    const opts = seq.trace_adapter.Options{
+        .max_input_bytes = 4096,
+        .repo_probe_max_input_bytes = 8192,
+    };
+    const consumed = body.len + side.len + annotation.len;
+    const exact = 1024 * 1024 + 2 * (opts.max_input_bytes - consumed);
+    const parse = seq.trace_adapter.parseRelationsFileSelected;
+    for ([_]usize{ exact, exact + 1 }) |encoded| {
+        try writeEncodedRoot(dir, encoded);
+        for ([_][]const u8{ "/other", "/repo-a" }) |repo| {
+            const accept = std.mem.eql(u8, repo, "/repo-a");
+            const filter = seq.trace_adapter.SessionSelection{ .repo = repo };
+            var probe = parse(io, dir, a, &.{.messages}, path, opts, filter) catch |err| {
+                if (accept and encoded > exact and err == error.ObservationInputByteBoundExceeded)
+                    continue;
+                return err;
+            };
+            defer probe.parsed.?.deinit(a);
+            try std.testing.expect(!accept or encoded == exact);
+            try std.testing.expect(probe.deferred_antigravity_repo);
+            try std.testing.expectEqualStrings("/repo-a", probe.parsed.?.trace.session.cwd.?);
+            const bytes = probe.parsed.?.metrics.bytes_read;
+            try std.testing.expectEqual(consumed + tree.first.len, bytes);
+        }
+    }
+}
+
+test "Antigravity prefetch applies the encoded ancestor cap after earlier workers spend spare" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const tree = TranscriptFamily;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    const sizes = try tree.generate(dir);
+    try dir.deleteFile(io, "brain/" ++ tree.root ++ tree.suffix);
+    const bound = 4096;
+    const total = sizes[1] + sizes[2];
+    const exact = 1024 * 1024 + 2 * (bound - total + tree.first.len);
+    try dir.writeFile(io, .{ .sub_path = "graph.json", .data = phase0_lineage_repo_def });
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var graph = try loadDefinition(io, dir, a, &env, "graph.json", .{});
+    defer graph.deinit(a);
+    graph.definition_plan.bounds.max_input_bytes = bound;
+    const schedule = (try seq.relation_graph.streamingLineagePlan(
+        a,
+        &graph.definition_plan,
+        &graph.native_plan,
+        "rows",
+    )).?;
+    const args = testObservation(.{ .root = "brain", .repo = "/repo", .environment = &env });
+    for ([_]usize{ exact, exact + 1 }) |encoded| {
+        try writeEncodedRoot(dir, encoded);
+        var run = executeStreamingGraphObservation(
+            io,
+            dir,
+            a,
+            &args,
+            &graph,
+            &empty_test_bindings,
+            schedule,
+        ) catch |err| {
+            if (encoded > exact and err == error.ObservationInputByteBoundExceeded) continue;
+            return err;
+        };
+        defer run.deinit(a);
+        try std.testing.expectEqual(exact, encoded);
+        try std.testing.expectEqual(total, run.bytes_read - run.discovery_bytes_read);
+    }
+}
+
 test "Antigravity counts each ancestor open across selection, rejection and streaming reuse" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -6219,6 +6560,8 @@ test "Antigravity counts each ancestor open across selection, rejection and stre
         );
         defer streamed.deinit(a);
         try tree.check(&streamed, corpus, if (repo == null) 6 else 7, bytes);
+        try std.testing.expectEqual(full.corpus_digest, streamed.corpus_digest);
+        try std.testing.expectEqual(full.source_metadata_digest, streamed.source_metadata_digest);
     }
 }
 

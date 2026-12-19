@@ -190,6 +190,7 @@ pub const Discovery = struct {
     ancestry_digest: ?[71]u8 = null,
     ancestry_mtime_digest: ?[71]u8 = null,
     ancestry_bytes: usize = 0,
+    ancestor_min_budget: usize = 0,
 
     pub fn totalBytes(self: Discovery) usize {
         return self.subagent_bytes +| self.annotation_bytes +| self.child_sidecars_bytes +|
@@ -250,6 +251,7 @@ pub const Discovery = struct {
             .ancestry_digest = self.ancestry_digest,
             .ancestry_mtime_digest = self.ancestry_mtime_digest,
             .ancestry_bytes = self.ancestry_bytes,
+            .ancestor_min_budget = self.ancestor_min_budget,
         };
         errdefer copy.deinit(allocator);
         copy.queried_sender_parent = try dupOpt(allocator, self.queried_sender_parent);
@@ -806,6 +808,7 @@ pub fn openCanonicalSubdirChain(
 const ByteBudget = struct {
     limit: ?usize = null,
     used: usize = 0,
+    ancestor_min_budget: usize = 0,
     ancestor_opened: ?*usize = null,
 
     fn charge(self: *ByteBudget, bytes: usize) !void {
@@ -897,7 +900,6 @@ fn openRegularInPinnedDir(
         return .{ .non_regular = pre.mtime.nanoseconds };
     }
     const file = openPinnedFile(io, dir, file_name) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return .absent,
         error.Canceled => return err,
         else => return .{ .unreadable = .{ .cause = err, .mtime_ns = pre.mtime.nanoseconds } },
     };
@@ -1184,6 +1186,7 @@ pub fn readDiscoveryTracked(
             &budget,
             &result,
         );
+        result.ancestor_min_budget = budget.ancestor_min_budget;
     }
     return result;
 }
@@ -2245,6 +2248,11 @@ fn readFirstRecordHintsAlloc(
     var raw = file.reader(io, &.{});
     var input = try core.SessionInput.init(allocator, log_path, &raw.interface, input_cap);
     defer input.deinit(allocator);
+    const before = budget.used;
+    defer budget.ancestor_min_budget = @max(
+        budget.ancestor_min_budget,
+        before +| input.minimumDecodedLimit(),
+    );
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var reader = HeaderLineReader{ .reader = input.reader(), .failure_hasher = &hasher };
     hashFramedSlice(&hasher, 'V', std.fs.path.basename(log_path));
@@ -4453,4 +4461,44 @@ test "native pinned file opens remain nonblocking through the kind check" {
     const file = result.opened.file;
     defer file.close(io);
     try std.testing.expect(file.flags.nonblocking);
+}
+
+test "losing an annotation during open preserves its observed mtime" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "66000000-0000-4000-8000-000000000020";
+    const layout = PathIdentity.read("brain/" ++ id ++ "/.system_generated/logs/transcript.jsonl");
+    const file = "annotations/" ++ id ++ ".pbtxt";
+    const Probe = struct {
+        var cause: std.Io.File.OpenError = error.FileNotFound;
+        fn open(
+            ud: ?*anyopaque,
+            dir: std.Io.Dir,
+            name: []const u8,
+            options: std.Io.Dir.OpenFileOptions,
+        ) std.Io.File.OpenError!std.Io.File {
+            if (std.mem.eql(u8, name, id ++ ".pbtxt")) return cause;
+            return std.testing.io.vtable.dirOpenFile(ud, dir, name, options);
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirOpenFile = Probe.open;
+    const race = std.Io{ .userdata = io.userdata, .vtable = &vtable };
+    try tmp.dir.createDirPath(io, "annotations");
+    var missing = try readDiscovery(race, tmp.dir, allocator, layout, null, true, null);
+    defer missing.deinit(allocator);
+    try std.testing.expectEqual(.absent, missing.annotation_state);
+    try std.testing.expect(missing.annotation_mtime_ns == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "title: 'hello'" });
+    const stat = try tmp.dir.statFile(io, file, .{});
+    for ([_]std.Io.File.OpenError{ error.FileNotFound, error.NotDir, error.AccessDenied }) |cause| {
+        Probe.cause = cause;
+        var facts = try readDiscovery(race, tmp.dir, allocator, layout, null, true, null);
+        defer facts.deinit(allocator);
+        try std.testing.expectEqual(.unreadable, facts.annotation_state);
+        try std.testing.expectEqual(stat.mtime.nanoseconds, facts.annotation_mtime_ns.?);
+        try std.testing.expectEqual(0, facts.annotation_bytes);
+    }
 }

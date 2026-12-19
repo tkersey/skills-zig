@@ -1,4 +1,5 @@
 const std = @import("std");
+const BatchStart = @import("antigravity_tools.zig").BatchStart;
 const jsonl_stream = @import("jsonl_core");
 pub const SessionInput = @import("session_input.zig").SessionInput;
 pub const antigravity_discovery = @import("antigravity_discovery.zig");
@@ -87,6 +88,10 @@ pub const TraceParseOptions = struct {
 
 pub const Admission = struct {
     antigravity_ancestry: enum { corpus, discovered } = .corpus,
+    required_id: ?union(enum) {
+        antigravity: [36]u8,
+        any_source: []u8,
+    } = null,
     paths: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn initAlloc(allocator: std.mem.Allocator, paths: []const []const u8) !Admission {
@@ -103,6 +108,9 @@ pub const Admission = struct {
     }
 
     pub fn deinit(self: *Admission, allocator: std.mem.Allocator) void {
+        if (self.required_id) |id| {
+            if (id == .any_source) allocator.free(id.any_source);
+        }
         var keys = self.paths.keyIterator();
         while (keys.next()) |key| allocator.free(key.*);
         self.paths.deinit(allocator);
@@ -238,6 +246,7 @@ pub const TurnRecord = struct {
     aborted_reason: ?[]u8 = null,
     spawned_worker_count: i64 = 0,
     origin: ?[]u8 = null,
+    session_metadata_borrowed: bool = false,
 
     pub fn deinit(self: *TurnRecord, allocator: std.mem.Allocator) void {
         freeOpt(allocator, self.session_id);
@@ -251,9 +260,11 @@ pub const TurnRecord = struct {
         freeOpt(allocator, self.final_answer);
         freeOpt(allocator, self.assistant_preview);
         freeOpt(allocator, self.model);
-        freeOpt(allocator, self.cwd);
+        if (!self.session_metadata_borrowed) {
+            freeOpt(allocator, self.cwd);
+            freeOpt(allocator, self.thread_name);
+        }
         freeOpt(allocator, self.reasoning_effort);
-        freeOpt(allocator, self.thread_name);
         freeOpt(allocator, self.@"error");
         freeOpt(allocator, self.aborted_reason);
         freeOpt(allocator, self.origin);
@@ -292,12 +303,14 @@ pub const ToolLifecycleRecord = struct {
     lifecycle_status: ToolLifecycleStatus = .unknown,
     declared_line: ?i64 = null,
     finalized_line: ?i64 = null,
+    batch_start: ?*BatchStart = null,
+    cwd_borrowed: bool = false,
 
     pub fn deinit(self: *ToolLifecycleRecord, allocator: std.mem.Allocator) void {
         freeOpt(allocator, self.session_id);
         allocator.free(self.path);
         freeOpt(allocator, self.turn_id);
-        freeOpt(allocator, self.started_at);
+        BatchStart.releaseText(self.batch_start, allocator, self.started_at);
         freeOpt(allocator, self.completed_at);
         freeOpt(allocator, self.call_id);
         freeOpt(allocator, self.tool_name);
@@ -309,7 +322,7 @@ pub const ToolLifecycleRecord = struct {
         for (self.output_parts.items) |part| allocator.free(part);
         self.output_parts.deinit(allocator);
         freeOpt(allocator, self.command_text);
-        freeOpt(allocator, self.cwd);
+        if (!self.cwd_borrowed) freeOpt(allocator, self.cwd);
         freeOpt(allocator, self.mcp_server);
         freeOpt(allocator, self.mcp_tool);
         freeOpt(allocator, self.patch_changes_json);
@@ -344,6 +357,10 @@ pub const SessionGraphEdge = struct {
     prompt_preview: ?[]u8 = null,
     worker_status: ?[]u8 = null,
     agent_path: ?[]u8 = null,
+    batch_start: ?*BatchStart = null,
+    nickname_borrowed: bool = false,
+    role_borrowed: bool = false,
+    status_borrowed: bool = false,
 
     pub fn deinit(self: *SessionGraphEdge, allocator: std.mem.Allocator) void {
         freeOpt(allocator, self.parent_session_id);
@@ -351,13 +368,13 @@ pub const SessionGraphEdge = struct {
         freeOpt(allocator, self.parent_path);
         freeOpt(allocator, self.worker_path);
         freeOpt(allocator, self.call_id);
-        freeOpt(allocator, self.agent_nickname);
-        freeOpt(allocator, self.agent_role);
+        if (!self.nickname_borrowed) freeOpt(allocator, self.agent_nickname);
+        if (!self.role_borrowed) freeOpt(allocator, self.agent_role);
         freeOpt(allocator, self.model);
         freeOpt(allocator, self.reasoning_effort);
-        freeOpt(allocator, self.spawned_at);
+        BatchStart.releaseText(self.batch_start, allocator, self.spawned_at);
         freeOpt(allocator, self.prompt_preview);
-        freeOpt(allocator, self.worker_status);
+        if (!self.status_borrowed) freeOpt(allocator, self.worker_status);
         freeOpt(allocator, self.agent_path);
     }
 };
@@ -539,6 +556,25 @@ pub const CanonicalSessionTrace = struct {
     antigravity_limitations: antigravity_parser.Limitations = .{},
     antigravity_discovery: ?antigravity_parser.Discovery = null,
     antigravity_discovery_bytes: usize = 0,
+
+    pub fn matchesSessionId(
+        self: *const CanonicalSessionTrace,
+        wanted: []const u8,
+        antigravity_only: bool,
+    ) bool {
+        if (antigravity_only and self.source != .antigravity) return false;
+        if (self.source == .antigravity and self.source_unparsed) return false;
+        return std.mem.eql(u8, self.session.session_id orelse return false, wanted);
+    }
+
+    fn verifyAdmission(self: *const CanonicalSessionTrace, admission: ?*const Admission) !void {
+        const required = (admission orelse return).required_id orelse return;
+        const matched = switch (required) {
+            .antigravity => |*id| self.matchesSessionId(id, true),
+            .any_source => |id| self.matchesSessionId(id, false),
+        };
+        if (!matched) return error.SessionNotFound;
+    }
 
     pub fn deinit(self: *CanonicalSessionTrace, allocator: std.mem.Allocator) void {
         self.session.deinit(allocator);
@@ -1140,11 +1176,13 @@ pub fn parseSessionTraceReaderWithVisitorMetrics(
             try finalizeTrace(io, allocator, &trace, source_mtime_ns, options);
         },
     }
+    try trace.verifyAdmission(options.admission);
     return trace;
 }
 
 const PendingLine = struct {
     bytes: []u8,
+    gap_after: bool = false,
     number: usize,
     end_offset: usize,
 };
@@ -1239,6 +1277,30 @@ const LineSinks = struct {
         }
     }
 
+    fn parseRecord(
+        self: LineSinks,
+        scratch: *ParseScratch,
+        state: *SourceState,
+        line: []const u8,
+        number: usize,
+    ) !?std.json.ObjectMap {
+        const parsed = scratch.parse(line) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => blk: {
+                try appendMalformedWarning(self.allocator, self.trace, number);
+                break :blk null;
+            },
+        };
+        if (parsed) |root| return root;
+        if (state.decided == .antigravity) {
+            self.antigravity.endToolBatch();
+        } else if (state.pending.items.len > 0) {
+            const pending = state.pending.items;
+            pending[pending.len - 1].gap_after = true;
+        }
+        return null;
+    }
+
     fn replay(self: LineSinks, parser: anytype, state: *SourceState) !void {
         var scratch = ParseScratch.init(self.allocator);
         defer scratch.deinit();
@@ -1253,6 +1315,9 @@ const LineSinks = struct {
                 pending.end_offset,
                 pending.bytes,
             );
+            if (pending.gap_after and state.decided == .antigravity) {
+                self.antigravity.endToolBatch();
+            }
         }
         for (state.pending.items) |pending| self.allocator.free(pending.bytes);
         state.pending.clearRetainingCapacity();
@@ -1303,13 +1368,7 @@ fn parseSessionLines(
         if (state.decided == .codex and state.codex_vote and
             try parser.skipsLine(scratch.arena.allocator(), line, &facts.workers)) continue;
         state.saw_line = true;
-        const root = scratch.parse(line) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => {
-                try appendMalformedWarning(allocator, trace, record.number);
-                continue;
-            },
-        } orelse continue;
+        const root = try sinks.parseRecord(&scratch, &state, line, record.number) orelse continue;
         state.saw_record = true;
         try dispatchParsedLine(
             allocator,
@@ -2725,6 +2784,7 @@ pub fn parseSessionSummaryTraceReaderWithVisitorMetrics(
         ),
         .codex, .none => try parser.finish(io, source_mtime_ns, options),
     }
+    try trace.verifyAdmission(options.admission);
     return trace;
 }
 
@@ -5487,6 +5547,7 @@ fn retainWorkerEdge(
         if ((!same_worker and !same_call) or conflicting_worker) continue;
         var unused = edge;
         inline for (@typeInfo(SessionGraphEdge).@"struct".field_names) |field| {
+            if (comptime @TypeOf(@field(unused, field)) != ?[]u8) continue;
             if (@field(existing, field) == null) {
                 @field(existing, field) = @field(unused, field);
                 @field(unused, field) = null;

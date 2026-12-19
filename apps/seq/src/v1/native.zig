@@ -2304,7 +2304,7 @@ fn resolveAntigravityId(
     io: std.Io,
     dir: std.Io.Dir,
     options: Options,
-    wanted: []const u8,
+    wanted: *const [36]u8,
     admitted: ?*trace_core.Admission,
 ) !std.ArrayList([]u8) {
     var candidates = try antigravity_native.probeDirectCandidatesAlloc(
@@ -2316,12 +2316,17 @@ fn resolveAntigravityId(
     );
     defer freePaths(allocator, &candidates);
     if (try verifiedAntigravityPath(allocator, io, dir, candidates.items, wanted, options)) |hit| {
-        return singleAntigravityTarget(allocator, hit, admitted);
+        return singleAntigravityTarget(allocator, hit, wanted.*, admitted);
     }
     var walked = try collectAntigravityDefaultPaths(allocator, io, dir, brains);
     defer freePaths(allocator, &walked);
     const hit = try verifiedAntigravityPath(allocator, io, dir, walked.items, wanted, options);
-    return singleAntigravityTarget(allocator, hit orelse return error.SessionNotFound, admitted);
+    return singleAntigravityTarget(
+        allocator,
+        hit orelse return error.SessionNotFound,
+        wanted.*,
+        admitted,
+    );
 }
 
 fn namesConversation(path: []const u8, wanted: []const u8) bool {
@@ -2356,13 +2361,17 @@ fn verifiedAntigravityPath(
 fn singleAntigravityTarget(
     allocator: std.mem.Allocator,
     direct: []const u8,
+    wanted: [36]u8,
     admitted: ?*trace_core.Admission,
 ) !std.ArrayList([]u8) {
     var single: std.ArrayList([]u8) = .empty;
     errdefer freePaths(allocator, &single);
     try single.ensureUnusedCapacity(allocator, 1);
     single.appendAssumeCapacity(try allocator.dupe(u8, direct));
-    if (admitted) |set| set.* = try physicalAdmission(allocator, single.items, true);
+    if (admitted) |set| {
+        set.* = try physicalAdmission(allocator, single.items, true);
+        set.required_id = .{ .antigravity = wanted };
+    }
     return single;
 }
 
@@ -2450,7 +2459,8 @@ fn resolveTargets(
     const brains = if (use_brains) options.antigravity_brains orelse owned.?.brain_roots else null;
     if (brains != null and exact_session_id != null) {
         const id = exact_session_id.?;
-        return resolveAntigravityId(allocator, brains.?, io, dir, options, id, admitted);
+        if (!trace_core.claude_parser.isUuid(id)) return error.SessionNotFound;
+        return resolveAntigravityId(allocator, brains.?, io, dir, options, id[0..36], admitted);
     }
     const root = if (use_brains)
         null
@@ -2480,6 +2490,9 @@ fn resolveTargets(
     if (admitted) |set| set.* = try trace_core.Admission.initAlloc(allocator, paths.items);
     if (exact_session_id) |wanted| {
         try retainSessionId(io, dir, allocator, &paths, wanted, facts.live_codex_root, options);
+        if (options.root != null) {
+            if (admitted) |set| set.required_id = .{ .any_source = try allocator.dupe(u8, wanted) };
+        }
     }
     if (require_single or exact_session_id != null) {
         if (paths.items.len == 0) return error.SessionNotFound;
@@ -2909,10 +2922,7 @@ fn retainSessionId(
     const probes = try allocator.alloc(?NamedProbe, paths.items.len);
     defer allocator.free(probes);
     @memset(probes, null);
-    const check_all = options.root != null and for (paths.items) |path| {
-        if (namesConversation(path, wanted)) break true;
-    } else false;
-    if (!check_all and
+    if (options.root == null and
         try retainNamedClaudeSession(io, dir, allocator, paths, wanted, reads, probes)) return;
     const verdicts = try allocator.alloc(PathVerdict, paths.items.len);
     defer allocator.free(verdicts);
@@ -2965,7 +2975,7 @@ fn sessionPathVerdict(
             return .{ .failed = sourceFailure(options, path, err) };
         return if (std.mem.eql(u8, session_id, wanted)) .keep else .drop;
     }
-    if (live_native_root and
+    if (live_native_root and options.root == null and
         isCanonicalRolloutBasename(std.fs.path.basename(path)) and
         !rolloutBasenameMatchesSessionId(path, wanted)) return .drop;
     const reads = options.discovery_reads;
@@ -2991,9 +3001,7 @@ fn summaryPathVerdict(
     var trace = parsed catch |err|
         return .{ .failed = sourceFailure(options, path, err) };
     defer trace.deinit(allocator);
-    if (antigravity_only and trace.source != .antigravity) return .drop;
-    const actual = trace.session.session_id orelse return .drop;
-    return if (std.mem.eql(u8, actual, wanted)) .keep else .drop;
+    return if (trace.matchesSessionId(wanted, antigravity_only)) .keep else .drop;
 }
 
 fn isCanonicalRolloutBasename(basename: []const u8) bool {
@@ -4682,4 +4690,209 @@ test "opencode tail --once --limit streams via top_k past retained byte bound" {
         @as(i64, @intCast(total_rows)),
         rows[1].object.get("line_number").?.integer,
     );
+}
+
+const id_fixture_dir = "brain/" ++ regression_root ++ "/.system_generated/logs/";
+const id_fixture_name = "transcript_full.jsonl";
+const id_fixture_path = id_fixture_dir ++ id_fixture_name;
+const id_fixture_record =
+    \\{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"ok"}
+    \\
+;
+
+fn expectTarget(dir: std.Io.Dir, options: Options, suffix: []const u8) !void {
+    const allocator = std.testing.allocator;
+    var paths = try resolveTargetPaths(allocator, std.testing.io, dir, options, true);
+    defer freePaths(allocator, &paths);
+    try std.testing.expectEqual(1, paths.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, paths.items[0], suffix));
+}
+
+test "native exact IDs require positive evidence even when canonical layout votes Antigravity" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, id_fixture_dir);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("ANTIGRAVITY_APP_DATA_DIR", ".");
+    try env.put("ANTIGRAVITY_CONVERSATION_ID", regression_root);
+    const selections = [_]Options{
+        .{ .source = .antigravity, .session_id = regression_root, .environment = &env },
+        .{ .current = true, .environment = &env },
+        .{ .root = "brain", .session_id = regression_root },
+    };
+    const standalone = "brain/" ++ regression_root ++ ".jsonl";
+    for ([_][]const u8{ "", "\n", "[]\n", "false\n", "{bad}\n" }) |weak| {
+        try tmp.dir.writeFile(io, .{ .sub_path = id_fixture_path, .data = weak });
+        var trace = try trace_core.parseSessionTrace(io, tmp.dir, allocator, id_fixture_path, .{});
+        defer trace.deinit(allocator);
+        try std.testing.expectEqual(trace_core.TraceSource.antigravity, trace.source);
+        try std.testing.expect(trace.source_unparsed);
+        for (selections) |options| {
+            try std.testing.expectError(
+                error.SessionNotFound,
+                expectTarget(tmp.dir, options, id_fixture_path),
+            );
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = standalone, .data = id_fixture_record });
+        for (selections) |options| try expectTarget(tmp.dir, options, standalone);
+        try tmp.dir.deleteFile(io, standalone);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = id_fixture_path, .data = id_fixture_record });
+    for (selections) |options| try expectTarget(tmp.dir, options, id_fixture_path);
+    var admitted = trace_core.Admission{};
+    defer admitted.deinit(allocator);
+    var paths = try resolveAdmittedTargets(allocator, io, tmp.dir, selections[0], true, &admitted);
+    defer freePaths(allocator, &paths);
+    const other = "brain/e0000000-0000-4000-8000-000000000002.jsonl";
+    try tmp.dir.writeFile(io, .{ .sub_path = other, .data = id_fixture_record });
+    inline for (.{ trace_core.parseSessionTrace, trace_core.parseSessionSummaryTrace }) |parse| {
+        try std.testing.expectError(
+            error.SessionNotFound,
+            parse(io, tmp.dir, allocator, other, .{ .admission = &admitted }),
+        );
+    }
+}
+
+test "explicit roots compare a Claude worker ID with every imported session" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent = "agent-a1b2c3d4e5f600001";
+    const relative = regression_root ++ "/subagents/" ++ agent ++ ".jsonl";
+    const worker = @embedFile("fixtures/claude/worker/proj/" ++ relative);
+    try tmp.dir.createDirPath(io, "sessions/" ++ regression_root ++ "/subagents");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sessions/" ++ relative, .data = worker });
+    const wanted = regression_root ++ "/" ++ agent;
+    const codex = testSession(wanted, "2026-11-11T10:00:00Z");
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("CODEX_HOME", ".");
+    for ([_]?*const std.process.Environ.Map{ null, &env }) |environment| {
+        const options = Options{
+            .root = "sessions",
+            .session_id = wanted,
+            .environment = environment,
+        };
+        try expectTarget(tmp.dir, options, relative);
+        for ([_][]const u8{ "sessions/other.jsonl", "sessions/rollout-import.jsonl" }) |path| {
+            try tmp.dir.writeFile(io, .{ .sub_path = path, .data = codex });
+            try std.testing.expectError(
+                error.AmbiguousSessionTarget,
+                expectTarget(tmp.dir, options, relative),
+            );
+            try tmp.dir.deleteFile(io, path);
+        }
+    }
+}
+
+fn swapTranscriptOnReopen(
+    _: ?*anyopaque,
+    dir: std.Io.Dir,
+    name: []const u8,
+    options: std.Io.Dir.OpenFileOptions,
+) std.Io.File.OpenError!std.Io.File {
+    const io = std.testing.io;
+    if (std.mem.eql(u8, name, id_fixture_name)) {
+        dir.rename("pending", dir, "ready", io) catch |err| switch (err) {
+            error.FileNotFound => dir.rename("ready", dir, name, io) catch return error.Unexpected,
+            else => return error.Unexpected,
+        };
+    }
+    return dir.openFile(io, name, options);
+}
+
+test "native Antigravity consumers validate the transcript reopened after ID resolution" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, id_fixture_dir);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("ANTIGRAVITY_APP_DATA_DIR", ".");
+    try env.put("ANTIGRAVITY_CONVERSATION_ID", regression_root);
+    var vtable = std.testing.io.vtable.*;
+    vtable.dirOpenFile = swapTranscriptOnReopen;
+    const io = std.Io{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    const ag = [_][]const u8{ "--source", "antigravity" };
+    const id = ag ++ .{ "--session-id", regression_root };
+    const sessions = "{\"dataset\":\"sessions\",\"select\":[\"session_id\"],\"limit\":1," ++
+        "\"params\":{\"session_id\":\"" ++ regression_root ++ "\"}}";
+    const turns = "{\"dataset\":\"turns\",\"select\":[\"turn_id\"],\"limit\":1}";
+    const cases = [_]struct { Command, []const []const u8 }{
+        .{ .session_detail, &id },
+        .{ .tail, &.{ "--once", "--current" } },
+        .{ .tail, &(id ++ .{"--once"}) },
+        .{ .find_session, &id },
+        .{ .turns, &id },
+        .{ .tool_lifecycle, &id },
+        .{ .session_graph, &id },
+        .{ .session_graph, &(id ++ .{ "--format", "dot" }) },
+        .{ .query, &(ag ++ .{ "--spec", sessions }) },
+        .{ .query, &(id ++ .{ "--spec", turns }) },
+    };
+    for (cases) |case| {
+        for ([_][]const u8{
+            id_fixture_record,
+            testSession(regression_root, "2026-11-11T10:00:00Z"),
+            testSession("different", "2026-11-11T10:00:00Z"),
+            "",
+            "false\n",
+        }, 0..) |replacement, index| {
+            try tmp.dir.writeFile(io, .{ .sub_path = id_fixture_path, .data = id_fixture_record });
+            try tmp.dir.writeFile(io, .{
+                .sub_path = id_fixture_dir ++ "pending",
+                .data = replacement,
+            });
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            defer out.deinit();
+            const result = run(allocator, &env, case[0], case[1], &out.writer, io, tmp.dir, null);
+            if (index == 0) {
+                try std.testing.expectEqual(0, try result);
+                try std.testing.expect(out.written().len > 0);
+            } else {
+                try std.testing.expectError(error.SessionNotFound, result);
+                try std.testing.expectEqual(0, out.written().len);
+            }
+        }
+    }
+}
+
+test "a reopened explicit ID target must still match but may change adapter" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, id_fixture_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = id_fixture_path, .data = id_fixture_record });
+    const selection = Options{ .root = "brain", .session_id = regression_root };
+    var admission = trace_core.Admission{};
+    defer admission.deinit(allocator);
+    var paths = try resolveAdmittedTargets(allocator, io, tmp.dir, selection, true, &admission);
+    defer freePaths(allocator, &paths);
+    const records = [_][]const u8{
+        testSession(regression_root, "2026-11-11T10:00:00Z"),
+        testSession("other", "2026-11-11T10:00:00Z"),
+        "[]\n",
+    };
+    for (records, 0..) |body, i| {
+        try tmp.dir.writeFile(io, .{ .sub_path = id_fixture_path, .data = body });
+        const readers = .{ trace_core.parseSessionTrace, trace_core.parseSessionSummaryTrace };
+        inline for (readers) |parse| {
+            const result = parse(io, tmp.dir, allocator, paths.items[0], .{
+                .admission = &admission,
+            });
+            if (result) |value| {
+                var trace = value;
+                defer trace.deinit(allocator);
+                try std.testing.expectEqual(0, i);
+                try std.testing.expectEqualStrings(regression_root, trace.session.session_id.?);
+            } else |err| {
+                if (i == 0 or err != error.SessionNotFound) return err;
+            }
+        }
+    }
 }

@@ -122,7 +122,8 @@ session without an identity on every strategy. A prefix that omits a selected fi
 such as a legacy first line without `cwd` or a timestamp, cannot exclude its file,
 which is then read and charged against `bounds.max_input_bytes`. Linear and
 single-source strategies then drop that session when its parsed `cwd` or time fails
-the selectors; for non-Antigravity adapters, lineage and multi-scan graph scopes keep
+the selectors. Its bytes still count toward the input limit, but it casts no
+adapter vote. For non-Antigravity adapters, lineage and multi-scan graph scopes keep
 it. Antigravity root transcripts carry no prefix `cwd`, so under `--repo` every
 strategy probes `cwd`-less Antigravity transcripts under the per-file
 `bounds.max_input_bytes` cap to resolve in-transcript `cwd`, excludes unmatched or
@@ -659,6 +660,8 @@ Native Antigravity `--session-id` and `--current` lookups require a matching
 conversation UUID and a verified Antigravity transcript. A different adapter
 claiming that ID cannot satisfy the lookup. Explicit `--root` searches use
 content across adapters and report `AmbiguousSessionTarget` for duplicate IDs.
+Both modes recheck the selection when reading the chosen transcript. An empty or
+unparsed file cannot establish an Antigravity ID from its name alone.
 
 ```bash
 seq sessions --source antigravity --last 1d --format json
@@ -687,8 +690,11 @@ paths, worker lineage and Tier 1 `cwd` come from
 `<parent>/.system_generated/subagents/<child>.json`, Tier 2 root `cwd` comes
 from inherited-workspace `invoke_subagent` results, and titles come
 opportunistically from `annotations/<uuid>.pbtxt`. Sidecar bytes and mtimes are
-bound into `corpus.digest` and `source_metadata_digest`. Single-agent root
-sessions have `cwd: null`; under `--repo`, excluded root sessions report
+bound into `corpus.digest` and `source_metadata_digest`. When streaming lineage
+uses a session for discovery alone, the corpus digest covers its parsed prefix,
+sidecars, and any matching repository probe. Unread transcript data stays outside
+the digest. Discovery reads do not increase the corpus file or byte counts.
+Single-agent root sessions have `cwd: null`. With `--repo`, excluded roots report
 `antigravity_root_cwd_unavailable`. Missing/unreadable worker sidecars or
 deleted parent transcripts set `lineage_conflict` and emit
 `antigravity_worker_parent_unread` or `antigravity_worker_parent_missing`.

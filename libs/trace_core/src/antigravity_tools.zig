@@ -139,11 +139,11 @@ pub const SpawnResult = struct {
 };
 
 fn extractFirstJsonObject(input: []const u8) ?[]const u8 {
-    const start = std.mem.indexOfScalar(u8, input, '{') orelse return null;
+    if (input.len == 0 or input[0] != '{') return null;
     var depth: usize = 0;
     var in_string = false;
     var escaped = false;
-    for (input[start..], start..) |ch, idx| {
+    for (input, 0..) |ch, idx| {
         if (in_string) {
             if (escaped) {
                 escaped = false;
@@ -161,7 +161,11 @@ fn extractFirstJsonObject(input: []const u8) ?[]const u8 {
         } else if (ch == '}') {
             if (depth == 0) return null;
             depth -= 1;
-            if (depth == 0) return input[start .. idx + 1];
+            if (depth == 0) {
+                const suffix = std.mem.trimStart(u8, input[idx + 1 ..], " \t\r");
+                if (suffix.len != 0 and suffix[0] != '\n') return null;
+                return input[0 .. idx + 1];
+            }
         }
     }
     return null;
@@ -169,7 +173,13 @@ fn extractFirstJsonObject(input: []const u8) ?[]const u8 {
 
 pub fn parseSpawnOutputAlloc(allocator: std.mem.Allocator, body: []const u8) !?SpawnResult {
     const trimmed = std.mem.trim(u8, body, " \t\r\n");
-    const json_slice = extractFirstJsonObject(trimmed) orelse return null;
+    const header = "Created the following subagent:";
+    const json_slice = if (std.mem.startsWith(u8, trimmed, header)) framed: {
+        const rest = std.mem.trimStart(u8, trimmed[header.len..], " \t\r");
+        if (rest.len == 0 or rest[0] != '\n') return null;
+        break :framed extractFirstJsonObject(std.mem.trimStart(u8, rest, " \t\r\n")) orelse
+            return null;
+    } else trimmed;
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_slice, .{}) catch |err|
         switch (err) {
             error.OutOfMemory => return err,
@@ -199,13 +209,46 @@ pub fn parseSpawnOutputAlloc(allocator: std.mem.Allocator, body: []const u8) !?S
     };
 }
 
+pub const BatchStart = struct {
+    text: []u8,
+    millis: ?i64,
+    references: usize = 1,
+
+    fn create(allocator: std.mem.Allocator, text: []const u8) !*BatchStart {
+        const start = try allocator.create(BatchStart);
+        errdefer allocator.destroy(start);
+        start.* = .{
+            .text = try allocator.dupe(u8, text),
+            .millis = iso_time.parseIsoTimestampMillis(text),
+        };
+        return start;
+    }
+
+    fn retain(self: *BatchStart) *BatchStart {
+        self.references += 1;
+        return self;
+    }
+
+    pub fn releaseText(batch: ?*BatchStart, allocator: std.mem.Allocator, text: ?[]u8) void {
+        const start = batch orelse return freeOpt(allocator, text);
+        std.debug.assert(text.?.ptr == start.text.ptr);
+        start.release(allocator);
+    }
+
+    fn release(self: *BatchStart, allocator: std.mem.Allocator) void {
+        self.references -= 1;
+        if (self.references != 0) return;
+        allocator.free(self.text);
+        allocator.destroy(self);
+    }
+};
+
 pub const PendingSpawn = struct {
     call_id: []u8,
     turn_pos: ?usize = null,
     role: ?[]u8 = null,
     type_name: ?[]u8 = null,
     model: ?[]u8 = null,
-    started_at: ?[]u8 = null,
     inherits_workspace: bool = true,
 
     fn deinit(self: *PendingSpawn, allocator: std.mem.Allocator) void {
@@ -213,7 +256,6 @@ pub const PendingSpawn = struct {
         freeOpt(allocator, self.role);
         freeOpt(allocator, self.type_name);
         freeOpt(allocator, self.model);
-        freeOpt(allocator, self.started_at);
     }
 };
 
@@ -225,6 +267,7 @@ pub const SpawnedChild = struct {
     type_name: ?[]u8 = null,
     model: ?[]u8 = null,
     spawned_at: ?[]u8 = null,
+    batch_start: ?*BatchStart = null,
     workspace_uri: ?[]u8 = null,
     inherits_workspace: bool = true,
 
@@ -234,7 +277,7 @@ pub const SpawnedChild = struct {
         freeOpt(allocator, self.role);
         freeOpt(allocator, self.type_name);
         freeOpt(allocator, self.model);
-        freeOpt(allocator, self.spawned_at);
+        BatchStart.releaseText(self.batch_start, allocator, self.spawned_at);
         freeOpt(allocator, self.workspace_uri);
     }
 };
@@ -258,6 +301,7 @@ pub const Queue = struct {
     pending_head: usize = 0,
     result_ordinal: usize = 0,
     retained_in_batch: usize = 0,
+    batch_start: ?*BatchStart = null,
     spawned: std.ArrayList(SpawnedChild) = .empty,
 
     pub fn init(
@@ -275,7 +319,7 @@ pub const Queue = struct {
     }
 
     pub fn deinit(self: *Queue) void {
-        for (self.pending.items[self.pending_head..]) |*item| item.deinit(self.allocator);
+        self.expirePending();
         self.pending.deinit(self.allocator);
         for (self.spawned.items) |*item| item.deinit(self.allocator);
         self.spawned.deinit(self.allocator);
@@ -289,7 +333,10 @@ pub const Queue = struct {
         turn_pos: ?usize,
         tool_calls: []const std.json.Value,
     ) !void {
-        std.debug.assert(self.pending.items.len == 0);
+        std.debug.assert(self.pending.items.len == 0 and self.batch_start == null);
+        if (!self.summary and timestamp != null) {
+            self.batch_start = try BatchStart.create(self.allocator, timestamp.?);
+        }
         for (tool_calls, 0..) |raw_call, ordinal| {
             const call_obj = valueObject(raw_call) orelse continue;
             const name = stringField(call_obj, "name") orelse "unknown";
@@ -304,7 +351,7 @@ pub const Queue = struct {
             var pending = PendingCall{ .ordinal = ordinal };
             errdefer pending.deinit(self.allocator);
             if (is_spawn) {
-                pending.spawn = try self.buildPendingSpawn(call_id, turn_pos, timestamp, call_obj);
+                pending.spawn = try self.buildPendingSpawn(call_id, turn_pos, call_obj);
             }
             if (!self.summary) {
                 pending.tool_offset = try self.appendDeclaredTool(
@@ -312,7 +359,6 @@ pub const Queue = struct {
                     name,
                     objectField(call_obj, "args"),
                     line_number,
-                    timestamp,
                     turn_pos,
                 );
             }
@@ -412,6 +458,8 @@ pub const Queue = struct {
     pub fn expirePending(self: *Queue) void {
         for (self.pending.items[self.pending_head..]) |*item| item.deinit(self.allocator);
         self.pending.clearRetainingCapacity();
+        if (self.batch_start) |start| start.release(self.allocator);
+        self.batch_start = null;
         self.pending_head = 0;
         self.result_ordinal = 0;
         self.retained_in_batch = 0;
@@ -421,7 +469,6 @@ pub const Queue = struct {
         self: *Queue,
         call_id: []const u8,
         turn_pos: ?usize,
-        timestamp: ?[]const u8,
         call: std.json.ObjectMap,
     ) !PendingSpawn {
         const args = objectField(call, "args");
@@ -441,7 +488,6 @@ pub const Queue = struct {
             pending.type_name = try dupOpt(self.allocator, stringField(m, "TypeName"));
             pending.model = try dupOpt(self.allocator, stringField(m, "Model"));
         }
-        pending.started_at = try dupOpt(self.allocator, timestamp);
         return pending;
     }
 
@@ -468,7 +514,14 @@ pub const Queue = struct {
         child.role = try dupOpt(self.allocator, pending.role);
         child.type_name = try dupOpt(self.allocator, pending.type_name);
         child.model = try dupOpt(self.allocator, pending.model);
-        child.spawned_at = try dupOpt(self.allocator, created_at orelse pending.started_at);
+        if (!self.summary and self.options.include_session_edges) {
+            if (created_at) |ts| {
+                child.spawned_at = try self.allocator.dupe(u8, ts);
+            } else if (self.batch_start) |start| {
+                child.batch_start = start.retain();
+                child.spawned_at = start.text;
+            }
+        }
         child.workspace_uri = try dupOpt(self.allocator, parsed.workspace_uri);
         try self.spawned.append(self.allocator, child);
     }
@@ -497,7 +550,6 @@ pub const Queue = struct {
         name: []const u8,
         args: ?std.json.ObjectMap,
         line_number: usize,
-        timestamp: ?[]const u8,
         turn_pos: ?usize,
     ) !?usize {
         var tool = try self.newToolRecord(call_id, turn_pos);
@@ -514,8 +566,10 @@ pub const Queue = struct {
             );
             try self.populateToolRequestFields(&tool, name, map);
         }
-        tool.started_at = try dupOpt(self.allocator, timestamp);
-        tool.cwd = try dupOpt(self.allocator, self.trace.session.cwd);
+        if (self.batch_start) |start| {
+            tool.batch_start = start.retain();
+            tool.started_at = start.text;
+        }
         tool.lifecycle_status = .declared;
         tool.declared_line = @intCast(line_number);
         try self.trace.tools.append(self.allocator, tool);
@@ -555,6 +609,28 @@ pub const Queue = struct {
         }
     }
 
+    fn applyToolTiming(
+        self: *Queue,
+        tool: *core.ToolLifecycleRecord,
+        created: ?[]const u8,
+        completed: ?[]const u8,
+    ) !void {
+        if (created) |ts| {
+            const value = try self.allocator.dupe(u8, ts);
+            BatchStart.releaseText(tool.batch_start, self.allocator, tool.started_at);
+            tool.batch_start = null;
+            tool.started_at = value;
+        }
+        const end = completed orelse return;
+        try replaceOpt(self.allocator, &tool.completed_at, end);
+        const start_ms = if (tool.batch_start) |start|
+            start.millis
+        else
+            iso_time.parseIsoTimestampMillis(tool.started_at orelse return);
+        const end_ms = iso_time.parseIsoTimestampMillis(end) orelse return;
+        tool.duration_ms = @max(@as(i64, 0), end_ms - (start_ms orelse return));
+    }
+
     fn applyResultToTool(
         self: *Queue,
         tool: *core.ToolLifecycleRecord,
@@ -569,20 +645,9 @@ pub const Queue = struct {
         const env_created = if (envelope) |env| env.created_at else null;
         const env_completed = if (envelope) |env| env.completed_at else null;
         const env_body: ?[]const u8 = if (envelope) |env| env.body else null;
-        if (env_created) |ts| try replaceOpt(self.allocator, &tool.started_at, ts);
         const is_running = std.mem.eql(u8, status, "RUNNING");
-        if (!is_running) {
-            if (env_completed orelse timestamp) |ts| {
-                try replaceOpt(self.allocator, &tool.completed_at, ts);
-            }
-            if (tool.started_at != null and tool.completed_at != null) {
-                const start_ms = iso_time.parseIsoTimestampMillis(tool.started_at.?);
-                const end_ms = iso_time.parseIsoTimestampMillis(tool.completed_at.?);
-                if (start_ms != null and end_ms != null) {
-                    tool.duration_ms = @max(@as(i64, 0), end_ms.? - start_ms.?);
-                }
-            }
-        }
+        const end = if (is_running) null else env_completed orelse timestamp;
+        try self.applyToolTiming(tool, env_created, end);
         const is_error_status = std.mem.eql(u8, status, "ERROR") or
             std.mem.eql(u8, status, "CANCELED");
         if (is_error_status) {
@@ -770,4 +835,28 @@ test "tool output_parts omits absent content/error while preserving explicit emp
     const o3 = p3.value.array.items[0].object;
     try std.testing.expectEqualStrings("/content", o3.get("payload_pointer").?.string);
     try std.testing.expectEqualStrings("", o3.get("text").?.string);
+}
+
+test "only a spawn result can supply a worker id" {
+    const worker = "{\"conversationId\":\"734a9bd3-53a6-4b28-ac72-cb61d8dda8e7\"}";
+    const header = "Created the following subagent:";
+    const inputs = [_]struct { []const u8, bool }{
+        .{ worker, true },
+        .{ "  " ++ worker ++ "\n", true },
+        .{ header ++ "\r\n" ++ worker ++ "\r\nConfirmation", true },
+        .{ header ++ "\n\n" ++ worker, true },
+        .{ "Rejected request: " ++ worker, false },
+        .{ "Rejected request:\n" ++ header ++ "\n" ++ worker, false },
+        .{ header ++ "\nRejected request: " ++ worker, false },
+        .{ "[" ++ worker ++ "]", false },
+        .{ worker ++ " refused", false },
+        .{ worker ++ worker, false },
+        .{ header ++ "\n" ++ worker ++ worker, false },
+    };
+    for (inputs) |input| {
+        const text, const valid = input;
+        var result = try parseSpawnOutputAlloc(std.testing.allocator, text);
+        defer if (result) |*spawn| spawn.deinit(std.testing.allocator);
+        try std.testing.expectEqual(valid, result != null);
+    }
 }

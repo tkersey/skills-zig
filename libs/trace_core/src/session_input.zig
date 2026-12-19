@@ -49,8 +49,17 @@ pub const SessionInput = struct {
         return if (self.compressed) |compressed| &compressed.interface else self.source;
     }
 
+    const encoded_slack = 1024 * 1024;
+    const encoded_ratio = 2;
+
     fn encodedLimit(max_input_bytes: usize) usize {
-        return max_input_bytes *| 2 +| 1024 * 1024;
+        return max_input_bytes *| encoded_ratio +| encoded_slack;
+    }
+
+    pub fn minimumDecodedLimit(self: *const SessionInput) usize {
+        const compressed = self.compressed orelse return 0;
+        const excess = compressed.encoded_bytes -| encoded_slack;
+        return (excess + (encoded_ratio - 1)) / encoded_ratio;
     }
 
     pub fn restrictEncodedBytes(self: *SessionInput, max_input_bytes: usize) !void {

@@ -113,6 +113,11 @@ pub const AntigravityParser = struct {
         freeOpt(self.allocator, self.sender_parent);
     }
 
+    pub fn endToolBatch(self: *AntigravityParser) void {
+        self.tools.expirePending();
+        self.turns.expirePendingTools();
+    }
+
     pub fn apply(
         self: *AntigravityParser,
         parsed: std.json.ObjectMap,
@@ -140,10 +145,8 @@ pub const AntigravityParser = struct {
             .content = stringField(root, "content"),
             .err_text = stringField(root, "error"),
         };
-        const boundaries = &.{ "PLANNER_RESPONSE", "USER_INPUT", "ERROR_MESSAGE" };
-        if (claude_parser.oneOf(rec_type, boundaries)) {
-            self.tools.expirePending();
-            self.turns.expirePendingTools();
+        if (!claude_parser.oneOf(rec_type, &.{ "GENERIC", "SYSTEM_MESSAGE", "CHECKPOINT" })) {
+            self.endToolBatch();
         }
         try self.checkTruncatedFields(root, line_number);
         const step = ctx.step_index orelse {
@@ -646,15 +649,20 @@ pub const AntigravityParser = struct {
         header_unreadable: bool,
     ) !discovery_mod.Discovery {
         const dir = self.options.sidecar_dir orelse std.Io.Dir.cwd();
-        if (self.options.antigravity_discovery) |given| {
-            if (try cachedDiscoveryMatches(self, given, io, dir, layout, header_unreadable)) {
-                return given.cloneWithoutEdges(self.allocator);
-            }
-        }
         const discovery_budget: ?usize = if (self.options.discovery_prefix)
             null
         else
             self.options.max_input_bytes -| transcript_bytes_read;
+        if (self.options.antigravity_discovery) |given| {
+            if (try cachedDiscoveryMatches(self, given, io, dir, layout, header_unreadable)) {
+                if (discovery_budget) |available| {
+                    const decoded = given.totalBytes() - given.child_sidecars_bytes;
+                    if (@max(decoded, given.ancestor_min_budget) > available)
+                        return error.SessionInputByteBoundExceeded;
+                }
+                return given.cloneWithoutEdges(self.allocator);
+            }
+        }
         const facts = if (header_unreadable)
             try discovery_mod.readHeaderUnreadableDiscovery(
                 io,
@@ -824,20 +832,18 @@ pub const AntigravityParser = struct {
             if (turn.session_id == null and sid != null) {
                 turn.session_id = try self.allocator.dupe(u8, sid.?);
             }
-            if (turn.cwd == null and cwd != null) {
-                turn.cwd = try self.allocator.dupe(u8, cwd.?);
-            }
-            if (turn.thread_name == null and title != null) {
-                turn.thread_name = try self.allocator.dupe(u8, title.?);
-            }
+            std.debug.assert(turn.cwd == null and turn.thread_name == null);
+            turn.cwd = cwd;
+            turn.thread_name = title;
+            turn.session_metadata_borrowed = true;
         }
         for (self.trace.tools.items) |*tool| {
             if (tool.session_id == null and sid != null) {
                 tool.session_id = try self.allocator.dupe(u8, sid.?);
             }
-            if (tool.cwd == null and cwd != null) {
-                tool.cwd = try self.allocator.dupe(u8, cwd.?);
-            }
+            std.debug.assert(tool.cwd == null);
+            tool.cwd = cwd;
+            tool.cwd_borrowed = true;
         }
     }
 
@@ -911,6 +917,34 @@ pub const AntigravityParser = struct {
         try self.trace.graph_edges.append(self.allocator, child_edge);
     }
 
+    const SidecarField = struct {
+        text: ?[]u8 = null,
+        claimed: bool = false,
+
+        fn assign(self: *SidecarField, dest: *?[]u8, borrowed: *bool) void {
+            if (dest.* != null) return;
+            dest.* = self.text;
+            borrowed.* = self.claimed;
+            self.claimed = true;
+        }
+
+        fn deinit(self: *SidecarField, allocator: std.mem.Allocator) void {
+            if (!self.claimed) freeOpt(allocator, self.text);
+        }
+    };
+
+    const EdgeDefaults = struct {
+        role: SidecarField = .{},
+        nickname: SidecarField = .{},
+        status: SidecarField = .{},
+
+        fn deinit(self: *EdgeDefaults, allocator: std.mem.Allocator) void {
+            self.role.deinit(allocator);
+            self.nickname.deinit(allocator);
+            self.status.deinit(allocator);
+        }
+    };
+
     fn emitEdges(
         self: *AntigravityParser,
         io: std.Io,
@@ -919,7 +953,7 @@ pub const AntigravityParser = struct {
     ) !void {
         try self.emitWorkerSelfEdge();
         const session = &self.trace.session;
-        var child_map: std.StringHashMapUnmanaged(discovery_mod.ChildSidecarRead) = .empty;
+        var child_map: std.StringHashMapUnmanaged(EdgeDefaults) = .empty;
         defer {
             var it = child_map.valueIterator();
             while (it.next()) |val| val.deinit(self.allocator);
@@ -936,31 +970,25 @@ pub const AntigravityParser = struct {
                 &child_map,
             );
         }
-        for (self.tools.spawned.items) |child| {
-            const sidecar = if (child_map.get(child.conversation_id)) |entry|
-                entry.info
-            else
-                null;
+        for (self.tools.spawned.items) |*child| {
             var edge = core.SessionGraphEdge{};
             errdefer edge.deinit(self.allocator);
             edge.parent_session_id = try dupOpt(self.allocator, session.session_id);
             edge.worker_session_id = try self.allocator.dupe(u8, child.conversation_id);
             edge.parent_path = try self.allocator.dupe(u8, session.path);
             edge.call_id = try self.allocator.dupe(u8, child.call_id);
-            edge.agent_role = try dupOpt(
-                self.allocator,
-                child.role orelse if (sidecar) |s| s.role else null,
-            );
-            edge.agent_nickname = try dupOpt(
-                self.allocator,
-                child.type_name orelse if (sidecar) |s| s.type_name else null,
-            );
+            edge.agent_role = try dupOpt(self.allocator, child.role);
+            edge.agent_nickname = try dupOpt(self.allocator, child.type_name);
             edge.model = try dupOpt(self.allocator, child.model);
-            edge.spawned_at = try dupOpt(self.allocator, child.spawned_at);
-            edge.worker_status = try dupOpt(
-                self.allocator,
-                if (sidecar) |s| s.state else null,
-            );
+            edge.spawned_at = child.spawned_at;
+            edge.batch_start = child.batch_start;
+            child.spawned_at = null;
+            child.batch_start = null;
+            if (child_map.getPtr(child.conversation_id)) |defaults| {
+                defaults.role.assign(&edge.agent_role, &edge.role_borrowed);
+                defaults.nickname.assign(&edge.agent_nickname, &edge.nickname_borrowed);
+                defaults.status.assign(&edge.worker_status, &edge.status_borrowed);
+            }
             try self.trace.graph_edges.append(self.allocator, edge);
         }
     }
@@ -971,7 +999,7 @@ pub const AntigravityParser = struct {
         brain_base: []const u8,
         parent_id: []const u8,
         transcript_bytes_read: usize,
-        child_map: *std.StringHashMapUnmanaged(discovery_mod.ChildSidecarRead),
+        child_map: *std.StringHashMapUnmanaged(EdgeDefaults),
     ) !void {
         var unique_ids: std.ArrayList([]const u8) = .empty;
         defer unique_ids.deinit(self.allocator);
@@ -985,8 +1013,9 @@ pub const AntigravityParser = struct {
         var content_hasher = std.crypto.hash.sha2.Sha256.init(.{});
         var mtime_hasher = std.crypto.hash.sha2.Sha256.init(.{});
         var total_bytes: usize = 0;
+        const facts = &self.trace.antigravity_discovery.?;
         for (unique_ids.items) |cid| {
-            const prefix_used = self.trace.antigravity_discovery_bytes +| total_bytes;
+            const prefix_used = facts.totalBytes() +| total_bytes;
             const remaining: ?usize = if (self.options.discovery_prefix)
                 null
             else
@@ -1000,15 +1029,19 @@ pub const AntigravityParser = struct {
                 cid,
                 remaining,
             );
-            errdefer read.deinit(self.allocator);
+            defer read.deinit(self.allocator);
             hashChildSidecar(&content_hasher, &mtime_hasher, cid, read);
             total_bytes +|= read.bytes_len;
-            child_map.getPtr(cid).?.* = read;
+            if (read.info) |*info| {
+                const defaults = child_map.getPtr(cid).?;
+                defaults.role.text = info.role;
+                defaults.nickname.text = info.type_name;
+                defaults.status.text = info.state;
+                info.role = null;
+                info.type_name = null;
+                info.state = null;
+            }
         }
-        if (self.trace.antigravity_discovery == null) {
-            self.trace.antigravity_discovery = .{};
-        }
-        const facts = &self.trace.antigravity_discovery.?;
         facts.child_sidecars_count = unique_ids.items.len;
         facts.child_sidecars_digest = discovery_mod.digestOfSha256(&content_hasher);
         facts.child_sidecars_mtime_digest = discovery_mod.digestOfSha256(&mtime_hasher);
@@ -1109,6 +1142,135 @@ fn payloadJsonWithoutThinkingAlloc(
         std.json.Value{ .object = projected },
         .{},
     );
+}
+
+const batch_fixture =
+    \\{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-07T10:00:00Z","tool_calls":[{"name":"invoke_subagent","args":{"Role":"custom"}},{"name":"invoke_subagent","args":{"TypeName":"local"}},{"name":"invoke_subagent"}]}
+    \\{"step_index":1,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-07T10:00:03Z","content":"Created At: 2026-12-07T10:00:01Z\n{\"conversationId\":\"20000000-0000-4000-8000-000000000002\"}"}
+    \\{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-07T10:00:03Z","content":"{\"conversationId\":\"20000000-0000-4000-8000-000000000002\",\"workspaceUris\":[\"file:///work/project\"]}"}
+    \\{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-07T10:00:03Z","content":"{\"conversationId\":\"20000000-0000-4000-8000-000000000002\"}"}
+    \\{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"again"}
+    \\{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"invalid","tool_calls":[{"name":"read_file"}]}
+    \\{"step_index":6,"source":"SYSTEM","type":"GENERIC","status":"ERROR","created_at":"2026-12-07T10:00:04Z"}
+;
+
+fn exerciseBatch(
+    allocator: std.mem.Allocator,
+    dir: std.Io.Dir,
+    options: core.TraceParseOptions,
+) !void {
+    const path = "brain/10000000-0000-4000-8000-000000000001/.system_generated/logs/" ++
+        "transcript_full.jsonl";
+    var opts = options;
+    opts.sidecar_dir = dir;
+    const io = std.testing.io;
+    var trace = try core.parseSessionTraceBytes(io, allocator, path, batch_fixture, 0, opts);
+    defer trace.deinit(allocator);
+    const tools = trace.tools.items;
+    const edges = trace.graph_edges.items;
+    const count = opts.max_tools orelse 4;
+    try std.testing.expectEqual(count, tools.len);
+    try std.testing.expectEqual(@as(i64, 1), trace.session.spawned_worker_count);
+    try std.testing.expectEqualStrings("/work/project", trace.session.cwd.?);
+    try std.testing.expectEqualStrings("Root Title", trace.session.thread_name.?);
+    for (trace.turns.items) |turn| {
+        try std.testing.expect(turn.thread_name.?.ptr == trace.session.thread_name.?.ptr);
+        try std.testing.expect(turn.cwd.?.ptr == trace.session.cwd.?.ptr);
+    }
+    for (tools, 0..) |tool, i| {
+        try std.testing.expect(tool.cwd.?.ptr == trace.session.cwd.?.ptr);
+        if (i + 1 == count) {
+            try std.testing.expectEqualStrings("invalid", tool.started_at.?);
+            try std.testing.expect(tool.duration_ms == null);
+        } else {
+            const expected: i64 = if (i == 0) 2000 else 3000;
+            try std.testing.expectEqual(expected, tool.duration_ms.?);
+        }
+    }
+    if (!opts.include_session_edges) return std.testing.expectEqual(0, edges.len);
+    try std.testing.expectEqual(3, edges.len);
+    try std.testing.expectEqualStrings("2026-12-07T10:00:01Z", edges[0].spawned_at.?);
+    try std.testing.expectEqualStrings("2026-12-07T10:00:00Z", edges[1].spawned_at.?);
+    try std.testing.expect(edges[1].spawned_at.?.ptr == edges[2].spawned_at.?.ptr);
+    if (count > 2) try std.testing.expect(tools[1].started_at.?.ptr == edges[1].spawned_at.?.ptr);
+    try std.testing.expectEqualStrings("custom", edges[0].agent_role.?);
+    try std.testing.expectEqualStrings("local", edges[1].agent_nickname.?);
+    try std.testing.expectEqualStrings("Auditor", edges[2].agent_role.?);
+    try std.testing.expectEqualStrings("research", edges[2].agent_nickname.?);
+    try std.testing.expectEqualStrings("FINISHED", edges[2].worker_status.?);
+    try std.testing.expect(edges[1].agent_role.?.ptr == edges[2].agent_role.?.ptr);
+    try std.testing.expect(edges[0].agent_nickname.?.ptr == edges[2].agent_nickname.?.ptr);
+    try std.testing.expect(edges[0].worker_status.?.ptr == edges[2].worker_status.?.ptr);
+}
+
+test "shared workspace, title, planner and sidecar fields survive eviction and overrides" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try setupSidecarFixture(std.testing.io, tmp.dir);
+    for ([_]?usize{ 0, 1, 2, 3, null }) |limit| {
+        for ([_]bool{ false, true }) |edges| {
+            try exerciseBatch(std.testing.allocator, tmp.dir, .{
+                .max_tools = limit,
+                .include_session_edges = edges,
+                .include_occurrences = false,
+            });
+        }
+    }
+    try @import("test_support").checkAllAllocationFailures(
+        std.testing.allocator,
+        exerciseBatch,
+        .{ tmp.dir, core.TraceParseOptions{ .max_tools = 3 } },
+    );
+}
+
+fn batchAllocationCost(
+    comptime read: anytype,
+    digits: []const u8,
+    calls: usize,
+    batches: usize,
+) !usize {
+    const allocator = std.testing.allocator;
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(allocator);
+    for (0..batches) |step| {
+        try input.print(
+            allocator,
+            "{{\"step_index\":{d},\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+                "\"status\":\"DONE\",\"created_at\":\"2026-12-07T10:00:00.{s}Z\",\"tool_calls\":[",
+            .{ step, digits },
+        );
+        for (0..calls) |i| {
+            if (i > 0) try input.append(allocator, ',');
+            try input.appendSlice(allocator, "{\"name\":\"invoke_subagent\"}");
+        }
+        try input.appendSlice(allocator, "]}\n");
+    }
+    var counted = std.testing.FailingAllocator.init(allocator, .{ .resize_fail_index = 0 });
+    var reader: std.Io.Reader = .fixed(input.items);
+    var trace = try read(std.testing.io, counted.allocator(), "batch.jsonl", &reader, 0, .{
+        .include_occurrences = false,
+        .max_tools = if (batches == 1) null else 1,
+    });
+    defer trace.deinit(counted.allocator());
+    try std.testing.expectEqual(@as(i64, 1), trace.session.turn_count);
+    if (batches == 1) return counted.allocated_bytes;
+    try std.testing.expectEqual(1, trace.tools.items.len);
+    return counted.allocated_bytes - counted.freed_bytes;
+}
+
+test "planner timestamp storage is independent of batch width and discarded batches" {
+    const long: [16 * 1024]u8 = @splat('0');
+    inline for (test_readers) |read| {
+        const short_growth = try batchAllocationCost(read, "0", 64, 1) -
+            try batchAllocationCost(read, "0", 1, 1);
+        const long_growth = try batchAllocationCost(read, &long, 64, 1) -
+            try batchAllocationCost(read, &long, 1, 1);
+        try std.testing.expect(long_growth <= short_growth + 4 * long.len);
+    }
+    const full = core.parseSessionTraceReader;
+    const short_cost = try batchAllocationCost(full, "0", 1, 16);
+    const long_cost = try batchAllocationCost(full, &long, 1, 16);
+    try std.testing.expect(long_cost <= short_cost + 4 * long.len);
 }
 
 test "antigravity signature is disjoint from codex, claude, and pi records" {
@@ -3073,4 +3235,53 @@ test "Antigravity discovery from an edge parse reuses only parent and annotation
     defer full.deinit(allocator);
     try std.testing.expectEqual(cached.child_sidecars_bytes, full.antigravity_discovery_bytes);
     try std.testing.expectEqual(cached.totalBytes(), full.antigravity_discovery.?.totalBytes());
+}
+
+test "a gap in a result batch cannot turn later file content into worker evidence" {
+    const allocator = std.testing.allocator;
+    const planner =
+        \\{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","tool_calls":[{"name":"invoke_subagent"},{"name":"read_file"}]
+    ;
+    const renewal =
+        \\{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"invoke_subagent"}]}
+    ;
+    const gaps = [_][]const u8{
+        "{\"type\":\"GENERIC\",",
+        "false",
+        "[]",
+        "{}",
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"?\",\"status\":\"DONE\"}",
+        "\t  ",
+    };
+    for (gaps, 0..) |gap, index| {
+        for ([_]bool{ false, true }) |buffered| {
+            for ([_]bool{ false, true }) |restart| {
+                const body = try std.mem.concat(allocator, u8, &.{
+                    planner,
+                    if (buffered) "}\n" else ",\"status\":\"DONE\"}\n",
+                    gap,
+                    "\n",
+                    if (restart) renewal ++ "\n" else "",
+                    spawn_result,
+                });
+                defer allocator.free(body);
+                const paired = restart or index == gaps.len - 1;
+                inline for (test_readers, 0..) |read, mode| {
+                    var reader: std.Io.Reader = .fixed(body);
+                    var trace = try read(std.testing.io, allocator, "gaps.jsonl", &reader, 0, .{});
+                    defer trace.deinit(allocator);
+                    const expected: i64 = @intFromBool(paired);
+                    try std.testing.expectEqual(expected, trace.session.spawned_worker_count);
+                    try std.testing.expectEqual(paired, trace.session.cwd != null);
+                    if (mode == 0) {
+                        const first = trace.tools.items[0];
+                        const finalized = first.finalized_line != null;
+                        try std.testing.expectEqual(paired and !restart, finalized);
+                        const edges: usize = @intFromBool(paired);
+                        try std.testing.expectEqual(edges, trace.graph_edges.items.len);
+                    }
+                }
+            }
+        }
+    }
 }
