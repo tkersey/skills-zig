@@ -1,6 +1,8 @@
 const std = @import("std");
 const jsonl_stream = @import("jsonl_core");
 pub const SessionInput = @import("session_input.zig").SessionInput;
+pub const antigravity_discovery = @import("antigravity_discovery.zig");
+pub const antigravity_parser = @import("antigravity_parser.zig");
 pub const claude_parser = @import("claude_parser.zig");
 pub const iso_time = @import("iso_time.zig");
 const usage_counters = @import("claude_usage.zig");
@@ -19,10 +21,11 @@ pub const TraceFormat = enum {
     old_2025_08_root_meta,
     pi_session_jsonl,
     claude_code_jsonl,
+    antigravity_transcript_jsonl,
     unknown,
 };
 
-pub const TraceSource = enum { none, codex, pi, claude };
+pub const TraceSource = enum { none, codex, pi, claude, antigravity };
 
 pub const TurnStatus = enum {
     complete,
@@ -58,9 +61,11 @@ pub const TraceParseOptions = struct {
     ongoing_threshold_secs: i64 = 60,
     as_of_ns: ?i128 = null,
     include_raw: bool = false,
+    implicit_raw: bool = false,
     include_occurrences: bool = true,
     include_occurrence_payloads: bool = true,
     include_token_events: bool = false,
+    include_session_edges: bool = true,
     include_message_bodies: bool = true,
     /// Derived output parts are unnecessary for queries that only need wrapper
     /// fields or raw source events. Text normalization still occurs without them.
@@ -71,11 +76,17 @@ pub const TraceParseOptions = struct {
     max_tools: ?usize = null,
     sidecar_dir: ?std.Io.Dir = null,
     discovery_prefix: bool = false,
+    discovery_prefix_exhausted: bool = false,
+    discovery_object_free_eof: bool = false,
     claude_discovery: ?*const claude_parser.Discovery = null,
+    antigravity_discovery: ?*const antigravity_parser.Discovery = null,
+    antigravity_ancestor_opened: ?*usize = null,
+    antigravity_edge_repo_filter: ?[]const u8 = null,
     admission: ?*const Admission = null,
 };
 
 pub const Admission = struct {
+    antigravity_ancestry: enum { corpus, discovered } = .corpus,
     paths: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn initAlloc(allocator: std.mem.Allocator, paths: []const []const u8) !Admission {
@@ -108,6 +119,7 @@ pub const Admission = struct {
 pub const StreamMetrics = struct {
     bytes_read: usize = 0,
     lines_seen: usize = 0,
+    prefix_exhausted: bool = false,
 };
 
 pub const RawTraceEvent = struct {
@@ -442,10 +454,11 @@ pub const TokenEventRecord = struct {
     quantity_state: ?[]const u8 = null,
     cache_creation_input_tokens: ?i64 = null,
     model: ?[]u8 = null,
+    model_borrowed: bool = false,
     service_tier: ?[]u8 = null,
 
     pub fn deinit(self: *TokenEventRecord, allocator: std.mem.Allocator) void {
-        freeOpt(allocator, self.model);
+        if (!self.model_borrowed) freeOpt(allocator, self.model);
         freeOpt(allocator, self.service_tier);
         freeOpt(allocator, self.request_key);
     }
@@ -523,6 +536,9 @@ pub const CanonicalSessionTrace = struct {
     claude_limitations: claude_parser.Limitations = .{},
     claude_discovery: ?claude_parser.Discovery = null,
     claude_discovery_bytes: usize = 0,
+    antigravity_limitations: antigravity_parser.Limitations = .{},
+    antigravity_discovery: ?antigravity_parser.Discovery = null,
+    antigravity_discovery_bytes: usize = 0,
 
     pub fn deinit(self: *CanonicalSessionTrace, allocator: std.mem.Allocator) void {
         self.session.deinit(allocator);
@@ -542,6 +558,7 @@ pub const CanonicalSessionTrace = struct {
         for (self.warnings.items) |warning| allocator.free(warning);
         self.warnings.deinit(allocator);
         if (self.claude_discovery) |*discovery| discovery.deinit(allocator);
+        if (self.antigravity_discovery) |*discovery| discovery.deinit(allocator);
     }
 };
 
@@ -581,8 +598,16 @@ pub fn parseRawTraceEvent(
         freeOpt(allocator, event.raw_json);
     }
     event.event_type = try dupOpt(allocator, classification.event_type);
-    event.timestamp = try dupOpt(allocator, bestTimestamp(root));
-    if (classification.format == .pi_session_jsonl) {
+    event.timestamp = try dupOpt(
+        allocator,
+        if (classification.format == .antigravity_transcript_jsonl)
+            stringField(root, "created_at")
+        else
+            bestTimestamp(root),
+    );
+    if (classification.format == .antigravity_transcript_jsonl) {
+        event.payload_json = try antigravity_parser.rawPayloadJsonAlloc(allocator, root, trimmed);
+    } else if (classification.format == .pi_session_jsonl) {
         event.payload_json = try piPayloadJsonAlloc(allocator, root);
     } else if (root.get("payload")) |payload| {
         event.payload_json = try stringifyJsonValue(allocator, payload);
@@ -598,6 +623,13 @@ const RawEventClassification = struct {
 };
 
 fn classifyRawEvent(root: std.json.ObjectMap) RawEventClassification {
+    if (antigravity_parser.isAntigravitySignature(root)) {
+        return .{
+            .entry_type = stringField(root, "type").?,
+            .event_type = stringField(root, "source"),
+            .format = .antigravity_transcript_jsonl,
+        };
+    }
     if (isPiStandaloneEntry(root)) {
         const message = objectField(root, "message");
         return .{
@@ -657,7 +689,7 @@ pub fn parseSessionTrace(
 ) !CanonicalSessionTrace {
     var sidecar_options = options;
     if (sidecar_options.sidecar_dir == null) sidecar_options.sidecar_dir = dir;
-    const file = try dir.openFile(io, path, .{});
+    const file = try antigravity_discovery.openTranscriptFile(io, dir, path);
     defer file.close(io);
 
     const stat = try file.stat(io);
@@ -720,7 +752,8 @@ fn parseSessionSource(
         &metrics,
     ) catch |err| return input.sourceError(err);
     errdefer result.deinit(allocator);
-    if (metrics.bytes_read > options.max_input_bytes) return error.SessionInputByteBoundExceeded;
+    const total_bytes = metrics.bytes_read +| result.antigravity_discovery_bytes;
+    if (total_bytes > options.max_input_bytes) return error.SessionInputByteBoundExceeded;
     return result;
 }
 
@@ -934,6 +967,9 @@ fn appendMalformedWarning(
 pub const DiscoveryPrefix = struct {
     bytes: []u8,
     parse_len: usize,
+    source: TraceSource = .none,
+    prefix_exhausted: bool = false,
+    object_free_eof: bool = false,
 
     pub fn deinit(self: *DiscoveryPrefix, allocator: std.mem.Allocator) void {
         allocator.free(self.bytes);
@@ -950,6 +986,25 @@ pub fn readDiscoveryPrefixAlloc(
     reader: *std.Io.Reader,
     max_line_bytes: usize,
 ) !DiscoveryPrefix {
+    return readPrefix(allocator, reader, max_line_bytes, false);
+}
+
+pub fn readSessionDiscoveryPrefixAlloc(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    reader: *std.Io.Reader,
+    max_line_bytes: usize,
+) !DiscoveryPrefix {
+    const layout = antigravity_parser.PathIdentity.read(path);
+    return readPrefix(allocator, reader, max_line_bytes, layout.canonical_layout);
+}
+
+fn readPrefix(
+    allocator: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    max_line_bytes: usize,
+    canonical: bool,
+) !DiscoveryPrefix {
     var consumed: std.ArrayList(u8) = .empty;
     errdefer consumed.deinit(allocator);
     var collector = ConsumedBytes{ .allocator = allocator, .bytes = &consumed };
@@ -960,36 +1015,59 @@ pub fn readDiscoveryPrefixAlloc(
     defer lines.deinit();
     var scratch = ParseScratch.init(allocator);
     defer scratch.deinit();
-    var offset: usize = 0;
-    var parse_end: usize = 0;
-    var claude_seen = false;
-    var lines_left = claude_parser.prefix_lines_max + 1;
-    while (lines_left > 0) : (lines_left -= 1) {
-        defer scratch.reset();
+    var prefix = DiscoveryPrefix{ .bytes = &.{}, .parse_len = 0 };
+    var check_empty = canonical;
+    while (check_empty or lines.line_number <= claude_parser.prefix_lines_max) {
+        if (lines.line_number > 0) {
+            const cap = if (check_empty) max_line_bytes else claude_parser.prefix_bytes_max;
+            const budget = cap -| lines.line_start_offset;
+            lines.max_line_bytes = @max(@min(max_line_bytes, budget), 1);
+        }
         const next = lines.next() catch |err| switch (err) {
-            error.LineTooLong => if (lines.line_number == 0) return err else break,
+            error.LineTooLong => if (lines.line_number == 0 or check_empty) return err else {
+                prefix.prefix_exhausted = true;
+                break;
+            },
             else => return err,
         };
-        const record = next orelse break;
-        offset +|= record.bytes.len + 1;
-        if (!claude_parser.withinPrefix(record.number, offset)) break;
-        parse_end = offset;
-        const budget = claude_parser.prefix_bytes_max -| offset;
-        lines.max_line_bytes = @max(@min(max_line_bytes, budget), 1);
+        const record = next orelse {
+            prefix.object_free_eof = check_empty;
+            break;
+        };
+        if (check_empty and record.end_offset > max_line_bytes) return error.LineTooLong;
+        if (claude_parser.withinPrefix(record.number, record.end_offset +| 1)) {
+            prefix.parse_len = lines.line_start_offset;
+        } else {
+            prefix.prefix_exhausted = true;
+            if (!check_empty) break;
+        }
         const line = std.mem.trim(u8, record.bytes, " \t\r\n");
-        if (line.len == 0) continue;
+        if (line.len == 0 or line[0] != '{') continue;
+        defer scratch.reset();
         const root = (scratch.parse(line) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => null,
         }) orelse continue;
-        const line_signature = claude_parser.signature(root, record.number);
-        if (!claude_seen and (line_signature == .codex or line_signature == .pi)) break;
-        if (line_signature == .claude) claude_seen = true;
-        if (claude_seen and claude_parser.isPrefixSeed(root)) break;
+        if (prefix.prefix_exhausted) break;
+        check_empty = false;
+        if (prefix.source == .none) {
+            prefix.source = signatureSource(claude_parser.signature(root, record.number));
+        }
+        if (prefix.source == .none) continue;
+        if (prefix.source != .claude or claude_parser.isPrefixSeed(root)) break;
     }
-    const bytes = try consumed.toOwnedSlice(allocator);
-    const parse_len = @min(parse_end, bytes.len);
-    return .{ .bytes = bytes, .parse_len = parse_len };
+    prefix.bytes = try consumed.toOwnedSlice(allocator);
+    return prefix;
+}
+
+fn signatureSource(signature: claude_parser.Signature) TraceSource {
+    return switch (signature) {
+        .neutral => .none,
+        .codex => .codex,
+        .pi => .pi,
+        .claude => .claude,
+        .antigravity => .antigravity,
+    };
 }
 
 const ConsumedBytes = struct {
@@ -1033,6 +1111,8 @@ pub fn parseSessionTraceReaderWithVisitorMetrics(
     defer pi_parser.deinit();
     var claude = claude_parser.ClaudeParser.init(allocator, &trace, options, false);
     defer claude.deinit();
+    var antigravity = antigravity_parser.AntigravityParser.init(allocator, &trace, options, false);
+    defer antigravity.deinit();
     trace.source = try parseSessionLines(
         allocator,
         &trace,
@@ -1043,11 +1123,18 @@ pub fn parseSessionTraceReaderWithVisitorMetrics(
         &parser,
         &pi_parser,
         &claude,
-        options.discovery_prefix,
+        &antigravity,
+        options,
     );
     switch (trace.source) {
         .pi => try pi_parser.finish(io, source_mtime_ns),
         .claude => try claude.finish(io, source_mtime_ns),
+        .antigravity => try antigravity.finish(
+            io,
+            source_mtime_ns,
+            metrics.bytes_read,
+            metrics.prefix_exhausted,
+        ),
         .codex, .none => {
             try suppressCoveredSnapshots(allocator, &trace.token_events);
             try finalizeTrace(io, allocator, &trace, source_mtime_ns, options);
@@ -1065,6 +1152,7 @@ const PendingLine = struct {
 const SourceState = struct {
     decided: ?TraceSource = null,
     prefix_only: bool = false,
+    incomplete: bool = false,
     pending: std.ArrayList(PendingLine) = .empty,
     saw_record: bool = false,
     saw_line: bool = false,
@@ -1092,19 +1180,20 @@ const SourceState = struct {
     }
 
     fn decide(self: *SourceState, line_signature: claude_parser.Signature) void {
-        self.decided = switch (line_signature) {
-            .neutral, .codex => .codex,
-            .pi => .pi,
-            .claude => .claude,
-        };
+        self.decided = if (line_signature == .neutral) .codex else signatureSource(line_signature);
     }
 
     fn admit(self: *SourceState, line_signature: claude_parser.Signature) !void {
         const decided = self.decided.?;
         const conflicting = switch (decided) {
-            .codex => line_signature == .claude or line_signature == .pi,
-            .claude => line_signature == .codex or line_signature == .pi,
-            .pi => line_signature == .claude or line_signature == .codex,
+            .codex => line_signature == .claude or line_signature == .pi or
+                line_signature == .antigravity,
+            .claude => line_signature == .codex or line_signature == .pi or
+                line_signature == .antigravity,
+            .pi => line_signature == .claude or line_signature == .codex or
+                line_signature == .antigravity,
+            .antigravity => line_signature == .claude or line_signature == .codex or
+                line_signature == .pi,
             .none => unreachable,
         };
         if (conflicting) return error.UnsupportedSessionFormat;
@@ -1126,6 +1215,7 @@ const LineSinks = struct {
     facts: *SessionFacts,
     pi_parser: *PiParser,
     claude: *claude_parser.ClaudeParser,
+    antigravity: *antigravity_parser.AntigravityParser,
 
     fn apply(
         self: LineSinks,
@@ -1139,6 +1229,7 @@ const LineSinks = struct {
         switch (source) {
             .pi => try self.pi_parser.apply(ParsedRecord.init(root, number, line)),
             .claude => try self.claude.apply(root, number, end_offset, line),
+            .antigravity => try self.antigravity.apply(root, number, line),
             .codex => {
                 const parsed_record = ParsedRecord.init(root, number, line);
                 try parser.apply(parsed_record);
@@ -1178,11 +1269,15 @@ fn parseSessionLines(
     parser: anytype,
     pi_parser: *PiParser,
     claude: *claude_parser.ClaudeParser,
-    prefix_only: bool,
+    antigravity: *antigravity_parser.AntigravityParser,
+    options: TraceParseOptions,
 ) !TraceSource {
     var facts: SessionFacts = .{};
     defer facts.deinit(allocator);
-    var state = SourceState{ .prefix_only = prefix_only };
+    var state = SourceState{
+        .prefix_only = options.discovery_prefix,
+        .incomplete = options.discovery_prefix_exhausted and !options.discovery_object_free_eof,
+    };
     defer state.deinit(allocator);
     const sinks = LineSinks{
         .allocator = allocator,
@@ -1190,23 +1285,23 @@ fn parseSessionLines(
         .facts = &facts,
         .pi_parser = pi_parser,
         .claude = claude,
+        .antigravity = antigravity,
     };
     var scratch = ParseScratch.init(allocator);
     defer scratch.deinit();
     var line_end_offset: usize = 0;
+    var prefix_exhausted = false;
     var lines = try jsonl_stream.Stream.init(allocator, reader, .{});
     defer lines.deinit();
     while (try lines.next()) |record| {
         defer scratch.reset();
         try visit(context, record.bytes, record.number);
         line_end_offset +|= record.bytes.len + 1;
+        if (!claude_parser.withinPrefix(record.number, line_end_offset)) prefix_exhausted = true;
         const line = std.mem.trim(u8, record.bytes, " \t\r\n");
         if (line.len == 0) continue;
         if (state.decided == .codex and state.codex_vote and
-            try parser.skipsLine(scratch.arena.allocator(), line, &facts.workers))
-        {
-            continue;
-        }
+            try parser.skipsLine(scratch.arena.allocator(), line, &facts.workers)) continue;
         state.saw_line = true;
         const root = scratch.parse(line) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -1216,25 +1311,71 @@ fn parseSessionLines(
             },
         } orelse continue;
         state.saw_record = true;
-        const line_signature = claude_parser.signature(root, record.number);
-        const end_offset = line_end_offset;
-        if (state.decided == null) {
-            const within = claude_parser.withinPrefix(record.number, end_offset);
-            if (line_signature == .neutral and within) {
-                try state.buffer(allocator, line, record.number, end_offset);
-                continue;
-            }
-            state.decide(if (within) line_signature else .neutral);
-            try sinks.replay(parser, &state);
-        }
-        try state.admit(line_signature);
-        try sinks.apply(parser, state.decided.?, root, record.number, end_offset, line);
+        try dispatchParsedLine(
+            allocator,
+            &state,
+            sinks,
+            parser,
+            root,
+            record.number,
+            line_end_offset,
+            line,
+        );
     }
     if (state.decided == null and state.pending.items.len > 0) {
         state.decided = .codex;
         try sinks.replay(parser, &state);
     }
-    metrics.* = .{ .bytes_read = lines.bytes_read, .lines_seen = lines.line_number };
+    return finishParsedLines(trace, &state, metrics, &lines, prefix_exhausted);
+}
+
+fn finishParsedLines(
+    trace: *CanonicalSessionTrace,
+    state: *const SourceState,
+    metrics: *StreamMetrics,
+    lines: *const jsonl_stream.Stream,
+    prefix_exhausted: bool,
+) !TraceSource {
+    metrics.* = .{
+        .bytes_read = lines.bytes_read,
+        .lines_seen = lines.line_number,
+        .prefix_exhausted = prefix_exhausted,
+    };
+    return resolveFinalSource(trace, state);
+}
+
+fn dispatchParsedLine(
+    allocator: std.mem.Allocator,
+    state: *SourceState,
+    sinks: LineSinks,
+    parser: anytype,
+    root: std.json.ObjectMap,
+    number: usize,
+    end_offset: usize,
+    line: []const u8,
+) !void {
+    const line_signature = claude_parser.signature(root, number);
+    if (state.decided == null) {
+        const within = claude_parser.withinPrefix(number, end_offset);
+        if (line_signature == .neutral and within) {
+            try state.buffer(allocator, line, number, end_offset);
+            return;
+        }
+        state.decide(if (within) line_signature else .neutral);
+        try sinks.replay(parser, state);
+    }
+    try state.admit(line_signature);
+    try sinks.apply(parser, state.decided.?, root, number, end_offset, line);
+}
+
+fn resolveFinalSource(trace: *CanonicalSessionTrace, state: *const SourceState) !TraceSource {
+    if (state.decided == null and state.incomplete) return .none;
+    if (state.decided == null and !state.saw_record and
+        antigravity_parser.PathIdentity.read(trace.session.path).canonical_layout)
+    {
+        trace.source_unparsed = true;
+        return .antigravity;
+    }
     trace.source_unparsed = state.decided == null and state.saw_line;
     return state.source();
 }
@@ -1344,7 +1485,7 @@ fn turnContextObject(record: ParsedRecord) ?std.json.ObjectMap {
     return record.payload orelse record.root;
 }
 
-fn isPiStandaloneEntry(root: std.json.ObjectMap) bool {
+pub fn isPiStandaloneEntry(root: std.json.ObjectMap) bool {
     if (isPiSessionHeader(root)) return true;
     const entry_type = stringField(root, "type") orelse return false;
     if (std.mem.eql(u8, entry_type, "message")) {
@@ -2471,7 +2612,7 @@ pub fn parseSessionSummaryTrace(
 ) !CanonicalSessionTrace {
     var sidecar_options = options;
     if (sidecar_options.sidecar_dir == null) sidecar_options.sidecar_dir = dir;
-    const file = try dir.openFile(io, path, .{});
+    const file = try antigravity_discovery.openTranscriptFile(io, dir, path);
     defer file.close(io);
 
     const stat = try file.stat(io);
@@ -2558,6 +2699,8 @@ pub fn parseSessionSummaryTraceReaderWithVisitorMetrics(
     defer pi_parser.deinit();
     var claude = claude_parser.ClaudeParser.init(allocator, &trace, options, true);
     defer claude.deinit();
+    var antigravity = antigravity_parser.AntigravityParser.init(allocator, &trace, options, true);
+    defer antigravity.deinit();
     trace.source = try parseSessionLines(
         allocator,
         &trace,
@@ -2568,11 +2711,18 @@ pub fn parseSessionSummaryTraceReaderWithVisitorMetrics(
         &parser,
         &pi_parser,
         &claude,
-        options.discovery_prefix,
+        &antigravity,
+        options,
     );
     switch (trace.source) {
         .pi => try pi_parser.finish(io, source_mtime_ns),
         .claude => try claude.finish(io, source_mtime_ns),
+        .antigravity => try antigravity.finish(
+            io,
+            source_mtime_ns,
+            metrics.bytes_read,
+            metrics.prefix_exhausted,
+        ),
         .codex, .none => try parser.finish(io, source_mtime_ns, options),
     }
     return trace;
@@ -2610,6 +2760,7 @@ const SummaryParser = struct {
         line: []const u8,
         workers: *const WorkerGraphParser,
     ) !bool {
+        if (mayContainStepIndex(line)) return false;
         if (fastTimestampSlice(line)) |timestamp| {
             try applySessionTimestamp(self.allocator, &self.trace.session, timestamp);
         }
@@ -2978,6 +3129,20 @@ fn applyCutTurnContext(
 
 fn oneOfString(value: []const u8, allowed: []const []const u8) bool {
     for (allowed) |candidate| if (std.mem.eql(u8, value, candidate)) return true;
+    return false;
+}
+
+fn mayContainStepIndex(line: []const u8) bool {
+    const key = "step_index\"";
+    var offset: usize = 0;
+    while (std.mem.findScalarPos(u8, line, offset, '"')) |quote| {
+        offset = quote + 1;
+        if (line.len - offset < key.len) break;
+        const candidate = line[offset..][0..key.len];
+        if (candidate[0] != key[0] and candidate[0] != '\\') continue;
+        const mismatch = std.mem.findDiff(u8, candidate, key) orelse return true;
+        if (std.mem.startsWith(u8, line[offset + mismatch ..], "\\u")) return true;
+    }
     return false;
 }
 
@@ -7707,4 +7872,120 @@ test {
     _ = @import("claude_usage.zig");
     _ = @import("claude_turns.zig");
     _ = @import("claude_tokens.zig");
+    _ = antigravity_parser;
+    _ = @import("antigravity_usage.zig");
+    _ = @import("antigravity_turns.zig");
+    _ = @import("antigravity_tools.zig");
+    _ = @import("antigravity_discovery.zig");
+}
+
+test "Codex summary skips only records without a conflicting Antigravity signature" {
+    const allocator = std.testing.allocator;
+    const header = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex\"}}\n";
+    const agy = ",\"source\":\"MODEL\",\"status\":\"DONE\"";
+    const step = ",\"step_index\":2";
+    try std.testing.expect(!mayContainStepIndex(
+        "{\"type\":\"response_item\",\"payload\":" ++
+            "{\"type\":\"message\",\"text\":\"value \\u00bf\"}}",
+    ));
+    for ([_][]const u8{ "event_msg", "response_item" }) |kind| {
+        for ([_][]const u8{
+            step,
+            step ++ ",\"payload\":null",
+            step ++ ",\"payload\":[]",
+            step ++ ",\"payload\":\"text\"",
+            ",\"step\\u005findex\":2",
+            ",\"\\u0073tep_index\":2",
+            step ++ ",\"payload\":{\"type\":\"other\"},\"record_type\":\"future\"",
+            step ++ ",\"payload\":{},\"record\\u005ftype\":\"future\"",
+        }) |extra| {
+            const bytes = try allocator.print("{s}{{\"type\":\"{s}\"{s}" ++ agy ++ "}}", .{
+                header, kind, extra,
+            });
+            defer allocator.free(bytes);
+            inline for (.{ parseSessionTraceReader, parseSessionSummaryTraceReader }) |parse| {
+                var reader = std.Io.Reader.fixed(bytes);
+                try std.testing.expectError(error.UnsupportedSessionFormat, parse(
+                    std.testing.io,
+                    allocator,
+                    "trace.jsonl",
+                    &reader,
+                    0,
+                    .{},
+                ));
+            }
+        }
+        const valid = try allocator.print("{s}{{\"type\":\"{s}\"" ++ step ++ agy ++
+            ",\"payload\":{{\"type\":\"other\"}}}}", .{ header, kind });
+        defer allocator.free(valid);
+        inline for (.{ parseSessionTraceReader, parseSessionSummaryTraceReader }) |parse| {
+            var reader = std.Io.Reader.fixed(valid);
+            var parsed = try parse(std.testing.io, allocator, "trace.jsonl", &reader, 0, .{});
+            defer parsed.deinit(allocator);
+            try std.testing.expectEqual(TraceSource.codex, parsed.source);
+        }
+    }
+}
+
+test "format probe reports the first positive signature without a canonical path vote" {
+    const allocator = std.testing.allocator;
+    const codex = "{\"type\":\"event_msg\",\"payload\":{}}\n";
+    const claude = "{\"type\":\"user\",\"uuid\":\"user\",\"sessionId\":\"session\"}\n";
+    const pi = "{\"type\":\"session\",\"id\":\"pi\"}\n";
+    const agy = "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\"}";
+    const blank_array: [claude_parser.prefix_lines_max]u8 = @splat('\n');
+    const blanks = &blank_array;
+    const Case = struct { bytes: []const u8, source: TraceSource };
+    for ([_]Case{
+        .{ .bytes = "", .source = .none },
+        .{ .bytes = "not JSON\n{}\n", .source = .none },
+        .{ .bytes = "not JSON\n" ++ codex ++ agy, .source = .codex },
+        .{ .bytes = pi ++ codex, .source = .pi },
+        .{ .bytes = "{}\n" ++ claude ++ codex, .source = .claude },
+        .{ .bytes = "\n" ++ agy, .source = .antigravity },
+        .{ .bytes = blanks ++ agy, .source = .none },
+    }) |case| {
+        var reader = std.Io.Reader.fixed(case.bytes);
+        var probe = try readDiscoveryPrefixAlloc(allocator, &reader, 1024);
+        defer probe.deinit(allocator);
+        try std.testing.expectEqual(case.source, probe.source);
+        try std.testing.expectEqualSlices(u8, case.bytes, probe.bytes);
+    }
+}
+
+test "canonical empty fallback needs EOF and a bounded object check cannot mint metadata" {
+    const allocator = std.testing.allocator;
+    const path = "brain/40000000-0000-4000-8000-000000000004/" ++
+        ".system_generated/logs/transcript_full.jsonl";
+    const blank_array: [claude_parser.prefix_lines_max]u8 = @splat('\n');
+    const blanks = &blank_array;
+    const late = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"late\"}}";
+    const Case = struct { bytes: []const u8, source: TraceSource };
+    for ([_]Case{
+        .{ .bytes = "", .source = .antigravity },
+        .{ .bytes = blanks, .source = .antigravity },
+        .{ .bytes = blanks ++ "\n[]\n{bad", .source = .antigravity },
+        .{ .bytes = blanks ++ late, .source = .none },
+        .{ .bytes = "bad\n" ++ blanks ++ late, .source = .none },
+    }) |case| {
+        var reader = std.Io.Reader.fixed(case.bytes);
+        var prefix = try readSessionDiscoveryPrefixAlloc(allocator, path, &reader, 1024);
+        defer prefix.deinit(allocator);
+        var parsed = std.Io.Reader.fixed(prefix.parsed());
+        const parse = parseSessionSummaryTraceReader;
+        var summary = try parse(std.testing.io, allocator, path, &parsed, 0, .{
+            .discovery_prefix = true,
+            .discovery_prefix_exhausted = prefix.prefix_exhausted,
+            .discovery_object_free_eof = prefix.object_free_eof,
+        });
+        defer summary.deinit(allocator);
+        try std.testing.expectEqual(case.source, summary.source);
+        try std.testing.expectEqual(case.source != .none, summary.session.session_id != null);
+        try std.testing.expectEqual(case.source != .none, prefix.object_free_eof);
+    }
+    var oversized = std.Io.Reader.fixed(blanks ++ late);
+    try std.testing.expectError(
+        error.LineTooLong,
+        readSessionDiscoveryPrefixAlloc(allocator, path, &oversized, blanks.len + late.len - 1),
+    );
 }

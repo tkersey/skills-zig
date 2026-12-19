@@ -1,4 +1,5 @@
 const std = @import("std");
+const antigravity_parser = @import("antigravity_parser.zig");
 const core = @import("root.zig");
 const usage = @import("claude_usage.zig");
 
@@ -23,7 +24,7 @@ pub const sidecar_bytes_max: usize = 64 * 1024;
 pub const request_record_version_min = Version{ .major = 2, .minor = 1, .patch = 319 };
 pub const adapter_id = "claude-code-transcript-jsonl/v1";
 
-pub const Signature = enum { neutral, codex, pi, claude };
+pub const Signature = enum { neutral, codex, pi, claude, antigravity };
 
 const conversation_types = [_][]const u8{ "user", "assistant", "system", "attachment" };
 
@@ -44,6 +45,7 @@ const visible_origins = [_][]const u8{ "human", "sdk", "peer" };
 
 pub fn signature(root: std.json.ObjectMap, line_number: usize) Signature {
     if (line_number == 1 and isPiHeader(root)) return .pi;
+    if (antigravity_parser.isAntigravitySignature(root)) return .antigravity;
     if (isClaudeSignature(root)) return .claude;
     if (core.isCodexModeledRecord(root)) return .codex;
     return .neutral;

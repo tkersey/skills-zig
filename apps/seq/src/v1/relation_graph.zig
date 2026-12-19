@@ -13,7 +13,6 @@ const evalExpr = expressions.evalExpr;
 const parseConfig = expressions.parseConfig;
 const scalarValue = expressions.scalarValue;
 const findName = expressions.findName;
-const truthy = expressions.truthy;
 const value_module = @import("value.zig");
 const valuesEqual = value_module.equal;
 const valueFloat = expressions.valueFloat;
@@ -2753,6 +2752,7 @@ const FoldExecution = struct {
                     row,
                     try definition_core.json.field(field, "expr"),
                     self.scratch.state,
+                    self.scratch.state_names,
                 );
             }
             @memcpy(output[row_index * width ..][0..width], self.scratch.emit_values);
@@ -2762,15 +2762,14 @@ const FoldExecution = struct {
     fn initializePartition(self: *FoldExecution, row: []const execution.Value) !void {
         for (self.state_defs.items, 0..) |item, index| {
             const object = try definition_core.json.object(item);
-            self.scratch.state_names[index] = try definition_core.json.requiredString(
-                object,
-                "name",
-            );
+            const name = try definition_core.json.requiredString(object, "name");
             self.scratch.state[index] = try self.evaluate(
                 row,
                 try definition_core.json.field(object, "initial"),
-                self.scratch.state,
+                self.scratch.state[0..index],
+                self.scratch.state_names[0..index],
             );
+            self.scratch.state_names[index] = name;
         }
     }
 
@@ -2785,6 +2784,7 @@ const FoldExecution = struct {
                 row,
                 try definition_core.json.field(step, "expr"),
                 self.scratch.previous,
+                self.scratch.state_names,
             );
         }
     }
@@ -2794,7 +2794,9 @@ const FoldExecution = struct {
         row: []const execution.Value,
         expression: std.json.Value,
         state: []const execution.Value,
+        state_names: []const []const u8,
     ) !execution.Value {
+        std.debug.assert(state.len == state_names.len);
         return evalExpr(
             self.workspace,
             self.allocator,
@@ -2802,7 +2804,7 @@ const FoldExecution = struct {
             row,
             self.input_schema,
             state,
-            self.scratch.state_names,
+            state_names,
             self.bindings,
             self.selectors,
         );
@@ -2983,7 +2985,8 @@ fn reachabilitySeeded(
         },
         else => {},
     };
-    expandReachability(
+    try expandReachabilityAlloc(
+        allocator,
         parents,
         bounds.max_graph_depth,
         walk_ancestors,
@@ -3002,31 +3005,95 @@ fn reachabilitySeeded(
     );
 }
 
-fn expandReachability(
+const ChildAdjacency = struct {
+    offsets: []usize,
+    children: []usize,
+
+    fn build(allocator: std.mem.Allocator, parents: []const ?usize) !ChildAdjacency {
+        const count = parents.len;
+        const offsets = try allocator.alloc(usize, count + 1);
+        errdefer allocator.free(offsets);
+        @memset(offsets, 0);
+        var edge_count: usize = 0;
+        for (parents) |maybe_parent| {
+            if (maybe_parent) |parent| {
+                offsets[parent + 1] += 1;
+                edge_count += 1;
+            }
+        }
+        for (1..count + 1) |i| offsets[i] += offsets[i - 1];
+        const children = try allocator.alloc(usize, edge_count);
+        errdefer allocator.free(children);
+        const cursor = try allocator.alloc(usize, count);
+        defer allocator.free(cursor);
+        @memcpy(cursor, offsets[0..count]);
+        for (parents, 0..) |maybe_parent, child| {
+            if (maybe_parent) |parent| {
+                children[cursor[parent]] = child;
+                cursor[parent] += 1;
+            }
+        }
+        return .{ .offsets = offsets, .children = children };
+    }
+
+    fn deinit(self: ChildAdjacency, allocator: std.mem.Allocator) void {
+        allocator.free(self.children);
+        allocator.free(self.offsets);
+    }
+
+    fn slice(self: ChildAdjacency, node: usize) []const usize {
+        return self.children[self.offsets[node]..self.offsets[node + 1]];
+    }
+};
+
+fn expandReachabilityAlloc(
+    allocator: std.mem.Allocator,
     parents: []const ?usize,
     max_depth: usize,
     walk_ancestors: bool,
     walk_descendants: bool,
     reachable: []bool,
     depths: []i64,
-) void {
-    var depth: usize = 0;
-    while (depth < max_depth) : (depth += 1) {
-        var changed = false;
-        for (parents, 0..) |parent, child_index| {
-            const candidate_index = parent orelse continue;
-            if (walk_ancestors and reachable[child_index] and !reachable[candidate_index]) {
-                reachable[candidate_index] = true;
-                depths[candidate_index] = depths[child_index] + 1;
-                changed = true;
-            }
-            if (walk_descendants and reachable[candidate_index] and !reachable[child_index]) {
-                reachable[child_index] = true;
-                depths[child_index] = depths[candidate_index] + 1;
-                changed = true;
+) !void {
+    const count = parents.len;
+    if (count == 0 or max_depth == 0) return;
+    const queue = try allocator.alloc(usize, count);
+    defer allocator.free(queue);
+    var head: usize = 0;
+    var tail: usize = 0;
+    for (reachable, 0..) |is_seed, idx| {
+        if (!is_seed) continue;
+        queue[tail] = idx;
+        tail += 1;
+    }
+    const adjacency = if (walk_descendants) try ChildAdjacency.build(allocator, parents) else null;
+    defer if (adjacency) |value| value.deinit(allocator);
+    while (head < tail) {
+        const node = queue[head];
+        head += 1;
+        const current_depth: usize = @intCast(depths[node]);
+        if (current_depth >= max_depth) continue;
+        const next_depth = depths[node] + 1;
+        if (walk_ancestors) {
+            if (parents[node]) |parent| {
+                if (!reachable[parent]) {
+                    reachable[parent] = true;
+                    depths[parent] = next_depth;
+                    queue[tail] = parent;
+                    tail += 1;
+                }
             }
         }
-        if (!changed) break;
+        if (adjacency) |value| {
+            for (value.slice(node)) |child| {
+                if (!reachable[child]) {
+                    reachable[child] = true;
+                    depths[child] = next_depth;
+                    queue[tail] = child;
+                    tail += 1;
+                }
+            }
+        }
     }
 }
 
@@ -5199,5 +5266,217 @@ test "a cached union plan decodes to the compiled plan and executes identically"
             defer allocator.free(restored.values);
             try std.testing.expectEqualDeep(fresh.values, restored.values);
         }
+    }
+}
+
+fn oracleReachability(
+    allocator: std.mem.Allocator,
+    parents: []const ?usize,
+    seeds: []const bool,
+    max_depth: usize,
+    walk_ancestors: bool,
+    walk_descendants: bool,
+) !struct { reachable: []bool, depths: []i64 } {
+    const count = parents.len;
+    const reachable = try allocator.alloc(bool, count);
+    errdefer allocator.free(reachable);
+    const depths = try allocator.alloc(i64, count);
+    errdefer allocator.free(depths);
+    const next_reach = try allocator.alloc(bool, count);
+    defer allocator.free(next_reach);
+    const next_depth = try allocator.alloc(i64, count);
+    defer allocator.free(next_depth);
+    for (0..count) |i| {
+        reachable[i] = seeds[i];
+        depths[i] = if (seeds[i]) 0 else -1;
+    }
+    var step: usize = 0;
+    while (step < max_depth) : (step += 1) {
+        @memcpy(next_reach, reachable);
+        @memcpy(next_depth, depths);
+        var changed = false;
+        for (parents, 0..) |maybe_parent, child| {
+            const parent = maybe_parent orelse continue;
+            if (walk_ancestors and reachable[child] and !next_reach[parent]) {
+                next_reach[parent] = true;
+                next_depth[parent] = depths[child] + 1;
+                changed = true;
+            }
+            if (walk_descendants and reachable[parent] and !next_reach[child]) {
+                next_reach[child] = true;
+                next_depth[child] = depths[parent] + 1;
+                changed = true;
+            }
+        }
+        @memcpy(reachable, next_reach);
+        @memcpy(depths, next_depth);
+        if (!changed) break;
+    }
+    return .{ .reachable = reachable, .depths = depths };
+}
+
+fn checkReachabilityOracleCase(
+    allocator: std.mem.Allocator,
+    parents: []const ?usize,
+    seeds: []const bool,
+    direction: []const u8,
+    max_depth: usize,
+) !void {
+    const count = parents.len;
+    var in_cols = [_]plan.Column{
+        .{ .name = @constCast("node"), .kind = .string, .nullable = false },
+        .{ .name = @constCast("parent"), .kind = .string, .nullable = true },
+        .{ .name = @constCast("seed"), .kind = .boolean, .nullable = false },
+    };
+    var out_cols = [_]plan.Column{
+        .{ .name = @constCast("reachable"), .kind = .boolean, .nullable = false },
+        .{ .name = @constCast("depth"), .kind = .integer, .nullable = true },
+    };
+    const names = try allocator.alloc([8]u8, count);
+    defer allocator.free(names);
+    for (names, 0..) |*slot, i| _ = try std.fmt.bufPrint(slot, "n{d:0>6}", .{i});
+    const values = try allocator.alloc(execution.Value, count * 3);
+    defer allocator.free(values);
+    for (0..count) |i| {
+        values[i * 3] = .{ .string = names[i][0..7] };
+        values[i * 3 + 1] = if (parents[i]) |p| .{ .string = names[p][0..7] } else .null;
+        values[i * 3 + 2] = .{ .boolean = seeds[i] };
+    }
+    var bounds = graph_test_definition.bounds;
+    bounds.max_graph_nodes = 64;
+    bounds.max_graph_depth = max_depth;
+    const config = try std.fmt.allocPrint(
+        allocator,
+        "{{\"keys\":{{\"node\":\"node\",\"parent\":\"parent\",\"seed\":\"seed\"," ++
+            "\"direction\":\"{s}\"}}," ++
+            "\"fields\":[{{\"meta\":\"reachable\"}},{{\"meta\":\"depth\"}}]}}",
+        .{direction},
+    );
+    defer allocator.free(config);
+    const actual = try reachabilityTable(
+        allocator,
+        .{ .values = values, .width = 3 },
+        &.{ .columns = &in_cols },
+        .{ .columns = &out_cols },
+        config,
+        bounds,
+    );
+    defer allocator.free(actual.values);
+    const walk_anc = std.mem.eql(u8, direction, "ancestors") or std.mem.eql(u8, direction, "both");
+    const walk_desc = std.mem.eql(u8, direction, "descendants") or
+        std.mem.eql(u8, direction, "both");
+    const expected = try oracleReachability(
+        allocator,
+        parents,
+        seeds,
+        max_depth,
+        walk_anc,
+        walk_desc,
+    );
+    defer allocator.free(expected.reachable);
+    defer allocator.free(expected.depths);
+    for (0..count) |i| {
+        try std.testing.expectEqual(expected.reachable[i], actual.values[i * 2].boolean);
+        if (expected.depths[i] < 0) {
+            try std.testing.expect(actual.values[i * 2 + 1] == .null);
+        } else {
+            try std.testing.expectEqual(expected.depths[i], actual.values[i * 2 + 1].integer);
+        }
+    }
+}
+
+test "reachability BFS matches reference shortest-path oracle across permutations" {
+    const allocator = std.testing.allocator;
+    const v_parents = [_]?usize{ null, 0, 0, 1, 2 };
+    const v_seeds = [_]bool{ false, false, false, true, false };
+    try checkReachabilityOracleCase(allocator, &v_parents, &v_seeds, "both", 2);
+    var prng = std.Random.DefaultPrng.init(0xbf50_0001);
+    const random = prng.random();
+    const directions = [_][]const u8{ "ancestors", "descendants", "both" };
+    for (0..64) |_| {
+        const count = 2 + random.uintLessThan(usize, 14);
+        const order = try allocator.alloc(usize, count);
+        defer allocator.free(order);
+        for (order, 0..) |*slot, i| slot.* = i;
+        random.shuffle(usize, order);
+        const raw_parents = try allocator.alloc(?usize, count);
+        defer allocator.free(raw_parents);
+        const raw_depths = try allocator.alloc(usize, count);
+        defer allocator.free(raw_depths);
+        var max_tree_depth: usize = 0;
+        for (0..count) |i| {
+            raw_parents[i] = if (i == 0 or random.uintLessThan(u8, 4) == 0)
+                null
+            else
+                random.uintLessThan(usize, i);
+            raw_depths[i] = if (raw_parents[i]) |p| raw_depths[p] + 1 else 0;
+            max_tree_depth = @max(max_tree_depth, raw_depths[i]);
+        }
+        const parents = try allocator.alloc(?usize, count);
+        defer allocator.free(parents);
+        const seeds = try allocator.alloc(bool, count);
+        defer allocator.free(seeds);
+        for (0..count) |i| {
+            const logical = order[i];
+            parents[i] = if (raw_parents[logical]) |p|
+                std.mem.indexOfScalar(usize, order, p).?
+            else
+                null;
+            seeds[i] = random.uintLessThan(u8, 4) == 0;
+        }
+        const depth = max_tree_depth + random.uintLessThan(usize, 3);
+        for (directions) |direction| {
+            try checkReachabilityOracleCase(allocator, parents, seeds, direction, depth);
+        }
+    }
+}
+
+test "ordered-fold initial rejects self and forward state references" {
+    const allocator = std.testing.allocator;
+    var key_name = "k".*;
+    var ord_name = "ord".*;
+    var out_name = "v".*;
+    var in_cols = [_]plan.Column{
+        .{ .name = &key_name, .kind = .string, .nullable = false },
+        .{ .name = &ord_name, .kind = .integer, .nullable = false },
+    };
+    var out_cols = [_]plan.Column{
+        .{ .name = &out_name, .kind = .integer, .nullable = false },
+    };
+    const bindings = definition_core.parameters.Bindings{
+        .items = &.{},
+        .values_digest = @splat('0'),
+    };
+    const bad_configs = [_][]const u8{
+        \\{"keys":["k"],"order_by":[{"field":"ord"}],
+        \\ "state":[{"name":"a","initial":{"state":"a"}}],
+        \\ "transitions":[{"state":"a","expr":1}],
+        \\ "emit":[{"name":"v","expr":{"state":"a"}}]}
+        ,
+        \\{"keys":["k"],"order_by":[{"field":"ord"}],
+        \\ "state":[{"name":"a","initial":{"state":"b"}},{"name":"b","initial":2}],
+        \\ "transitions":[{"state":"a","expr":1},{"state":"b","expr":2}],
+        \\ "emit":[{"name":"v","expr":{"state":"a"}}]}
+        ,
+    };
+    for (bad_configs) |config| {
+        var values = [_]execution.Value{
+            .{ .string = "p1" }, .{ .integer = 1 },
+            .{ .string = "p2" }, .{ .integer = 2 },
+        };
+        try std.testing.expectError(
+            error.UnknownObservationFoldState,
+            orderedFoldTable(
+                allocator,
+                allocator,
+                &bindings,
+                .{},
+                .{ .values = &values, .width = 2 },
+                &.{ .columns = &in_cols },
+                .{ .columns = &out_cols },
+                config,
+                4,
+            ),
+        );
     }
 }

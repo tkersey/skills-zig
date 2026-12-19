@@ -1,3 +1,4 @@
+pub const antigravity_native = @import("antigravity_native.zig");
 pub const compiled_plan = @import("compiled_plan.zig");
 pub const definition = @import("definition.zig");
 pub const execution = @import("execution.zig");
@@ -12,6 +13,7 @@ pub const structured = @import("structured.zig");
 pub const trace_adapter = @import("trace_adapter.zig");
 
 test {
+    _ = antigravity_native;
     _ = compiled_plan;
     _ = definition;
     _ = execution;
@@ -28,4 +30,5 @@ test {
     _ = @import("claude_token_tests.zig");
     _ = @import("claude_source_tests.zig");
     _ = @import("claude_regression_tests.zig");
+    _ = @import("antigravity_regression_tests.zig");
 }

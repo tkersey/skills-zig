@@ -1107,6 +1107,7 @@ fn currentExpectation(mask: u3, source: ?native.Source) union(enum) {
             .codex => 0,
             .pi => 1,
             .claude_code => 2,
+            .antigravity => return .unavailable,
         };
         if (mask & (@as(u3, 1) << bit) == 0) return .unavailable;
         return .{ .file = names[bit] };
