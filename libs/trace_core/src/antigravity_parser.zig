@@ -32,7 +32,9 @@ pub fn isAntigravitySignature(root: std.json.ObjectMap) bool {
     if (!isAntigravitySource(source)) return false;
     const rec_type = stringField(root, "type") orelse return false;
     const status = stringField(root, "status") orelse return false;
-    return rec_type.len > 0 and status.len > 0;
+    if (rec_type.len == 0 or status.len == 0) return false;
+    return !core.isCodexModeledRecord(root) and !claude_parser.isClaudeSignature(root) and
+        !core.isPiStandaloneEntry(root);
 }
 
 const UsageFinality = enum {
@@ -110,10 +112,13 @@ pub const AntigravityParser = struct {
 
     pub fn apply(
         self: *AntigravityParser,
-        root: std.json.ObjectMap,
+        parsed: std.json.ObjectMap,
         line_number: usize,
         line: []const u8,
     ) !void {
+        var exact = try usage_mod.exactRoot(self.allocator, parsed, line);
+        defer if (exact) |*map| map.deinit(self.allocator);
+        const root = exact orelse parsed;
         const is_first_record = !self.first_record_seen and self.trace.warnings.items.len == 0;
         self.first_record_seen = true;
         const raw_step = integerField(root, "step_index");
@@ -132,33 +137,36 @@ pub const AntigravityParser = struct {
             .content = stringField(root, "content"),
             .err_text = stringField(root, "error"),
         };
-        if (ctx.step_index == null) {
-            try self.handleMissingStepIndex(ctx, source != null and isAntigravitySource(source.?));
-            return;
-        }
-        const valid_source = source != null and isAntigravitySource(source.?);
-        const step_entry = try self.seen_steps.getOrPut(self.allocator, ctx.step_index.?);
+        try self.checkTruncatedFields(root, line_number);
+        const step = ctx.step_index orelse {
+            try self.warn(line_number, "Antigravity record missing or negative step_index");
+            return self.rejectRecord(ctx, null);
+        };
+        const step_entry = try self.seen_steps.getOrPut(self.allocator, step);
         if (step_entry.found_existing) {
-            try self.handleDuplicateStepIndex(ctx, valid_source, step_entry.value_ptr.*);
-            return;
+            try self.warn(line_number, "Duplicate Antigravity record step_index");
+            return self.rejectRecord(ctx, step);
         }
         step_entry.value_ptr.* = null;
-        if (!valid_source) {
+        if (!isAntigravitySource(ctx.source)) {
             try self.warn(line_number, "Unknown Antigravity record source");
-            const occ_idx = try self.appendOccurrence(ctx, null, rec_type, null, null, true, false);
-            try self.recordUnaccountableUsage(occ_idx, null, .active_or_pending, ctx, false);
-            return;
+            return self.rejectRecord(ctx, null);
         }
-        try self.checkTruncatedFields(root, line_number);
         try self.captureFirstLineHints(
             is_first_record and isAntigravitySignature(ctx.root),
-            ctx.step_index.?,
+            step,
             ctx.rec_type,
             ctx.content,
         );
         try applyTimestamp(self.allocator, &self.trace.session, ctx.created_at);
+        const opener = self.turns.pendingOpenerStep();
         if (try self.dispatchRecord(ctx)) |turn_pos| {
-            self.seen_steps.getPtr(ctx.step_index.?).?.* = turn_pos;
+            self.seen_steps.getPtr(step).?.* = turn_pos;
+            if (opener) |anchor| {
+                if (claude_parser.oneOf(rec_type, &.{ "PLANNER_RESPONSE", "ERROR_MESSAGE" })) {
+                    self.seen_steps.getPtr(anchor).?.* = turn_pos;
+                }
+            }
         }
     }
 
@@ -179,19 +187,26 @@ pub const AntigravityParser = struct {
         self: *AntigravityParser,
         occurrence_index: ?usize,
         turn_pos: ?usize,
-        target: turns_mod.TurnUsageTarget,
         ctx: RecordContext,
-        always_emit: bool,
+        duplicate_step: ?i64,
     ) !void {
         const quantity = usage_mod.read(ctx.root);
-        if (quantity.present or always_emit) {
-            self.session_summer.invalid = true;
-            self.turns.invalidateTurnUsage(target);
+        if (!quantity.present and !std.mem.eql(u8, ctx.rec_type, "PLANNER_RESPONSE")) return;
+        self.session_summer.invalid = true;
+        if (duplicate_step) |step| {
+            if (self.seen_steps.get(step).?) |pos| {
+                self.turns.invalidateTurnUsage(.{ .turn = pos });
+            } else if (self.turns.pendingOpenerStep() == step) {
+                self.turns.invalidateTurnUsage(.pending_opener);
+            }
         }
+        const target: turns_mod.TurnUsageTarget = if (turn_pos) |pos|
+            .{ .turn = pos }
+        else
+            self.unassignedUsageTarget(ctx.rec_type);
+        self.turns.invalidateTurnUsage(target);
         if (quantity.present) self.token_observation_count += 1;
-        if ((always_emit or quantity.present) and !self.summary and
-            self.options.include_token_events)
-        {
+        if (!self.summary and self.options.include_token_events) {
             const is_checkpoint = std.mem.eql(u8, ctx.rec_type, "CHECKPOINT");
             const model = stringField(ctx.root, "model") orelse if (is_checkpoint)
                 self.trace.session.model
@@ -209,6 +224,7 @@ pub const AntigravityParser = struct {
         self: *const AntigravityParser,
         rec_type: []const u8,
     ) turns_mod.TurnUsageTarget {
+        if (std.mem.eql(u8, rec_type, "USER_INPUT")) return .none;
         if (self.turns.awaitingResponse()) return .active_or_pending;
         if (std.mem.eql(u8, rec_type, "CHECKPOINT")) return .none;
         if (std.mem.eql(u8, rec_type, "GENERIC") or
@@ -216,40 +232,15 @@ pub const AntigravityParser = struct {
         return .active_or_pending;
     }
 
-    fn handleMissingStepIndex(
+    fn rejectRecord(
         self: *AntigravityParser,
         ctx: RecordContext,
-        valid_source: bool,
+        duplicate_step: ?i64,
     ) !void {
-        try self.warn(ctx.line_number, "Antigravity record missing or negative step_index");
-        const occ_idx = try self.appendOccurrence(ctx, null, ctx.rec_type, null, null, true, false);
-        const is_planner = valid_source and std.mem.eql(u8, ctx.rec_type, "PLANNER_RESPONSE");
-        const target = self.unassignedUsageTarget(ctx.rec_type);
-        try self.recordUnaccountableUsage(occ_idx, null, target, ctx, is_planner);
-    }
-
-    fn invalidateTurnByStepId(self: *AntigravityParser, step_index: i64) void {
-        if (self.summary) return;
-        var buf: [32]u8 = undefined;
-        const turn_id = std.fmt.bufPrint(&buf, "step-{d}", .{step_index}) catch return;
-        for (self.trace.turns.items, 0..) |turn, pos| {
-            if (std.mem.eql(u8, turn.turn_id, turn_id)) {
-                self.turns.invalidateTurnUsage(.{ .turn = pos });
-            }
-        }
-    }
-
-    fn handleDuplicateStepIndex(
-        self: *AntigravityParser,
-        ctx: RecordContext,
-        valid_source: bool,
-        first_turn_pos: ?usize,
-    ) !void {
-        try self.warn(ctx.line_number, "Duplicate Antigravity record step_index");
-        var dup_ctx = ctx;
-        dup_ctx.step_index = null;
+        var rejected = ctx;
+        if (duplicate_step != null) rejected.step_index = null;
         const occ_idx = try self.appendOccurrence(
-            dup_ctx,
+            rejected,
             null,
             ctx.rec_type,
             null,
@@ -257,18 +248,10 @@ pub const AntigravityParser = struct {
             true,
             false,
         );
-        const is_planner = valid_source and std.mem.eql(u8, ctx.rec_type, "PLANNER_RESPONSE");
-        const qty = usage_mod.read(ctx.root);
-        if (qty.present or is_planner) {
-            self.session_summer.invalid = true;
-            if (first_turn_pos) |pos| {
-                self.turns.invalidateTurnUsage(.{ .turn = pos });
-            } else if (ctx.step_index) |si| {
-                self.invalidateTurnByStepId(si);
-            }
+        try self.recordUnaccountableUsage(occ_idx, null, ctx, duplicate_step);
+        if (std.mem.eql(u8, ctx.rec_type, "GENERIC") and self.tools.rejectNext()) {
+            _ = self.turns.onGeneric(ctx.status);
         }
-        const target = self.unassignedUsageTarget(ctx.rec_type);
-        try self.recordUnaccountableUsage(occ_idx, null, target, dup_ctx, is_planner);
     }
 
     fn dispatchRecord(self: *AntigravityParser, ctx: RecordContext) !?usize {
@@ -289,11 +272,7 @@ pub const AntigravityParser = struct {
             true,
             false,
         );
-        const target: turns_mod.TurnUsageTarget = if (turn_pos) |pos|
-            .{ .turn = pos }
-        else
-            .active_or_pending;
-        try self.recordUnaccountableUsage(occ_idx, turn_pos, target, ctx, false);
+        try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, null);
         return turn_pos;
     }
 
@@ -348,10 +327,10 @@ pub const AntigravityParser = struct {
         line_number: usize,
     ) !void {
         const raw = root.get("truncated_fields") orelse return;
-        const arr = valueArray(raw) orelse return;
-        if (arr.items.len > 0) {
-            try self.warn(line_number, "Antigravity record has truncated_fields");
+        if (valueArray(raw)) |arr| {
+            if (arr.items.len == 0) return;
         }
+        try self.warn(line_number, "Antigravity record has truncated_fields");
     }
 
     fn captureFirstLineHints(
@@ -388,11 +367,7 @@ pub const AntigravityParser = struct {
             false,
             visible,
         );
-        const target: turns_mod.TurnUsageTarget = if (turn_pos) |pos|
-            .{ .turn = pos }
-        else
-            .pending_opener;
-        try self.recordUnaccountableUsage(occ_idx, turn_pos, target, ctx, false);
+        try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, null);
         return turn_pos;
     }
 
@@ -475,11 +450,7 @@ pub const AntigravityParser = struct {
             true,
             false,
         );
-        const target: turns_mod.TurnUsageTarget = if (turn_pos) |pos|
-            .{ .turn = pos }
-        else
-            .pending_opener;
-        try self.recordUnaccountableUsage(occ_idx, turn_pos, target, ctx, false);
+        try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, null);
         try self.tools.finalizeNext(
             ctx.step_index.?,
             ctx.line_number,
@@ -511,11 +482,7 @@ pub const AntigravityParser = struct {
         if (turn_pos == null and ctx.content != null) {
             self.turns.setPendingOpenerOccurrence(occ_idx);
         }
-        const target: turns_mod.TurnUsageTarget = if (turn_pos) |pos|
-            .{ .turn = pos }
-        else
-            .pending_opener;
-        try self.recordUnaccountableUsage(occ_idx, turn_pos, target, ctx, false);
+        try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, null);
         return turn_pos;
     }
 
@@ -564,7 +531,7 @@ pub const AntigravityParser = struct {
             true,
             false,
         );
-        try self.recordUnaccountableUsage(occ_idx, turn_pos, .{ .turn = turn_pos }, ctx, false);
+        try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, null);
         return turn_pos;
     }
 
@@ -615,7 +582,7 @@ pub const AntigravityParser = struct {
                     .{},
                 );
         }
-        if (self.options.include_raw) {
+        if (self.options.include_raw and !self.options.implicit_raw) {
             occ.raw_json = try self.allocator.dupe(u8, ctx.line);
         }
         try self.trace.occurrences.append(self.allocator, occ);
@@ -652,22 +619,16 @@ pub const AntigravityParser = struct {
         header_unreadable: bool,
     ) !discovery_mod.Discovery {
         const dir = self.options.sidecar_dir orelse std.Io.Dir.cwd();
-        const reuse_cached = if (self.options.antigravity_discovery) |given|
-            cachedDiscoveryMatches(
-                given.*,
-                self.sender_parent,
-                self.first_line_is_user_input,
-                header_unreadable,
-            )
-        else
-            false;
+        if (self.options.antigravity_discovery) |given| {
+            if (try cachedDiscoveryMatches(self, given, io, dir, layout, header_unreadable)) {
+                return given.cloneWithoutEdges(self.allocator);
+            }
+        }
         const discovery_budget: usize = if (self.options.discovery_prefix)
             self.options.max_input_bytes
         else
             self.options.max_input_bytes -| transcript_bytes_read;
-        const facts = if (reuse_cached)
-            try self.options.antigravity_discovery.?.clone(self.allocator)
-        else if (header_unreadable)
+        const facts = if (header_unreadable)
             try discovery_mod.readHeaderUnreadableDiscovery(
                 io,
                 dir,
@@ -676,7 +637,7 @@ pub const AntigravityParser = struct {
                 discovery_budget,
             )
         else
-            try discovery_mod.readDiscovery(
+            try discovery_mod.readDiscoveryTracked(
                 io,
                 dir,
                 self.allocator,
@@ -684,8 +645,10 @@ pub const AntigravityParser = struct {
                 self.sender_parent,
                 self.first_line_is_user_input,
                 discovery_budget,
+                self.options.antigravity_ancestor_opened,
+                self.options.admission,
             );
-        if (!reuse_cached) self.trace.antigravity_discovery_bytes = facts.totalBytes();
+        self.trace.antigravity_discovery_bytes = facts.totalBytes();
         return facts;
     }
 
@@ -1046,19 +1009,21 @@ fn countValidToolCalls(tool_calls: []const std.json.Value) usize {
 }
 
 fn cachedDiscoveryMatches(
-    given: discovery_mod.Discovery,
-    sender_parent: ?[]const u8,
-    first_line_is_user_input: bool,
+    parser: *const AntigravityParser,
+    given: *const discovery_mod.Discovery,
+    io: std.Io,
+    dir: std.Io.Dir,
+    layout: PathIdentity,
     header_unreadable: bool,
-) bool {
+) !bool {
     if (!given.queried) return false;
     if (given.queried_header_unreadable != header_unreadable) return false;
-    if (given.queried_first_line_is_user_input != first_line_is_user_input) return false;
-    if (sender_parent) |expected| {
+    if (given.queried_first_line_is_user_input != parser.first_line_is_user_input) return false;
+    if (parser.sender_parent) |expected| {
         const actual = given.queried_sender_parent orelse return false;
-        return std.mem.eql(u8, actual, expected);
-    }
-    return given.queried_sender_parent == null;
+        if (!std.mem.eql(u8, actual, expected)) return false;
+    } else if (given.queried_sender_parent != null) return false;
+    return given.matchesSource(io, dir, parser.allocator, layout, parser.options.admission);
 }
 
 fn hashChildSidecar(
@@ -1095,7 +1060,17 @@ fn applyTimestamp(
     if (timestamp) |value| try replaceOpt(allocator, &session.end_time, value);
 }
 
-pub fn payloadJsonWithoutThinkingAlloc(
+pub fn rawPayloadJsonAlloc(
+    allocator: std.mem.Allocator,
+    root: std.json.ObjectMap,
+    line: []const u8,
+) ![]u8 {
+    var exact = try usage_mod.exactRoot(allocator, root, line);
+    defer if (exact) |*map| map.deinit(allocator);
+    return payloadJsonWithoutThinkingAlloc(allocator, exact orelse root);
+}
+
+fn payloadJsonWithoutThinkingAlloc(
     allocator: std.mem.Allocator,
     root: std.json.ObjectMap,
 ) ![]u8 {
@@ -1752,10 +1727,17 @@ test "parser distinguishes speculative sibling unreadability from ambiguous work
     const body =
         "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
         "\"status\":\"DONE\",\"content\":\"no sender\"}\n";
-    const probe_fail = discovery_mod.Discovery{
-        .queried = true,
-        .sibling_probe_unreadable = true,
-    };
+    var probe_fail = try discovery_mod.readDiscovery(
+        io,
+        tmp.dir,
+        allocator,
+        PathIdentity.read(c_path),
+        null,
+        false,
+        null,
+    );
+    defer probe_fail.deinit(allocator);
+    probe_fail.sibling_probe_unreadable = true;
     var spec = try core.parseSessionTraceBytes(io, allocator, c_path, body, 0, .{
         .sidecar_dir = tmp.dir,
         .antigravity_discovery = &probe_fail,
@@ -2466,4 +2448,362 @@ test "unkeyed usage follows turn attachment across the error and retry boundary"
             try std.testing.expectEqual(expected, trace.turns.items[0].total_tokens);
         }
     }
+}
+
+const test_readers = .{ core.parseSessionTraceReader, core.parseSessionSummaryTraceReader };
+
+test "modeled foreign rows with step metadata retain their source" {
+    const allocator = std.testing.allocator;
+    const codex = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex\"}}\n";
+    const pi = "{\"type\":\"session\",\"id\":\"pi\",\"version\":3}\n";
+    const cases = [_]struct { core.TraceSource, []const u8, []const u8 }{
+        .{ .codex, codex, "\"type\":\"response_item\",\"payload\":{\"type\":\"message\"}" },
+        .{ .codex, codex, "\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}" },
+        .{ .codex, "", "\"type\":\"session_meta\",\"payload\":{\"id\":\"codex\"}" },
+        .{ .claude, "", "\"type\":\"user\",\"uuid\":\"u\",\"sessionId\":\"s\"" },
+        .{ .pi, "", "\"type\":\"session\",\"id\":\"pi\",\"version\":3" },
+        .{ .pi, pi, "\"type\":\"message\",\"id\":\"m\",\"message\":{\"role\":\"user\"}" },
+        .{ .pi, pi, "\"type\":\"model_change\",\"id\":\"m\"" },
+        .{ .antigravity, "", "\"type\":\"FUTURE_STEP\"" },
+    };
+    for (cases) |case| {
+        const expected, const prefix, const fields = case;
+        const line = try std.fmt.allocPrint(
+            allocator,
+            "{{\"step_index\":0,\"source\":\"MODEL\",\"status\":\"DONE\",{s}}}\n",
+            .{fields},
+        );
+        defer allocator.free(line);
+        const body = try std.mem.concat(allocator, u8, &.{ prefix, line });
+        defer allocator.free(body);
+        inline for (test_readers) |read| {
+            var reader: std.Io.Reader = .fixed(body);
+            var trace = try read(std.testing.io, allocator, "mixed.jsonl", &reader, 0, .{});
+            defer trace.deinit(allocator);
+            try std.testing.expectEqual(expected, trace.source);
+            if (expected == .codex or expected == .claude) {
+                const mixed = try std.mem.concat(allocator, u8, &.{
+                    "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"FUTURE_STEP\"," ++
+                        "\"status\":\"DONE\"}\n",
+                    line,
+                });
+                defer allocator.free(mixed);
+                var conflict: std.Io.Reader = .fixed(mixed);
+                try std.testing.expectError(error.UnsupportedSessionFormat, read(
+                    std.testing.io,
+                    allocator,
+                    "mixed.jsonl",
+                    &conflict,
+                    0,
+                    .{},
+                ));
+            }
+        }
+        var raw = (try core.parseRawTraceEvent(allocator, "mixed.jsonl", 2, line)).?;
+        defer raw.deinit(allocator);
+        try std.testing.expectEqual(expected == .pi, raw.format == .pi_session_jsonl);
+        const antigravity = raw.format == .antigravity_transcript_jsonl;
+        try std.testing.expectEqual(expected == .antigravity, antigravity);
+    }
+}
+
+test "rejected sources follow turn attachment and retain missing planner diagnostics" {
+    const allocator = std.testing.allocator;
+    const start =
+        \\{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"go"}
+        \\{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"ERROR","input_tokens":10,"output_tokens":5}
+    ;
+    const sources = [_][]const u8{ "", "\"source\":\"OTHER\",", "\"source\":null," };
+    const indices = [_]struct { []const u8, bool }{
+        .{ "\"step_index\":2,", false },
+        .{ "\"step_index\":-1,", false },
+        .{ "", false },
+        .{ "\"step_index\":1,", true },
+    };
+    const kinds = [_][]const u8{
+        "CHECKPOINT", "GENERIC", "SYSTEM_MESSAGE", "PLANNER_RESPONSE", "USER_INPUT",
+    };
+    for (kinds) |kind| {
+        const retry = std.mem.eql(u8, kind, "PLANNER_RESPONSE");
+        const usage = if (retry) "" else ",\"input_tokens\":4,\"output_tokens\":1";
+        for (sources) |source| {
+            for (indices) |case| {
+                const index, const duplicate = case;
+                const body = try std.fmt.allocPrint(
+                    allocator,
+                    "{s}\n{{{s}{s}\"type\":\"{s}\",\"status\":\"DONE\"{s}}}\n",
+                    .{ start, source, index, kind, usage },
+                );
+                defer allocator.free(body);
+                inline for (test_readers, 0..) |read, mode| {
+                    var reader: std.Io.Reader = .fixed(body);
+                    var trace = try read(
+                        std.testing.io,
+                        allocator,
+                        "rejected.jsonl",
+                        &reader,
+                        0,
+                        .{ .include_token_events = true },
+                    );
+                    defer trace.deinit(allocator);
+                    try std.testing.expect(trace.session.total_tokens == null);
+                    try std.testing.expectEqual(@as(i64, 1), trace.session.turn_count);
+                    if (mode == 0) {
+                        const expected: ?i64 = if (retry or duplicate) null else 15;
+                        try std.testing.expectEqual(expected, trace.turns.items[0].total_tokens);
+                        try std.testing.expectEqual(@as(usize, 2), trace.token_events.items.len);
+                        const event = trace.token_events.items[1];
+                        try std.testing.expect(event.request_key == null);
+                        try std.testing.expectEqual(!retry, event.has_last_usage);
+                        if (retry) {
+                            try std.testing.expectEqualStrings("invalid", event.quantity_state.?);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "conflicting usage follows the opener step before and after a turn materializes" {
+    const allocator = std.testing.allocator;
+    const prefix =
+        \\{"step_index":0,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE"}
+        \\{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"open"}
+    ;
+    const response =
+        \\{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":10,"output_tokens":5}
+    ;
+    for (0..2) |conflict| {
+        for ([_]bool{ true, false }) |pending| {
+            const dup = try std.fmt.allocPrint(
+                allocator,
+                "{{\"step_index\":{d},\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\"," ++
+                    "\"status\":\"DONE\",\"input_tokens\":1,\"output_tokens\":1}}",
+                .{conflict},
+            );
+            defer allocator.free(dup);
+            const body = try std.mem.join(allocator, "\n", &.{
+                prefix,
+                if (pending) dup else response,
+                if (pending) response else dup,
+            });
+            defer allocator.free(body);
+            var trace = try core.parseSessionTraceBytes(
+                std.testing.io,
+                allocator,
+                "conflict.jsonl",
+                body,
+                0,
+                .{ .include_occurrences = false },
+            );
+            defer trace.deinit(allocator);
+            const expected: ?i64 = if (conflict == 1) null else 15;
+            try std.testing.expect(trace.session.total_tokens == null);
+            try std.testing.expectEqual(@as(usize, 1), trace.turns.items.len);
+            try std.testing.expectEqual(expected, trace.turns.items[0].total_tokens);
+        }
+    }
+}
+
+test "malformed truncation markers warn even on rejected rows" {
+    const allocator = std.testing.allocator;
+    const fields = [_][]const u8{ "null", "true", "1", "{}", "\"content\"", "[\"content\"]" };
+    for (fields) |marker| {
+        const body = try std.fmt.allocPrint(
+            allocator,
+            "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\"," ++
+                "\"status\":\"DONE\",\"truncated_fields\":[]}}\n" ++
+                "{{\"step_index\":1,\"type\":\"CHECKPOINT\",\"source\":\"SYSTEM\"," ++
+                "\"status\":\"DONE\",\"truncated_fields\":{s}}}\n" ++
+                "{{\"type\":\"GENERIC\",\"truncated_fields\":{s}}}\n",
+            .{ marker, marker },
+        );
+        defer allocator.free(body);
+        inline for (test_readers) |read| {
+            var reader: std.Io.Reader = .fixed(body);
+            var trace = try read(std.testing.io, allocator, "marked.jsonl", &reader, 0, .{});
+            defer trace.deinit(allocator);
+            var marked: usize = 0;
+            for (trace.warnings.items) |warning| {
+                if (std.mem.indexOf(u8, warning, "truncated_fields") != null) marked += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 2), marked);
+        }
+    }
+}
+
+const spawn_result =
+    \\{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","content":"{\"conversationId\":\"a0000000-0000-4000-8000-000000000002\",\"workspaceUris\":[\"file:///work/project\"]}"}
+;
+
+test "only absent or explicitly inherited workspace supplies a root cwd" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { []const u8, bool }{
+        .{ "", true },
+        .{ ",\"args\":{}", true },
+        .{ ",\"args\":{\"Workspace\":\"share\"}", true },
+        .{ ",\"args\":{\"Workspace\":\"inherit\"}", true },
+        .{ ",\"args\":{\"Workspace\":\"create\"}", false },
+        .{ ",\"args\":{\"Workspace\":null}", false },
+        .{ ",\"args\":{\"Workspace\":false}", false },
+        .{ ",\"args\":{\"Workspace\":{}}", false },
+        .{ ",\"args\":{\"Workspace\":[]}", false },
+        .{ ",\"args\":{\"Workspace\":1}", false },
+        .{ ",\"args\":null", false },
+        .{ ",\"args\":false", false },
+        .{ ",\"args\":[]", false },
+        .{ ",\"args\":\"{}\"", false },
+        .{ ",\"args\":1", false },
+    };
+    for (cases) |case| {
+        const args, const inherits = case;
+        const body = try std.mem.concat(allocator, u8, &.{
+            "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+                "\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"invoke_subagent\"",
+            args,
+            "}]}\n",
+            spawn_result,
+        });
+        defer allocator.free(body);
+        inline for (test_readers) |read| {
+            var reader: std.Io.Reader = .fixed(body);
+            var trace = try read(std.testing.io, allocator, "workspace.jsonl", &reader, 0, .{});
+            defer trace.deinit(allocator);
+            try std.testing.expectEqual(@as(i64, 1), trace.session.spawned_worker_count);
+            try std.testing.expectEqual(inherits, trace.session.cwd != null);
+            if (inherits) try std.testing.expectEqualStrings("/work/project", trace.session.cwd.?);
+        }
+    }
+}
+
+test "rejected generic occupies exactly one result position without fabricating a spawn" {
+    const allocator = std.testing.allocator;
+    const invalid = [_][]const u8{
+        "\"step_index\":0,\"source\":\"MODEL\"",
+        "\"step_index\":-1,\"source\":\"MODEL\"",
+        "\"source\":\"MODEL\"",
+        "\"step_index\":1,\"source\":\"OTHER\"",
+        "\"step_index\":1",
+    };
+    for (invalid) |bad| {
+        for ([_]bool{ true, false }) |spawn_second| {
+            const names = if (spawn_second)
+                "{\"name\":\"read_file\"},{\"name\":\"invoke_subagent\"}"
+            else
+                "{\"name\":\"invoke_subagent\"},{\"name\":\"read_file\"}";
+            const body = try std.mem.concat(allocator, u8, &.{
+                "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+                    "\"status\":\"DONE\",\"tool_calls\":[",
+                names,
+                "]}\n{",
+                bad,
+                ",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"discard\"}\n",
+                spawn_result,
+            });
+            defer allocator.free(body);
+            inline for (test_readers, 0..) |read, mode| {
+                var reader: std.Io.Reader = .fixed(body);
+                var trace = try read(std.testing.io, allocator, "batch.jsonl", &reader, 0, .{});
+                defer trace.deinit(allocator);
+                const count: i64 = @intFromBool(spawn_second);
+                try std.testing.expectEqual(count, trace.session.spawned_worker_count);
+                try std.testing.expectEqual(spawn_second, trace.session.cwd != null);
+                if (mode == 0) {
+                    try std.testing.expectEqual(@as(usize, 2), trace.tools.items.len);
+                    const first = trace.tools.items[0];
+                    const second = trace.tools.items[1];
+                    try std.testing.expectEqual(.unresolved, first.lifecycle_status);
+                    try std.testing.expect(first.finalized_line == null);
+                    try std.testing.expect(first.output_text == null);
+                    try std.testing.expectEqual(@as(?i64, 3), second.finalized_line);
+                    try std.testing.expectEqualStrings("step-0:call-1", second.call_id.?);
+                }
+            }
+        }
+    }
+}
+
+test "Antigravity discovery cache isolates siblings and sidecar roots with equal hints" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try setupSidecarFixture(io, tmp.dir);
+    const child = "20000000-0000-4000-8000-000000000002";
+    const sibling = "30000000-0000-4000-8000-000000000003";
+    const tail = "/.system_generated/logs/transcript_full.jsonl";
+    const path = "brain/" ++ child ++ tail;
+    const body = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++
+        "10000000-0000-4000-8000-000000000001 content=go\"}\n";
+    var initial = try core.parseSessionTrace(io, tmp.dir, allocator, path, .{});
+    defer initial.deinit(allocator);
+    try std.testing.expectEqualStrings("/work/project", initial.session.cwd.?);
+    try tmp.dir.createDirPath(io, "more/annotations");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "more/annotations/" ++ child ++ ".pbtxt",
+        .data = "title: \"Other root\"\n",
+    });
+    var other = try tmp.dir.openDir(io, "more", .{});
+    defer other.close(io);
+    const cases = [_]struct { dir: std.Io.Dir, path: []const u8, title: ?[]const u8 }{
+        .{ .dir = tmp.dir, .path = "brain/" ++ sibling ++ tail, .title = null },
+        .{ .dir = tmp.dir, .path = "more/" ++ path, .title = "Other root" },
+        .{ .dir = other, .path = path, .title = "Other root" },
+    };
+    for (cases) |case| {
+        var trace = try core.parseSessionTraceBytes(io, allocator, case.path, body, 0, .{
+            .sidecar_dir = case.dir,
+            .antigravity_discovery = &initial.antigravity_discovery.?,
+        });
+        defer trace.deinit(allocator);
+        try std.testing.expect(trace.session.lineage_conflict);
+        try std.testing.expect(trace.session.control_parent_session_id == null);
+        try std.testing.expect(trace.session.cwd == null);
+        if (case.title) |title| {
+            try std.testing.expectEqualStrings(title, trace.session.thread_name.?);
+        }
+    }
+    const compact = "brain/" ++ child ++ "/.system_generated/logs/transcript.jsonl";
+    for ([_][]const u8{ compact, path ++ ".zst" }) |variant| {
+        var decoded = std.Io.Reader.fixed(body);
+        var trace = try core.parseSessionTraceReader(io, allocator, variant, &decoded, 0, .{
+            .sidecar_dir = tmp.dir,
+            .antigravity_discovery = &initial.antigravity_discovery.?,
+        });
+        defer trace.deinit(allocator);
+        try std.testing.expect(trace.antigravity_discovery_bytes > 0);
+        try std.testing.expectEqualStrings("/work/project", trace.session.cwd.?);
+    }
+}
+
+test "Antigravity discovery from an edge parse reuses only parent and annotation facts" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try setupSidecarFixture(io, tmp.dir);
+    const root = "10000000-0000-4000-8000-000000000001";
+    const path = "brain/" ++ root ++ "/.system_generated/logs/transcript_full.jsonl";
+    var initial = try core.parseSessionTrace(io, tmp.dir, allocator, path, .{});
+    defer initial.deinit(allocator);
+    const cached = &initial.antigravity_discovery.?;
+    try std.testing.expect(cached.child_sidecars_bytes > 0);
+    var summary = try core.parseSessionSummaryTrace(io, tmp.dir, allocator, path, .{
+        .antigravity_discovery = cached,
+    });
+    defer summary.deinit(allocator);
+    const facts = summary.antigravity_discovery.?;
+    try std.testing.expectEqual(0, summary.antigravity_discovery_bytes);
+    try std.testing.expectEqual(cached.annotation_bytes, facts.totalBytes());
+    try std.testing.expectEqual(0, facts.child_sidecars_count);
+    try std.testing.expectEqual(discovery_mod.empty_digest, facts.child_sidecars_digest);
+    try std.testing.expect(facts.child_sidecars_mtime_digest == null);
+    var full = try core.parseSessionTrace(io, tmp.dir, allocator, path, .{
+        .antigravity_discovery = cached,
+    });
+    defer full.deinit(allocator);
+    try std.testing.expectEqual(cached.child_sidecars_bytes, full.antigravity_discovery_bytes);
+    try std.testing.expectEqual(cached.totalBytes(), full.antigravity_discovery.?.totalBytes());
 }

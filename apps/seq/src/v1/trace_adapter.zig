@@ -28,6 +28,7 @@ pub const Options = struct {
     sidecar_dir: ?std.Io.Dir = null,
     claude_discovery: ?*const trace_core.claude_parser.Discovery = null,
     antigravity_discovery: ?*const trace_core.antigravity_parser.Discovery = null,
+    antigravity_ancestor_opened: ?*usize = null,
     antigravity_edge_repo_filter: ?[]const u8 = null,
     admission: ?*const trace_core.Admission = null,
     discovery_failure_bytes: ?*?usize = null,
@@ -47,6 +48,7 @@ pub const SelectedParse = struct {
     discovery_bytes_read: usize,
     cached_discovery_bytes: usize = 0,
     file_opened: bool,
+    ancestor_opened: usize = 0,
     deferred_antigravity_repo: bool = false,
 };
 
@@ -165,7 +167,12 @@ pub fn discoverSessionIdentity(
     options: Options,
     repo: ?[]const u8,
 ) !SessionIdentity {
-    const file = try openTraceFile(io, dir, path);
+    var opened: usize = 0;
+    const open = trace_core.antigravity_discovery.openTranscriptFileTracked;
+    const file = open(io, dir, path, &opened) catch |err| {
+        if (options.discovery_failure_bytes) |sink| sink.* = if (opened == 0) null else 0;
+        return err;
+    };
     defer file.close(io);
     var raw = file.reader(io, &.{});
     errdefer if (options.discovery_failure_bytes) |sink| {
@@ -385,7 +392,11 @@ fn parseAdmittedFile(
     );
     defer input.deinit(allocator);
     var limited = input.reader().limited(.limited(max_read +| 1), &.{});
-    return admitSelectedInput(
+    var local: usize = 0;
+    const opened = options.antigravity_ancestor_opened orelse &local;
+    const before = opened.*;
+    admitted_options.antigravity_ancestor_opened = opened;
+    var result = admitSelectedInput(
         io,
         allocator,
         path,
@@ -395,6 +406,8 @@ fn parseAdmittedFile(
         filter,
         parser,
     ) catch |err| return input.sourceError(err);
+    result.ancestor_opened = opened.* - before;
+    return result;
 }
 
 fn admitSelectedInput(
@@ -805,6 +818,7 @@ pub fn relationParseOptions(
         .sidecar_dir = options.sidecar_dir,
         .claude_discovery = options.claude_discovery,
         .antigravity_discovery = options.antigravity_discovery,
+        .antigravity_ancestor_opened = options.antigravity_ancestor_opened,
         .antigravity_edge_repo_filter = options.antigravity_edge_repo_filter,
         .admission = options.admission,
         .max_input_bytes = options.max_input_bytes,
@@ -859,12 +873,7 @@ fn readDiscoveryPrefixAlloc(
     };
 }
 
-fn openTraceFile(io: std.Io, dir: std.Io.Dir, path: []const u8) !std.Io.File {
-    return if (std.fs.path.isAbsolute(path))
-        std.Io.Dir.openFileAbsolute(io, path, .{})
-    else
-        dir.openFile(io, path, .{});
-}
+const openTraceFile = trace_core.antigravity_discovery.openTranscriptFile;
 
 fn skippedSelection(file_opened: bool, bytes_read: usize) SelectedParse {
     return .{
@@ -1044,6 +1053,7 @@ fn parseDiscoveryLine(
             .admission = options.admission,
             .claude_discovery = options.claude_discovery,
             .antigravity_discovery = options.antigravity_discovery,
+            .antigravity_ancestor_opened = options.antigravity_ancestor_opened,
             .max_input_bytes = options.discovery_prefix_limit,
             .include_session_edges = false,
             .discovery_prefix = true,
@@ -2122,6 +2132,7 @@ pub fn traceParseOptions(
         .sidecar_dir = options.sidecar_dir,
         .claude_discovery = options.claude_discovery,
         .antigravity_discovery = options.antigravity_discovery,
+        .antigravity_ancestor_opened = options.antigravity_ancestor_opened,
         .antigravity_edge_repo_filter = options.antigravity_edge_repo_filter,
         .admission = options.admission,
         .max_input_bytes = options.max_input_bytes,
@@ -3082,6 +3093,7 @@ test "stale antigravity_discovery cache adopts refreshed preselection without do
     try std.testing.expect(selected.parsed != null);
     try std.testing.expectEqual(exact_budget, selected.parsed.?.metrics.bytes_read);
     try std.testing.expectEqual(0, selected.cached_discovery_bytes);
+    try std.testing.expectEqual(1, selected.ancestor_opened);
 
     const limit_ok = Options{ .discovery_prefix_limit = c_body.len - 1 };
     var identity = try discoverSessionIdentity(io, tmp.dir, allocator, c_path, limit_ok, null);
@@ -3120,6 +3132,7 @@ fn checkCachedWorkerBudget(
         defer result.parsed.?.deinit(std.testing.allocator);
         try std.testing.expectEqual(budget, result.parsed.?.metrics.bytes_read);
         try std.testing.expectEqual(budget - transcript_size, result.cached_discovery_bytes);
+        try std.testing.expectEqual(0, result.ancestor_opened);
         var short = options;
         short.max_input_bytes -= 1;
         const over = parseRelationsFileSelected(

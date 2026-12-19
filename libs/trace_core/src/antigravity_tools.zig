@@ -305,7 +305,7 @@ pub const Queue = struct {
             var spawn: ?PendingSpawn = null;
             errdefer if (spawn) |*s| s.deinit(self.allocator);
             if (std.mem.eql(u8, name, "invoke_subagent")) {
-                spawn = try self.buildPendingSpawn(call_id, turn_pos, timestamp, args);
+                spawn = try self.buildPendingSpawn(call_id, turn_pos, timestamp, call_obj);
             }
             if (!self.summary) {
                 try self.appendDeclaredTool(call_id, name, args, line_number, timestamp, turn_pos);
@@ -316,6 +316,23 @@ pub const Queue = struct {
                 .spawn = spawn,
             });
         }
+    }
+
+    fn takeNext(self: *Queue) ?PendingCall {
+        if (self.pending_head == self.pending.items.len) return null;
+        const pending = self.pending.items[self.pending_head];
+        self.pending_head += 1;
+        if (self.pending_head == self.pending.items.len) {
+            self.pending.clearRetainingCapacity();
+            self.pending_head = 0;
+        }
+        return pending;
+    }
+
+    pub fn rejectNext(self: *Queue) bool {
+        var pending = self.takeNext() orelse return false;
+        pending.deinit(self.allocator);
+        return true;
     }
 
     pub fn finalizeNext(
@@ -333,14 +350,9 @@ pub const Queue = struct {
             parseGenericEnvelope(raw)
         else
             null;
-        if (self.pending_head < self.pending.items.len) {
-            var pending = self.pending.items[self.pending_head];
-            self.pending_head += 1;
+        if (self.takeNext()) |call| {
+            var pending = call;
             defer pending.deinit(self.allocator);
-            if (self.pending_head == self.pending.items.len) {
-                self.pending.clearRetainingCapacity();
-                self.pending_head = 0;
-            }
             if (std.mem.eql(u8, status, "DONE")) {
                 if (envelope) |env| {
                     if (pending.spawn) |*spawn| {
@@ -418,11 +430,14 @@ pub const Queue = struct {
         call_id: []const u8,
         turn_pos: ?usize,
         timestamp: ?[]const u8,
-        args: ?std.json.ObjectMap,
+        call: std.json.ObjectMap,
     ) !PendingSpawn {
-        const ws = if (args) |m| stringField(m, "Workspace") else null;
-        const inherits = ws == null or std.mem.eql(u8, ws.?, "inherit") or
-            std.mem.eql(u8, ws.?, "share");
+        const args = objectField(call, "args");
+        const inherits = if (args) |m|
+            !m.contains("Workspace") or
+                claude_parser.oneOf(stringField(m, "Workspace") orelse "", &.{ "inherit", "share" })
+        else
+            !call.contains("args");
         var pending = PendingSpawn{
             .call_id = try self.allocator.dupe(u8, call_id),
             .turn_pos = turn_pos,

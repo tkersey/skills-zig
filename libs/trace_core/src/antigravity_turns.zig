@@ -134,13 +134,16 @@ pub fn extractUserRequest(content: []const u8) []const u8 {
 }
 
 pub fn extractSystemMessageSender(content: []const u8) ?[]const u8 {
-    const header = content[0 .. std.mem.indexOf(u8, content, "content=") orelse content.len];
-    const frame = header[0 .. std.mem.indexOf(u8, header, "</SYSTEM_MESSAGE>") orelse header.len];
-    const msg_tag = "[Message]";
-    const msg_idx = std.mem.indexOf(u8, frame, msg_tag) orelse return null;
-    var fields = std.mem.tokenizeAny(u8, frame[msg_idx + msg_tag.len ..], " \t\r\n<");
+    const start = content[trimLeadingWs(content)..];
+    const wrapper = "<SYSTEM_MESSAGE>";
+    const frame = if (std.mem.startsWith(u8, start, wrapper)) start[wrapper.len..] else start;
+    const header = frame[0 .. std.mem.indexOfScalar(u8, frame, '<') orelse frame.len];
+    var fields = std.mem.tokenizeAny(u8, header, " \t\r\n");
+    if (!std.mem.eql(u8, fields.next() orelse return null, "[Message]")) return null;
     const key = "sender=";
     while (fields.next()) |field| {
+        if (std.mem.startsWith(u8, field, "content=")) return null;
+        if (std.mem.indexOfScalar(u8, field, '=') == null) return null;
         if (!std.mem.startsWith(u8, field, key)) continue;
         const candidate = field[key.len..];
         return if (claude_parser.isUuid(candidate)) candidate else null;
@@ -227,6 +230,10 @@ pub const Machine = struct {
 
     pub fn setPendingOpenerOccurrence(self: *Machine, occ_idx: ?usize) void {
         if (self.pending_opener) |*opener| opener.occ_idx = occ_idx;
+    }
+
+    pub fn pendingOpenerStep(self: *const Machine) ?i64 {
+        return if (self.pending_opener) |opener| opener.step_index else null;
     }
 
     pub fn invalidateTurnUsage(self: *Machine, target: TurnUsageTarget) void {
@@ -1161,8 +1168,17 @@ test "a sender is a header field and never a quoted message or a key suffix" {
     for ([_][]const u8{
         "<SYSTEM_MESSAGE>content=quote " ++ msg ++ "</SYSTEM_MESSAGE>",
         "<SYSTEM_MESSAGE></SYSTEM_MESSAGE>" ++ msg,
+        "<SYSTEM_MESSAGE>quoted " ++ msg ++ "</SYSTEM_MESSAGE>",
+        "quoted\n" ++ msg,
+        "quoted <SYSTEM_MESSAGE>" ++ msg,
+        "prefix" ++ msg,
+        "[Message]sender=" ++ id,
         "[Message] not_sender=" ++ id,
         "[Message] sender=scheduler sender=" ++ id,
     }) |text| try std.testing.expect(extractSystemMessageSender(text) == null);
-    try std.testing.expectEqualStrings(id, extractSystemMessageSender(msg).?);
+    for ([_][]const u8{
+        msg,
+        " \r\n" ++ msg,
+        " \t<SYSTEM_MESSAGE>\n" ++ msg ++ "</SYSTEM_MESSAGE>",
+    }) |text| try std.testing.expectEqualStrings(id, extractSystemMessageSender(text).?);
 }

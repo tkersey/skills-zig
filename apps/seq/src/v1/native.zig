@@ -144,6 +144,7 @@ pub const Source = enum {
 };
 
 pub const Options = struct {
+    antigravity_brains: ?[]const []const u8 = null,
     root: ?[]const u8 = null,
     source: ?Source = null,
     discovery_reads: ?*DiscoveryReads = null,
@@ -922,7 +923,8 @@ fn runTail(
             &remaining,
         );
     } else {
-        const trace_options = traceOptions(.source_events, &admitted);
+        var trace_options = traceOptions(.source_events, &admitted);
+        trace_options.implicit_raw = true;
         var trace = trace_core.parseSessionTrace(
             io,
             dir,
@@ -2284,21 +2286,20 @@ pub fn physicalAdmission(
     return admission;
 }
 
-fn probeDirectAntigravityTargets(
+fn probeAntigravityId(
     allocator: std.mem.Allocator,
+    brains: []const []const u8,
     io: std.Io,
     dir: std.Io.Dir,
     options: Options,
     wanted: []const u8,
     admitted: ?*trace_core.Admission,
 ) !?std.ArrayList([]u8) {
-    var roots = try antigravity_native.resolveRootsAlloc(allocator, options.environment, io, dir);
-    defer roots.deinit(allocator);
     var candidates = try antigravity_native.probeDirectCandidatesAlloc(
         allocator,
         io,
         dir,
-        roots.brain_roots,
+        brains,
         wanted,
     );
     defer freePaths(allocator, &candidates);
@@ -2321,17 +2322,6 @@ fn probeDirectAntigravityTargets(
     single.appendAssumeCapacity(try allocator.dupe(u8, direct));
     if (admitted) |set| set.* = try physicalAdmission(allocator, single.items, true);
     return single;
-}
-
-fn collectAntigravityDefaultRootPaths(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    dir: std.Io.Dir,
-    options: Options,
-) !std.ArrayList([]u8) {
-    var roots = try antigravity_native.resolveRootsAlloc(allocator, options.environment, io, dir);
-    defer roots.deinit(allocator);
-    return collectAntigravityDefaultPaths(allocator, io, dir, roots.brain_roots);
 }
 
 pub fn resolveTargetPaths(
@@ -2387,7 +2377,7 @@ fn resolveExplicitPathTarget(
     ) catch |err| return sourceFailure(options, abs, err);
     try paths.append(allocator, abs);
     if (admitted) |set| {
-        set.* = try physicalAdmission(allocator, paths.items, options.root == null);
+        set.* = try physicalAdmission(allocator, paths.items, true);
     }
     return paths;
 }
@@ -2409,31 +2399,36 @@ fn resolveTargets(
     }
     const source = effectiveSource(options, current);
     const exact_session_id = options.session_id orelse current.id;
-    if (source == .antigravity and options.root == null and exact_session_id != null) {
-        if (try probeDirectAntigravityTargets(
-            allocator,
-            io,
-            dir,
-            options,
-            exact_session_id.?,
-            admitted,
-        )) |direct| return direct;
-    }
-    const root = try resolveSourceRootAlloc(allocator, options, source, io, dir);
-    defer allocator.free(root);
-    const live_codex = source == .codex and
-        try isLiveNativeSessionRoot(allocator, options, root, io, dir);
-    const facts = buildRootFacts(source, options, live_codex);
-    var paths = if (source == .antigravity and options.root == null)
-        try collectAntigravityDefaultRootPaths(allocator, io, dir, options)
+    const use_brains = source == .antigravity and options.root == null;
+    var owned = if (use_brains and options.antigravity_brains == null)
+        try antigravity_native.resolveRootsAlloc(allocator, options.environment, io, dir)
     else
-        try collectTargetJsonlPaths(allocator, io, dir, root, options, source);
+        null;
+    defer if (owned) |*roots| roots.deinit(allocator);
+    const brains = if (use_brains) options.antigravity_brains orelse owned.?.brain_roots else null;
+    if (brains != null and exact_session_id != null) {
+        const id = exact_session_id.?;
+        const direct = try probeAntigravityId(allocator, brains.?, io, dir, options, id, admitted);
+        if (direct) |paths| return paths;
+    }
+    const root = if (use_brains)
+        null
+    else
+        try resolveSourceRootAlloc(allocator, options, source, io, dir);
+    defer if (root) |path| allocator.free(path);
+    const live_codex = source == .codex and
+        try isLiveNativeSessionRoot(allocator, options, root.?, io, dir);
+    const facts = buildRootFacts(source, options, live_codex);
+    var paths = if (brains) |list|
+        try collectAntigravityDefaultPaths(allocator, io, dir, list)
+    else
+        try collectTargetJsonlPaths(allocator, io, dir, root.?, options, source, live_codex);
     errdefer freePaths(allocator, &paths);
     if (facts.claude_candidates) {
         try excludeClaudeWorkflowJournals(allocator, io, dir, &paths, options.discovery_reads);
     }
     const archive = if (options.root == null and source == .codex)
-        try archiveRootAlloc(allocator, root)
+        try archiveRootAlloc(allocator, root.?)
     else
         null;
     defer if (archive) |archive_root| allocator.free(archive_root);
@@ -2565,9 +2560,9 @@ fn antigravityPathPassesWindow(
     var identity = discovered orelse return true;
     defer identity.deinit(allocator);
     const start = identity.start_time orelse return true;
-    if (since_rejects) return false;
-    const limit = upper orelse return true;
     const start_ms = seq_time.parseIsoTimestampMillis(start) orelse return true;
+    if (since_rejects and start_ms < options.since_ms.?) return false;
+    const limit = upper orelse return true;
     return start_ms <= limit;
 }
 
@@ -2651,10 +2646,7 @@ fn readWorkflowJournalFirstLine(
     buffer: []u8,
     reads: ?*DiscoveryReads,
 ) !?[]const u8 {
-    const opened = if (std.fs.path.isAbsolute(path))
-        std.Io.Dir.openFileAbsolute(io, path, .{})
-    else
-        dir.openFile(io, path, .{});
+    const opened = trace_core.antigravity_discovery.openTranscriptFile(io, dir, path);
     const file = opened catch |err| switch (err) {
         error.Canceled => return err,
         else => return null,
@@ -3010,12 +3002,12 @@ fn resolvePruneMode(
     allocator: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
-    root: []const u8,
     source: Source,
     options: Options,
+    live_codex: bool,
 ) !antigravity_native.PruneMode {
     if (options.root == null) return if (source == .antigravity) .antigravity else .none;
-    if (options.source != null and source != .antigravity) return .none;
+    if (live_codex or (options.source != null and source != .antigravity)) return .none;
     const raw = environmentValue(options.environment, "ANTIGRAVITY_APP_DATA_DIR") orelse
         return .auto;
     if (raw.len == 0) return .auto;
@@ -3025,10 +3017,7 @@ fn resolvePruneMode(
             else => return err,
         };
     defer allocator.free(app);
-    if (std.mem.eql(u8, root, app)) return .configured_app;
-    if (std.mem.eql(u8, std.fs.path.basename(root), "brain") and
-        std.mem.eql(u8, std.fs.path.dirname(root) orelse "", app)) return .antigravity;
-    return .auto;
+    return antigravity_native.configuredMode(allocator, io, dir, app);
 }
 
 fn collectTargetJsonlPaths(
@@ -3038,14 +3027,17 @@ fn collectTargetJsonlPaths(
     root: []const u8,
     options: Options,
     source: Source,
+    live_codex: bool,
 ) !std.ArrayList([]u8) {
+    const mode = try resolvePruneMode(allocator, io, dir, source, options, live_codex);
+    defer mode.deinit(allocator);
     return antigravity_native.collectPrunedJsonlPaths(
         allocator,
         io,
         dir,
         root,
         options.root != null,
-        try resolvePruneMode(allocator, io, dir, root, source, options),
+        mode,
         session_candidate_max,
         session_entry_visit_max,
     );
@@ -4253,13 +4245,18 @@ test "default Codex discovery includes archives while explicit roots retain thei
 pub const DiscoveryReads = struct {
     bytes: usize = 0,
     opened: usize = 0,
+    ancestor_opened: usize = 0,
     /// Claude Code workflow journals that corpus resolution excluded.
     workflow_journals_excluded: usize = 0,
 
     pub fn charge(self: *DiscoveryReads, bytes: usize) !void {
+        try self.chargeBytes(bytes);
+        self.opened += 1;
+    }
+
+    pub fn chargeBytes(self: *DiscoveryReads, bytes: usize) !void {
         self.bytes = std.math.add(usize, self.bytes, bytes) catch
             return error.ObservationMetricOverflow;
-        self.opened += 1;
     }
 };
 

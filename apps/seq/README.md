@@ -530,7 +530,7 @@ come only from lines inside both bounds, so a first line larger than 4 MiB
 classifies the file but seeds nothing. Unknown record types are neutral. A later signature for another
 source fails with `UnsupportedSessionFormat`; non-empty input with no known
 signature fails with `UnclassifiedSessionFormat` before any row is emitted.
-Empty files keep their rows and cast no adapter vote.
+Empty Claude files keep their rows and cast no adapter vote.
 
 Claude corpus discovery (the default Claude Code root, or an explicit `--root`
 other than the live Codex session root) excludes Claude Code workflow journals
@@ -658,7 +658,12 @@ and root `history.jsonl`, preferring `transcript_full.jsonl(.zst)` over compact
 `transcript.jsonl(.zst)`. Compact transcripts and records carrying
 `truncated_fields` emit parser warnings. `PLANNER_RESPONSE.thinking` is omitted
 from `messages` and `source_events.payload_json`, remaining available only in
-explicit `raw_json`.
+an explicit `raw_json` selection. Antigravity `tail` leaves `raw_json` null.
+Across sources, `tail --limit N` returns the final N events in file order.
+An empty canonical Antigravity transcript supplies a weak format hint.
+For a nonempty file, recognized records determine its format. Combining an empty
+canonical Antigravity transcript with a recognized file of another format in one
+observation reports `MixedPhysicalSourceAdapters`.
 
 Session metadata uses pure-file sidecars only: conversation UUIDs come from
 canonical `brain/<uuid>/.system_generated/logs/transcript_full.jsonl(.zst)`

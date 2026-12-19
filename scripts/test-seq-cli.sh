@@ -435,6 +435,27 @@ if claude_stray=$(claude_workflow_env observe \
 fi
 jq -e '.code == "UnclassifiedSessionFormat"' <<<"$claude_stray" >/dev/null
 
+twin_home="$cache_dir/codex-twin"
+twin_live="$twin_home/sessions"
+twin_archive="$twin_home/archived_sessions"
+twin_dir="brain/a0000000-0000-4000-8000-000000000002/.system_generated/logs"
+twin_files=apps/seq/src/v1/fixtures/claude/twin/codex
+mkdir -p "$twin_live"
+cp "$twin_files/root.jsonl" "$twin_live/elsewhere.jsonl"
+for folder in "$twin_live" "$twin_archive"; do
+  mkdir -p "$folder/$twin_dir"
+  twin_path="$folder/$twin_dir/transcript_full.jsonl"
+  cp "$twin_files/worker.jsonl" "$twin_path"
+  twin_graph=$(CODEX_HOME="$twin_home" "$binary" observe --path "$twin_path" \
+    --definition apps/seq/src/v1/fixtures/lineage-observation.json --projection rows --format json)
+  jq -e --arg live "$twin_live" --arg archive "$twin_archive" '
+    .selection.root == $live and .selection.archive_root == $archive and
+    .corpus.sessions == 2 and
+    ([.data.rows[].session_id] | sort) == ["7f000000-0000-4000-8000-000000000001", "twin-worker"]' \
+    <<<"$twin_graph" >/dev/null
+  rm -f -- "$twin_path"
+done
+
 agy_fixtures=apps/seq/src/v1/fixtures/antigravity
 agy_app="$cache_dir/agy-app"
 agy_root_id=a0000000-0000-4000-8000-000000000001
@@ -466,6 +487,13 @@ jq -e --arg root "$agy_root_id" --arg worker "$agy_worker_id" --arg sub "$agy_su
   (map(select(.session_id == $worker))[0].spawned_worker_count == 1)' \
   <<<"$agy_sessions" >/dev/null
 agy_root_path="$agy_app/brain/$agy_root_id/.system_generated/logs/transcript_full.jsonl"
+touch -t 202501010000 "$agy_root_path"
+agy_restored=$(agy_env sessions --source antigravity --since 2026-11-10T10:00:00Z --format json)
+jq -e --arg root "$agy_root_id" 'any(.[]; .session_id == $root)' <<<"$agy_restored" >/dev/null
+agy_worker_path="$agy_app/brain/$agy_worker_id/.system_generated/logs/transcript_full.jsonl"
+agy_explicit=$(agy_env session-detail --root "$agy_app/brain" --path "$agy_worker_path" --format json)
+jq -e --arg root "$agy_root_id" '.session.control_parent_session_id == $root and
+  .session.root_session_id == $root and .session.lineage_conflict == false' <<<"$agy_explicit" >/dev/null
 agy_msgs=$(agy_env query --path "$agy_root_path" \
   --spec '{"dataset":"messages","select":["role","text"],"limit":20,"format":"json"}')
 grep -Fq 'Root FAILURE answer complete.' <<<"$agy_msgs"
@@ -494,6 +522,9 @@ agy_tail=$(ANTIGRAVITY_CONVERSATION_ID="$agy_root_id" agy_env tail --current --o
   --limit 2 --format json)
 jq -e 'length == 2 and .[0].native_id == "step-4" and .[1].native_id == "step-5"' \
   <<<"$agy_tail" >/dev/null
+agy_all=$(agy_env tail --path "$agy_root_path" --once --limit 20 --format json)
+jq -e 'length == 6 and all(.[]; .raw_json == null)' <<<"$agy_all" >/dev/null
+if grep -Fq 'SECRET_THINKING' <<<"$agy_all"; then exit 1; fi
 if agy_ambig=$(CODEX_THREAD_ID=codex-1 ANTIGRAVITY_CONVERSATION_ID="$agy_root_id" \
   agy_env tail --current --once --format json); then
   exit 1

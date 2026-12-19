@@ -30,6 +30,8 @@ pub const transcript_variants = [_][]const u8{
     "transcript.jsonl.zst",
 };
 
+const VariantSet = std.bit_set.Integer(transcript_variants.len);
+
 pub const SidecarState = enum(u8) {
     absent = 0,
     unreadable = 1,
@@ -46,6 +48,7 @@ pub const PathIdentity = struct {
     conversation_id: ?[]const u8 = null,
     brain_base: ?[]const u8 = null,
     is_compact: bool = false,
+    is_compressed: bool = false,
     canonical_layout: bool = false,
 
     pub fn read(path: []const u8) PathIdentity {
@@ -63,6 +66,7 @@ pub const PathIdentity = struct {
                 .conversation_id = conv_id,
                 .brain_base = std.fs.path.dirname(conv_dir) orelse ".",
                 .is_compact = std.mem.eql(u8, stem, "transcript"),
+                .is_compressed = core.SessionInput.isCompressed(path),
                 .canonical_layout = true,
             };
         }
@@ -74,6 +78,25 @@ pub const PathIdentity = struct {
 
     pub fn layoutNamed(self: PathIdentity) bool {
         return self.conversation_id != null;
+    }
+
+    fn discoveryKey(self: PathIdentity, io: std.Io, dir: std.Io.Dir) !?[32]u8 {
+        if (!self.canonical_layout) return null;
+        const base = self.brain_base orelse return null;
+        const id = self.conversation_id orelse return null;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        if (!std.fs.path.isAbsolute(base)) {
+            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const len = dir.realPath(io, &buf) catch |err| switch (err) {
+                error.Canceled => return err,
+                else => return null,
+            };
+            hashFramedSlice(&hash, 'D', buf[0..len]);
+        }
+        hashFramedSlice(&hash, 'B', base);
+        hashFramedSlice(&hash, 'C', id);
+        hash.update(&.{ @intFromBool(self.is_compact), @intFromBool(self.is_compressed) });
+        return hash.finalResult();
     }
 };
 
@@ -120,6 +143,8 @@ pub const ChildSidecarRead = struct {
 
 pub const Discovery = struct {
     queried: bool = false,
+    queried_path_digest: ?[32]u8 = null,
+    queried_variants: [ancestry_depth_max]VariantSet = @splat(.empty),
     queried_sender_parent: ?[]u8 = null,
     queried_first_line_is_user_input: bool = false,
     queried_header_unreadable: bool = false,
@@ -159,9 +184,40 @@ pub const Discovery = struct {
             self.ancestry_bytes;
     }
 
+    pub fn matchesSource(
+        self: *const Discovery,
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        layout: PathIdentity,
+        admission: ?*const core.Admission,
+    ) !bool {
+        const key = self.queried_path_digest orelse return false;
+        const current = try layout.discoveryKey(io, dir) orelse return false;
+        if (!std.mem.eql(u8, &key, &current)) return false;
+        const base = layout.brain_base orelse return false;
+        const queried = @min(self.ancestor_ids.items.len, ancestry_depth_max);
+        for (self.ancestor_ids.items[0..queried], 0..) |id, i| {
+            const variants = try admittedVariants(allocator, base, id, admission);
+            if (!self.queried_variants[i].eql(variants)) return false;
+        }
+        return true;
+    }
+
     pub fn clone(self: Discovery, allocator: std.mem.Allocator) !Discovery {
+        var copy = try self.cloneWithoutEdges(allocator);
+        copy.child_sidecars_count = self.child_sidecars_count;
+        copy.child_sidecars_digest = self.child_sidecars_digest;
+        copy.child_sidecars_mtime_digest = self.child_sidecars_mtime_digest;
+        copy.child_sidecars_bytes = self.child_sidecars_bytes;
+        return copy;
+    }
+
+    pub fn cloneWithoutEdges(self: Discovery, allocator: std.mem.Allocator) !Discovery {
         var copy = Discovery{
             .queried = self.queried,
+            .queried_path_digest = self.queried_path_digest,
+            .queried_variants = self.queried_variants,
             .queried_first_line_is_user_input = self.queried_first_line_is_user_input,
             .queried_header_unreadable = self.queried_header_unreadable,
             .subagent_state = self.subagent_state,
@@ -179,10 +235,6 @@ pub const Discovery = struct {
             .annotation_digest = self.annotation_digest,
             .annotation_mtime_ns = self.annotation_mtime_ns,
             .annotation_bytes = self.annotation_bytes,
-            .child_sidecars_count = self.child_sidecars_count,
-            .child_sidecars_digest = self.child_sidecars_digest,
-            .child_sidecars_mtime_digest = self.child_sidecars_mtime_digest,
-            .child_sidecars_bytes = self.child_sidecars_bytes,
             .ancestry_digest = self.ancestry_digest,
             .ancestry_mtime_digest = self.ancestry_mtime_digest,
             .ancestry_bytes = self.ancestry_bytes,
@@ -232,45 +284,25 @@ pub fn decodeFileUriAlloc(allocator: std.mem.Allocator, uri: []const u8) !?[]u8 
         uri["file://localhost".len..]
     else
         return null;
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    try out.ensureTotalCapacity(allocator, raw_path.len);
-    var idx: usize = 0;
-    while (idx < raw_path.len) {
-        if (raw_path[idx] == '%') {
-            if (idx + 2 >= raw_path.len) {
-                out.deinit(allocator);
-                return null;
-            }
-            const hi = hexDigit(raw_path[idx + 1]) orelse {
-                out.deinit(allocator);
-                return null;
-            };
-            const lo = hexDigit(raw_path[idx + 2]) orelse {
-                out.deinit(allocator);
-                return null;
-            };
-            const decoded: u8 = (hi << 4) | lo;
-            if (decoded == 0) {
-                out.deinit(allocator);
-                return null;
-            }
-            try out.append(allocator, decoded);
-            idx += 3;
-            continue;
+    const decoded = try allocator.alloc(u8, raw_path.len);
+    defer allocator.free(decoded);
+    var rest = raw_path;
+    var len: usize = 0;
+    while (rest.len > 0) : (len += 1) {
+        if (rest[0] == '%') {
+            if (rest.len < 3) return null;
+            const hi = hexDigit(rest[1]) orelse return null;
+            const lo = hexDigit(rest[2]) orelse return null;
+            decoded[len] = (hi << 4) | lo;
+            rest = rest[3..];
+        } else {
+            decoded[len] = rest[0];
+            rest = rest[1..];
         }
-        if (raw_path[idx] == 0) {
-            out.deinit(allocator);
-            return null;
-        }
-        try out.append(allocator, raw_path[idx]);
-        idx += 1;
+        if (decoded[len] == 0) return null;
     }
-    if (!std.unicode.utf8ValidateSlice(out.items)) {
-        out.deinit(allocator);
-        return null;
-    }
-    return try out.toOwnedSlice(allocator);
+    if (!std.unicode.utf8ValidateSlice(decoded[0..len])) return null;
+    return try std.fs.path.resolveAllocPosix(allocator, &.{decoded[0..len]});
 }
 
 fn hexDigit(byte: u8) ?u8 {
@@ -283,72 +315,181 @@ fn hexDigit(byte: u8) ?u8 {
 }
 
 pub fn parseAnnotationTitleAlloc(allocator: std.mem.Allocator, pbtxt: []const u8) !?[]u8 {
-    var lines = std.mem.splitScalar(u8, pbtxt, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (!std.mem.startsWith(u8, line, "title")) continue;
-        var rest = std.mem.trimStart(u8, line["title".len..], " \t");
-        if (rest.len == 0 or rest[0] != ':') continue;
-        rest = std.mem.trimStart(u8, rest[1..], " \t");
-        if (rest.len == 0 or rest[0] != '"') continue;
-        return try unescapePbtxtStringAlloc(allocator, rest[1..]);
+    if (!std.unicode.utf8ValidateSlice(pbtxt) or std.mem.indexOfScalar(u8, pbtxt, 0) != null)
+        return error.InvalidAnnotation;
+    var input = AnnotationText{ .allocator = allocator, .rest = pbtxt };
+    defer input.title.deinit(allocator);
+    var found = false;
+    while (input.peek() != 0) {
+        const is_title = try input.isTitleField();
+        const colon = input.take(':');
+        const value = input.peek();
+        if (is_title) {
+            if (found or !colon or !isQuote(value)) return error.InvalidAnnotation;
+            found = true;
+        }
+        switch (value) {
+            '[', '{', '<' => try input.skipGroup(),
+            '"', '\'' => {
+                if (!colon) return error.InvalidAnnotation;
+                while (isQuote(input.peek())) try input.quoted(is_title);
+            },
+            else => {
+                if (!colon) return error.InvalidAnnotation;
+                try input.skipScalar();
+            },
+        }
+        _ = input.take(';') or input.take(',');
     }
-    return null;
+    if (!found) return null;
+    if (!std.unicode.utf8ValidateSlice(input.title.items)) return error.InvalidAnnotation;
+    return try input.title.toOwnedSlice(allocator);
 }
 
-fn unescapePbtxtStringAlloc(allocator: std.mem.Allocator, input: []const u8) !?[]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var idx: usize = 0;
-    while (idx < input.len) {
-        const ch = input[idx];
-        if (ch == '"') {
-            if (!std.unicode.utf8ValidateSlice(out.items)) {
-                out.deinit(allocator);
-                return null;
-            }
-            return try out.toOwnedSlice(allocator);
+fn isQuote(byte: u8) bool {
+    return byte == '"' or byte == '\'';
+}
+
+const AnnotationText = struct {
+    allocator: std.mem.Allocator,
+    rest: []const u8,
+    title: std.ArrayList(u8) = .empty,
+
+    fn peek(self: *AnnotationText) u8 {
+        while (self.rest.len != 0) {
+            self.rest = std.mem.trimStart(u8, self.rest, " \t\r\n\x0b\x0c");
+            if (self.rest.len == 0) return 0;
+            if (self.rest[0] != '#') return self.rest[0];
+            self.rest = self.rest[std.mem.sliceTo(self.rest, '\n').len..];
         }
-        if (ch != '\\') {
-            try out.append(allocator, ch);
-            idx += 1;
-            continue;
+        return 0;
+    }
+
+    fn take(self: *AnnotationText, byte: u8) bool {
+        if (self.peek() != byte) return false;
+        self.rest = self.rest[1..];
+        return true;
+    }
+
+    fn isTitleField(self: *AnnotationText) !bool {
+        const first = self.peek();
+        if (first == '[') {
+            try self.skipGroup();
+            return false;
         }
-        idx += 1;
-        if (idx >= input.len) break;
-        const esc = input[idx];
-        idx += 1;
-        switch (esc) {
-            '\\' => try out.append(allocator, '\\'),
-            '"' => try out.append(allocator, '"'),
-            '\'' => try out.append(allocator, '\''),
-            'n' => try out.append(allocator, '\n'),
-            'r' => try out.append(allocator, '\r'),
-            't' => try out.append(allocator, '\t'),
-            'x', 'X' => {
-                if (idx + 1 >= input.len) break;
-                const hi = hexDigit(input[idx]) orelse break;
-                const lo = hexDigit(input[idx + 1]) orelse break;
-                try out.append(allocator, (hi << 4) | lo);
-                idx += 2;
-            },
-            '0'...'7' => {
-                var val: u16 = esc - '0';
-                var digits: usize = 1;
-                while (digits < 3 and idx < input.len and input[idx] >= '0' and input[idx] <= '7') {
-                    val = val * 8 + (input[idx] - '0');
-                    idx += 1;
-                    digits += 1;
-                }
-                if (val > 255) break;
-                try out.append(allocator, @intCast(val));
-            },
-            else => try out.append(allocator, esc),
+        if (!std.ascii.isAlphabetic(first) and first != '_') return error.InvalidAnnotation;
+        const start = self.rest;
+        while (self.rest.len > 0) : (self.rest = self.rest[1..]) {
+            const byte = self.rest[0];
+            if (!std.ascii.isAlphanumeric(byte) and byte != '_') break;
+        }
+        return std.mem.eql(u8, start[0 .. start.len - self.rest.len], "title");
+    }
+
+    fn skipScalar(self: *AnnotationText) !void {
+        _ = self.take('-');
+        const first = self.peek();
+        if (!std.ascii.isAlphanumeric(first) and first != '_' and first != '.')
+            return error.InvalidAnnotation;
+        while (self.rest.len > 0) : (self.rest = self.rest[1..]) {
+            const byte = self.rest[0];
+            if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "_.+-", byte) == null)
+                break;
         }
     }
-    out.deinit(allocator);
-    return null;
-}
+
+    fn skipGroup(self: *AnnotationText) !void {
+        var closers: std.ArrayList(u8) = .empty;
+        defer closers.deinit(self.allocator);
+        while (self.rest.len != 0) {
+            const byte = self.peek();
+            switch (byte) {
+                0 => return error.InvalidAnnotation,
+                '{' => try closers.append(self.allocator, '}'),
+                '<' => try closers.append(self.allocator, '>'),
+                '[' => try closers.append(self.allocator, ']'),
+                '}', '>', ']' => if (closers.pop() != byte) return error.InvalidAnnotation,
+                '"', '\'' => {
+                    try self.quoted(false);
+                    continue;
+                },
+                else => {},
+            }
+            self.rest = self.rest[1..];
+            if (closers.items.len == 0) return;
+        }
+        return error.InvalidAnnotation;
+    }
+
+    fn quoted(self: *AnnotationText, capture: bool) !void {
+        const quote = self.rest[0];
+        self.rest = self.rest[1..];
+        while (self.rest.len > 0) {
+            var byte = self.rest[0];
+            self.rest = self.rest[1..];
+            if (byte == quote) return;
+            if (byte == '\n') return error.InvalidAnnotation;
+            if (byte == '\\') {
+                if (self.rest.len == 0) return error.InvalidAnnotation;
+                const escape = self.rest[0];
+                if (!std.ascii.isDigit(escape)) self.rest = self.rest[1..];
+                byte = switch (escape) {
+                    '\\', '"', '\'', '?' => escape,
+                    'a' => 7,
+                    'b' => 8,
+                    'f' => 12,
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    'v' => 11,
+                    'x', 'X' => @intCast(try self.digits(16, 1, 2)),
+                    '0'...'7' => blk: {
+                        const value = try self.digits(8, 1, 3);
+                        break :blk std.math.cast(u8, value) orelse return error.InvalidAnnotation;
+                    },
+                    'u', 'U' => {
+                        var bytes: [4]u8 = undefined;
+                        const cp = try self.codepoint(escape);
+                        const n = std.unicode.utf8Encode(cp, &bytes) catch
+                            return error.InvalidAnnotation;
+                        if (capture) try self.title.appendSlice(self.allocator, bytes[0..n]);
+                        continue;
+                    },
+                    else => return error.InvalidAnnotation,
+                };
+            }
+            if (capture) try self.title.append(self.allocator, byte);
+        }
+        return error.InvalidAnnotation;
+    }
+
+    fn digits(self: *AnnotationText, base: u32, min: usize, max: usize) !u32 {
+        var n: usize = 0;
+        var value: u32 = 0;
+        while (n < max and n < self.rest.len) : (n += 1) {
+            const digit = hexDigit(self.rest[n]) orelse break;
+            if (digit >= base) break;
+            value = value * base + digit;
+        }
+        if (n < min) return error.InvalidAnnotation;
+        self.rest = self.rest[n..];
+        return value;
+    }
+
+    fn codepoint(self: *AnnotationText, escape: u8) !u21 {
+        if (escape == 'U') {
+            const value = try self.digits(16, 8, 8);
+            return std.math.cast(u21, value) orelse return error.InvalidAnnotation;
+        }
+        const first: u16 = @intCast(try self.digits(16, 4, 4));
+        if (!std.unicode.utf16IsHighSurrogate(first)) return first;
+        if (!std.mem.startsWith(u8, self.rest, "\\u")) return error.InvalidAnnotation;
+        self.rest = self.rest[2..];
+        const second: u16 = @intCast(try self.digits(16, 4, 4));
+        return std.unicode.utf16DecodeSurrogatePair(&.{ first, second }) catch
+            return error.InvalidAnnotation;
+    }
+};
 
 const SidecarRead = struct {
     state: SidecarState = .absent,
@@ -366,7 +507,7 @@ const SidecarRead = struct {
 const OpenRegularResult = union(enum) {
     absent,
     non_regular: ?i128,
-    unreadable: ?i128,
+    unreadable: struct { cause: anyerror, mtime_ns: ?i128 = null },
     opened: struct {
         file: std.Io.File,
         stat: std.Io.File.Stat,
@@ -652,6 +793,7 @@ pub fn openCanonicalSubdirChain(
 const ByteBudget = struct {
     limit: ?usize = null,
     used: usize = 0,
+    ancestor_opened: ?*usize = null,
 
     fn charge(self: *ByteBudget, bytes: usize) !void {
         self.used +|= bytes;
@@ -665,16 +807,56 @@ const ByteBudget = struct {
     }
 };
 
+pub fn openTranscriptFile(io: std.Io, dir: std.Io.Dir, path: []const u8) !std.Io.File {
+    return openTranscriptFileTracked(io, dir, path, null);
+}
+
+fn recordOpen(open_count: ?*usize) !void {
+    const count = open_count orelse return;
+    count.* = std.math.add(usize, count.*, 1) catch return error.ObservationMetricOverflow;
+}
+
+pub fn openTranscriptFileTracked(
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+    open_count: ?*usize,
+) !std.Io.File {
+    const layout = PathIdentity.read(path);
+    if (!layout.canonical_layout) {
+        const file = try dir.openFile(io, path, .{});
+        errdefer file.close(io);
+        try recordOpen(open_count);
+        return file;
+    }
+    const segments = &.{ layout.conversation_id.?, ".system_generated", "logs" };
+    const brain = layout.brain_base.?;
+    var logs = switch (try openCanonicalSubdirChain(io, dir, brain, segments, false)) {
+        .opened => |opened| opened,
+        .absent => return error.FileNotFound,
+        .non_canonical => return error.SessionPathNonCanonical,
+        .unreadable => |err| return err,
+    };
+    defer logs.close(io);
+    return switch (try openRegularInPinnedDir(io, logs, std.fs.path.basename(path), open_count)) {
+        .opened => |opened| opened.file,
+        .absent => error.FileNotFound,
+        .non_regular => error.SessionPathNonCanonical,
+        .unreadable => |failure| failure.cause,
+    };
+}
+
 fn openRegularInPinnedDir(
     io: std.Io,
     dir: std.Io.Dir,
     file_name: []const u8,
+    opened: ?*usize,
 ) !OpenRegularResult {
     const pre = dir.statFile(io, file_name, .{ .follow_symlinks = false }) catch |err|
         switch (err) {
             error.FileNotFound, error.NotDir => return .absent,
             error.Canceled => return err,
-            else => return .{ .unreadable = null },
+            else => return .{ .unreadable = .{ .cause = err } },
         };
     if (pre.kind != .file) return .{ .non_regular = pre.mtime.nanoseconds };
     if ((try checkChildExactCase(io, dir, file_name)) == .mismatch) {
@@ -686,14 +868,15 @@ fn openRegularInPinnedDir(
     }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return .absent,
         error.Canceled => return err,
-        else => return .{ .unreadable = pre.mtime.nanoseconds },
+        else => return .{ .unreadable = .{ .cause = err, .mtime_ns = pre.mtime.nanoseconds } },
     };
     errdefer file.close(io);
+    try recordOpen(opened);
     const stat = file.stat(io) catch |err| switch (err) {
         error.Canceled => return err,
         else => {
             file.close(io);
-            return .{ .unreadable = pre.mtime.nanoseconds };
+            return .{ .unreadable = .{ .cause = err, .mtime_ns = pre.mtime.nanoseconds } };
         },
     };
     if (stat.kind != .file) {
@@ -705,7 +888,7 @@ fn openRegularInPinnedDir(
         error.Canceled => return err,
         else => {
             file.close(io);
-            return .{ .unreadable = stat.mtime.nanoseconds };
+            return .{ .unreadable = .{ .cause = err, .mtime_ns = stat.mtime.nanoseconds } };
         },
     };
     if (!pathTailMatches(real_buf[0..real_len], &.{file_name})) {
@@ -724,11 +907,12 @@ fn openRegularInChain(
 ) !OpenRegularResult {
     var leaf_dir = switch (try openCanonicalSubdirChain(io, dir, base, dir_segments, false)) {
         .absent => return .absent,
-        .non_canonical, .unreadable => return .{ .unreadable = null },
+        .non_canonical => return .{ .non_regular = null },
+        .unreadable => |err| return .{ .unreadable = .{ .cause = err } },
         .opened => |d| d,
     };
     defer leaf_dir.close(io);
-    return openRegularInPinnedDir(io, leaf_dir, file_name);
+    return openRegularInPinnedDir(io, leaf_dir, file_name, null);
 }
 
 fn readBoundedFileInChain(
@@ -743,7 +927,8 @@ fn readBoundedFileInChain(
     const open_res = try openRegularInChain(io, dir, base, dir_segments, file_name);
     const opened = switch (open_res) {
         .absent => return .{ .state = .absent },
-        .non_regular, .unreadable => |mt| return .{ .state = .unreadable, .mtime_ns = mt },
+        .non_regular => |mt| return .{ .state = .unreadable, .mtime_ns = mt },
+        .unreadable => |failure| return .{ .state = .unreadable, .mtime_ns = failure.mtime_ns },
         .opened => |o| o,
     };
     defer opened.file.close(io);
@@ -753,39 +938,32 @@ fn readBoundedFileInChain(
     if (budget.limit) |lim| {
         if (opened.stat.size > lim -| budget.used) return error.SessionInputByteBoundExceeded;
     }
-    const budget_bound = budget.limit != null and budget.remaining() <= sidecar_bytes_max;
     var reader = opened.file.reader(io, &.{});
+    reader.mode = reader.mode.toSimple();
     const read_limit = @min(sidecar_bytes_max, budget.remaining());
-    const bytes = reader.interface.allocRemaining(
+    var bytes = try std.ArrayList(u8).initCapacity(allocator, @intCast(opened.stat.size + 1));
+    defer bytes.deinit(allocator);
+    const read = reader.interface.appendRemaining(
         allocator,
-        .limited(read_limit),
-    ) catch |err| switch (err) {
+        &bytes,
+        .limited(read_limit + 1),
+    );
+    const state: SidecarState = if (read) .parsed else |err| switch (err) {
         error.OutOfMemory => return err,
-        error.StreamTooLong => {
-            if (budget_bound) return error.SessionInputByteBoundExceeded;
-            const consumed = read_limit +| 1;
-            try budget.charge(consumed);
-            return .{
-                .state = .unreadable,
-                .mtime_ns = opened.stat.mtime.nanoseconds,
-                .bytes_read = consumed,
-            };
-        },
-        else => {
-            if (reader.err) |io_err| {
-                if (io_err == error.Canceled) return error.Canceled;
-            }
-            return .{ .state = .unreadable, .mtime_ns = opened.stat.mtime.nanoseconds };
+        error.StreamTooLong => .unreadable,
+        error.ReadFailed => blk: {
+            if (reader.err) |cause| if (cause == error.Canceled) return error.Canceled;
+            break :blk .unreadable;
         },
     };
-    errdefer allocator.free(bytes);
-    try budget.charge(bytes.len);
+    const prefix = bytes.items;
+    try budget.charge(prefix.len);
     return .{
-        .state = .parsed,
-        .digest = digestOf(bytes),
+        .state = state,
+        .digest = if (state == .parsed or prefix.len != 0) digestOf(prefix) else empty_digest,
         .mtime_ns = opened.stat.mtime.nanoseconds,
-        .bytes = bytes,
-        .bytes_read = bytes.len,
+        .bytes_read = prefix.len,
+        .bytes = if (state == .parsed) try bytes.toOwnedSlice(allocator) else null,
     };
 }
 
@@ -892,6 +1070,7 @@ pub fn readHeaderUnreadableDiscovery(
 ) !Discovery {
     var result = Discovery{
         .queried = true,
+        .queried_path_digest = try layout.discoveryKey(io, dir),
         .queried_header_unreadable = true,
     };
     errdefer result.deinit(allocator);
@@ -912,8 +1091,33 @@ pub fn readDiscovery(
     first_line_is_user_input: bool,
     max_bytes: ?usize,
 ) !Discovery {
+    return readDiscoveryTracked(
+        io,
+        dir,
+        allocator,
+        layout,
+        sender_parent,
+        first_line_is_user_input,
+        max_bytes,
+        null,
+        null,
+    );
+}
+
+pub fn readDiscoveryTracked(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    layout: PathIdentity,
+    sender_parent: ?[]const u8,
+    first_line_is_user_input: bool,
+    max_bytes: ?usize,
+    ancestor_opened: ?*usize,
+    admission: ?*const core.Admission,
+) !Discovery {
     var result = Discovery{
         .queried = true,
+        .queried_path_digest = try layout.discoveryKey(io, dir),
         .queried_first_line_is_user_input = first_line_is_user_input,
     };
     errdefer result.deinit(allocator);
@@ -921,7 +1125,7 @@ pub fn readDiscovery(
     if (!layout.canonical_layout) return result;
     const conv_id = layout.conversation_id orelse return result;
     const brain_base = layout.brain_base orelse return result;
-    var budget = ByteBudget{ .limit = max_bytes };
+    var budget = ByteBudget{ .limit = max_bytes, .ancestor_opened = ancestor_opened };
     try readAnnotationInto(io, dir, allocator, brain_base, conv_id, &budget, &result);
     if (sender_parent) |parent_id| {
         try probeParentSidecar(
@@ -945,6 +1149,7 @@ pub fn readDiscovery(
             brain_base,
             conv_id,
             parent_id,
+            admission,
             &budget,
             &result,
         );
@@ -978,9 +1183,15 @@ fn readAnnotationInto(
     result.annotation_state = raw.state;
     result.annotation_mtime_ns = raw.mtime_ns;
     result.annotation_bytes = raw.bytes_read;
-    if (raw.state != .parsed) return;
     result.annotation_digest = raw.digest;
-    result.title = try parseAnnotationTitleAlloc(allocator, raw.bytes.?);
+    if (raw.state != .parsed) return;
+    result.title = parseAnnotationTitleAlloc(allocator, raw.bytes.?) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.InvalidAnnotation => {
+            result.annotation_state = .unreadable;
+            return;
+        },
+    };
 }
 
 fn probeParentSidecar(
@@ -1024,6 +1235,7 @@ fn probeParentSidecar(
 const SiblingMatch = struct {
     kind: enum { absent, found, ambiguous, unreadable } = .absent,
     parent_id: ?[]u8 = null,
+    parent_mtime_ns: ?i128 = null,
     worker_evidence: bool = false,
     saw_unreadable: bool = false,
     conflict_digest: ?[71]u8 = null,
@@ -1251,7 +1463,11 @@ const SiblingScan = struct {
             };
         }
         if (self.match_count == 1) {
-            return .{ .kind = .found, .parent_id = try allocator.dupe(u8, self.first_parent.?) };
+            return .{
+                .kind = .found,
+                .parent_id = try allocator.dupe(u8, self.first_parent.?),
+                .parent_mtime_ns = self.first_mtime,
+            };
         }
         return .{ .kind = .absent };
     }
@@ -1315,16 +1531,26 @@ fn probeSiblingParents(
             result.ancestry_digest = match.conflict_digest;
             result.ancestry_mtime_digest = match.conflict_mtime_digest;
         },
-        .found => try probeParentSidecar(
-            io,
-            dir,
-            allocator,
-            brain_base,
-            match.parent_id.?,
-            child_id,
-            budget,
-            result,
-        ),
+        .found => {
+            try probeParentSidecar(
+                io,
+                dir,
+                allocator,
+                brain_base,
+                match.parent_id.?,
+                child_id,
+                budget,
+                result,
+            );
+            if (result.subagent_state == .absent) {
+                result.sibling_probe_unreadable = true;
+                result.sibling_worker_evidence = true;
+                var hashers = AncestryHashers{};
+                hashers.noteTag("\x00sibling-vanished\x00", match.parent_id.?);
+                hashOptMtime(&hashers.mtime, match.parent_mtime_ns);
+                hashers.apply(result);
+            }
+        },
     }
 }
 
@@ -1433,6 +1659,7 @@ fn resolveRootSession(
     brain_base: []const u8,
     child_id: []const u8,
     parent_id: []const u8,
+    admission: ?*const core.Admission,
     budget: *ByteBudget,
     result: *Discovery,
 ) !void {
@@ -1446,19 +1673,22 @@ fn resolveRootSession(
     var current = try allocator.dupe(u8, parent_id);
     defer allocator.free(current);
     var hashers = AncestryHashers{};
-    for (0..ancestry_depth_max) |_| {
+    for (0..ancestry_depth_max) |depth| {
         if (containsSlice(visited.items, current)) {
             hashers.noteTag("\x00hop-cycle\x00", current);
             return finishUnresolvedRoot(allocator, &hashers, visited.items[1..], false, result);
         }
         try visited.ensureUnusedCapacity(allocator, 1);
         visited.appendAssumeCapacity(try allocator.dupe(u8, current));
+        const variants = try admittedVariants(allocator, brain_base, current, admission);
+        result.queried_variants[depth] = variants;
         var next_step = try resolveNextAncestorHop(
             io,
             dir,
             allocator,
             brain_base,
             current,
+            variants,
             budget,
             &hashers,
             result,
@@ -1556,11 +1786,13 @@ fn resolveNextAncestorHop(
     allocator: std.mem.Allocator,
     brain_base: []const u8,
     current: []const u8,
+    variants: VariantSet,
     budget: *ByteBudget,
     hashers: *AncestryHashers,
     result: *Discovery,
 ) !HopResolution {
-    var hint = try peekTranscriptHintsAlloc(io, dir, allocator, brain_base, current, budget);
+    var hint =
+        try peekTranscriptHintsAlloc(io, dir, allocator, brain_base, current, variants, budget);
     defer hint.deinit(allocator);
     result.ancestry_bytes +|= hint.bytes_read;
     hashers.noteHint(current, hint);
@@ -1619,6 +1851,7 @@ pub const ParentStep = struct {
     action: enum { reached_root, ascend, conflict } = .reached_root,
     parent_id: ?[]u8 = null,
     bytes_read: usize = 0,
+    ancestor_opened: usize = 0,
 
     pub fn deinit(self: *ParentStep, allocator: std.mem.Allocator) void {
         freeOpt(allocator, self.parent_id);
@@ -1634,7 +1867,8 @@ pub fn resolveVerifiedParentStepAlloc(
     conv_id: []const u8,
     max_bytes: ?usize,
 ) !ParentStep {
-    var budget = ByteBudget{ .limit = max_bytes };
+    var opened: usize = 0;
+    var budget = ByteBudget{ .limit = max_bytes, .ancestor_opened = &opened };
     var hashers = AncestryHashers{};
     var scratch = Discovery{};
     defer scratch.deinit(allocator);
@@ -1644,6 +1878,7 @@ pub fn resolveVerifiedParentStepAlloc(
         allocator,
         brain_base,
         conv_id,
+        .empty,
         &budget,
         &hashers,
         &scratch,
@@ -1659,6 +1894,7 @@ pub fn resolveVerifiedParentStepAlloc(
         },
         .parent_id = parent,
         .bytes_read = scratch.ancestry_bytes,
+        .ancestor_opened = opened,
     };
 }
 
@@ -1734,6 +1970,7 @@ fn peekTranscriptHintsAlloc(
     allocator: std.mem.Allocator,
     brain_base: []const u8,
     conv_id: []const u8,
+    variants: VariantSet,
     budget: *ByteBudget,
 ) !TranscriptHint {
     var logs_dir = switch (try openCanonicalSubdirChain(
@@ -1750,15 +1987,16 @@ fn peekTranscriptHintsAlloc(
     defer logs_dir.close(io);
     var saw_non_regular = false;
     var first_non_regular_mt: ?i128 = null;
-    for (transcript_variants) |name| {
-        switch (try openRegularInPinnedDir(io, logs_dir, name)) {
+    for (transcript_variants, 0..) |name, index| {
+        if (variants.count() != 0 and !variants.isSet(index)) continue;
+        switch (try openRegularInPinnedDir(io, logs_dir, name, budget.ancestor_opened)) {
             .absent => continue,
             .non_regular => |mt| {
                 saw_non_regular = true;
                 if (first_non_regular_mt == null) first_non_regular_mt = mt;
                 continue;
             },
-            .unreadable => |mt| return .{ .kind = .unreadable, .mtime_ns = mt },
+            .unreadable => |failure| return .{ .kind = .unreadable, .mtime_ns = failure.mtime_ns },
             .opened => |o| {
                 defer o.file.close(io);
                 return try readFirstRecordHintsAlloc(
@@ -1810,10 +2048,17 @@ const HeaderLineReader = struct {
             const total_rem = total_lim -| self.bytes_consumed;
             want = @min(want, total_rem +| 1);
         }
-        const n = try self.reader.readSliceShort(self.buf[0..want]);
+        var writer = std.Io.Writer.fixed(self.buf[0..want]);
+        while (writer.end == 0) {
+            _ = self.reader.stream(&writer, .limited(want)) catch |err| switch (err) {
+                error.EndOfStream => return 0,
+                error.ReadFailed => return err,
+                error.WriteFailed => unreachable,
+            };
+        }
         self.start = 0;
-        self.end = n;
-        return n;
+        self.end = writer.end;
+        return writer.end;
     }
 
     fn nextLineAlloc(
@@ -2095,17 +2340,27 @@ pub fn parentTranscriptPresent(
     parent_id: []const u8,
     admission: ?*const core.Admission,
 ) !bool {
-    const set = admission orelse return false;
     const brain_base = layout.brain_base orelse return false;
-    for (transcript_variants) |name| {
+    return (try admittedVariants(allocator, brain_base, parent_id, admission)).count() != 0;
+}
+
+fn admittedVariants(
+    allocator: std.mem.Allocator,
+    brain_base: []const u8,
+    parent_id: []const u8,
+    admission: ?*const core.Admission,
+) !VariantSet {
+    const set = admission orelse return .empty;
+    var variants: VariantSet = .empty;
+    for (transcript_variants, 0..) |name, index| {
         const p = try std.fs.path.join(
             allocator,
             &.{ brain_base, parent_id, ".system_generated", "logs", name },
         );
         defer allocator.free(p);
-        if (set.admits(p)) return true;
+        if (set.admits(p)) variants.set(index);
     }
-    return false;
+    return variants;
 }
 
 pub fn digestOfSha256(hasher: *std.crypto.hash.sha2.Sha256) [71]u8 {
@@ -2154,6 +2409,170 @@ test "antigravity path identity, file URI decoder, and pbtxt title parser" {
     )).?;
     defer allocator.free(title);
     try std.testing.expectEqualStrings("Audit \"seq\"\nline2", title);
+}
+
+test "antigravity metadata normalizes both workspace tiers after decoding exactly once" {
+    const allocator = std.testing.allocator;
+    const child = "20000000-0000-4000-8000-000000000002";
+    const path = "/brain/10000000-0000-4000-8000-000000000001/" ++
+        ".system_generated/logs/transcript_full.jsonl";
+    const prefix = "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"invoke_subagent\",\"args\":{}}]}\n" ++
+        "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"GENERIC\",\"status\":\"DONE\"," ++
+        "\"content\":";
+    const paths = [_][]const u8{ "/work/a/%2e%2e/b", "/work/a/../b/", "/work%2Fa%2F.%2E//./b" };
+    for ([_][]const u8{ "file://", "file://localhost" }) |scheme| {
+        for (paths) |suffix| {
+            const sidecar = try allocator.print(
+                "{{\"conversationId\":\"{s}\",\"workspaceUris\":[\"{s}{s}\"]}}",
+                .{ child, scheme, suffix },
+            );
+            defer allocator.free(sidecar);
+            var info = (try parseSubagentSidecarAlloc(allocator, sidecar)).?;
+            defer info.deinit(allocator);
+            const body = try allocator.print("{s}{f}}}\n", .{
+                prefix, std.json.fmt(sidecar, .{}),
+            });
+            defer allocator.free(body);
+            var trace = try core.parseSessionTraceBytes(std.testing.io, allocator, path, body, 0, .{
+                .as_of_ns = 0,
+            });
+            defer trace.deinit(allocator);
+            try std.testing.expectEqualStrings("/work/b", info.cwd.?);
+            try std.testing.expectEqualStrings("/work/b", trace.session.cwd.?);
+        }
+    }
+    const literal = (try decodeFileUriAlloc(allocator, "file:///../a/%252E%252E/b")).?;
+    defer allocator.free(literal);
+    try std.testing.expectEqualStrings("/a/%2E%2E/b", literal);
+}
+
+test "antigravity metadata preserves protobuf strings across escapes and quoted parts" {
+    const allocator = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "Caf\\u00e9", "Café" },
+        .{ "Caf\\303\\251", "Café" },
+        .{ "Caf\\xC3\\Xa9", "Café" },
+        .{ "\\a\\b\\f\\n\\r\\t\\v\\?", "\x07\x08\x0c\n\r\t\x0b?" },
+        .{ "\\x3z\\x213\\7Z\\1234", "\x03z!3\x07ZS4" },
+        .{ "\\U0001F680", "🚀" },
+        .{ "\\uD83D\\uDE80", "🚀" },
+        .{ "\\U0010ffff", "\u{10ffff}" },
+        .{ "\\\"\\'\\\\", "\"'\\" },
+        .{ "", "" },
+    };
+    for (cases) |case| {
+        for ([_][]const u8{ "\"", "'" }) |quote| {
+            const pbtxt = try allocator.print(
+                "title: {0s}{1s}{0s} # continue\n '!'",
+                .{ quote, case[0] },
+            );
+            defer allocator.free(pbtxt);
+            const title = (try parseAnnotationTitleAlloc(allocator, pbtxt)).?;
+            defer allocator.free(title);
+            const expected = try allocator.print("{s}!", .{case[1]});
+            defer allocator.free(expected);
+            try std.testing.expectEqualStrings(expected, title);
+        }
+    }
+}
+
+test "antigravity metadata only reads a top-level title field" {
+    const allocator = std.testing.allocator;
+    const others = [_][]const u8{
+        "section {\n title: \"nested\" \n}\n",
+        "section: [< title: \"nested\" >, { text: '}#' }]\n",
+        "# title: \"comment\" \nsubtitle: \"other\"\n",
+        "[ext.title]: \"alias\" flags: title; data: '\\xff', ",
+        "id: 'title: \"other\"' ",
+    };
+    for (others) |other| {
+        const absent = try parseAnnotationTitleAlloc(allocator, other);
+        defer freeOpt(allocator, absent);
+        try std.testing.expect(absent == null);
+        const pbtxt = try allocator.print("{s}title # note\n : 'root'; {s}", .{ other, other });
+        defer allocator.free(pbtxt);
+        const title = (try parseAnnotationTitleAlloc(allocator, pbtxt)).?;
+        defer allocator.free(title);
+        try std.testing.expectEqualStrings("root", title);
+    }
+}
+
+test "antigravity metadata distinguishes unreadable titles while retaining annotation facts" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "annotations");
+    const id = "20000000-0000-4000-8000-000000000002";
+    const file = "annotations/" ++ id ++ ".pbtxt";
+    const layout = PathIdentity.read("brain/" ++ id ++ "/.system_generated/logs/transcript.jsonl");
+    const inputs = [_][]const u8{
+        "info: \"hi\"",
+        "title: \"broken",
+        "title: '\xff'",
+        "title: '\\xff'",
+        "title: 3",
+        "title",
+        "title 'x'",
+        "title: '\\q'",
+        "title: '\\x'",
+        "title: '\\400'",
+        "title: 'a\nb'",
+        "title: '\\uD800'",
+        "title: '\\uD800\\u0000'",
+        "title: '\\uDC00'",
+        "title: '\\u1'",
+        "title: '\\U00110000'",
+        "title: 'x' garbage",
+        "title: 'a' title: 'b'",
+        "title: 'ok' '",
+        "title: 'ok' extra {",
+        "title: 'ok' extra { ]",
+    };
+    for (inputs, 0..) |bytes, i| {
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = bytes });
+        const stat = try tmp.dir.statFile(io, file, .{});
+        for ([_]bool{ false, true }) |broken_header| {
+            var facts = if (broken_header)
+                try readHeaderUnreadableDiscovery(io, tmp.dir, allocator, layout, bytes.len)
+            else
+                try readDiscovery(io, tmp.dir, allocator, layout, null, true, bytes.len);
+            defer facts.deinit(allocator);
+            const state: SidecarState = if (i == 0) .parsed else .unreadable;
+            try std.testing.expectEqual(state, facts.annotation_state);
+            try std.testing.expect(facts.title == null);
+            try std.testing.expectEqual(bytes.len, facts.annotation_bytes);
+            try std.testing.expectEqual(digestOf(bytes), facts.annotation_digest);
+            try std.testing.expectEqual(stat.mtime.nanoseconds, facts.annotation_mtime_ns.?);
+        }
+    }
+}
+
+fn exerciseMetadataOom(allocator: std.mem.Allocator, dir: std.Io.Dir) !void {
+    const cwd = (try decodeFileUriAlloc(allocator, "file:///a/b/%2E./c")).?;
+    defer allocator.free(cwd);
+    try std.testing.expectEqualStrings("/a/c", cwd);
+    const id = "20000000-0000-4000-8000-000000000002";
+    const layout = PathIdentity.read("brain/" ++ id ++ "/.system_generated/logs/transcript.jsonl");
+    var facts = try readDiscovery(std.testing.io, dir, allocator, layout, null, true, null);
+    defer facts.deinit(allocator);
+    try std.testing.expectEqualStrings("Café", facts.title.?);
+}
+
+test "antigravity metadata propagates allocation failures through discovery" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "annotations");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "annotations/20000000-0000-4000-8000-000000000002.pbtxt",
+        .data = "title: \"Caf\\u00e9\" other: [{ title: 'ignored' }]",
+    });
+    try @import("test_support").checkAllAllocationFailures(
+        std.testing.allocator,
+        exerciseMetadataOom,
+        .{tmp.dir},
+    );
 }
 
 fn writeZstdSingleFrameAlloc(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
@@ -2787,7 +3206,8 @@ test "cancel in pinned dir and file opens closes handles exactly once" {
     Probe.cancel_file_rp = true;
     var sub = try tmp.dir.openDir(io, "a/b", .{});
     defer sub.close(io);
-    try std.testing.expectError(error.Canceled, openRegularInPinnedDir(cancel_io, sub, "f.json"));
+    const open = openRegularInPinnedDir(cancel_io, sub, "f.json", null);
+    try std.testing.expectError(error.Canceled, open);
     try std.testing.expectEqual(@as(usize, 1), Probe.file_closes);
 }
 
@@ -3531,4 +3951,296 @@ test "an overlong ancestor binds every charged prefix byte and excludes unread s
             try std.testing.expectEqual(digestOfSha256(&expected), digestOfSha256(&actual));
         }
     }
+}
+
+test "bounded discovery retains failed sidecar prefixes and propagates cancellation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bytes: [4098]u8 = @splat('a');
+    try tmp.dir.createDirPath(io, "d");
+    try tmp.dir.writeFile(io, .{ .sub_path = "d/file.json", .data = &bytes });
+    try tmp.dir.createDirPath(io, "annotations");
+    const id = "20000000-0000-4000-8000-000000000002";
+    const layout = PathIdentity.read("brain/" ++ id ++ "/.system_generated/logs/transcript.jsonl");
+    try tmp.dir.writeFile(io, .{ .sub_path = "annotations/" ++ id ++ ".pbtxt", .data = &bytes });
+    const Probe = struct {
+        var fail_at: usize = 0;
+        var failure: std.Io.File.ReadPositionalError = error.InputOutput;
+
+        fn read(
+            ud: ?*anyopaque,
+            file: std.Io.File,
+            data: []const []u8,
+            offset: u64,
+        ) std.Io.File.ReadPositionalError!usize {
+            if (offset >= fail_at) return failure;
+            const n = @min(data[0].len, fail_at - @as(usize, @intCast(offset)));
+            return std.testing.io.vtable.fileReadPositional(ud, file, &.{data[0][0..n]}, offset);
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.fileReadPositional = Probe.read;
+    const fault: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    Probe.failure = error.InputOutput;
+    for ([_]usize{ 1, 4095, 4096, 4097 }) |len| {
+        Probe.fail_at = len;
+        var budget = ByteBudget{ .used = 2, .limit = bytes.len + 2 };
+        var result = try readBoundedFileInChain(
+            fault,
+            tmp.dir,
+            allocator,
+            ".",
+            &.{"d"},
+            "file.json",
+            &budget,
+        );
+        defer result.deinit(allocator);
+        try std.testing.expectEqual(SidecarState.unreadable, result.state);
+        try std.testing.expect(result.bytes == null);
+        try std.testing.expectEqual(len, result.bytes_read);
+        try std.testing.expectEqual(digestOf(bytes[0..len]), result.digest);
+        try std.testing.expectEqual(len + 2, budget.used);
+        try std.testing.expectError(error.SessionInputByteBoundExceeded, budget.charge(bytes.len));
+        var facts = try readHeaderUnreadableDiscovery(fault, tmp.dir, allocator, layout, bytes.len);
+        defer facts.deinit(allocator);
+        try std.testing.expectEqual(SidecarState.unreadable, facts.annotation_state);
+        try std.testing.expectEqual(len, facts.annotation_bytes);
+        try std.testing.expectEqual(digestOf(bytes[0..len]), facts.annotation_digest);
+    }
+    Probe.failure = error.Canceled;
+    var budget: ByteBudget = .{};
+    try std.testing.expectError(
+        error.Canceled,
+        readBoundedFileInChain(fault, tmp.dir, allocator, ".", &.{"d"}, "file.json", &budget),
+    );
+}
+
+test "bounded discovery binds the first excess byte on sidecar growth" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var bytes: [sidecar_bytes_max + 2]u8 = @splat('a');
+    bytes[sidecar_bytes_max] = 'b';
+    try tmp.dir.createDirPath(io, "d");
+    try tmp.dir.writeFile(io, .{ .sub_path = "d/file.pbtxt", .data = &bytes });
+    const Probe = struct {
+        var first: bool = true;
+
+        fn stat(ud: ?*anyopaque, file: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
+            var result = try std.testing.io.vtable.fileStat(ud, file);
+            if (first) result.size = sidecar_bytes_max;
+            first = false;
+            return result;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.fileStat = Probe.stat;
+    const growth: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    Probe.first = true;
+    var budget = ByteBudget{ .limit = sidecar_bytes_max + 1 };
+    var result = try readBoundedFileInChain(
+        growth,
+        tmp.dir,
+        allocator,
+        ".",
+        &.{"d"},
+        "file.pbtxt",
+        &budget,
+    );
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(SidecarState.unreadable, result.state);
+    try std.testing.expectEqual(sidecar_bytes_max + 1, budget.used);
+    try std.testing.expectEqual(budget.used, result.bytes_read);
+    try std.testing.expectEqual(digestOf(bytes[0..budget.used]), result.digest);
+    Probe.first = true;
+    var tight = ByteBudget{ .limit = sidecar_bytes_max };
+    try std.testing.expectError(
+        error.SessionInputByteBoundExceeded,
+        readBoundedFileInChain(growth, tmp.dir, allocator, ".", &.{"d"}, "file.pbtxt", &tight),
+    );
+}
+
+test "bounded discovery accounts for decoded ancestor bytes before a truncated frame" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = "transcript.jsonl.zst";
+    const complete = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\"," ++
+        "\"type\":\"USER_INPUT\",\"status\":\"DONE\"}\n";
+    for ([_][]const u8{ "\nabc", "\nabd", complete }) |prefix| {
+        const frame = try writeZstdSingleFrameAlloc(allocator, prefix);
+        defer allocator.free(frame);
+        const joined = try std.mem.concat(allocator, u8, &.{ frame, "\x28\xb5\x2f" });
+        defer allocator.free(joined);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = joined });
+        const file = try tmp.dir.openFile(io, path, .{});
+        defer file.close(io);
+        var budget = ByteBudget{ .limit = 1024 };
+        var hint = try readFirstRecordHintsAlloc(io, allocator, path, file, 0, &budget);
+        defer hint.deinit(allocator);
+        try std.testing.expectEqual(prefix.len, budget.used);
+        try std.testing.expectEqual(prefix.len, hint.bytes_read);
+        var expected = std.crypto.hash.sha2.Sha256.init(.{});
+        hashFramedSlice(&expected, 'V', path);
+        if (prefix[prefix.len - 1] == '\n') {
+            try std.testing.expect(hint.kind == .user_input);
+            hashFramedSlice(&expected, 'N', prefix[0 .. prefix.len - 1]);
+        } else {
+            try std.testing.expect(hint.kind == .unreadable);
+            hashFramedSlice(&expected, 'N', "");
+            hashFramedSlice(&expected, 'P', prefix[1..]);
+            hashFramedSlice(&expected, 'X', "InvalidCompressedSession");
+        }
+        try std.testing.expectEqual(digestOfSha256(&expected), hint.digest);
+    }
+}
+
+test "Antigravity discovery binds each ancestor to its admitted transcript variant" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = "66000000-0000-4000-8000-000000000011";
+    const mid = "66000000-0000-4000-8000-000000000012";
+    const leaf = "66000000-0000-4000-8000-000000000013";
+    try writeThreeLevelStub(io, tmp.dir, allocator, root, mid, leaf);
+    const root_log = "brain/" ++ root ++ "/.system_generated/logs/transcript_full.jsonl";
+    const plain = "brain/" ++ mid ++ "/.system_generated/logs/transcript_full.jsonl";
+    const zipped = plain ++ ".zst";
+    const compact = "brain/" ++ mid ++ "/.system_generated/logs/transcript.jsonl";
+    const path = "brain/" ++ leaf ++ "/.system_generated/logs/transcript_full.jsonl";
+    const msg = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"[Message] sender=";
+    const suffix = " content=go\"}\n";
+    const middle = msg ++ root ++ suffix;
+    const bytes = try writeZstdSingleFrameAlloc(allocator, middle);
+    defer allocator.free(bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = zipped, .data = bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = compact, .data = middle });
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = msg ++ mid ++ suffix });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = plain,
+        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+            "\"status\":\"DONE\"}\n",
+    });
+    var old = try core.parseSessionTrace(io, tmp.dir, allocator, path, .{});
+    defer old.deinit(allocator);
+    try std.testing.expectEqualStrings(mid, old.session.root_session_id.?);
+    for ([_][]const u8{ zipped, compact }) |selected| {
+        var admission = try core.Admission.initAlloc(allocator, &.{ root_log, selected, path });
+        defer admission.deinit(allocator);
+        const options = core.TraceParseOptions{ .admission = &admission };
+        var fresh = try core.parseSessionTrace(io, tmp.dir, allocator, path, options);
+        defer fresh.deinit(allocator);
+        try std.testing.expectEqualStrings(root, fresh.session.root_session_id.?);
+        try std.testing.expect(!fresh.session.lineage_conflict);
+        var replay = options;
+        replay.antigravity_discovery = &old.antigravity_discovery.?;
+        var changed = try core.parseSessionTrace(io, tmp.dir, allocator, path, replay);
+        defer changed.deinit(allocator);
+        try std.testing.expectEqualStrings(root, changed.session.root_session_id.?);
+        try std.testing.expectEqual(
+            fresh.antigravity_discovery_bytes,
+            changed.antigravity_discovery_bytes,
+        );
+        replay.antigravity_discovery = &changed.antigravity_discovery.?;
+        var hit = try core.parseSessionTrace(io, tmp.dir, allocator, path, replay);
+        defer hit.deinit(allocator);
+        try std.testing.expectEqual(0, hit.antigravity_discovery_bytes);
+        try std.testing.expectEqualStrings(root, hit.session.root_session_id.?);
+    }
+}
+
+test "Antigravity discovery reports a missing or corrupt selected ancestor despite a plain log" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = "66000000-0000-4000-8000-000000000031";
+    const mid = "66000000-0000-4000-8000-000000000032";
+    const leaf = "66000000-0000-4000-8000-000000000033";
+    try writeThreeLevelStub(io, tmp.dir, allocator, root, mid, leaf);
+    const root_log = "brain/" ++ root ++ "/.system_generated/logs/transcript_full.jsonl";
+    const mid_log = "brain/" ++ mid ++ "/.system_generated/logs/transcript_full.jsonl";
+    const path = "brain/" ++ leaf ++ "/.system_generated/logs/transcript_full.jsonl";
+    const msg = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"[Message] sender=";
+    const suffix = " content=go\"}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = mid_log, .data = msg ++ root ++ suffix });
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = msg ++ mid ++ suffix });
+    var initial = try core.Admission.initAlloc(allocator, &.{ root_log, mid_log, path });
+    defer initial.deinit(allocator);
+    var clean = try core.parseSessionTrace(io, tmp.dir, allocator, path, .{
+        .admission = &initial,
+    });
+    defer clean.deinit(allocator);
+    try std.testing.expect(!clean.session.lineage_conflict);
+    const selected = root_log ++ ".zst";
+    var admission = try core.Admission.initAlloc(allocator, &.{ selected, mid_log, path });
+    defer admission.deinit(allocator);
+    for ([_]bool{ false, true }) |corrupt| {
+        if (corrupt) try tmp.dir.writeFile(io, .{ .sub_path = selected, .data = "broken" });
+        var trace = try core.parseSessionTrace(io, tmp.dir, allocator, path, .{
+            .admission = &admission,
+            .antigravity_discovery = &clean.antigravity_discovery.?,
+        });
+        defer trace.deinit(allocator);
+        try std.testing.expect(trace.session.lineage_conflict);
+        try std.testing.expectEqualStrings(mid, trace.session.control_parent_session_id.?);
+        try std.testing.expectEqual(!corrupt, trace.antigravity_limitations.worker_parent_missing);
+        try std.testing.expectEqual(corrupt, trace.antigravity_limitations.worker_parent_unread);
+    }
+}
+
+test "Antigravity discovery keeps worker evidence when a sibling disappears" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = "66000000-0000-4000-8000-000000000021";
+    const child = "66000000-0000-4000-8000-000000000022";
+    const folder = "brain/" ++ parent ++ "/.system_generated/subagents";
+    const path = "brain/" ++ child ++ "/.system_generated/logs/transcript_full.jsonl";
+    const msg = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"no sender\"}\n";
+    try tmp.dir.createDirPath(io, folder);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = folder ++ "/" ++ child ++ ".json",
+        .data = "{\"conversationId\":\"" ++ child ++ "\"}\n",
+    });
+    const Probe = struct {
+        var seen: usize = 0;
+
+        fn stat(
+            ud: ?*anyopaque,
+            dir: std.Io.Dir,
+            name: []const u8,
+            options: std.Io.Dir.StatFileOptions,
+        ) std.Io.Dir.StatFileError!std.Io.File.Stat {
+            if (std.mem.eql(u8, name, child ++ ".json")) {
+                seen += 1;
+                if (seen == 2) return error.FileNotFound;
+            }
+            return std.testing.io.vtable.dirStatFile(ud, dir, name, options);
+        }
+    };
+    Probe.seen = 0;
+    var vtable = io.vtable.*;
+    vtable.dirStatFile = Probe.stat;
+    const race = std.Io{ .userdata = io.userdata, .vtable = &vtable };
+    var trace = try core.parseSessionTraceBytes(race, allocator, path, msg, 0, .{
+        .sidecar_dir = tmp.dir,
+    });
+    defer trace.deinit(allocator);
+    try std.testing.expectEqual(2, Probe.seen);
+    try std.testing.expect(trace.session.is_external_worker);
+    try std.testing.expect(trace.session.lineage_conflict);
+    try std.testing.expect(trace.session.root_session_id == null);
+    try std.testing.expect(trace.session.control_parent_session_id == null);
+    try std.testing.expect(trace.antigravity_limitations.worker_parent_unread);
+    try std.testing.expect(trace.antigravity_discovery.?.ancestry_digest != null);
 }

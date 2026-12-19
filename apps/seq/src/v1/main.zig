@@ -79,6 +79,7 @@ const ObserveArgs = struct {
     parameter_specs: []const []const u8,
     format: Format,
     resolved_root: ?[]const u8 = null,
+    antigravity_roots: ?seq.antigravity_native.Roots = null,
     resolved_archive_root: ?[]const u8 = null,
     as_of_ms: i64 = 0,
 
@@ -107,7 +108,42 @@ const ObserveArgs = struct {
         options.max_input_bytes = max_input_bytes;
         return options;
     }
+
+    fn resolveRoots(
+        self: *ObserveArgs,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        dir: std.Io.Dir,
+    ) !void {
+        try self.selection().validateText();
+        if (self.selectors.path != null) return;
+        try validateDefaultObservationRootUtf8(allocator, self, io, dir);
+        if (self.selectors.root == null and self.selectors.source == .antigravity) {
+            self.antigravity_roots = try seq.antigravity_native.resolveRootsAlloc(
+                allocator,
+                self.selectors.environment,
+                io,
+                dir,
+            );
+            self.resolved_root = self.antigravity_roots.?.display_root;
+            self.selectors.antigravity_brains = self.antigravity_roots.?.brain_roots;
+        } else {
+            self.resolved_root = try resolveObservationRootAlloc(allocator, self, io, dir);
+            if (observesCodexDefaultRoot(self)) {
+                self.resolved_archive_root = try seq.native.archiveRootAlloc(
+                    allocator,
+                    self.resolved_root.?,
+                );
+            }
+        }
+        try self.selection().validateText();
+    }
+
     fn deinit(self: *ObserveArgs, allocator: std.mem.Allocator) void {
+        if (self.antigravity_roots) |*roots| {
+            roots.deinit(allocator);
+        } else if (self.resolved_root) |root| allocator.free(root);
+        if (self.resolved_archive_root) |root| allocator.free(root);
         allocator.free(self.input_specs);
         allocator.free(self.parameter_specs);
         self.* = undefined;
@@ -812,20 +848,7 @@ fn emitValidatedGraphObservation(
         bindings,
         args.projection,
     );
-    try args.selection().validateText();
-    const resolved_root = if (args.selectors.path == null) blk: {
-        try validateDefaultObservationRootUtf8(allocator, args, io, dir);
-        break :blk try resolveObservationRootAlloc(allocator, args, io, dir);
-    } else null;
-    defer if (resolved_root) |root| allocator.free(root);
-    args.resolved_root = resolved_root;
-    const archive_root = if (resolved_root != null and observesCodexDefaultRoot(args))
-        try seq.native.archiveRootAlloc(allocator, resolved_root.?)
-    else
-        null;
-    defer if (archive_root) |root| allocator.free(root);
-    args.resolved_archive_root = archive_root;
-    try args.selection().validateText();
+    try args.resolveRoots(allocator, io, dir);
     return emitGraphObservation(io, dir, allocator, args, context, bindings);
 }
 
@@ -851,20 +874,9 @@ fn emitLinearObservation(
         }
         try validateSelectedSelectors(&context.definition_plan, args.selectors);
     }
-    try args.selection().validateText();
-    const resolved_root = if (program.source == .physical and args.selectors.path == null) blk: {
-        try validateDefaultObservationRootUtf8(allocator, args, io, dir);
-        break :blk try resolveObservationRootAlloc(allocator, args, io, dir);
-    } else null;
-    defer if (resolved_root) |root| allocator.free(root);
-    args.resolved_root = resolved_root;
-    const archive_root = if (resolved_root != null and observesCodexDefaultRoot(args))
-        try seq.native.archiveRootAlloc(allocator, resolved_root.?)
-    else
-        null;
-    defer if (archive_root) |root| allocator.free(root);
-    args.resolved_archive_root = archive_root;
-    try args.selection().validateText();
+    if (program.source == .physical) {
+        try args.resolveRoots(allocator, io, dir);
+    } else try args.selection().validateText();
     return emitObservation(
         io,
         dir,
@@ -1322,17 +1334,6 @@ fn bindGraphSelectionRoot(
     graph.selection_archive_override = archive;
 }
 
-fn singlePathListAlloc(
-    allocator: std.mem.Allocator,
-    path: []const u8,
-) !std.ArrayList([]u8) {
-    var single: std.ArrayList([]u8) = .empty;
-    errdefer seq.native.freePaths(allocator, &single);
-    try single.ensureUnusedCapacity(allocator, 1);
-    single.appendAssumeCapacity(try allocator.dupe(u8, path));
-    return single;
-}
-
 fn resolveGraphPaths(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1350,31 +1351,29 @@ fn resolveGraphPaths(
     }
     const allow_agy = args.selectors.root == null and
         (args.selectors.source == null or args.selectors.source == .antigravity);
-    const canonical_agy_path: ?[]const u8 = if (args.selectors.path) |p|
-        if (allow_agy and seq.native.antigravityBrainBase(p) != null) p else null
-    else
-        null;
-    if (canonical_agy_path == null and allow_agy) {
-        if (args.selectors.path) |selected_path| {
-            try args.selection().validateText();
-            try seq.native.verifyCanonicalAntigravityPath(allocator, io, dir, selected_path);
+    if (args.selectors.path) |path| {
+        std.debug.assert(std.fs.path.isAbsolute(path));
+        try args.selection().validateText();
+        if (allow_agy) {
+            const family = try seq.native.antigravityFamilyPathsAlloc(
+                allocator,
+                io,
+                dir,
+                path,
+                discovery,
+            );
+            if (family) |matched| {
+                var paths = matched;
+                errdefer seq.native.freePaths(allocator, &paths);
+                if (graph) |g| try bindGraphSelectionRoot(io, dir, args, g, path);
+                return paths;
+            }
         }
     }
-    if (graph) |g| try bindGraphSelectionRoot(io, dir, args, g, canonical_agy_path);
-    if (canonical_agy_path) |selected_path| {
-        if (try seq.native.antigravityFamilyPathsAlloc(
-            allocator,
-            io,
-            dir,
-            selected_path,
-            discovery,
-        )) |admitted| return admitted;
-        return singlePathListAlloc(allocator, selected_path);
-    }
-    if (args.selectors.path) |selected_path| {
-        std.debug.assert(std.fs.path.isAbsolute(selected_path));
-        if (!allow_agy) {
-            try seq.native.verifyCanonicalAntigravityPath(allocator, io, dir, selected_path);
+    if (graph) |g| try bindGraphSelectionRoot(io, dir, args, g, null);
+    if (!allow_agy) {
+        if (args.selectors.path) |path| {
+            try seq.native.verifyCanonicalAntigravityPath(allocator, io, dir, path);
         }
     }
     var corpus_selectors = graphDiscoverySelectors(args);
@@ -1763,6 +1762,25 @@ const StreamingParseTask = struct {
         };
     }
 
+    fn validateReopened(
+        self: *const StreamingParseTask,
+        result: seq.trace_adapter.SelectedParse,
+    ) !void {
+        const parsed = result.parsed orelse {
+            if (self.options.antigravity_discovery != null) return error.ObservationSourceChanged;
+            return;
+        };
+        if (parsed.trace.source != .antigravity) {
+            if (self.options.antigravity_discovery != null) return error.ObservationSourceChanged;
+            return;
+        }
+        if (self.repo) |repo| {
+            if (!seq.trace_adapter.pathMatchesRepo(parsed.trace.session.cwd, repo)) {
+                return error.ObservationSourceChanged;
+            }
+        }
+    }
+
     fn deinit(self: *StreamingParseTask) void {
         if (self.selected) |*selected| {
             if (selected.parsed) |*parsed| parsed.deinit(self.allocator);
@@ -1796,6 +1814,7 @@ const DiscoveredSessions = struct {
             .indices = .init(allocator),
         };
         errdefer result.deinit(allocator);
+        options.antigravity_ancestor_opened = &result.extra_opened;
         for (paths, result.items, 0..) |path, *item, index| {
             item.* = .{
                 .path_index = index,
@@ -1831,6 +1850,7 @@ const DiscoveredSessions = struct {
             if (item.identity.source != .antigravity) continue;
             if (!item.identity.repo_matches or item.identity.cwd_known) continue;
             var options = graph.args.traceOptions(bound);
+            options.antigravity_ancestor_opened = &self.extra_opened;
             options.admission = admission;
             if (item.identity.claude_discovery) |*facts| options.claude_discovery = facts;
             if (item.identity.antigravity_discovery) |*facts| options.antigravity_discovery = facts;
@@ -2171,6 +2191,7 @@ const StreamingGraphState = struct {
         var selected = task.selected orelse return error.ObservationPhysicalParseMissing;
         task.selected = null;
         defer if (selected.parsed) |*parsed| parsed.deinit(task.allocator);
+        try task.validateReopened(selected);
         try recordTraceRead(&self.metrics, selected);
         self.metrics.discovery_bytes -= selected.cached_discovery_bytes;
         self.metrics.bytes_read -= selected.cached_discovery_bytes;
@@ -2989,14 +3010,20 @@ fn recordTraceRead(metrics: *PhysicalMetrics, selected: seq.trace_adapter.Select
         if (selected.parsed == null) metrics.discovery_opened += 1;
     }
     try recordDiscoveryBytes(metrics, selected.discovery_bytes_read);
+    try recordDiscoveryOpens(metrics, selected.ancestor_opened);
+}
+
+fn recordDiscoveryOpens(metrics: *PhysicalMetrics, opened: usize) !void {
+    metrics.opened = std.math.add(usize, metrics.opened, opened) catch
+        return error.ObservationMetricOverflow;
+    metrics.discovery_opened = std.math.add(usize, metrics.discovery_opened, opened) catch
+        return error.ObservationMetricOverflow;
 }
 
 fn recordFamilyDiscovery(metrics: *PhysicalMetrics, family: seq.native.DiscoveryReads) !void {
     try recordDiscoveryBytes(metrics, family.bytes);
-    metrics.opened = std.math.add(usize, metrics.opened, family.opened) catch
-        return error.ObservationMetricOverflow;
-    metrics.discovery_opened = std.math.add(usize, metrics.discovery_opened, family.opened) catch
-        return error.ObservationMetricOverflow;
+    try recordDiscoveryOpens(metrics, family.opened);
+    try recordDiscoveryOpens(metrics, family.ancestor_opened);
     metrics.claude.workflow_journals_excluded = std.math.add(
         usize,
         metrics.claude.workflow_journals_excluded,
@@ -5925,6 +5952,111 @@ test "streaming graph observation rejects mixed-adapter unread seeds under sessi
     );
 }
 
+const TranscriptFamily = struct {
+    const root = "92000000-0000-4000-8000-000000000001";
+    const mid = "92000000-0000-4000-8000-000000000002";
+    const leaf = "92000000-0000-4000-8000-000000000003";
+    const ids = [_][]const u8{ root, mid, leaf };
+    const suffix = "/.system_generated/logs/transcript_full.jsonl";
+    const first = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"hi\"}\n";
+
+    fn write(dir: std.Io.Dir, path: []const u8, data: []const u8) !void {
+        try dir.createDirPath(std.testing.io, std.fs.path.dirname(path).?);
+        try dir.writeFile(std.testing.io, .{ .sub_path = path, .data = data });
+    }
+
+    fn generate(dir: std.Io.Dir) ![ids.len]usize {
+        var bytes: [ids.len]usize = undefined;
+        try write(dir, "brain/" ++ root ++ suffix, first);
+        bytes[0] = first.len;
+        inline for (1..ids.len) |i| {
+            const parent = ids[i - 1];
+            const child = ids[i];
+            const side = "{\"conversationId\":\"" ++ child ++
+                "\",\"workspaceUris\":[\"file:///repo\"]}\n";
+            const line = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+                "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ parent ++
+                " content=x\"}\n";
+            const base = "brain/" ++ parent ++ "/.system_generated/subagents/";
+            try write(dir, base ++ child ++ ".json", side);
+            try write(dir, "brain/" ++ child ++ suffix, line);
+            bytes[i] = bytes[i - 1] + side.len + line.len;
+        }
+        return bytes;
+    }
+
+    fn check(run: *const ObservationExecution, corpus: usize, extra: usize, bytes: usize) !void {
+        try std.testing.expectEqual(corpus, run.corpus_files);
+        try std.testing.expectEqual(corpus + extra, run.files_opened);
+        try std.testing.expectEqual(extra, run.discovery_files_opened);
+        try std.testing.expectEqual(bytes, run.bytes_read - run.discovery_bytes_read);
+    }
+};
+
+test "Antigravity counts each ancestor open across selection, rejection and streaming reuse" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const tree = TranscriptFamily;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    const sizes = try tree.generate(dir);
+    const total = sizes[0] + sizes[1] + sizes[2];
+    try dir.writeFile(io, .{ .sub_path = "linear.json", .data = phase0_sessions_def });
+    try dir.writeFile(io, .{ .sub_path = "graph.json", .data = phase0_lineage_repo_def });
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var linear = try loadDefinition(io, dir, a, &env, "linear.json", .{});
+    defer linear.deinit(a);
+    var graph = try loadDefinition(io, dir, a, &env, "graph.json", .{});
+    defer graph.deinit(a);
+    const bindings = &empty_test_bindings;
+    var program = try seq.execution.compile(
+        a,
+        &linear.definition_plan,
+        &linear.native_plan,
+        bindings,
+        "rows",
+    );
+    defer program.deinit(a);
+    var out: [10]seq.execution.Value = undefined;
+    inline for (tree.ids, 0..) |id, depth| {
+        const path = "brain/" ++ id ++ tree.suffix;
+        const args = testObservation(.{ .path = path, .environment = &env });
+        linear.definition_plan.bounds.max_input_bytes = sizes[depth];
+        var selected = try executeObservation(io, dir, a, &args, &linear, &program, &out);
+        defer selected.deinit(a);
+        try tree.check(&selected, 1, depth, sizes[depth]);
+    }
+    const schedule = (try seq.relation_graph.streamingLineagePlan(
+        a,
+        &graph.definition_plan,
+        &graph.native_plan,
+        "rows",
+    )).?;
+    graph.definition_plan.bounds.max_input_bytes = total;
+    for ([_]?[]const u8{ null, "/other" }) |repo| {
+        const args = testObservation(.{ .root = "brain", .repo = repo, .environment = &env });
+        const corpus: usize = if (repo == null) 3 else 0;
+        const bytes = if (repo == null) total else 0;
+        var full = try executeMaterializedGraphObservation(io, dir, a, &args, &graph, bindings);
+        defer full.deinit(a);
+        try tree.check(&full, corpus, 6 - corpus, bytes);
+        var streamed = try executeStreamingGraphObservation(
+            io,
+            dir,
+            a,
+            &args,
+            &graph,
+            bindings,
+            schedule,
+        );
+        defer streamed.deinit(a);
+        try tree.check(&streamed, corpus, if (repo == null) 6 else 7, bytes);
+    }
+}
+
 const CachedAdmission = struct {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -6057,5 +6189,74 @@ test "README max_input_bytes and discovery stats charge admitted Antigravity met
         };
         errdefer std.debug.print("cached admission seed {d}\n", .{seed});
         try CachedAdmission.check(tmp.dir, seed, count, repo);
+    }
+}
+
+test "physical and graph discovery use the roots bound to observation selection" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(home);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", home);
+    const first = ".gemini/antigravity/brain";
+    const second = ".gemini/antigravity-cli/brain";
+    var args = testObservation(.{ .environment = &env, .source = .antigravity });
+    defer args.deinit(allocator);
+    try tmp.dir.createDirPath(io, first);
+    try args.resolveRoots(allocator, io, tmp.dir);
+    try std.testing.expect(std.mem.endsWith(u8, args.selection().root.?, first));
+    try tmp.dir.createDirPath(io, second);
+    const name = "/91000000-0000-4000-8000-000000000001.jsonl";
+    try tmp.dir.writeFile(io, .{ .sub_path = second ++ name, .data = CachedAdmission.body });
+    var reads = seq.native.DiscoveryReads{};
+    var linear = try resolvePhysicalPaths(allocator, io, tmp.dir, &args, &reads);
+    defer seq.native.freePaths(allocator, &linear);
+    try std.testing.expectEqual(0, linear.items.len);
+    var graph = try resolveGraphPaths(allocator, io, tmp.dir, &args, false, &reads, null);
+    defer seq.native.freePaths(allocator, &graph);
+    try std.testing.expectEqual(0, graph.items.len);
+    var fresh = testObservation(.{ .environment = &env, .source = .antigravity });
+    defer fresh.deinit(allocator);
+    try fresh.resolveRoots(allocator, io, tmp.dir);
+    var both = try resolvePhysicalPaths(allocator, io, tmp.dir, &fresh, &reads);
+    defer seq.native.freePaths(allocator, &both);
+    try std.testing.expectEqual(1, both.items.len);
+}
+
+test "streaming rechecks deferred workspace membership on reopened transcripts" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "annotations");
+    _ = try CachedAdmission.generate(tmp.dir, 1, 0);
+    const relative = "brain/91000000-0000-4000-8000-000000000001/" ++
+        ".system_generated/logs/transcript_full.jsonl";
+    const path = try tmp.dir.realPathFileAlloc(io, relative, allocator);
+    defer allocator.free(path);
+    for ([_][]const u8{ "/repo-a", "/repo-b" }) |repo| {
+        var task = StreamingParseTask{
+            .io = io,
+            .dir = tmp.dir,
+            .allocator = allocator,
+            .path = path,
+            .relation = .sessions,
+            .options = .{ .max_input_bytes = 4096, .as_of_ns = 0 },
+            .reserved_bytes = 4096,
+            .repo = repo,
+        };
+        defer task.deinit();
+        task.run();
+        if (task.failure) |err| return err;
+        const result = task.selected.?;
+        try std.testing.expect(result.parsed != null);
+        const validation = task.validateReopened(result);
+        if (std.mem.eql(u8, repo, "/repo-a")) {
+            try validation;
+        } else try std.testing.expectError(error.ObservationSourceChanged, validation);
     }
 }

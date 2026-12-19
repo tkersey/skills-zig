@@ -61,6 +61,7 @@ pub const TraceParseOptions = struct {
     ongoing_threshold_secs: i64 = 60,
     as_of_ns: ?i128 = null,
     include_raw: bool = false,
+    implicit_raw: bool = false,
     include_occurrences: bool = true,
     include_occurrence_payloads: bool = true,
     include_token_events: bool = false,
@@ -78,6 +79,7 @@ pub const TraceParseOptions = struct {
     discovery_prefix_exhausted: bool = false,
     claude_discovery: ?*const claude_parser.Discovery = null,
     antigravity_discovery: ?*const antigravity_parser.Discovery = null,
+    antigravity_ancestor_opened: ?*usize = null,
     antigravity_edge_repo_filter: ?[]const u8 = null,
     admission: ?*const Admission = null,
 };
@@ -602,10 +604,7 @@ pub fn parseRawTraceEvent(
             bestTimestamp(root),
     );
     if (classification.format == .antigravity_transcript_jsonl) {
-        event.payload_json = try antigravity_parser.payloadJsonWithoutThinkingAlloc(
-            allocator,
-            root,
-        );
+        event.payload_json = try antigravity_parser.rawPayloadJsonAlloc(allocator, root, trimmed);
     } else if (classification.format == .pi_session_jsonl) {
         event.payload_json = try piPayloadJsonAlloc(allocator, root);
     } else if (root.get("payload")) |payload| {
@@ -688,7 +687,7 @@ pub fn parseSessionTrace(
 ) !CanonicalSessionTrace {
     var sidecar_options = options;
     if (sidecar_options.sidecar_dir == null) sidecar_options.sidecar_dir = dir;
-    const file = try dir.openFile(io, path, .{});
+    const file = try antigravity_discovery.openTranscriptFile(io, dir, path);
     defer file.close(io);
 
     const stat = try file.stat(io);
@@ -1455,7 +1454,7 @@ fn turnContextObject(record: ParsedRecord) ?std.json.ObjectMap {
     return record.payload orelse record.root;
 }
 
-fn isPiStandaloneEntry(root: std.json.ObjectMap) bool {
+pub fn isPiStandaloneEntry(root: std.json.ObjectMap) bool {
     if (isPiSessionHeader(root)) return true;
     const entry_type = stringField(root, "type") orelse return false;
     if (std.mem.eql(u8, entry_type, "message")) {
@@ -2582,7 +2581,7 @@ pub fn parseSessionSummaryTrace(
 ) !CanonicalSessionTrace {
     var sidecar_options = options;
     if (sidecar_options.sidecar_dir == null) sidecar_options.sidecar_dir = dir;
-    const file = try dir.openFile(io, path, .{});
+    const file = try antigravity_discovery.openTranscriptFile(io, dir, path);
     defer file.close(io);
 
     const stat = try file.stat(io);

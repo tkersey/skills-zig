@@ -109,7 +109,7 @@ test "antigravity family expansion is bidirectional from root, worker, and subwo
     defer tmp.cleanup();
     try writeTreeFixture(tmp.dir);
 
-    for ([_][]const u8{ root_rel, worker_rel, sub_rel }) |selected| {
+    for ([_][]const u8{ root_rel, worker_rel, sub_rel }, 0..) |selected, depth| {
         var reads = native.DiscoveryReads{};
         var family = (try native.antigravityFamilyPathsAlloc(
             allocator,
@@ -123,7 +123,8 @@ test "antigravity family expansion is bidirectional from root, worker, and subwo
         try testing.expectEqualStrings(root_rel, family.items[0]);
         try testing.expectEqualStrings(worker_rel, family.items[1]);
         try testing.expectEqualStrings(sub_rel, family.items[2]);
-        try testing.expect(reads.opened >= 1);
+        try testing.expectEqual(1, reads.opened);
+        try testing.expectEqual(depth, reads.ancestor_opened);
     }
 
     try writeFixtureFile(
@@ -544,6 +545,72 @@ test "explicit root time-window pruning probes each Antigravity transcript once"
     defer native.freePaths(allocator, &paths);
     try testing.expectEqual(@as(usize, 3), paths.items.len);
     try testing.expectEqual(@as(usize, 3), reads.opened);
+    try testing.expectEqual(@as(usize, 3), reads.ancestor_opened);
+}
+
+test "Antigravity identity rejection counts an opened handle even before the first read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFixtureFile(tmp.dir, root_rel, fx_root);
+    const Reject = struct {
+        fn realPath(_: ?*anyopaque, _: std.Io.File, _: []u8) std.Io.File.RealPathError!usize {
+            return error.FileNotFound;
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.fileRealPath = Reject.realPath;
+    const io = std.Io{ .userdata = testing.io.userdata, .vtable = &vtable };
+    const open = trace_core.antigravity_discovery.openTranscriptFile;
+    try testing.expectError(error.FileNotFound, open(io, tmp.dir, root_rel));
+    var reads = native.DiscoveryReads{};
+    for ([_][]const u8{ root_rel, worker_rel }) |path| {
+        const result = try antigravity_native.discoverAntigravityIdentity(
+            allocator,
+            io,
+            tmp.dir,
+            path,
+            &reads,
+        );
+        try testing.expect(result == null);
+        try testing.expectEqual(1, reads.opened);
+        try testing.expectEqual(0, reads.ancestor_opened);
+        try testing.expectEqual(0, reads.bytes);
+    }
+}
+
+test "empty and absent Antigravity ancestors cost identical bytes but distinct opens" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+    try writeFixtureFile(tmp.dir, root_rel, "");
+    var previous: ?usize = null;
+    for ([_]usize{ 1, 0 }) |expected| {
+        if (expected == 0) try tmp.dir.deleteFile(testing.io, root_rel);
+        var reads = native.DiscoveryReads{};
+        var identity = (try antigravity_native.discoverAntigravityIdentity(
+            allocator,
+            testing.io,
+            tmp.dir,
+            worker_rel,
+            &reads,
+        )).?;
+        defer identity.deinit(allocator);
+        try testing.expectEqual(1, reads.opened);
+        try testing.expectEqual(expected, reads.ancestor_opened);
+        if (previous) |bytes| try testing.expectEqual(bytes, reads.bytes);
+        previous = reads.bytes;
+        var step = try trace_core.antigravity_discovery.resolveVerifiedParentStepAlloc(
+            testing.io,
+            tmp.dir,
+            allocator,
+            "brain",
+            root_id,
+            0,
+        );
+        defer step.deinit(allocator);
+        try testing.expectEqual(0, step.bytes_read);
+        try testing.expectEqual(expected, step.ancestor_opened);
+    }
 }
 
 test "ancestry edits, moved sidecar, and sidecar byte bounds update digests and fail closed" {
