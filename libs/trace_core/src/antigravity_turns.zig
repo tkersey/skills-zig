@@ -134,21 +134,16 @@ pub fn extractUserRequest(content: []const u8) []const u8 {
 }
 
 pub fn extractSystemMessageSender(content: []const u8) ?[]const u8 {
+    const header = content[0 .. std.mem.indexOf(u8, content, "content=") orelse content.len];
+    const frame = header[0 .. std.mem.indexOf(u8, header, "</SYSTEM_MESSAGE>") orelse header.len];
     const msg_tag = "[Message]";
-    const msg_idx = std.mem.indexOf(u8, content, msg_tag) orelse return null;
-    const after_msg = content[msg_idx + msg_tag.len ..];
-    const header_end = std.mem.indexOf(u8, after_msg, "content=") orelse
-        std.mem.indexOf(u8, after_msg, "</SYSTEM_MESSAGE>") orelse after_msg.len;
-    const header = after_msg[0..header_end];
+    const msg_idx = std.mem.indexOf(u8, frame, msg_tag) orelse return null;
+    var fields = std.mem.tokenizeAny(u8, frame[msg_idx + msg_tag.len ..], " \t\r\n<");
     const key = "sender=";
-    var cursor: usize = 0;
-    while (std.mem.indexOfPos(u8, header, cursor, key)) |idx| {
-        const start = idx + key.len;
-        const rest = header[start..];
-        const end = std.mem.indexOfAny(u8, rest, " \t\r\n<") orelse rest.len;
-        const candidate = rest[0..end];
-        if (claude_parser.isUuid(candidate)) return candidate;
-        cursor = start;
+    while (fields.next()) |field| {
+        if (!std.mem.startsWith(u8, field, key)) continue;
+        const candidate = field[key.len..];
+        return if (claude_parser.isUuid(candidate)) candidate else null;
     }
     return null;
 }
@@ -220,6 +215,10 @@ pub const Machine = struct {
         self.turn_summers.deinit(self.allocator);
     }
 
+    pub fn awaitingResponse(self: *const Machine) bool {
+        return self.state == .awaiting_model or self.state == .awaiting_tools;
+    }
+
     pub fn openTurnPos(self: *const Machine) ?usize {
         if (self.pending_opener != null) return null;
         if (self.state == .idle or self.state == .completed) return null;
@@ -277,9 +276,7 @@ pub const Machine = struct {
         timestamp: ?[]const u8,
         content: ?[]const u8,
     ) !?usize {
-        if (self.state == .awaiting_model or self.state == .awaiting_tools) {
-            return self.current_turn;
-        }
+        if (self.awaitingResponse()) return self.current_turn;
         const text = content orelse return null;
         self.clearPendingOpener();
         const origin: []const u8 = if (extractSystemMessageSender(text) != null)
@@ -300,7 +297,7 @@ pub const Machine = struct {
 
     pub fn onCheckpoint(self: *Machine, quantity: usage.Quantity) ?usize {
         if (self.pending_opener != null) return null;
-        if (self.state != .awaiting_model and self.state != .awaiting_tools) return null;
+        if (!self.awaitingResponse()) return null;
         const pos = self.current_turn orelse return null;
         if (!self.summary) {
             self.trace.turns.items[pos].has_compaction = true;
@@ -352,7 +349,7 @@ pub const Machine = struct {
     }
 
     pub fn onGeneric(self: *Machine, status: []const u8) ?usize {
-        if (self.state == .idle or self.state == .completed or self.state == .errored) return null;
+        if (!self.awaitingResponse()) return null;
         if (std.mem.eql(u8, status, "RUNNING")) self.in_flight_tool = true;
         if (self.pending_tools > 0) {
             self.pending_tools -= 1;
@@ -1156,4 +1153,16 @@ test "content-less SYSTEM_MESSAGE preserves queued pending_opener and its taint"
     try std.testing.expectEqualStrings("peer", trace.turns.items[0].origin.?);
     try std.testing.expectEqualStrings("peer hello", trace.turns.items[0].user_message.?);
     try std.testing.expect(trace.turns.items[0].total_tokens == null);
+}
+
+test "a sender is a header field and never a quoted message or a key suffix" {
+    const id = "10000000-0000-4000-8000-000000000001";
+    const msg = "[Message] sender=" ++ id ++ " content=quoted";
+    for ([_][]const u8{
+        "<SYSTEM_MESSAGE>content=quote " ++ msg ++ "</SYSTEM_MESSAGE>",
+        "<SYSTEM_MESSAGE></SYSTEM_MESSAGE>" ++ msg,
+        "[Message] not_sender=" ++ id,
+        "[Message] sender=scheduler sender=" ++ id,
+    }) |text| try std.testing.expect(extractSystemMessageSender(text) == null);
+    try std.testing.expectEqualStrings(id, extractSystemMessageSender(msg).?);
 }

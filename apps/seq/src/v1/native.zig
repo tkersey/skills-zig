@@ -2272,86 +2272,16 @@ fn collectAntigravityDefaultPaths(
     return paths;
 }
 
-const DirectProbeVerdict = union(enum) {
-    keep: std.ArrayList([]u8),
-    drop,
-    failed: anyerror,
-};
-
-fn collectDirectAncestorsAlloc(
+pub fn physicalAdmission(
     allocator: std.mem.Allocator,
-    trace: *const trace_core.CanonicalSessionTrace,
-) !std.ArrayList([]u8) {
-    var ancestors: std.ArrayList([]u8) = .empty;
-    errdefer freePaths(allocator, &ancestors);
-    if (trace.antigravity_discovery) |d| {
-        if (d.ancestor_ids.items.len > 0) {
-            try ancestors.ensureUnusedCapacity(allocator, d.ancestor_ids.items.len);
-            for (d.ancestor_ids.items) |anc| {
-                ancestors.appendAssumeCapacity(try allocator.dupe(u8, anc));
-            }
-            return ancestors;
-        }
-        if (d.parent_id) |parent| {
-            try ancestors.ensureUnusedCapacity(allocator, 1);
-            ancestors.appendAssumeCapacity(try allocator.dupe(u8, parent));
-            return ancestors;
-        }
-    }
-    if (trace.session.control_parent_session_id) |parent| {
-        try ancestors.ensureUnusedCapacity(allocator, 1);
-        ancestors.appendAssumeCapacity(try allocator.dupe(u8, parent));
-    }
-    return ancestors;
-}
-
-fn probeDirectCandidateVerdict(
-    io: std.Io,
-    dir: std.Io.Dir,
-    allocator: std.mem.Allocator,
-    path: []const u8,
-    wanted: []const u8,
-    options: Options,
-    need_ancestors: bool,
-) !DirectProbeVerdict {
-    const summary_options = traceOptions(.sessions, null);
-    const parsed = trace_core.parseSessionSummaryTrace(io, dir, allocator, path, summary_options);
-    var trace = parsed catch |err|
-        return .{ .failed = sourceFailure(options, path, err) };
-    defer trace.deinit(allocator);
-    const actual = trace.session.session_id orelse return .drop;
-    if (!std.mem.eql(u8, actual, wanted)) return .drop;
-    if (!need_ancestors) return .{ .keep = .empty };
-    return .{ .keep = try collectDirectAncestorsAlloc(allocator, &trace) };
-}
-
-fn initDirectAntigravityAdmission(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    dir: std.Io.Dir,
-    matched: []const u8,
-    ancestor_ids: []const []const u8,
+    paths: []const []const u8,
+    direct_target: bool,
 ) !trace_core.Admission {
-    var paths: std.ArrayList([]u8) = .empty;
-    defer freePaths(allocator, &paths);
-    try paths.ensureUnusedCapacity(allocator, 1 + ancestor_ids.len);
-    paths.appendAssumeCapacity(try allocator.dupe(u8, matched));
-    const pid = trace_core.antigravity_parser.PathIdentity.read(matched);
-    if (pid.canonical_layout) {
-        for (ancestor_ids) |anc| {
-            if (!trace_core.claude_parser.isUuid(anc)) continue;
-            if (try antigravity_native.resolveCanonicalLogInBrain(
-                allocator,
-                io,
-                dir,
-                pid.brain_base.?,
-                anc,
-            )) |anc_path| {
-                paths.appendAssumeCapacity(anc_path);
-            }
-        }
+    var admission = try trace_core.Admission.initAlloc(allocator, paths);
+    if (direct_target and paths.len == 1 and antigravityBrainBase(paths[0]) != null) {
+        admission.antigravity_ancestry = .discovered;
     }
-    return trace_core.Admission.initAlloc(allocator, paths.items);
+    return admission;
 }
 
 fn probeDirectAntigravityTargets(
@@ -2373,29 +2303,14 @@ fn probeDirectAntigravityTargets(
     );
     defer freePaths(allocator, &candidates);
     if (candidates.items.len == 0) return null;
-    var matched: ?[]u8 = null;
-    errdefer if (matched) |p| allocator.free(p);
-    var matched_ancestors: std.ArrayList([]u8) = .empty;
-    defer freePaths(allocator, &matched_ancestors);
+    var matched: ?[]const u8 = null;
     for (candidates.items) |candidate| {
-        const verdict = try probeDirectCandidateVerdict(
-            io,
-            dir,
-            allocator,
-            candidate,
-            wanted,
-            options,
-            admitted != null,
-        );
-        switch (verdict) {
+        switch (try summaryPathVerdict(io, dir, allocator, candidate, wanted, options)) {
             .drop => continue,
             .failed => |err| return err,
-            .keep => |ancestors| {
-                var owned = ancestors;
-                errdefer freePaths(allocator, &owned);
+            .keep => {
                 if (matched != null) return error.AmbiguousSessionTarget;
-                matched = try allocator.dupe(u8, candidate);
-                matched_ancestors = owned;
+                matched = candidate;
             },
         }
     }
@@ -2403,17 +2318,8 @@ fn probeDirectAntigravityTargets(
     var single: std.ArrayList([]u8) = .empty;
     errdefer freePaths(allocator, &single);
     try single.ensureUnusedCapacity(allocator, 1);
-    single.appendAssumeCapacity(direct);
-    matched = null;
-    if (admitted) |set| {
-        set.* = try initDirectAntigravityAdmission(
-            allocator,
-            io,
-            dir,
-            single.items[0],
-            matched_ancestors.items,
-        );
-    }
+    single.appendAssumeCapacity(try allocator.dupe(u8, direct));
+    if (admitted) |set| set.* = try physicalAdmission(allocator, single.items, true);
     return single;
 }
 
@@ -2470,7 +2376,7 @@ fn resolveExplicitPathTarget(
     admitted: ?*trace_core.Admission,
 ) !std.ArrayList([]u8) {
     var paths: std.ArrayList([]u8) = .empty;
-    errdefer freePaths(allocator, &paths);
+    errdefer paths.deinit(allocator);
     const abs = try absolutePathAlloc(allocator, options.environment, path, io, dir);
     errdefer allocator.free(abs);
     antigravity_native.verifyCanonicalSelectedPathIfCanonical(
@@ -2480,7 +2386,9 @@ fn resolveExplicitPathTarget(
         abs,
     ) catch |err| return sourceFailure(options, abs, err);
     try paths.append(allocator, abs);
-    if (admitted) |set| set.* = try trace_core.Admission.initAlloc(allocator, paths.items);
+    if (admitted) |set| {
+        set.* = try physicalAdmission(allocator, paths.items, options.root == null);
+    }
     return paths;
 }
 
@@ -3023,10 +2931,6 @@ fn sessionPathVerdict(
     if (live_native_root and
         isCanonicalRolloutBasename(std.fs.path.basename(path)) and
         !rolloutBasenameMatchesSessionId(path, wanted)) return .drop;
-    const agy_pid = trace_core.antigravity_parser.PathIdentity.read(path);
-    if (agy_pid.canonical_layout) {
-        if (!std.mem.eql(u8, agy_pid.conversation_id.?, wanted)) return .drop;
-    }
     const reads = options.discovery_reads;
     const known = probe orelse try claudeIdentityProbe(allocator, io, dir, path, wanted, reads);
     return switch (known) {
@@ -3102,10 +3006,29 @@ fn collectJsonlPaths(
     );
 }
 
-fn resolvePruneMode(source: Source, options: Options) antigravity_native.PruneMode {
-    if (source == .antigravity and options.root == null) return .antigravity;
-    if (options.root != null and (options.source == null or source == .antigravity)) return .auto;
-    return .none;
+fn resolvePruneMode(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    root: []const u8,
+    source: Source,
+    options: Options,
+) !antigravity_native.PruneMode {
+    if (options.root == null) return if (source == .antigravity) .antigravity else .none;
+    if (options.source != null and source != .antigravity) return .none;
+    const raw = environmentValue(options.environment, "ANTIGRAVITY_APP_DATA_DIR") orelse
+        return .auto;
+    if (raw.len == 0) return .auto;
+    const app = absolutePathAlloc(allocator, options.environment, raw, io, dir) catch |err|
+        switch (err) {
+            error.EnvironmentVariableNotFound => return .auto,
+            else => return err,
+        };
+    defer allocator.free(app);
+    if (std.mem.eql(u8, root, app)) return .configured_app;
+    if (std.mem.eql(u8, std.fs.path.basename(root), "brain") and
+        std.mem.eql(u8, std.fs.path.dirname(root) orelse "", app)) return .antigravity;
+    return .auto;
 }
 
 fn collectTargetJsonlPaths(
@@ -3122,7 +3045,7 @@ fn collectTargetJsonlPaths(
         dir,
         root,
         options.root != null,
-        resolvePruneMode(source, options),
+        try resolvePruneMode(allocator, io, dir, root, source, options),
         session_candidate_max,
         session_entry_visit_max,
     );

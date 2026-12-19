@@ -1782,6 +1782,7 @@ const HeaderLine = struct {
 };
 
 const HeaderLineReader = struct {
+    failure_hasher: ?*std.crypto.hash.sha2.Sha256 = null,
     reader: *std.Io.Reader,
     buf: [4096]u8 = undefined,
     start: usize = 0,
@@ -1823,6 +1824,12 @@ const HeaderLineReader = struct {
     ) !?HeaderLine {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
+        var tail: []const u8 = &.{};
+        errdefer if (self.failure_hasher) |hasher| {
+            hashFrameHeader(hasher, 'P', out.items.len + tail.len);
+            hasher.update(out.items);
+            hasher.update(tail);
+        };
         while (out.items.len <= max_line_payload) {
             if (max_total_bytes) |total_lim| {
                 if (self.bytes_consumed > total_lim) return error.ByteBudgetExceeded;
@@ -1851,6 +1858,7 @@ const HeaderLineReader = struct {
             if (avail.len > payload_rem) {
                 const need = payload_rem +| 1;
                 try self.checkBudget(need, max_total_bytes);
+                tail = avail[0..need];
                 self.start += need;
                 self.bytes_consumed +|= need;
                 return error.LineTooLong;
@@ -1865,11 +1873,15 @@ const HeaderLineReader = struct {
 };
 
 fn hashFramedSlice(hasher: *std.crypto.hash.sha2.Sha256, tag: u8, bytes: []const u8) void {
+    hashFrameHeader(hasher, tag, bytes.len);
+    hasher.update(bytes);
+}
+
+fn hashFrameHeader(hasher: *std.crypto.hash.sha2.Sha256, tag: u8, len: usize) void {
     var header: [9]u8 = undefined;
     header[0] = tag;
-    std.mem.writeInt(u64, header[1..9], @intCast(bytes.len), .big);
+    std.mem.writeInt(u64, header[1..9], @intCast(len), .big);
     hasher.update(&header);
-    hasher.update(bytes);
 }
 
 fn hashFramedLine(hasher: *std.crypto.hash.sha2.Sha256, bytes: []const u8, had_newline: bool) void {
@@ -1940,8 +1952,8 @@ fn readFirstRecordHintsAlloc(
     var raw = file.reader(io, &.{});
     var input = try core.SessionInput.init(allocator, log_path, &raw.interface, input_cap);
     defer input.deinit(allocator);
-    var reader = HeaderLineReader{ .reader = input.reader() };
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var reader = HeaderLineReader{ .reader = input.reader(), .failure_hasher = &hasher };
     hashFramedSlice(&hasher, 'V', std.fs.path.basename(log_path));
     var saw_neutral_first = false;
     var line_end_offset: usize = 0;
@@ -3496,4 +3508,27 @@ test "openCanonicalSubdirChainFromDir checks ancestor case on unreadable exact-c
         try openCanonicalSubdirChainFromDir(io, tmp.dir, &exact_segs, false),
         .unreadable,
     );
+}
+
+test "an overlong ancestor binds every charged prefix byte and excludes unread suffixes" {
+    const allocator = std.testing.allocator;
+    var data: [8200]u8 = @splat('a');
+    for ([_]usize{ 1, 4095, 4096, 4097, 8192 }) |limit| {
+        for ([_]usize{ 0, limit / 2, limit, limit + 1 }) |changed| {
+            data[changed] = 'b';
+            defer data[changed] = 'a';
+            var expected = std.crypto.hash.sha2.Sha256.init(.{});
+            hashFramedSlice(&expected, 'P', data[0 .. limit + 1]);
+            var actual = std.crypto.hash.sha2.Sha256.init(.{});
+            var src = std.Io.Reader.fixed(&data);
+            var reader = HeaderLineReader{ .reader = &src, .failure_hasher = &actual };
+            try std.testing.expectError(error.LineTooLong, reader.nextLineAlloc(
+                allocator,
+                limit,
+                null,
+            ));
+            try std.testing.expectEqual(limit + 1, reader.bytes_consumed);
+            try std.testing.expectEqual(digestOfSha256(&expected), digestOfSha256(&actual));
+        }
+    }
 }

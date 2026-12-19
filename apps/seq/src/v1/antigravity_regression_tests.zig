@@ -1085,3 +1085,128 @@ test "discovery prefix agrees with full parse on line-257 malformed and compress
     defer native.freePaths(allocator, &fam_z);
     try testing.expectEqual(@as(usize, 2), fam_z.items.len);
 }
+
+fn exerciseExplicitTarget(alloc: std.mem.Allocator, dir: std.Io.Dir) !void {
+    var admission: trace_core.Admission = .{};
+    defer admission.deinit(alloc);
+    var paths = try native.resolveAdmittedTargets(
+        alloc,
+        testing.io,
+        dir,
+        .{ .path = sub_rel },
+        true,
+        &admission,
+    );
+    defer native.freePaths(alloc, &paths);
+    try testing.expectEqual(@as(usize, 1), paths.items.len);
+    try testing.expect(admission.admits(paths.items[0]));
+}
+
+test "explicit worker target transfers path ownership once across admission failures" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+    try @import("test_support").checkAllAllocationFailures(
+        allocator,
+        exerciseExplicitTarget,
+        .{tmp.dir},
+    );
+}
+
+fn checkPathLineage(dir: std.Io.Dir, rel: []const u8, missing: bool) !void {
+    var admission: trace_core.Admission = .{};
+    defer admission.deinit(allocator);
+    var paths = try native.resolveAdmittedTargets(
+        allocator,
+        testing.io,
+        dir,
+        .{ .path = rel },
+        true,
+        &admission,
+    );
+    defer native.freePaths(allocator, &paths);
+    try testing.expectEqual(@as(usize, 1), paths.items.len);
+    var trace = try trace_core.parseSessionTrace(testing.io, dir, allocator, paths.items[0], .{
+        .admission = &admission,
+        .include_token_events = true,
+    });
+    defer trace.deinit(allocator);
+    try testing.expectEqual(missing, trace.session.lineage_conflict);
+    try testing.expectEqual(missing, trace.antigravity_limitations.worker_parent_missing);
+    for (trace.token_events.items) |event| {
+        try testing.expectEqualStrings(if (missing) "unplaced" else "here", event.request_record.?);
+    }
+}
+
+test "explicit path binds verified ancestry without treating one corpus file as a direct target" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTreeFixture(tmp.dir);
+    var strict = try trace_core.Admission.initAlloc(allocator, &.{sub_rel});
+    defer strict.deinit(allocator);
+    var scoped = try trace_core.parseSessionTrace(testing.io, tmp.dir, allocator, sub_rel, .{
+        .admission = &strict,
+    });
+    defer scoped.deinit(allocator);
+    try testing.expect(scoped.session.lineage_conflict);
+    for ([_][]const u8{ worker_rel, sub_rel }) |rel| {
+        try checkPathLineage(tmp.dir, rel, false);
+        try tmp.dir.deleteFile(testing.io, root_rel);
+        try checkPathLineage(tmp.dir, rel, true);
+        try writeFixtureFile(tmp.dir, root_rel, fx_root);
+        try checkPathLineage(tmp.dir, rel, false);
+    }
+}
+
+test "an Antigravity-shaped path cannot override a Codex session identity" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFixtureFile(tmp.dir, root_rel, @embedFile("fixtures/rollout.jsonl"));
+    const wanted = "fixture-session";
+    var paths = try native.resolveTargetPaths(allocator, testing.io, tmp.dir, .{
+        .root = "brain",
+        .session_id = wanted,
+    }, true);
+    defer native.freePaths(allocator, &paths);
+    try testing.expectEqual(@as(usize, 1), paths.items.len);
+    for ([_]trace_adapter.SessionSelection{
+        .{ .session_id = wanted },
+        .{ .exclude_session_id = root_id },
+    }) |selection| {
+        var selected = try trace_adapter.parseRelationsFileSelected(
+            testing.io,
+            tmp.dir,
+            allocator,
+            &.{.sessions},
+            root_rel,
+            .{},
+            selection,
+        );
+        defer if (selected.parsed) |*parsed| parsed.deinit(allocator);
+        try testing.expect(selected.parsed != null);
+        try testing.expectEqualStrings(wanted, selected.parsed.?.trace.session.session_id.?);
+    }
+}
+
+test "configured app and brain roots isolate standalone exports from runtime files" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const target = "app/brain/" ++ root_id ++ ".jsonl";
+    try writeFixtureFile(tmp.dir, target, fx_root);
+    try writeFixtureFile(tmp.dir, "app/history.jsonl", "{}\n");
+    try writeFixtureFile(tmp.dir, "app/brain/stray.jsonl", "{}\n");
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    const app = try tmp.dir.realPathFileAlloc(testing.io, "app", allocator);
+    defer allocator.free(app);
+    try env.put("ANTIGRAVITY_APP_DATA_DIR", app);
+    for ([_][]const u8{ "app", "app/brain" }) |root| {
+        var paths = try native.resolveTargetPaths(allocator, testing.io, tmp.dir, .{
+            .root = root,
+            .environment = &env,
+        }, false);
+        defer native.freePaths(allocator, &paths);
+        try testing.expectEqual(@as(usize, 1), paths.items.len);
+        try testing.expect(std.mem.endsWith(u8, paths.items[0], target));
+    }
+}

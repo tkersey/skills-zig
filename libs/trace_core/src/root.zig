@@ -83,6 +83,7 @@ pub const TraceParseOptions = struct {
 };
 
 pub const Admission = struct {
+    antigravity_ancestry: enum { corpus, discovered } = .corpus,
     paths: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn initAlloc(allocator: std.mem.Allocator, paths: []const []const u8) !Admission {

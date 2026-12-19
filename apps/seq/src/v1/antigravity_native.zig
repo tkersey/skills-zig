@@ -15,6 +15,7 @@ pub const PruneMode = enum(u8) {
     none = 0,
     auto = 1,
     antigravity = 2,
+    configured_app,
 };
 
 const family_depth_max: usize = 64;
@@ -570,6 +571,7 @@ fn resolveDirRole(
         .canonical_logs => return .canonical_logs,
         .unrestricted => {},
     };
+    if (prune_mode == .configured_app and parent_role == null) return .app_root;
     if (isCanonicalLogsDir(root, rel_dir)) return .canonical_logs;
     if (isSystemGeneratedDir(root, rel_dir)) return .system_generated;
     const tail = lastThreeComponents(root, rel_dir);

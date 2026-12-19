@@ -205,6 +205,17 @@ pub const AntigravityParser = struct {
         }
     }
 
+    fn unassignedUsageTarget(
+        self: *const AntigravityParser,
+        rec_type: []const u8,
+    ) turns_mod.TurnUsageTarget {
+        if (self.turns.awaitingResponse()) return .active_or_pending;
+        if (std.mem.eql(u8, rec_type, "CHECKPOINT")) return .none;
+        if (std.mem.eql(u8, rec_type, "GENERIC") or
+            std.mem.eql(u8, rec_type, "SYSTEM_MESSAGE")) return .pending_opener;
+        return .active_or_pending;
+    }
+
     fn handleMissingStepIndex(
         self: *AntigravityParser,
         ctx: RecordContext,
@@ -213,7 +224,8 @@ pub const AntigravityParser = struct {
         try self.warn(ctx.line_number, "Antigravity record missing or negative step_index");
         const occ_idx = try self.appendOccurrence(ctx, null, ctx.rec_type, null, null, true, false);
         const is_planner = valid_source and std.mem.eql(u8, ctx.rec_type, "PLANNER_RESPONSE");
-        try self.recordUnaccountableUsage(occ_idx, null, .active_or_pending, ctx, is_planner);
+        const target = self.unassignedUsageTarget(ctx.rec_type);
+        try self.recordUnaccountableUsage(occ_idx, null, target, ctx, is_planner);
     }
 
     fn invalidateTurnByStepId(self: *AntigravityParser, step_index: i64) void {
@@ -254,9 +266,9 @@ pub const AntigravityParser = struct {
             } else if (ctx.step_index) |si| {
                 self.invalidateTurnByStepId(si);
             }
-            self.turns.invalidateTurnUsage(.active_or_pending);
         }
-        try self.recordUnaccountableUsage(occ_idx, null, .active_or_pending, dup_ctx, is_planner);
+        const target = self.unassignedUsageTarget(ctx.rec_type);
+        try self.recordUnaccountableUsage(occ_idx, null, target, dup_ctx, is_planner);
     }
 
     fn dispatchRecord(self: *AntigravityParser, ctx: RecordContext) !?usize {
@@ -743,6 +755,8 @@ pub const AntigravityParser = struct {
         parent_id: []const u8,
     ) !bool {
         const admission = self.options.admission orelse return true;
+        if (admission.antigravity_ancestry == .discovered and
+            admission.admits(self.trace.session.path)) return true;
         if (facts.ancestor_ids.items.len == 0) {
             return discovery_mod.parentTranscriptPresent(
                 self.allocator,
@@ -2418,4 +2432,38 @@ test "keyed usageless PLANNER_RESPONSE voids totals while usageless CHECKPOINT k
     try std.testing.expectEqual(@as(?i64, 15), ck.session.total_tokens);
     try std.testing.expectEqual(@as(?i64, 15), ck.turns.items[0].total_tokens);
     try std.testing.expectEqual(@as(usize, 1), ck.token_events.items.len);
+}
+
+test "unkeyed usage follows turn attachment across the error and retry boundary" {
+    const start =
+        \\{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"go"}
+        \\{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"ERROR","input_tokens":10,"output_tokens":5}
+    ;
+    const kinds = [_][]const u8{ "SYSTEM_MESSAGE", "GENERIC", "CHECKPOINT", "PLANNER_RESPONSE" };
+    for (kinds) |kind| {
+        const retry = std.mem.eql(u8, kind, "PLANNER_RESPONSE");
+        for ([_][]const u8{ "", "\"step_index\":-1,", "\"step_index\":null," }) |index| {
+            const allocator = std.testing.allocator;
+            const body = try std.fmt.allocPrint(
+                allocator,
+                "{s}\n{{{s}\"type\":\"{s}\",\"source\":\"{s}\",\"status\":\"DONE\"," ++
+                    "\"content\":\"next\",\"input_tokens\":4,\"output_tokens\":1}}\n",
+                .{ start, index, kind, if (retry) "MODEL" else "SYSTEM" },
+            );
+            defer allocator.free(body);
+            var trace = try core.parseSessionTraceBytes(
+                std.testing.io,
+                allocator,
+                "after-error.jsonl",
+                body,
+                0,
+                .{ .include_token_events = true },
+            );
+            defer trace.deinit(allocator);
+            try std.testing.expect(trace.session.total_tokens == null);
+            try std.testing.expectEqual(@as(usize, 1), trace.turns.items.len);
+            const expected: ?i64 = if (retry) null else 15;
+            try std.testing.expectEqual(expected, trace.turns.items[0].total_tokens);
+        }
+    }
 }

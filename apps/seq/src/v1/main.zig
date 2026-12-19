@@ -1630,7 +1630,11 @@ fn executeMaterializedGraphObservation(
     try recordFamilyDiscovery(&metrics, family);
     var digest_set = CorpusSetHasher{};
     const selection: GraphSelection = if (physical_selection) .physical else .corpus;
-    var admission = try seq.trace_adapter.Admission.initAlloc(allocator, paths.items);
+    var admission = try seq.native.physicalAdmission(
+        allocator,
+        paths.items,
+        physical_selection and args.selectors.path != null,
+    );
     defer admission.deinit(allocator);
     graph.admission = &admission;
     try readMaterializedGraphPaths(&graph, &rows, paths.items, &metrics, &digest_set, selection);
@@ -2168,6 +2172,8 @@ const StreamingGraphState = struct {
         task.selected = null;
         defer if (selected.parsed) |*parsed| parsed.deinit(task.allocator);
         try recordTraceRead(&self.metrics, selected);
+        self.metrics.discovery_bytes -= selected.cached_discovery_bytes;
+        self.metrics.bytes_read -= selected.cached_discovery_bytes;
         try self.reservations.admit(
             &self.metrics,
             task.reserved_bytes,
@@ -2650,7 +2656,11 @@ fn executePhysicalObservation(
     var metrics = PhysicalMetrics{};
     try recordFamilyDiscovery(&metrics, resolution_reads);
     var digest_set = CorpusSetHasher{};
-    var admission = try seq.trace_adapter.Admission.initAlloc(allocator, paths.items);
+    var admission = try seq.native.physicalAdmission(
+        allocator,
+        paths.items,
+        args.selectors.path != null,
+    );
     defer admission.deinit(allocator);
     for (paths.items) |path| {
         const feed = try feedPhysicalFile(
@@ -5913,4 +5923,139 @@ test "streaming graph observation rejects mixed-adapter unread seeds under sessi
             sched,
         ),
     );
+}
+
+const CachedAdmission = struct {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const body =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"hi\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"invoke_subagent\",\"args\":{}}]}\n" ++
+        "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"GENERIC\",\"status\":\"DONE\"," ++
+        "\"content\":\"{\\\"conversationId\\\":\\\"91000000-0000-4000-8000-000000000099\\\"," ++
+        "\\\"workspaceUris\\\":[\\\"file:///repo-a\\\"]}\"}\n";
+    const block: u24 = body.len * 8 + 1;
+    const zst = "\x28\xb5\x2f\xfd\x00\x40" ++
+        [_]u8{ @truncate(block), @truncate(block >> 8), @truncate(block >> 16) } ++ body;
+
+    fn generate(dir: std.Io.Dir, index: usize, seed: usize) !usize {
+        const id = try allocator.print("91000000-0000-4000-8000-{d:0>12}", .{index});
+        defer allocator.free(id);
+        const logs = try allocator.print("brain/{s}/.system_generated/logs", .{id});
+        defer allocator.free(logs);
+        try dir.createDirPath(io, logs);
+        const compressed = seed & 1 != 0 and index == 1;
+        const ext = if (compressed) ".zst" else "";
+        const path = try allocator.print("{s}/transcript_full.jsonl{s}", .{ logs, ext });
+        defer allocator.free(path);
+        try dir.writeFile(io, .{ .sub_path = path, .data = if (compressed) zst else body });
+        const annotation = try allocator.print("annotations/{s}.pbtxt", .{id});
+        defer allocator.free(annotation);
+        const title = "title: \"Budget\"\n" ++ @as([1024]u8, @splat(' '));
+        const len = 16 + (seed * 149 + index * 79) % 1024;
+        try dir.writeFile(io, .{ .sub_path = annotation, .data = title[0..len] });
+        return body.len + len;
+    }
+
+    fn check(dir: std.Io.Dir, seed: usize, count: usize, repo: ?[]const u8) !void {
+        try dir.createDirPath(io, "annotations");
+        var total: usize = 0;
+        var largest: usize = 0;
+        for (1..count + 1) |index| {
+            const size = try generate(dir, index, seed);
+            largest = @max(largest, size);
+            total += size;
+        }
+        try dir.writeFile(io, .{ .sub_path = "linear.json", .data = phase0_sessions_def });
+        try dir.writeFile(io, .{ .sub_path = "graph.json", .data = phase0_lineage_repo_def });
+        var env = std.process.Environ.Map.init(allocator);
+        defer env.deinit();
+        var linear = try loadDefinition(io, dir, allocator, &env, "linear.json", .{});
+        defer linear.deinit(allocator);
+        var graph = try loadDefinition(io, dir, allocator, &env, "graph.json", .{});
+        defer graph.deinit(allocator);
+        const bindings = &empty_test_bindings;
+        const schedule = (try seq.relation_graph.streamingLineagePlan(
+            allocator,
+            &graph.definition_plan,
+            &graph.native_plan,
+            "rows",
+        )).?;
+        var program = try seq.execution.compile(
+            allocator,
+            &linear.definition_plan,
+            &linear.native_plan,
+            bindings,
+            "rows",
+        );
+        defer program.deinit(allocator);
+        const a = allocator;
+        var out: [10]seq.execution.Value = undefined;
+        const args = testObservation(.{ .root = "brain", .repo = repo, .environment = &env });
+        const rejected = repo != null and !std.mem.eql(u8, repo.?, "/repo-a");
+        const required = if (rejected) largest else total;
+        for ([_]usize{ required, required - 1 }) |bound| {
+            linear.definition_plan.bounds.max_input_bytes = bound;
+            graph.definition_plan.bounds.max_input_bytes = bound;
+            const law = Law{
+                .fails = bound < required,
+                .corpus = if (rejected) 0 else total,
+                .rejected = if (rejected) total else 0,
+                .extra = count * body.len * @as(usize, if (!rejected and repo != null) 2 else 1),
+            };
+            const direct = try law.expect(
+                executeObservation(io, dir, allocator, &args, &linear, &program, &out),
+                false,
+            );
+            const materialized = try law.expect(
+                executeMaterializedGraphObservation(io, dir, allocator, &args, &graph, bindings),
+                false,
+            );
+            const streamed = try law.expect(
+                executeStreamingGraphObservation(io, dir, a, &args, &graph, bindings, schedule),
+                true,
+            );
+            try std.testing.expectEqualDeep(direct, materialized);
+            try std.testing.expectEqualDeep(direct, streamed);
+        }
+    }
+
+    const Digests = struct { corpus: [71]u8, metadata: [71]u8 };
+
+    const Law = struct {
+        fails: bool,
+        corpus: usize,
+        rejected: usize,
+        extra: usize,
+
+        fn expect(law: Law, result: anyerror!ObservationExecution, streaming: bool) !?Digests {
+            var run = result catch |err| {
+                if (law.fails and err == error.ObservationInputByteBoundExceeded) return null;
+                return err;
+            };
+            defer run.deinit(allocator);
+            try std.testing.expect(!law.fails);
+            try std.testing.expectEqual(law.corpus, run.bytes_read - run.discovery_bytes_read);
+            const overhead = if (streaming) law.extra else 0;
+            try std.testing.expectEqual(law.rejected + overhead, run.discovery_bytes_read);
+            return .{ .corpus = run.corpus_digest, .metadata = run.source_metadata_digest };
+        }
+    };
+};
+
+test "README max_input_bytes and discovery stats charge admitted Antigravity metadata once" {
+    for (0..12) |seed| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const count: usize = if (seed & 2 != 0) 4 else 1;
+        const repo: ?[]const u8 = switch (seed / 4) {
+            0 => null,
+            1 => "/repo-a",
+            else => "/other",
+        };
+        errdefer std.debug.print("cached admission seed {d}\n", .{seed});
+        try CachedAdmission.check(tmp.dir, seed, count, repo);
+    }
 }

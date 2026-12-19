@@ -45,6 +45,7 @@ pub const SessionSelection = struct {
 pub const SelectedParse = struct {
     parsed: ?ParsedTrace,
     discovery_bytes_read: usize,
+    cached_discovery_bytes: usize = 0,
     file_opened: bool,
     deferred_antigravity_repo: bool = false,
 };
@@ -277,13 +278,13 @@ pub fn parseFileSelected(
     };
     if (!supported(relation)) return error.UnsupportedTracePhysicalRelation;
     return parseAdmittedFile(io, dir, allocator, path, options, selection, ProgramParser{
-        .program = program,
+        .fields = program.source_field_indices,
         .relation = relation,
     });
 }
 
 const ProgramParser = struct {
-    program: *const execution.Program,
+    fields: []const u16,
     relation: physical.Relation,
 
     fn parse(
@@ -298,7 +299,7 @@ const ProgramParser = struct {
         return parseSelectedReader(
             io,
             allocator,
-            self.program,
+            self.fields,
             self.relation,
             path,
             source_mtime_ns,
@@ -369,11 +370,13 @@ fn parseAdmittedFile(
     const file = try openTraceFile(io, dir, path);
     defer file.close(io);
     const stat = try file.stat(io);
-    var raw = file.reader(io, &.{});
-    const max_read = @max(
-        @max(options.max_input_bytes, options.repo_probe_max_input_bytes orelse 0),
+    const filter = if (requiresSummaryPreselection(selection orelse .{})) selection else null;
+    const max_read = if (filter != null) @max(
+        options.max_input_bytes,
+        options.repo_probe_max_input_bytes orelse 0,
         options.discovery_prefix_limit,
-    );
+    ) else options.max_input_bytes;
+    var raw = file.reader(io, &.{});
     var input = try SessionInput.init(
         allocator,
         path,
@@ -381,14 +384,15 @@ fn parseAdmittedFile(
         max_read,
     );
     defer input.deinit(allocator);
+    var limited = input.reader().limited(.limited(max_read +| 1), &.{});
     return admitSelectedInput(
         io,
         allocator,
         path,
         stat,
-        input.reader(),
+        if (filter != null) input.reader() else &limited.interface,
         admitted_options,
-        selection,
+        filter,
         parser,
     ) catch |err| return input.sourceError(err);
 }
@@ -400,21 +404,20 @@ fn admitSelectedInput(
     stat: std.Io.File.Stat,
     source: *std.Io.Reader,
     options: Options,
-    selection: ?SessionSelection,
+    filter: ?SessionSelection,
     parser: anytype,
 ) !SelectedParse {
-    var prefix = try readSelectionPrefixAlloc(allocator, source, selection, options);
+    const inspect = filter != null or options.antigravity_discovery != null;
+    var prefix: trace_core.DiscoveryPrefix = if (inspect)
+        try readDiscoveryPrefixAlloc(allocator, source, options)
+    else
+        .{ .bytes = &.{}, .parse_len = 0 };
     defer prefix.deinit(allocator);
-    var preselection = if (selection) |selected|
-        try preselectSession(
-            io,
-            allocator,
-            path,
-            stat,
-            options,
-            selected,
-            prefix,
-        )
+    if (filter == null and prefix.bytes.len > options.max_input_bytes) {
+        return error.ObservationInputByteBoundExceeded;
+    }
+    var preselection = if (inspect)
+        try preselectSession(io, allocator, path, stat, options, filter orelse .{}, prefix)
     else
         Preselection{};
     defer preselection.deinit(allocator);
@@ -425,7 +428,7 @@ fn admitSelectedInput(
     }
     if (preselection.antigravity_discovery) |*facts| body_options.antigravity_discovery = facts;
     if (preselection.deferred_antigravity_repo) {
-        if (selection) |selected| body_options.antigravity_edge_repo_filter = selected.repo;
+        body_options.antigravity_edge_repo_filter = filter.?.repo;
     }
     const effective_bound = if (preselection.deferred_antigravity_repo)
         options.repo_probe_max_input_bytes orelse options.max_input_bytes
@@ -436,7 +439,9 @@ fn admitSelectedInput(
     }
     const parse_max_bytes = effective_bound - preselection.discovery_bytes;
     body_options.max_input_bytes = parse_max_bytes;
-    if (!SessionInput.isCompressed(path) and stat.size > parse_max_bytes) {
+    if (prefix.bytes.len > parse_max_bytes or
+        (!SessionInput.isCompressed(path) and stat.size > parse_max_bytes))
+    {
         return error.ObservationInputByteBoundExceeded;
     }
     var remainder = source.limited(.limited((parse_max_bytes +| 1) -| prefix.bytes.len), &.{});
@@ -456,6 +461,7 @@ fn admitSelectedInput(
         .parsed = parsed,
         .discovery_bytes_read = 0,
         .file_opened = true,
+        .cached_discovery_bytes = preselection.cached_discovery_bytes,
         .deferred_antigravity_repo = preselection.deferred_antigravity_repo,
     };
 }
@@ -841,18 +847,6 @@ test "token event parsing omits unused occurrence payload copies" {
     try std.testing.expect(message_options.include_occurrence_payloads);
 }
 
-fn readSelectionPrefixAlloc(
-    allocator: std.mem.Allocator,
-    reader: *std.Io.Reader,
-    selection: ?SessionSelection,
-    options: Options,
-) !trace_core.DiscoveryPrefix {
-    if (selection != null and requiresSummaryPreselection(selection.?)) {
-        return readDiscoveryPrefixAlloc(allocator, reader, options);
-    }
-    return .{ .bytes = try allocator.alloc(u8, 0), .parse_len = 0 };
-}
-
 fn readDiscoveryPrefixAlloc(
     allocator: std.mem.Allocator,
     source: *std.Io.Reader,
@@ -883,7 +877,7 @@ fn skippedSelection(file_opened: bool, bytes_read: usize) SelectedParse {
 fn parseSelectedReader(
     io: std.Io,
     allocator: std.mem.Allocator,
-    program: *const execution.Program,
+    fields: []const u16,
     relation: physical.Relation,
     path: []const u8,
     source_mtime_ns: i128,
@@ -891,11 +885,7 @@ fn parseSelectedReader(
     options: Options,
 ) !ParsedTrace {
     var metrics = trace_core.StreamMetrics{};
-    const parse_options = traceParseOptions(
-        relation,
-        program.source_field_indices,
-        options,
-    );
+    const parse_options = traceParseOptions(relation, fields, options);
     var corpus_hasher = CorpusHasher{};
     var trace = (if (relation == .sessions)
         trace_core.parseSessionSummaryTraceReaderWithVisitorMetrics(
@@ -942,6 +932,7 @@ const Preselection = struct {
     discovery: ?trace_core.claude_parser.Discovery = null,
     antigravity_discovery: ?trace_core.antigravity_parser.Discovery = null,
     discovery_bytes: usize = 0,
+    cached_discovery_bytes: usize = 0,
     deferred_antigravity_repo: bool = false,
 
     fn deinit(self: *Preselection, allocator: std.mem.Allocator) void {
@@ -954,17 +945,6 @@ fn canonicalPathPassesSessionSelection(
     path: []const u8,
     selection: SessionSelection,
 ) bool {
-    const agy = trace_core.antigravity_parser.PathIdentity.read(path);
-    if (agy.canonical_layout) {
-        const cid = agy.conversation_id orelse return true;
-        if (selection.session_id) |wanted| {
-            if (!std.mem.eql(u8, cid, wanted)) return false;
-        }
-        if (selection.exclude_session_id) |excluded| {
-            if (std.mem.eql(u8, cid, excluded)) return false;
-        }
-        return true;
-    }
     const name = std.fs.path.basename(path);
     const basename = if (std.mem.endsWith(u8, name, ".jsonl.zst"))
         name[0 .. name.len - ".zst".len]
@@ -1084,9 +1064,6 @@ fn preselectSession(
     selection: SessionSelection,
     discovery: trace_core.DiscoveryPrefix,
 ) !Preselection {
-    if (!requiresSummaryPreselection(selection)) {
-        return .{};
-    }
     var summary = try parseDiscoveryLine(
         io,
         allocator,
@@ -1099,9 +1076,14 @@ fn preselectSession(
     const disc_bytes = summary.claude_discovery_bytes +| summary.antigravity_discovery_bytes;
     const read_bytes = discovery.bytes.len +| disc_bytes;
     if (!summaryPasses(summary, selection)) return .{ .passes = false, .bytes_read = read_bytes };
+    const cached = if (summary.antigravity_discovery) |facts|
+        facts.totalBytes() - summary.antigravity_discovery_bytes
+    else
+        0;
     var out = Preselection{
         .bytes_read = discovery.bytes.len,
-        .discovery_bytes = disc_bytes,
+        .discovery_bytes = disc_bytes +| cached,
+        .cached_discovery_bytes = cached,
         .deferred_antigravity_repo = selection.repo != null and
             summary.source == .antigravity and
             summary.session.cwd == null,
@@ -1237,64 +1219,21 @@ pub fn resolveSessionRepoMatch(
     options: Options,
     repo: []const u8,
 ) !RepoMatchResolution {
-    const file = try openTraceFile(io, dir, path);
-    defer file.close(io);
-    const stat = try file.stat(io);
-    if (!SessionInput.isCompressed(path) and stat.size > options.max_input_bytes) {
-        return error.ObservationInputByteBoundExceeded;
-    }
-    var raw = file.reader(io, &.{});
-    var input = try SessionInput.init(allocator, path, &raw.interface, options.max_input_bytes);
-    defer input.deinit(allocator);
-    var bounded = input.reader().limited(.limited(options.max_input_bytes +| 1), &.{});
-    var parse_options = trace_core.TraceParseOptions{
-        .ongoing_threshold_secs = options.ongoing_threshold_secs,
-        .as_of_ns = options.as_of_ns,
-        .sidecar_dir = options.sidecar_dir orelse dir,
-        .claude_discovery = options.claude_discovery,
-        .antigravity_discovery = options.antigravity_discovery,
-        .admission = options.admission,
-        .include_occurrences = false,
-        .include_occurrence_payloads = false,
-        .include_message_bodies = false,
-        .include_tool_output_parts = false,
-        .include_session_edges = false,
-    };
-    parse_options.max_input_bytes = options.max_input_bytes;
-    var metrics = trace_core.StreamMetrics{};
-    var trace = trace_core.parseSessionSummaryTraceReaderWithVisitorMetrics(
-        io,
-        allocator,
-        path,
-        &bounded.interface,
-        stat.mtime.nanoseconds,
-        parse_options,
-        {},
-        noopVisitor,
-        &metrics,
-    ) catch |err| return switch (input.sourceError(err)) {
-        error.SessionInputByteBoundExceeded => error.ObservationInputByteBoundExceeded,
-        else => |mapped| mapped,
-    };
-    defer trace.deinit(allocator);
-    if (metrics.bytes_read > options.max_input_bytes) {
-        return error.ObservationInputByteBoundExceeded;
-    }
-    const total_bytes = metrics.bytes_read +| trace.claude_discovery_bytes +|
-        trace.antigravity_discovery_bytes;
-    if (total_bytes > options.max_input_bytes) {
-        return error.ObservationInputByteBoundExceeded;
-    }
+    const selected = try parseAdmittedFile(io, dir, allocator, path, options, null, ProgramParser{
+        .fields = &.{},
+        .relation = .sessions,
+    });
+    var parsed = selected.parsed orelse unreachable;
+    defer parsed.deinit(allocator);
+    const session = parsed.trace.session;
     return .{
-        .repo_matches = pathMatchesRepo(trace.session.cwd, repo),
-        .bytes_read = total_bytes,
-        .source = trace.source,
-        .is_external_worker = trace.session.is_external_worker,
-        .cwd_missing = trace.session.cwd == null,
+        .repo_matches = pathMatchesRepo(session.cwd, repo),
+        .bytes_read = parsed.metrics.bytes_read - selected.cached_discovery_bytes,
+        .source = parsed.trace.source,
+        .is_external_worker = session.is_external_worker,
+        .cwd_missing = session.cwd == null,
     };
 }
-
-fn noopVisitor(_: void, _: []const u8, _: usize) !void {}
 
 pub fn pathMatchesRepo(cwd: ?[]const u8, repo: []const u8) bool {
     const actual = cwd orelse return false;
@@ -3124,7 +3063,11 @@ test "stale antigravity_discovery cache adopts refreshed preselection without do
     const c_path = "brain/" ++ c_id ++ "/.system_generated/logs/transcript_full.jsonl";
     try tmp.dir.writeFile(io, .{ .sub_path = c_path, .data = c_body });
 
-    const stale = trace_core.antigravity_parser.Discovery{};
+    const stale = trace_core.antigravity_parser.Discovery{
+        .queried = true,
+        .queried_first_line_is_user_input = true,
+        .annotation_bytes = 4096,
+    };
     const exact_budget = c_body.len + ann.len + sub.len + p_body.len;
     var selected = try parseRelationsFileSelected(
         io,
@@ -3138,17 +3081,58 @@ test "stale antigravity_discovery cache adopts refreshed preselection without do
     defer if (selected.parsed) |*parsed| parsed.deinit(allocator);
     try std.testing.expect(selected.parsed != null);
     try std.testing.expectEqual(exact_budget, selected.parsed.?.metrics.bytes_read);
+    try std.testing.expectEqual(0, selected.cached_discovery_bytes);
 
     const limit_ok = Options{ .discovery_prefix_limit = c_body.len - 1 };
     var identity = try discoverSessionIdentity(io, tmp.dir, allocator, c_path, limit_ok, null);
     defer identity.deinit(allocator);
     try std.testing.expectEqualStrings(p_id, identity.root_session_id.?);
+    try checkCachedWorkerBudget(tmp.dir, c_path, &identity, exact_budget, c_body.len);
 
     const limit_short = Options{ .discovery_prefix_limit = ann.len + sub.len + p_body.len - 1 };
     try std.testing.expectError(
         error.ObservationDiscoveryByteBoundExceeded,
         discoverSessionIdentity(io, tmp.dir, allocator, c_path, limit_short, null),
     );
+}
+
+fn checkCachedWorkerBudget(
+    dir: std.Io.Dir,
+    path: []const u8,
+    identity: *const SessionIdentity,
+    budget: usize,
+    transcript_size: usize,
+) !void {
+    const options = Options{
+        .max_input_bytes = budget,
+        .antigravity_discovery = &identity.antigravity_discovery.?,
+    };
+    for ([_]?SessionSelection{ null, .{ .repo = "/repo-fresh" } }) |filter| {
+        var result = try parseRelationsFileSelected(
+            std.testing.io,
+            dir,
+            std.testing.allocator,
+            &.{.sessions},
+            path,
+            options,
+            filter,
+        );
+        defer result.parsed.?.deinit(std.testing.allocator);
+        try std.testing.expectEqual(budget, result.parsed.?.metrics.bytes_read);
+        try std.testing.expectEqual(budget - transcript_size, result.cached_discovery_bytes);
+        var short = options;
+        short.max_input_bytes -= 1;
+        const over = parseRelationsFileSelected(
+            std.testing.io,
+            dir,
+            std.testing.allocator,
+            &.{.sessions},
+            path,
+            short,
+            filter,
+        );
+        try std.testing.expectError(error.ObservationInputByteBoundExceeded, over);
+    }
 }
 
 pub fn discoveryMtime(discovery: ?trace_core.claude_parser.Discovery) ?i128 {
