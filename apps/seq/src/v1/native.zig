@@ -2315,12 +2315,7 @@ fn resolveAntigravityId(
         wanted,
     );
     defer freePaths(allocator, &candidates);
-    if (try verifiedAntigravityPath(allocator, io, dir, candidates.items, wanted, options)) |hit| {
-        return singleAntigravityTarget(allocator, hit, wanted.*, admitted);
-    }
-    var walked = try collectAntigravityDefaultPaths(allocator, io, dir, brains);
-    defer freePaths(allocator, &walked);
-    const hit = try verifiedAntigravityPath(allocator, io, dir, walked.items, wanted, options);
+    const hit = try verifiedAntigravityPath(allocator, io, dir, candidates.items, wanted, options);
     return singleAntigravityTarget(
         allocator,
         hit orelse return error.SessionNotFound,
@@ -2488,6 +2483,9 @@ fn resolveTargets(
         try retainCanonicalRolloutWindow(allocator, io, dir, &paths, options, facts, archive);
     }
     if (admitted) |set| set.* = try trace_core.Admission.initAlloc(allocator, paths.items);
+    if (exact_session_id == null) {
+        try retainAntigravityRolloutWindow(allocator, io, dir, &paths, options, facts);
+    }
     if (exact_session_id) |wanted| {
         try retainSessionId(io, dir, allocator, &paths, wanted, facts.live_codex_root, options);
         if (options.root != null) {
@@ -2539,8 +2537,34 @@ fn retainCanonicalRolloutWindow(
         const archived = archive != null and
             std.mem.eql(u8, std.fs.path.dirname(path) orelse "", archive.?);
         kept.* = canonicalRolloutPathPassesWindow(path, options, modified_ms, archived) and
-            try claudePathPassesWindow(allocator, io, dir, path, options, facts) and
-            try antigravityPathPassesWindow(allocator, io, dir, path, options, facts);
+            try claudePathPassesWindow(allocator, io, dir, path, options, facts);
+    }
+    var write_index: usize = 0;
+    for (paths.items, keep) |path, kept| {
+        if (kept) {
+            paths.items[write_index] = path;
+            write_index += 1;
+        } else {
+            allocator.free(path);
+        }
+    }
+    paths.items.len = write_index;
+}
+
+fn retainAntigravityRolloutWindow(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    paths: *std.ArrayList([]u8),
+    options: Options,
+    facts: RootFacts,
+) !void {
+    if (options.since_ms == null and options.until_ms == null) return;
+    if (!facts.antigravity_candidates or options.row_time_filter) return;
+    const keep = try allocator.alloc(bool, paths.items.len);
+    defer allocator.free(keep);
+    for (paths.items, keep) |path, *kept| {
+        kept.* = try antigravityPathPassesWindow(allocator, io, dir, path, options, facts);
     }
     var write_index: usize = 0;
     for (paths.items, keep) |path, kept| {
@@ -4352,7 +4376,18 @@ pub fn antigravityFamilyPathsAlloc(
     selected: []const u8,
     discovery: *DiscoveryReads,
 ) !?std.ArrayList([]u8) {
-    return antigravity_native.familyPathsAlloc(
+    return antigravityFamilyPathsAllocWithPrefix(allocator, io, dir, selected, discovery, null);
+}
+
+pub fn antigravityFamilyPathsAllocWithPrefix(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    selected: []const u8,
+    discovery: *DiscoveryReads,
+    prefetched: ?*const trace_adapter.SelectedPrefix,
+) !?std.ArrayList([]u8) {
+    return antigravity_native.familyPathsAllocWithPrefix(
         allocator,
         io,
         dir,
@@ -4360,6 +4395,7 @@ pub fn antigravityFamilyPathsAlloc(
         discovery,
         session_candidate_max,
         session_entry_visit_max,
+        prefetched,
     );
 }
 

@@ -1429,3 +1429,86 @@ test "native Antigravity ID resolves verified source and explicit roots retain m
         try tmp.dir.deleteFile(testing.io, root_rel);
     }
 }
+
+test "live antigravity time window keeps older parents admitted for child lineage" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const old_root = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"created_at\":\"2025-01-01T00:00:00Z\",\"content\":\"root\"}\n";
+    const fresh_worker = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"created_at\":\"2026-06-01T00:00:00Z\"," ++
+        "\"content\":\"[Message] sender=" ++ root_id ++ " content=go\"}\n";
+    try writeFixtureFile(tmp.dir, root_rel, old_root);
+    try writeFixtureFile(tmp.dir, root_sidecar_rel, fx_root_sidecar);
+    try writeFixtureFile(tmp.dir, worker_rel, fresh_worker);
+    var root_file = try tmp.dir.openFile(testing.io, root_rel, .{ .mode = .read_write });
+    defer root_file.close(testing.io);
+    const old_sec = @divTrunc(
+        trace_core.iso_time.parseIsoTimestampMillis("2025-01-01T00:00:00Z").?,
+        std.time.ms_per_s,
+    );
+    try root_file.setTimestamps(testing.io, .{
+        .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, old_sec) * std.time.ns_per_s } },
+    });
+    const app = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(app);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("ANTIGRAVITY_APP_DATA_DIR", app);
+    var admitted = trace_core.Admission{};
+    defer admitted.deinit(allocator);
+    var paths = try native.resolveAdmittedTargets(allocator, testing.io, tmp.dir, .{
+        .source = .antigravity,
+        .since_ms = trace_core.iso_time.parseIsoTimestampMillis("2026-05-01T00:00:00Z"),
+        .environment = &env,
+    }, false, &admitted);
+    defer native.freePaths(allocator, &paths);
+    try testing.expectEqual(@as(usize, 1), paths.items.len);
+    try testing.expect(std.mem.endsWith(u8, paths.items[0], worker_rel));
+    var trace = try trace_core.parseSessionTrace(testing.io, tmp.dir, allocator, paths.items[0], .{
+        .admission = &admitted,
+    });
+    defer trace.deinit(allocator);
+    try testing.expect(!trace.session.lineage_conflict);
+    try testing.expect(!trace.antigravity_limitations.worker_parent_missing);
+    try testing.expectEqualStrings(root_id, trace.session.control_parent_session_id.?);
+}
+
+test "direct antigravity session-id misses stay isolated from unreadable siblings" {
+    if (@import("builtin").os.tag == .windows) return;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "brain/" ++ worker_id);
+    var sibling = try tmp.dir.openDir(testing.io, "brain/" ++ worker_id, .{ .iterate = true });
+    defer {
+        sibling.setPermissions(testing.io, .fromMode(0o700)) catch |err| {
+            std.debug.panic("restore sibling permissions: {t}", .{err});
+        };
+        sibling.close(testing.io);
+    }
+    try sibling.setPermissions(testing.io, .fromMode(0o000));
+    if (tmp.dir.openDir(testing.io, "brain/" ++ worker_id, .{ .iterate = true })) |opened| {
+        opened.close(testing.io);
+        return;
+    } else |_| {}
+    const app = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(app);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("ANTIGRAVITY_APP_DATA_DIR", app);
+    const opts = native.Options{
+        .source = .antigravity,
+        .session_id = root_id,
+        .environment = &env,
+    };
+    try testing.expectError(
+        error.SessionNotFound,
+        native.resolveTargetPaths(allocator, testing.io, tmp.dir, opts, true),
+    );
+    const codex = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"" ++ root_id ++ "\"}}\n";
+    try writeFixtureFile(tmp.dir, root_rel, codex);
+    try testing.expectError(
+        error.SessionNotFound,
+        native.resolveTargetPaths(allocator, testing.io, tmp.dir, opts, true),
+    );
+}

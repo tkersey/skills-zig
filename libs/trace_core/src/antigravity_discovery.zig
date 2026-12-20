@@ -594,6 +594,30 @@ pub fn realPathMatchesTail(
     return pathTailMatches(real_buf[0..len], expected);
 }
 
+pub fn openIterateSearchDir(
+    io: std.Io,
+    parent: std.Io.Dir,
+    path: []const u8,
+    follow_symlinks: bool,
+) !std.Io.Dir {
+    try io.checkCancel();
+    const opts: std.Io.Dir.OpenOptions = .{
+        .follow_symlinks = follow_symlinks,
+        .iterate = true,
+    };
+    const opened = if (std.fs.path.isAbsolute(path))
+        try std.Io.Dir.openDirAbsolute(io, path, opts)
+    else
+        try parent.openDir(io, path, opts);
+    if (builtin.os.tag != .windows) {
+        opened.access(io, ".", .{ .execute = true }) catch |err| {
+            opened.close(io);
+            return err;
+        };
+    }
+    return opened;
+}
+
 pub fn openSearchDir(
     io: std.Io,
     parent: std.Io.Dir,
@@ -687,7 +711,7 @@ fn openSubdirChainFromDir(
     for (segments, 0..) |seg, idx| {
         const is_last = idx + 1 == segments.len;
         const opened = if (is_last and iterate_leaf)
-            cur.openDir(io, seg, .{ .follow_symlinks = false, .iterate = true })
+            openIterateSearchDir(io, cur, seg, false)
         else
             openSearchDir(io, cur, seg, false);
         const next = opened catch |err| switch (err) {
@@ -4129,6 +4153,11 @@ test "openSearchDir and openCanonicalSubdirChainFromDir reject mode 0000 and adm
     try expectChainResultTag(
         io,
         try openCanonicalSubdirChainFromDir(io, tmp.dir, &exact_segs, false),
+        .unreadable,
+    );
+    try expectChainResultTag(
+        io,
+        try openCanonicalSubdirChainFromDir(io, tmp.dir, &exact_segs, true),
         .unreadable,
     );
     try logs.setPermissions(io, .fromMode(0o111));

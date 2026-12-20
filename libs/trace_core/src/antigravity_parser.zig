@@ -171,12 +171,17 @@ pub const AntigravityParser = struct {
         );
         try applyTimestamp(self.allocator, &self.trace.session, ctx.created_at);
         const opener = self.turns.pendingOpenerStep();
+        const had_post_error = self.turns.inPostErrorGap();
         if (try self.dispatchRecord(ctx)) |turn_pos| {
             self.seen_steps.getPtr(step).?.* = turn_pos;
             if (opener) |anchor| {
                 if (claude_parser.oneOf(rec_type, &.{ "PLANNER_RESPONSE", "ERROR_MESSAGE" })) {
                     self.seen_steps.getPtr(anchor).?.* = turn_pos;
                 }
+            } else if (had_post_error and
+                claude_parser.oneOf(rec_type, &.{ "PLANNER_RESPONSE", "ERROR_MESSAGE" }))
+            {
+                self.turns.consumePostErrorSteps(&self.seen_steps, turn_pos);
             }
         }
     }
@@ -209,6 +214,8 @@ pub const AntigravityParser = struct {
                 self.turns.invalidateTurnUsage(.{ .turn = pos });
             } else if (self.turns.pendingOpenerStep() == step) {
                 self.turns.invalidateTurnUsage(.pending_opener);
+            } else if (self.turns.hasPostErrorStep(step)) {
+                self.turns.invalidateTurnUsage(.pending_or_post_error);
             }
         }
         const target: turns_mod.TurnUsageTarget = if (turn_pos) |pos|
@@ -240,9 +247,11 @@ pub const AntigravityParser = struct {
     ) turns_mod.TurnUsageTarget {
         if (std.mem.eql(u8, rec_type, "USER_INPUT")) return .none;
         if (self.turns.awaitingResponse()) return .active_or_pending;
-        if (std.mem.eql(u8, rec_type, "CHECKPOINT")) return .none;
+        if (std.mem.eql(u8, rec_type, "CHECKPOINT")) {
+            return if (self.turns.inPostErrorGap()) .pending_or_post_error else .none;
+        }
         if (std.mem.eql(u8, rec_type, "GENERIC") or
-            std.mem.eql(u8, rec_type, "SYSTEM_MESSAGE")) return .pending_opener;
+            std.mem.eql(u8, rec_type, "SYSTEM_MESSAGE")) return .pending_or_post_error;
         return .active_or_pending;
     }
 
@@ -472,6 +481,7 @@ pub const AntigravityParser = struct {
             true,
             false,
         );
+        if (turn_pos == null) try self.turns.recordPostError(ctx.step_index.?, occ_idx);
         try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, null);
         try self.tools.finalizeNext(
             ctx.step_index.?,
@@ -503,6 +513,8 @@ pub const AntigravityParser = struct {
         );
         if (turn_pos == null and ctx.content != null) {
             self.turns.setPendingOpenerOccurrence(occ_idx);
+        } else if (turn_pos == null) {
+            try self.turns.recordPostError(ctx.step_index.?, occ_idx);
         }
         try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, null);
         return turn_pos;
@@ -527,6 +539,7 @@ pub const AntigravityParser = struct {
             true,
             false,
         );
+        if (turn_pos == null) try self.turns.recordPostError(step, occ_idx);
         if (quantity.present) {
             self.token_observation_count += 1;
             if (!self.summary and self.options.include_token_events) {
@@ -3284,4 +3297,70 @@ test "a gap in a result batch cannot turn later file content into worker evidenc
             }
         }
     }
+}
+
+test "retried errored turns fold intervening compaction, attribution, and invalid usage" {
+    const allocator = std.testing.allocator;
+    const head =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"go\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"ERROR\",\"input_tokens\":10,\"output_tokens\":5}\n";
+    const retry =
+        "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":30,\"output_tokens\":10,\"content\":\"ok\"}\n";
+    const valid = head ++
+        "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":100,\"output_tokens\":20}\n" ++ retry;
+    const opts = core.TraceParseOptions{
+        .include_occurrences = true,
+        .include_token_events = true,
+    };
+    inline for (test_readers, 0..) |read, mode| {
+        var reader: std.Io.Reader = .fixed(valid);
+        var trace = try read(std.testing.io, allocator, "retry-ck.jsonl", &reader, 0, opts);
+        defer trace.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 1), trace.session.turn_count);
+        try std.testing.expectEqual(@as(?i64, 175), trace.session.total_tokens);
+        if (mode == 0) {
+            try std.testing.expect(trace.turns.items[0].has_compaction);
+            try std.testing.expectEqual(@as(?i64, 175), trace.turns.items[0].total_tokens);
+            try std.testing.expectEqual(@as(?i64, 1), trace.occurrences.items[2].turn_index);
+            try std.testing.expectEqual(@as(?i64, 1), trace.token_events.items[1].turn_index);
+        }
+    }
+    const invalid_mids = [_][]const u8{
+        "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\"," ++
+            "\"status\":\"DONE\",\"input_tokens\":-1,\"output_tokens\":20}\n",
+        "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\"," ++
+            "\"status\":\"WEIRD\",\"input_tokens\":100,\"output_tokens\":20}\n",
+        "{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\"," ++
+            "\"input_tokens\":100,\"output_tokens\":20}\n",
+        "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"GENERIC\"," ++
+            "\"status\":\"DONE\",\"input_tokens\":10,\"output_tokens\":5}\n",
+        "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+            "\"status\":\"DONE\",\"input_tokens\":10,\"output_tokens\":5}\n",
+    };
+    const parse = core.parseSessionTraceBytes;
+    for (invalid_mids) |mid| {
+        const body = try std.mem.concat(allocator, u8, &.{ head, mid, retry });
+        defer allocator.free(body);
+        var trace = try parse(std.testing.io, allocator, "inv.jsonl", body, 0, opts);
+        defer trace.deinit(allocator);
+        try std.testing.expect(trace.session.total_tokens == null);
+        try std.testing.expect(trace.turns.items[0].total_tokens == null);
+    }
+    const non_retried = head ++
+        "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":100,\"output_tokens\":20}\n" ++
+        "{\"step_index\":3,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"new turn\"}\n" ++
+        "{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":30,\"output_tokens\":10,\"content\":\"t2\"}\n";
+    var nr = try parse(std.testing.io, allocator, "nr.jsonl", non_retried, 0, opts);
+    defer nr.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), nr.turns.items.len);
+    try std.testing.expect(!nr.turns.items[0].has_compaction);
+    try std.testing.expectEqual(@as(?i64, 15), nr.turns.items[0].total_tokens);
+    try std.testing.expectEqual(@as(?i64, 40), nr.turns.items[1].total_tokens);
 }

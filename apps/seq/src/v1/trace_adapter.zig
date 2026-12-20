@@ -165,14 +165,23 @@ fn buildSessionIdentity(
     return identity;
 }
 
-pub fn discoverSessionIdentity(
+pub const SelectedPrefix = struct {
+    stat: std.Io.File.Stat,
+    prefix: trace_core.DiscoveryPrefix,
+
+    pub fn deinit(self: *SelectedPrefix, allocator: std.mem.Allocator) void {
+        self.prefix.deinit(allocator);
+        self.* = undefined;
+    }
+};
+
+pub fn readSelectedPrefixAlloc(
     io: std.Io,
     dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     path: []const u8,
     options: Options,
-    repo: ?[]const u8,
-) !SessionIdentity {
+) !SelectedPrefix {
     var opened: usize = 0;
     const open = trace_core.antigravity_discovery.openTranscriptFileTracked;
     const file = open(io, dir, path, &opened) catch |err| {
@@ -185,41 +194,77 @@ pub fn discoverSessionIdentity(
         sink.* = std.math.cast(usize, raw.logicalPos()) orelse std.math.maxInt(usize);
     };
     const stat = try file.stat(io);
-    var input = try SessionInput.init(
+    var input = SessionInput.init(
         allocator,
         path,
         &raw.interface,
         options.discovery_prefix_limit,
-    );
+    ) catch |err| {
+        if (err == error.ReadFailed) if (raw.err) |io_err| return io_err;
+        return err;
+    };
     defer input.deinit(allocator);
-    var prefix = readDiscoveryPrefixAlloc(allocator, path, input.reader(), options) catch |err|
-        return input.sourceError(err);
-    defer prefix.deinit(allocator);
+    const prefix = readDiscoveryPrefixAlloc(allocator, path, input.reader(), options) catch |err| {
+        const resolved = input.sourceError(err);
+        if (resolved == error.ReadFailed) if (raw.err) |io_err| return io_err;
+        return resolved;
+    };
+    return .{ .stat = stat, .prefix = prefix };
+}
+
+pub fn discoverSessionIdentityFromPrefix(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    selected: SelectedPrefix,
+    options: Options,
+    repo: ?[]const u8,
+) !SessionIdentity {
     var discovery_options = options;
     discovery_options.sidecar_dir = dir;
     var summary = try parseDiscoveryLine(
         io,
         allocator,
         path,
-        prefix,
-        stat,
+        selected.prefix,
+        selected.stat,
         discovery_options,
     );
     defer summary.deinit(allocator);
-    var identity = try buildSessionIdentity(allocator, &summary, prefix.bytes.len, stat, repo);
+    var identity = try buildSessionIdentity(
+        allocator,
+        &summary,
+        selected.prefix.bytes.len,
+        selected.stat,
+        repo,
+    );
     if (options.bind_antigravity_seed and identity.repo_matches and
         identity.source == .antigravity)
     {
         var seed = CorpusHasher{};
-        seed.updateOptSlice("\x00antigravity-seed\x00", prefix.parsed());
+        seed.updateOptSlice("\x00antigravity-seed\x00", selected.prefix.parsed());
         seed.hasher.update(&.{
-            @intFromBool(prefix.prefix_exhausted),
-            @intFromBool(prefix.object_free_eof),
+            @intFromBool(selected.prefix.prefix_exhausted),
+            @intFromBool(selected.prefix.object_free_eof),
         });
         seed.addDiscovery(&summary);
         identity.antigravity_seed_digest = seed.digest();
     }
     return identity;
+}
+
+pub fn discoverSessionIdentity(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    options: Options,
+    repo: ?[]const u8,
+) !SessionIdentity {
+    var selected = try readSelectedPrefixAlloc(io, dir, allocator, path, options);
+    defer selected.deinit(allocator);
+    return discoverSessionIdentityFromPrefix(io, dir, allocator, path, selected, options, repo);
 }
 
 pub const Observation = struct {

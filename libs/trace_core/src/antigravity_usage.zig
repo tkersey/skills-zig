@@ -172,6 +172,34 @@ pub const Summer = struct {
         self.total = next_total;
     }
 
+    pub fn merge(self: *Summer, other: Summer) void {
+        if (other.invalid) self.invalid = true;
+        if (other.overflow) self.overflow = true;
+        if (!other.has_any) return;
+        self.has_any = true;
+        if (self.overflow or self.invalid) return;
+        const next_in = std.math.add(i64, self.input, other.input) catch {
+            self.overflow = true;
+            return;
+        };
+        const next_cached = std.math.add(i64, self.cached, other.cached) catch {
+            self.overflow = true;
+            return;
+        };
+        const next_out = std.math.add(i64, self.output, other.output) catch {
+            self.overflow = true;
+            return;
+        };
+        const next_total = std.math.add(i64, self.total, other.total) catch {
+            self.overflow = true;
+            return;
+        };
+        self.input = next_in;
+        self.cached = next_cached;
+        self.output = next_out;
+        self.total = next_total;
+    }
+
     pub fn applySession(self: Summer, session: *core.SessionRecord) void {
         if (!self.has_any or self.overflow or self.invalid) return;
         session.input_tokens = self.input;

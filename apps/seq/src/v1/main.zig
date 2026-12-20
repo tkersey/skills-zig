@@ -1336,36 +1336,63 @@ fn bindGraphSelectionRoot(
 }
 
 fn validateFamilyFallback(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    args: *const ObserveArgs,
+    path: []const u8,
+    graph: *GraphObservationContext,
+) !?seq.trace_adapter.SelectedPrefix {
+    if (!observesCodexDefaultRoot(args)) return null;
+    var selection = args.selection();
+    selection.root = seq.native.antigravityBrainBase(path) orelse return null;
+    selection.archive_root = null;
+    try selection.validateText();
+    bindGraphSelectionRoot(io, dir, args, graph, null) catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => return null,
+        error.ObservationSelectionNotUtf8 => {
+            const matched = seq.antigravity_native.probeSelectedPrefixAlloc(
+                allocator,
+                io,
+                dir,
+                path,
+            ) catch |probe_err| switch (probe_err) {
+                error.Canceled, error.OutOfMemory => return probe_err,
+                else => return err,
+            };
+            return matched orelse return err;
+        },
+        else => return err,
+    };
+    return null;
+}
+
+fn resolveAntigravitySelectedFamily(
+    allocator: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
     args: *const ObserveArgs,
     path: []const u8,
     discovery: *seq.native.DiscoveryReads,
-    graph: *GraphObservationContext,
-) !void {
-    if (!observesCodexDefaultRoot(args)) return;
-    var selection = args.selection();
-    selection.root = seq.native.antigravityBrainBase(path) orelse return;
-    selection.archive_root = null;
-    try selection.validateText();
-    bindGraphSelectionRoot(io, dir, args, graph, null) catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => return,
-        error.ObservationSelectionNotUtf8 => {
-            const matched = seq.antigravity_native.probeSelectedFormat(
-                graph.allocator,
-                io,
-                dir,
-                path,
-                discovery,
-            ) catch |probe_err| switch (probe_err) {
-                error.Canceled, error.OutOfMemory => return probe_err,
-                error.ObservationMetricOverflow => return probe_err,
-                else => return err,
-            };
-            if (!matched) return err;
-        },
-        else => return err,
-    };
+    graph: ?*GraphObservationContext,
+) !?std.ArrayList([]u8) {
+    var prefetched = if (graph) |g|
+        try validateFamilyFallback(allocator, io, dir, args, path, g)
+    else
+        null;
+    defer if (prefetched) |*p| p.deinit(allocator);
+    const family = try seq.native.antigravityFamilyPathsAllocWithPrefix(
+        allocator,
+        io,
+        dir,
+        path,
+        discovery,
+        if (prefetched) |*p| p else null,
+    );
+    var paths = family orelse return null;
+    errdefer seq.native.freePaths(allocator, &paths);
+    if (graph) |g| try bindGraphSelectionRoot(io, dir, args, g, path);
+    return paths;
 }
 
 fn resolveGraphPaths(
@@ -1386,20 +1413,15 @@ fn resolveGraphPaths(
         std.debug.assert(std.fs.path.isAbsolute(path));
         try args.selection().validateText();
         if (allow_agy) {
-            if (graph) |g| try validateFamilyFallback(io, dir, args, path, discovery, g);
-            const family = try seq.native.antigravityFamilyPathsAlloc(
+            if (try resolveAntigravitySelectedFamily(
                 allocator,
                 io,
                 dir,
+                args,
                 path,
                 discovery,
-            );
-            if (family) |matched| {
-                var paths = matched;
-                errdefer seq.native.freePaths(allocator, &paths);
-                if (graph) |g| try bindGraphSelectionRoot(io, dir, args, g, path);
-                return paths;
-            }
+                graph,
+            )) |paths| return paths;
         }
     }
     if (graph) |g| try bindGraphSelectionRoot(io, dir, args, g, null);
@@ -6848,6 +6870,65 @@ test "ambiguous lineage paths probe only the selected format before invalid fall
             );
         }
     }
+}
+
+test "lineage paths admit whitespace-only canonical files without double-charging" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("CODEX_HOME", "/nonexistent/caf\xe9");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lineage.json", .data = phase0_lineage_repo_def });
+    var plans = try loadDefinition(io, tmp.dir, a, &env, "lineage.json", .{});
+    defer plans.deinit(a);
+    const bindings: definition_core.parameters.Bindings = .{
+        .items = &.{},
+        .values_digest = @splat('0'),
+    };
+    const sched = (try seq.relation_graph.streamingLineagePlan(
+        a,
+        &plans.definition_plan,
+        &plans.native_plan,
+        "rows",
+    )).?;
+    const logs = "brain/90000000-0000-4000-8000-000000000003/.system_generated/logs";
+    try tmp.dir.createDirPath(io, logs);
+    const base = try tmp.dir.realPathFileAlloc(io, logs, a);
+    defer a.free(base);
+    const path = try std.fs.path.join(a, &.{ base, "transcript_full.jsonl" });
+    defer a.free(path);
+    const bad = testObservation(.{ .path = path, .environment = &env });
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "  \n" });
+    var blank_s = try executeStreamingGraphObservation(
+        io,
+        tmp.dir,
+        a,
+        &bad,
+        &plans,
+        &bindings,
+        sched,
+    );
+    defer blank_s.deinit(a);
+    var blank_m = try executeMaterializedGraphObservation(io, tmp.dir, a, &bad, &plans, &bindings);
+    defer blank_m.deinit(a);
+    const row = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"hi\"}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = row });
+    var good_env = std.process.Environ.Map.init(a);
+    defer good_env.deinit();
+    try good_env.put("CODEX_HOME", "/tmp");
+    const good = testObservation(.{ .path = path, .environment = &good_env });
+    const run = executeStreamingGraphObservation;
+    var res_bad = try run(io, tmp.dir, a, &bad, &plans, &bindings, sched);
+    defer res_bad.deinit(a);
+    var res_good = try run(io, tmp.dir, a, &good, &plans, &bindings, sched);
+    defer res_good.deinit(a);
+    try std.testing.expectEqual(res_good.files_opened, res_bad.files_opened);
+    try std.testing.expectEqual(res_good.discovery_files_opened, res_bad.discovery_files_opened);
+    try std.testing.expectEqual(res_good.bytes_read, res_bad.bytes_read);
+    try std.testing.expectEqual(res_good.discovery_bytes_read, res_bad.discovery_bytes_read);
 }
 
 const ReopenedTranscript = struct {

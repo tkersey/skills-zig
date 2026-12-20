@@ -188,7 +188,27 @@ pub const TurnUsageTarget = union(enum) {
     none,
     turn: usize,
     pending_opener,
+    pending_or_post_error,
     active_or_pending,
+};
+
+const PostErrorBuffer = struct {
+    has_compaction: bool = false,
+    summer: usage.Summer = .{},
+    occ_indices: std.ArrayList(usize) = .empty,
+    step_indices: std.ArrayList(i64) = .empty,
+
+    fn deinit(self: *PostErrorBuffer, allocator: std.mem.Allocator) void {
+        self.occ_indices.deinit(allocator);
+        self.step_indices.deinit(allocator);
+    }
+
+    fn clear(self: *PostErrorBuffer) void {
+        self.has_compaction = false;
+        self.summer = .{};
+        self.occ_indices.clearRetainingCapacity();
+        self.step_indices.clearRetainingCapacity();
+    }
 };
 
 const PendingOpener = struct {
@@ -218,6 +238,7 @@ pub const Machine = struct {
     summary_turn_count: i64 = 0,
     summary_status_reason: ?[]const u8 = null,
     pending_opener: ?PendingOpener = null,
+    post_error: PostErrorBuffer = .{},
     turn_summers: std.ArrayList(usage.Summer) = .empty,
 
     pub fn init(
@@ -236,7 +257,34 @@ pub const Machine = struct {
 
     pub fn deinit(self: *Machine) void {
         if (self.pending_opener) |*opener| opener.deinit(self.allocator);
+        self.post_error.deinit(self.allocator);
         self.turn_summers.deinit(self.allocator);
+    }
+
+    pub fn inPostErrorGap(self: *const Machine) bool {
+        return self.state == .errored and self.pending_opener == null and self.current_turn != null;
+    }
+
+    pub fn recordPostError(self: *Machine, step_index: i64, occ_idx: ?usize) !void {
+        if (self.summary or !self.inPostErrorGap()) return;
+        try self.post_error.step_indices.append(self.allocator, step_index);
+        if (occ_idx) |idx| try self.post_error.occ_indices.append(self.allocator, idx);
+    }
+
+    pub fn hasPostErrorStep(self: *const Machine, step_index: i64) bool {
+        if (!self.inPostErrorGap()) return false;
+        return std.mem.indexOfScalar(i64, self.post_error.step_indices.items, step_index) != null;
+    }
+
+    pub fn consumePostErrorSteps(
+        self: *Machine,
+        seen_steps: *std.AutoHashMapUnmanaged(i64, ?usize),
+        turn_pos: usize,
+    ) void {
+        for (self.post_error.step_indices.items) |step| {
+            if (seen_steps.getPtr(step)) |entry| entry.* = turn_pos;
+        }
+        self.post_error.step_indices.clearRetainingCapacity();
     }
 
     pub fn awaitingResponse(self: *const Machine) bool {
@@ -269,6 +317,13 @@ pub const Machine = struct {
             .pending_opener => {
                 if (self.pending_opener) |*opener| opener.invalid_usage = true;
             },
+            .pending_or_post_error => {
+                if (self.pending_opener) |*opener| {
+                    opener.invalid_usage = true;
+                } else if (self.inPostErrorGap()) {
+                    self.post_error.summer.invalid = true;
+                }
+            },
             .active_or_pending => {
                 if (self.pending_opener) |*opener| {
                     opener.invalid_usage = true;
@@ -290,6 +345,7 @@ pub const Machine = struct {
     ) !?usize {
         try self.closeOpenAsSuperseded();
         self.clearPendingOpener();
+        self.post_error.clear();
         const prompt = if (content) |raw| extractUserRequest(raw) else null;
         const turn_pos = try self.openTurn(step_index, timestamp, "user", prompt);
         self.state = .awaiting_model;
@@ -307,6 +363,7 @@ pub const Machine = struct {
         if (self.awaitingResponse()) return self.current_turn;
         const text = content orelse return null;
         self.clearPendingOpener();
+        self.post_error.clear();
         const message = SystemMessage.parse(text);
         const origin: []const u8 = if (message.sender != null) "peer" else "system";
         const body = try self.allocator.dupe(u8, message.body);
@@ -323,6 +380,13 @@ pub const Machine = struct {
 
     pub fn onCheckpoint(self: *Machine, quantity: usage.Quantity) ?usize {
         if (self.pending_opener != null) return null;
+        if (self.inPostErrorGap()) {
+            if (!self.summary) {
+                self.post_error.has_compaction = true;
+                self.post_error.summer.add(quantity);
+            }
+            return null;
+        }
         if (!self.awaitingResponse()) return null;
         const pos = self.current_turn orelse return null;
         if (!self.summary) {
@@ -451,10 +515,28 @@ pub const Machine = struct {
         }
     }
 
+    fn foldPostError(self: *Machine, pos: usize) void {
+        if (self.post_error.has_compaction) {
+            self.trace.turns.items[pos].has_compaction = true;
+        }
+        self.turn_summers.items[pos].merge(self.post_error.summer);
+        for (self.post_error.occ_indices.items) |idx| {
+            if (idx < self.trace.occurrences.items.len) {
+                self.trace.occurrences.items[idx].turn_index = @intCast(pos + 1);
+            }
+        }
+        self.post_error.has_compaction = false;
+        self.post_error.summer = .{};
+        self.post_error.occ_indices.clearRetainingCapacity();
+    }
+
     fn ensureOpenTurn(self: *Machine, step_index: i64, timestamp: ?[]const u8) !usize {
         if (self.pending_opener == null) {
             if (self.current_turn) |pos| {
-                if (self.state != .completed) return pos;
+                if (self.state != .completed) {
+                    if (!self.summary) self.foldPostError(pos);
+                    return pos;
+                }
             }
         }
         if (self.pending_opener) |*opener| {
@@ -496,6 +578,7 @@ pub const Machine = struct {
         origin: []const u8,
         prompt: ?[]const u8,
     ) !usize {
+        self.post_error.clear();
         if (self.summary) {
             const idx: usize = @intCast(self.summary_turn_count);
             self.summary_turn_count += 1;
