@@ -572,7 +572,9 @@ workflow worker resumed after its run in a direct `subagents/agent-<id>.jsonl`
 with the same agent ID, so each transcript keeps its own session. Their direct
 parent comes from the adjacent `agent-<id>.meta.json` sidecar, and their root from
 the directory (or, for legacy flat `agent-<id>.jsonl` files, from the recorded
-`sessionId`). A Claude session family includes the workers of every workflow run. A
+`sessionId`). A worker's spawned children are named as written beside it, for both
+spawn edges and sidecar parents. A Claude session family includes the workers of every
+workflow run. A
 worker whose sidecar is missing or unreadable, whose recorded identity
 contradicts its path, or whose parent transcript is not admitted sets
 `lineage_conflict`. A parent is admitted when its transcript is among the paths

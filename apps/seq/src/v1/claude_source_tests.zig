@@ -1544,6 +1544,43 @@ test "workflow: worker session IDs resolve to their own transcripts" {
     }
 }
 
+const root_g = "d0000000-0000-4000-8000-000000000011";
+const nested_run = "proj/" ++ root_g ++ "/subagents/workflows/wf_0001/";
+
+test "workflow: a workflow worker's spawn edge names the child beside it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const files = comptime embedTree("workflow-nested/", &.{
+        "proj/" ++ root_g ++ ".jsonl",
+        nested_run ++ "agent-dddd0000000000001.jsonl",
+        nested_run ++ "agent-dddd0000000000001.meta.json",
+        nested_run ++ "agent-eeee0000000000002.jsonl",
+        nested_run ++ "agent-eeee0000000000002.meta.json",
+    });
+    try support.writeTree(tmp.dir, &files);
+    const outer_id = root_g ++ "/workflows/wf_0001/agent-dddd0000000000001";
+    const inner_id = root_g ++ "/workflows/wf_0001/agent-eeee0000000000002";
+    var outer = try parseInFamily(tmp.dir, &files, files[1].path);
+    defer outer.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), outer.warnings.items.len);
+    try expectString(outer_id, outer.session.session_id);
+    try expectString(root_g, outer.session.control_parent_session_id);
+    try testing.expect(!outer.session.lineage_conflict);
+    try testing.expectEqual(@as(i64, 1), outer.session.spawned_worker_count);
+    const spawn = edgeWithCall(&outer, "toolu_nested") orelse return error.TestMissingEdge;
+    try expectString(outer_id, spawn.parent_session_id);
+    try expectString(inner_id, spawn.worker_session_id);
+    var inner = try parseInFamily(tmp.dir, &files, files[3].path);
+    defer inner.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), inner.warnings.items.len);
+    try expectString(inner_id, inner.session.session_id);
+    try expectString(outer_id, inner.session.control_parent_session_id);
+    try testing.expect(!inner.session.lineage_conflict);
+    const child = edgeWithCall(&inner, "toolu_nested") orelse return error.TestMissingEdge;
+    try expectString(outer_id, child.parent_session_id);
+    try expectString(inner_id, child.worker_session_id);
+}
+
 test "workflow: an explicit journal path and other unclassifiable files still fail" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

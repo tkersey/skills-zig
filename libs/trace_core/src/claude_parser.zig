@@ -1610,6 +1610,8 @@ pub const ClaudeParser = struct {
     ) ![]AdmittedSpawn {
         var admitted: std.ArrayList(AdmittedSpawn) = .empty;
         const root = self.trace.session.root_session_id;
+        // A spawned worker is written beside its spawner, as `parentAdmitted` assumes.
+        const layout = PathIdentity.read(self.trace.session.path);
         for (try self.collectSpawns(graph)) |spawn| {
             if (!accounting.here_records[spawn.declaration]) {
                 self.trace.claude_limitations.unlocated_spawn_count += 1;
@@ -1620,10 +1622,7 @@ pub const ClaudeParser = struct {
                 self.trace.claude_limitations.unlocated_spawn_count += 1;
                 continue;
             }
-            const worker = try std.fmt.allocPrint(self.arena(), "{s}/agent-{s}", .{
-                root.?,
-                agent,
-            });
+            const worker = try layout.workerSessionId(self.arena(), root.?, agent);
             try admitted.append(self.arena(), .{
                 .spawn = spawn,
                 .result = spawn.result.?,
