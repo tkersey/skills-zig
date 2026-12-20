@@ -1,0 +1,756 @@
+const std = @import("std");
+const definition_core = @import("definition_core");
+const durable_store = @import("durable_store");
+const trace_core = @import("trace_core");
+
+pub const index_format_version: u16 = 1;
+pub const max_index_bytes: usize = 64 * 1024 * 1024;
+pub const max_index_entries: usize = 250_000;
+pub const max_field_bytes: usize = 64 * 1024;
+const index_limits = definition_core.cache.Limits{
+    .max_payload_bytes = max_index_bytes,
+    .max_entry_bytes = max_index_bytes + definition_core.cache.header_bytes,
+};
+
+pub const Entry = struct {
+    path: []u8,
+    file_size: u64,
+    mtime_ns: i128,
+    sidecar_path: ?[]u8 = null,
+    sidecar_mtime_ns: ?i128 = null,
+    annotation_path: ?[]u8 = null,
+    annotation_mtime_ns: ?i128 = null,
+    conv_dir_path: ?[]u8 = null,
+    conv_dir_mtime_ns: ?i128 = null,
+    summary_row_digest: [71]u8 = trace_core.antigravity_discovery.empty_digest,
+    has_warnings: bool = false,
+    source: trace_core.TraceSource = .none,
+    source_format: trace_core.TraceFormat = .unknown,
+    session_id: ?[]u8 = null,
+    start_time: ?[]u8 = null,
+    end_time: ?[]u8 = null,
+    cwd: ?[]u8 = null,
+    git_branch: ?[]u8 = null,
+    git_commit_hash: ?[]u8 = null,
+    git_repository_url: ?[]u8 = null,
+    originator: ?[]u8 = null,
+    cli_version: ?[]u8 = null,
+    model: ?[]u8 = null,
+    model_provider: ?[]u8 = null,
+    thread_name: ?[]u8 = null,
+    first_user_prompt: ?[]u8 = null,
+    last_user_prompt: ?[]u8 = null,
+    turn_count: i64 = 0,
+    total_tokens: ?i64 = null,
+    input_tokens: ?i64 = null,
+    cached_input_tokens: ?i64 = null,
+    output_tokens: ?i64 = null,
+    reasoning_output_tokens: ?i64 = null,
+    was_ongoing_open: bool = false,
+    status_reason: ?[]u8 = null,
+    is_external_worker: bool = false,
+    is_inline_worker: bool = false,
+    spawned_worker_count: i64 = 0,
+    root_session_id: ?[]u8 = null,
+    parent_session_id: ?[]u8 = null,
+    parent_relation: ?[]u8 = null,
+    control_parent_session_id: ?[]u8 = null,
+    forked_from_session_id: ?[]u8 = null,
+    subagent_history_start_ordinal: ?u64 = null,
+    token_usage_observation_count: i64 = 0,
+    lineage_conflict: bool = false,
+    service_tier: ?[]u8 = null,
+    workspace_paths_json: ?[]u8 = null,
+    artifact_paths_json: ?[]u8 = null,
+    workspace_paths: [][]u8 = &.{},
+
+    pub fn deinit(self: *Entry, allocator: std.mem.Allocator) void {
+        allocator.free(self.path);
+        freeOpt(allocator, self.sidecar_path);
+        freeOpt(allocator, self.annotation_path);
+        freeOpt(allocator, self.conv_dir_path);
+        freeOpt(allocator, self.session_id);
+        freeOpt(allocator, self.start_time);
+        freeOpt(allocator, self.end_time);
+        freeOpt(allocator, self.cwd);
+        freeOpt(allocator, self.git_branch);
+        freeOpt(allocator, self.git_commit_hash);
+        freeOpt(allocator, self.git_repository_url);
+        freeOpt(allocator, self.originator);
+        freeOpt(allocator, self.cli_version);
+        freeOpt(allocator, self.model);
+        freeOpt(allocator, self.model_provider);
+        freeOpt(allocator, self.thread_name);
+        freeOpt(allocator, self.first_user_prompt);
+        freeOpt(allocator, self.last_user_prompt);
+        freeOpt(allocator, self.status_reason);
+        freeOpt(allocator, self.root_session_id);
+        freeOpt(allocator, self.parent_session_id);
+        freeOpt(allocator, self.parent_relation);
+        freeOpt(allocator, self.control_parent_session_id);
+        freeOpt(allocator, self.forked_from_session_id);
+        freeOpt(allocator, self.service_tier);
+        freeOpt(allocator, self.workspace_paths_json);
+        freeOpt(allocator, self.artifact_paths_json);
+        for (self.workspace_paths) |p| allocator.free(p);
+        if (self.workspace_paths.len > 0) allocator.free(self.workspace_paths);
+        self.* = undefined;
+    }
+
+    pub fn toTrace(
+        self: *const Entry,
+        allocator: std.mem.Allocator,
+    ) !trace_core.CanonicalSessionTrace {
+        var trace = trace_core.CanonicalSessionTrace{
+            .session = try trace_core.SessionRecord.init(allocator, self.path),
+            .source = self.source,
+        };
+        errdefer trace.deinit(allocator);
+        try copyEntryToSession(allocator, self, &trace.session);
+        return trace;
+    }
+};
+
+fn copyEntryToSession(
+    allocator: std.mem.Allocator,
+    entry: *const Entry,
+    s: *trace_core.SessionRecord,
+) !void {
+    s.source_format = entry.source_format;
+    s.session_id = try dupOpt(allocator, entry.session_id);
+    s.start_time = try dupOpt(allocator, entry.start_time);
+    s.end_time = try dupOpt(allocator, entry.end_time);
+    s.cwd = try dupOpt(allocator, entry.cwd);
+    s.git_branch = try dupOpt(allocator, entry.git_branch);
+    s.git_commit_hash = try dupOpt(allocator, entry.git_commit_hash);
+    s.git_repository_url = try dupOpt(allocator, entry.git_repository_url);
+    s.originator = try dupOpt(allocator, entry.originator);
+    s.cli_version = try dupOpt(allocator, entry.cli_version);
+    s.model = try dupOpt(allocator, entry.model);
+    s.model_provider = try dupOpt(allocator, entry.model_provider);
+    s.thread_name = try dupOpt(allocator, entry.thread_name);
+    s.first_user_prompt = try dupOpt(allocator, entry.first_user_prompt);
+    s.last_user_prompt = try dupOpt(allocator, entry.last_user_prompt);
+    s.turn_count = entry.turn_count;
+    s.total_tokens = entry.total_tokens;
+    s.input_tokens = entry.input_tokens;
+    s.cached_input_tokens = entry.cached_input_tokens;
+    s.output_tokens = entry.output_tokens;
+    s.reasoning_output_tokens = entry.reasoning_output_tokens;
+    s.is_external_worker = entry.is_external_worker;
+    s.is_inline_worker = entry.is_inline_worker;
+    s.spawned_worker_count = entry.spawned_worker_count;
+    s.root_session_id = try dupOpt(allocator, entry.root_session_id);
+    s.parent_session_id = try dupOpt(allocator, entry.parent_session_id);
+    s.parent_relation = try dupOpt(allocator, entry.parent_relation);
+    s.control_parent_session_id = try dupOpt(allocator, entry.control_parent_session_id);
+    s.forked_from_session_id = try dupOpt(allocator, entry.forked_from_session_id);
+    s.subagent_history_start_ordinal = entry.subagent_history_start_ordinal;
+    s.token_usage_observation_count = entry.token_usage_observation_count;
+    s.lineage_conflict = entry.lineage_conflict;
+    s.service_tier = try dupOpt(allocator, entry.service_tier);
+    s.workspace_paths_json = try dupOpt(allocator, entry.workspace_paths_json);
+    s.artifact_paths_json = try dupOpt(allocator, entry.artifact_paths_json);
+    for (entry.workspace_paths) |ws| {
+        const copy = try allocator.dupe(u8, ws);
+        errdefer allocator.free(copy);
+        try s.workspace_paths.append(allocator, copy);
+    }
+    s.is_ongoing = false;
+    s.status_reason = try dupOpt(allocator, entry.status_reason);
+}
+
+pub const Index = struct {
+    entries: std.StringHashMapUnmanaged(Entry) = .empty,
+    dirty: bool = false,
+
+    pub fn deinit(self: *Index, allocator: std.mem.Allocator) void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| e.deinit(allocator);
+        self.entries.deinit(allocator);
+        self.* = undefined;
+    }
+
+    pub fn load(
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        cache_dir: []const u8,
+        cache_key: [32]u8,
+    ) Index {
+        return loadStrict(io, dir, allocator, cache_dir, cache_key) catch .{};
+    }
+
+    fn loadStrict(
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        cache_dir: []const u8,
+        cache_key: [32]u8,
+    ) !Index {
+        const fs = durable_store.Fs.init(io, dir);
+        var pdir = try durable_store.PrivateDirectory.open(fs, cache_dir, .read_only);
+        defer pdir.deinit();
+        var leaf_buf: [68]u8 = undefined;
+        const leaf = formatLeaf(cache_key, &leaf_buf);
+        const bytes = try pdir.readAlloc(allocator, leaf, index_limits.max_entry_bytes);
+        defer allocator.free(bytes);
+        const payload = try definition_core.cache.decode(cache_key, bytes, index_limits);
+        return try decodePayload(allocator, payload);
+    }
+
+    pub fn save(
+        self: *const Index,
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        cache_dir: []const u8,
+        cache_key: [32]u8,
+    ) !void {
+        const fs = durable_store.Fs.init(io, dir);
+        var pdir = try durable_store.PrivateDirectory.open(fs, cache_dir, .create);
+        defer pdir.deinit();
+        const payload = try encodePayload(allocator, self);
+        defer allocator.free(payload);
+        const header = try definition_core.cache.encodeHeader(cache_key, payload, index_limits);
+        var leaf_buf: [68]u8 = undefined;
+        const leaf = formatLeaf(cache_key, &leaf_buf);
+        try pdir.replace(leaf, &.{ &header, payload });
+    }
+
+    pub fn isFresh(
+        self: *const Index,
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        stat: std.Io.File.Stat,
+        summary_cache: ?*trace_core.antigravity_discovery.SummaryDbCache,
+    ) !?*const Entry {
+        const entry = self.entries.getPtr(path) orelse return null;
+        if (entry.has_warnings or entry.was_ongoing_open) return null;
+        if (entry.file_size != stat.size or entry.mtime_ns != stat.mtime.nanoseconds) return null;
+        if (!mtimeMatches(io, dir, entry.sidecar_path, entry.sidecar_mtime_ns)) return null;
+        if (!mtimeMatches(io, dir, entry.annotation_path, entry.annotation_mtime_ns)) return null;
+        if (!mtimeMatches(io, dir, entry.conv_dir_path, entry.conv_dir_mtime_ns)) return null;
+        const agy = trace_core.antigravity_discovery.PathIdentity.read(path);
+        if (agy.canonical_layout) {
+            const expected_digest = try currentSummaryRowDigest(
+                io,
+                dir,
+                allocator,
+                agy,
+                summary_cache,
+            );
+            if (!std.mem.eql(u8, &entry.summary_row_digest, &expected_digest)) return null;
+        }
+        return entry;
+    }
+
+    pub fn putFromTrace(
+        self: *Index,
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        stat: std.Io.File.Stat,
+        trace: *const trace_core.CanonicalSessionTrace,
+    ) !void {
+        var entry = try buildEntryFromTrace(io, dir, allocator, path, stat, trace);
+        errdefer entry.deinit(allocator);
+        const gop = try self.entries.getOrPut(allocator, entry.path);
+        if (gop.found_existing) {
+            gop.value_ptr.deinit(allocator);
+            gop.key_ptr.* = entry.path;
+        }
+        gop.value_ptr.* = entry;
+        self.dirty = true;
+    }
+
+    pub fn retainPaths(
+        self: *Index,
+        allocator: std.mem.Allocator,
+        live_paths: []const []const u8,
+    ) !void {
+        var keep: std.StringHashMapUnmanaged(void) = .empty;
+        defer keep.deinit(allocator);
+        for (live_paths) |p| try keep.put(allocator, p, {});
+        var to_remove: std.ArrayList([]const u8) = .empty;
+        defer to_remove.deinit(allocator);
+        var it = self.entries.keyIterator();
+        while (it.next()) |k| {
+            if (!keep.contains(k.*)) try to_remove.append(allocator, k.*);
+        }
+        for (to_remove.items) |k| {
+            if (self.entries.fetchRemove(k)) |kv| {
+                var val = kv.value;
+                val.deinit(allocator);
+                self.dirty = true;
+            }
+        }
+    }
+};
+
+fn buildEntryFromTrace(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    stat: std.Io.File.Stat,
+    trace: *const trace_core.CanonicalSessionTrace,
+) !Entry {
+    const s = trace.session;
+    const lim = trace.antigravity_limitations;
+    const has_lim = lim.worker_parent_missing or lim.worker_parent_unread or
+        lim.annotation_unreadable or lim.summary_db_unavailable or
+        lim.summary_db_schema_unsupported;
+    var entry = Entry{
+        .path = try allocator.dupe(u8, path),
+        .file_size = stat.size,
+        .mtime_ns = stat.mtime.nanoseconds,
+        .has_warnings = trace.warnings.items.len > 0 or s.lineage_conflict or has_lim,
+        .source = trace.source,
+        .source_format = s.source_format,
+        .turn_count = s.turn_count,
+        .total_tokens = s.total_tokens,
+        .input_tokens = s.input_tokens,
+        .cached_input_tokens = s.cached_input_tokens,
+        .output_tokens = s.output_tokens,
+        .reasoning_output_tokens = s.reasoning_output_tokens,
+        .was_ongoing_open = s.is_ongoing,
+        .is_external_worker = s.is_external_worker,
+        .is_inline_worker = s.is_inline_worker,
+        .spawned_worker_count = s.spawned_worker_count,
+        .subagent_history_start_ordinal = s.subagent_history_start_ordinal,
+        .token_usage_observation_count = s.token_usage_observation_count,
+        .lineage_conflict = s.lineage_conflict,
+    };
+    errdefer entry.deinit(allocator);
+    try populateEntryStrings(allocator, &entry, s);
+    try populateEntrySidecars(io, dir, allocator, &entry, path, trace);
+    return entry;
+}
+
+fn populateEntryStrings(
+    allocator: std.mem.Allocator,
+    entry: *Entry,
+    s: trace_core.SessionRecord,
+) !void {
+    entry.session_id = try dupOpt(allocator, s.session_id);
+    entry.start_time = try dupOpt(allocator, s.start_time);
+    entry.end_time = try dupOpt(allocator, s.end_time);
+    entry.cwd = try dupOpt(allocator, s.cwd);
+    entry.git_branch = try dupOpt(allocator, s.git_branch);
+    entry.git_commit_hash = try dupOpt(allocator, s.git_commit_hash);
+    entry.git_repository_url = try dupOpt(allocator, s.git_repository_url);
+    entry.originator = try dupOpt(allocator, s.originator);
+    entry.cli_version = try dupOpt(allocator, s.cli_version);
+    entry.model = try dupOpt(allocator, s.model);
+    entry.model_provider = try dupOpt(allocator, s.model_provider);
+    entry.thread_name = try dupOpt(allocator, s.thread_name);
+    entry.first_user_prompt = try dupOpt(allocator, s.first_user_prompt);
+    entry.last_user_prompt = try dupOpt(allocator, s.last_user_prompt);
+    entry.status_reason = try dupOpt(allocator, s.status_reason);
+    entry.root_session_id = try dupOpt(allocator, s.root_session_id);
+    entry.parent_session_id = try dupOpt(allocator, s.parent_session_id);
+    entry.parent_relation = try dupOpt(allocator, s.parent_relation);
+    entry.control_parent_session_id = try dupOpt(allocator, s.control_parent_session_id);
+    entry.forked_from_session_id = try dupOpt(allocator, s.forked_from_session_id);
+    entry.service_tier = try dupOpt(allocator, s.service_tier);
+    entry.workspace_paths_json = try dupOpt(allocator, s.workspace_paths_json);
+    entry.artifact_paths_json = try dupOpt(allocator, s.artifact_paths_json);
+    if (s.workspace_paths.items.len > 0) {
+        var list = try allocator.alloc([]u8, s.workspace_paths.items.len);
+        var filled: usize = 0;
+        errdefer {
+            for (list[0..filled]) |p| allocator.free(p);
+            allocator.free(list);
+        }
+        for (s.workspace_paths.items, 0..) |ws, i| {
+            list[i] = try allocator.dupe(u8, ws);
+            filled += 1;
+        }
+        entry.workspace_paths = list;
+    }
+}
+
+fn populateEntrySidecars(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    entry: *Entry,
+    path: []const u8,
+    trace: *const trace_core.CanonicalSessionTrace,
+) !void {
+    if (trace.source == .claude) {
+        const pid = trace_core.claude_parser.PathIdentity.read(path);
+        if (pid.agent != null and std.mem.endsWith(u8, path, ".jsonl")) {
+            const meta = try std.fmt.allocPrint(
+                allocator,
+                "{s}.meta.json",
+                .{path[0 .. path.len - ".jsonl".len]},
+            );
+            entry.sidecar_path = meta;
+            entry.sidecar_mtime_ns = statMtimeOpt(io, dir, meta);
+        }
+        return;
+    }
+    const agy = trace_core.antigravity_discovery.PathIdentity.read(path);
+    if (!agy.canonical_layout) return;
+    const base = agy.brain_base orelse return;
+    const conv = agy.conversation_id orelse return;
+    entry.conv_dir_path = try std.fs.path.join(allocator, &.{ base, conv });
+    entry.conv_dir_mtime_ns = statMtimeOpt(io, dir, entry.conv_dir_path.?);
+    if (std.mem.eql(u8, std.fs.path.basename(base), "brain")) {
+        const app_dir = std.fs.path.dirname(base) orelse ".";
+        const ann_name = try std.fmt.allocPrint(allocator, "{s}.pbtxt", .{conv});
+        defer allocator.free(ann_name);
+        entry.annotation_path = try std.fs.path.join(allocator, &.{ app_dir, "annotations", ann_name });
+        entry.annotation_mtime_ns = statMtimeOpt(io, dir, entry.annotation_path.?);
+    }
+    if (trace.antigravity_discovery) |facts| {
+        entry.summary_row_digest = facts.summary_db_row_digest;
+        if (facts.parent_id) |parent_id| {
+            const child_name = try std.fmt.allocPrint(allocator, "{s}.json", .{conv});
+            defer allocator.free(child_name);
+            entry.sidecar_path = try std.fs.path.join(
+                allocator,
+                &.{ base, parent_id, ".system_generated", "subagents", child_name },
+            );
+            entry.sidecar_mtime_ns = statMtimeOpt(io, dir, entry.sidecar_path.?);
+        }
+    }
+}
+
+fn currentSummaryRowDigest(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    agy: trace_core.antigravity_discovery.PathIdentity,
+    cache: ?*trace_core.antigravity_discovery.SummaryDbCache,
+) ![71]u8 {
+    const base = agy.brain_base orelse return trace_core.antigravity_discovery.empty_digest;
+    const conv = agy.conversation_id orelse return trace_core.antigravity_discovery.empty_digest;
+    if (!std.mem.eql(u8, std.fs.path.basename(base), "brain")) {
+        return trace_core.antigravity_discovery.empty_digest;
+    }
+    const c = cache orelse return trace_core.antigravity_discovery.empty_digest;
+    const app_dir = std.fs.path.dirname(base) orelse ".";
+    const db = try c.getOrLoad(io, dir, allocator, app_dir);
+    if (db.state != .parsed) return trace_core.antigravity_discovery.empty_digest;
+    const row = db.entries.get(conv) orelse return trace_core.antigravity_discovery.empty_digest;
+    return row.row_digest;
+}
+
+fn statMtimeOpt(io: std.Io, dir: std.Io.Dir, path: []const u8) ?i128 {
+    const st = (if (std.fs.path.isAbsolute(path))
+        std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })
+    else
+        dir.statFile(io, path, .{ .follow_symlinks = false })) catch return null;
+    return st.mtime.nanoseconds;
+}
+
+fn mtimeMatches(io: std.Io, dir: std.Io.Dir, path_opt: ?[]const u8, cached: ?i128) bool {
+    const path = path_opt orelse return true;
+    const current = statMtimeOpt(io, dir, path);
+    return current == cached;
+}
+
+pub fn indexCacheKey(
+    seq_version: []const u8,
+    root: []const u8,
+    archive_root: ?[]const u8,
+) [32]u8 {
+    return definition_core.cache.key(&.{
+        "seq-session-index/v1",
+        seq_version,
+        root,
+        archive_root orelse "",
+    });
+}
+
+pub fn indexCacheDirAlloc(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    environment: ?*const std.process.Environ.Map,
+) !?[]u8 {
+    const env = environment orelse return null;
+    var base: []const u8 = undefined;
+    var suffix: []const u8 = undefined;
+    if (envValue(env, "SEQ_CACHE_DIR")) |v| {
+        base = v;
+        suffix = "index";
+    } else if (envValue(env, "XDG_CACHE_HOME")) |v| {
+        base = v;
+        suffix = "seq/index";
+    } else if (envValue(env, "HOME")) |v| {
+        base = v;
+        suffix = ".cache/seq/index";
+    } else return null;
+    const joined = try std.fs.path.join(allocator, &.{ base, suffix });
+    defer allocator.free(joined);
+    if (std.fs.path.isAbsolute(joined)) {
+        return try std.fs.path.resolveAlloc(allocator, &.{joined});
+    }
+    const cwd = dir.realPathFileAlloc(io, ".", allocator) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        else => return null,
+    };
+    defer allocator.free(cwd);
+    return try std.fs.path.resolveAlloc(allocator, &.{ cwd, joined });
+}
+
+fn envValue(env: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
+    const v = env.get(name) orelse return null;
+    return if (v.len == 0) null else v;
+}
+
+fn formatLeaf(cache_key: [32]u8, out: *[68]u8) []const u8 {
+    const hex = definition_core.cache.keyHex(cache_key);
+    @memcpy(out[0..64], &hex);
+    @memcpy(out[64..68], ".bin");
+    return out[0..68];
+}
+
+fn encodePayload(allocator: std.mem.Allocator, index: *const Index) ![]u8 {
+    var enc = definition_core.cache.Encoder.init(allocator, max_index_bytes);
+    defer enc.deinit();
+    try enc.writeU16(index_format_version);
+    try enc.writeCount(index.entries.count());
+    var it = index.entries.valueIterator();
+    while (it.next()) |e| try encodeEntry(&enc, e);
+    return enc.toOwnedSlice();
+}
+
+fn encodeEntry(enc: *definition_core.cache.Encoder, e: *const Entry) !void {
+    try enc.writeBytes(e.path);
+    try enc.writeU64(e.file_size);
+    try enc.writeU128(@bitCast(e.mtime_ns));
+    try enc.writeOptionalBytes(e.sidecar_path);
+    try writeOptI128(enc, e.sidecar_mtime_ns);
+    try enc.writeOptionalBytes(e.annotation_path);
+    try writeOptI128(enc, e.annotation_mtime_ns);
+    try enc.writeOptionalBytes(e.conv_dir_path);
+    try writeOptI128(enc, e.conv_dir_mtime_ns);
+    try enc.writeFixed(&e.summary_row_digest);
+    try enc.writeBool(e.has_warnings);
+    try enc.writeEnum(e.source);
+    try enc.writeEnum(e.source_format);
+    try enc.writeOptionalBytes(e.session_id);
+    try enc.writeOptionalBytes(e.start_time);
+    try enc.writeOptionalBytes(e.end_time);
+    try enc.writeOptionalBytes(e.cwd);
+    try enc.writeOptionalBytes(e.git_branch);
+    try enc.writeOptionalBytes(e.git_commit_hash);
+    try enc.writeOptionalBytes(e.git_repository_url);
+    try enc.writeOptionalBytes(e.originator);
+    try enc.writeOptionalBytes(e.cli_version);
+    try enc.writeOptionalBytes(e.model);
+    try enc.writeOptionalBytes(e.model_provider);
+    try enc.writeOptionalBytes(e.thread_name);
+    try enc.writeOptionalBytes(e.first_user_prompt);
+    try enc.writeOptionalBytes(e.last_user_prompt);
+    try enc.writeI64(e.turn_count);
+    try writeOptI64(enc, e.total_tokens);
+    try writeOptI64(enc, e.input_tokens);
+    try writeOptI64(enc, e.cached_input_tokens);
+    try writeOptI64(enc, e.output_tokens);
+    try writeOptI64(enc, e.reasoning_output_tokens);
+    try enc.writeBool(e.was_ongoing_open);
+    try enc.writeOptionalBytes(e.status_reason);
+    try enc.writeBool(e.is_external_worker);
+    try enc.writeBool(e.is_inline_worker);
+    try enc.writeI64(e.spawned_worker_count);
+    try enc.writeOptionalBytes(e.root_session_id);
+    try enc.writeOptionalBytes(e.parent_session_id);
+    try enc.writeOptionalBytes(e.parent_relation);
+    try enc.writeOptionalBytes(e.control_parent_session_id);
+    try enc.writeOptionalBytes(e.forked_from_session_id);
+    try writeOptU64(enc, e.subagent_history_start_ordinal);
+    try enc.writeI64(e.token_usage_observation_count);
+    try enc.writeBool(e.lineage_conflict);
+    try enc.writeOptionalBytes(e.service_tier);
+    try enc.writeOptionalBytes(e.workspace_paths_json);
+    try enc.writeOptionalBytes(e.artifact_paths_json);
+    try enc.writeCount(e.workspace_paths.len);
+    for (e.workspace_paths) |ws| try enc.writeBytes(ws);
+}
+
+fn decodePayload(allocator: std.mem.Allocator, bytes: []const u8) !Index {
+    var dec = definition_core.cache.Decoder.init(bytes);
+    if (try dec.readU16() != index_format_version) return error.CacheFormatMismatch;
+    const count = try dec.readCount(max_index_entries);
+    var out = Index{};
+    errdefer out.deinit(allocator);
+    try out.entries.ensureTotalCapacity(allocator, @intCast(count));
+    for (0..count) |_| {
+        var entry = try decodeEntry(allocator, &dec);
+        errdefer entry.deinit(allocator);
+        const gop = out.entries.getOrPutAssumeCapacity(entry.path);
+        if (gop.found_existing) {
+            gop.value_ptr.deinit(allocator);
+            gop.key_ptr.* = entry.path;
+        }
+        gop.value_ptr.* = entry;
+    }
+    try dec.finish();
+    return out;
+}
+
+fn decodeEntry(allocator: std.mem.Allocator, dec: *definition_core.cache.Decoder) !Entry {
+    var e = Entry{
+        .path = try dec.readBytesAlloc(allocator, max_field_bytes),
+        .file_size = try dec.readU64(),
+        .mtime_ns = @bitCast(try dec.readU128()),
+    };
+    errdefer e.deinit(allocator);
+    e.sidecar_path = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.sidecar_mtime_ns = try readOptI128(dec);
+    e.annotation_path = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.annotation_mtime_ns = try readOptI128(dec);
+    e.conv_dir_path = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.conv_dir_mtime_ns = try readOptI128(dec);
+    @memcpy(&e.summary_row_digest, try dec.readFixed(71));
+    e.has_warnings = try dec.readBool();
+    e.source = try dec.readEnum(trace_core.TraceSource);
+    e.source_format = try dec.readEnum(trace_core.TraceFormat);
+    try decodeEntryFields(allocator, dec, &e);
+    return e;
+}
+
+fn decodeEntryFields(
+    allocator: std.mem.Allocator,
+    dec: *definition_core.cache.Decoder,
+    e: *Entry,
+) !void {
+    e.session_id = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.start_time = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.end_time = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.cwd = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.git_branch = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.git_commit_hash = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.git_repository_url = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.originator = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.cli_version = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.model = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.model_provider = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.thread_name = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.first_user_prompt = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.last_user_prompt = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.turn_count = try dec.readI64();
+    e.total_tokens = try readOptI64(dec);
+    e.input_tokens = try readOptI64(dec);
+    e.cached_input_tokens = try readOptI64(dec);
+    e.output_tokens = try readOptI64(dec);
+    e.reasoning_output_tokens = try readOptI64(dec);
+    e.was_ongoing_open = try dec.readBool();
+    e.status_reason = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.is_external_worker = try dec.readBool();
+    e.is_inline_worker = try dec.readBool();
+    e.spawned_worker_count = try dec.readI64();
+    e.root_session_id = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.parent_session_id = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.parent_relation = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.control_parent_session_id = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.forked_from_session_id = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.subagent_history_start_ordinal = try readOptU64(dec);
+    e.token_usage_observation_count = try dec.readI64();
+    e.lineage_conflict = try dec.readBool();
+    e.service_tier = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.workspace_paths_json = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.artifact_paths_json = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    const ws_count = try dec.readCount(64);
+    if (ws_count > 0) {
+        const list = try allocator.alloc([]u8, ws_count);
+        var filled: usize = 0;
+        errdefer {
+            for (list[0..filled]) |p| allocator.free(p);
+            allocator.free(list);
+        }
+        for (0..ws_count) |i| {
+            list[i] = try dec.readBytesAlloc(allocator, max_field_bytes);
+            filled += 1;
+        }
+        e.workspace_paths = list;
+    }
+}
+
+fn writeOptI64(enc: *definition_core.cache.Encoder, val: ?i64) !void {
+    try enc.writeBool(val != null);
+    if (val) |v| try enc.writeI64(v);
+}
+
+fn writeOptU64(enc: *definition_core.cache.Encoder, val: ?u64) !void {
+    try enc.writeBool(val != null);
+    if (val) |v| try enc.writeU64(v);
+}
+
+fn writeOptI128(enc: *definition_core.cache.Encoder, val: ?i128) !void {
+    try enc.writeBool(val != null);
+    if (val) |v| try enc.writeU128(@bitCast(v));
+}
+
+fn readOptI64(dec: *definition_core.cache.Decoder) !?i64 {
+    if (!try dec.readBool()) return null;
+    return try dec.readI64();
+}
+
+fn readOptU64(dec: *definition_core.cache.Decoder) !?u64 {
+    if (!try dec.readBool()) return null;
+    return try dec.readU64();
+}
+
+fn readOptI128(dec: *definition_core.cache.Decoder) !?i128 {
+    if (!try dec.readBool()) return null;
+    return @bitCast(try dec.readU128());
+}
+
+fn dupOpt(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
+    return if (value) |v| try allocator.dupe(u8, v) else null;
+}
+
+fn freeOpt(allocator: std.mem.Allocator, value: ?[]u8) void {
+    if (value) |v| allocator.free(v);
+}
+
+test "session index round-trips verified entries and rejects stale mtimes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const raw =
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"idx-1\",\"cwd\":\"/repo\"}}\n" ++
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"hello\"}}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "s1.jsonl", .data = raw });
+    var base_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &base_buf);
+    const cache_dir = try std.fs.path.join(allocator, &.{ base_buf[0..base_len], "idx_cache" });
+    defer allocator.free(cache_dir);
+    const s1_path = try std.fs.path.join(allocator, &.{ base_buf[0..base_len], "s1.jsonl" });
+    defer allocator.free(s1_path);
+    const st = try tmp.dir.statFile(io, "s1.jsonl", .{});
+    var trace = try trace_core.parseSessionSummaryTrace(io, tmp.dir, allocator, s1_path, .{});
+    defer trace.deinit(allocator);
+    var idx = Index{};
+    defer idx.deinit(allocator);
+    try idx.putFromTrace(io, tmp.dir, allocator, s1_path, st, &trace);
+    const k = indexCacheKey("1.10.0", base_buf[0..base_len], null);
+    try idx.save(io, tmp.dir, allocator, cache_dir, k);
+
+    var reloaded = Index.load(io, tmp.dir, allocator, cache_dir, k);
+    defer reloaded.deinit(allocator);
+    const hit = (try reloaded.isFresh(io, tmp.dir, allocator, s1_path, st, null)).?;
+    try std.testing.expectEqualStrings("idx-1", hit.session_id.?);
+    try std.testing.expectEqualStrings("hello", hit.first_user_prompt.?);
+    var stale_stat = st;
+    stale_stat.size += 1;
+    try std.testing.expect((try reloaded.isFresh(
+        io,
+        tmp.dir,
+        allocator,
+        s1_path,
+        stale_stat,
+        null,
+    )) == null);
+}

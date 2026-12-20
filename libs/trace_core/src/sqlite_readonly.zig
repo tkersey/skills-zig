@@ -1,0 +1,1303 @@
+const std = @import("std");
+const claude_parser = @import("claude_parser.zig");
+
+pub const max_page_size: usize = 65536;
+pub const min_page_size: usize = 512;
+pub const max_pages_visited: usize = 8192;
+pub const max_btree_depth: u8 = 32;
+pub const max_overflow_pages: usize = 256;
+pub const max_record_bytes: usize = 1024 * 1024;
+pub const max_wal_frames: usize = 65536;
+pub const max_rows: usize = 250_000;
+pub const max_retries: usize = 3;
+pub const max_text_field_bytes: usize = 64 * 1024;
+pub const max_workspaces_per_row: usize = 32;
+
+const sqlite_magic = "SQLite format 3\x00";
+const wal_magic_le: u32 = 0x377f0682;
+const wal_magic_be: u32 = 0x377f0683;
+const wal_format_version: u32 = 3007000;
+
+pub const Error = error{
+    InvalidSqliteHeader,
+    InvalidSqliteData,
+    UnsupportedSqliteEncoding,
+    SqliteSchemaUnsupported,
+    SqliteBoundsExceeded,
+    SqliteConcurrentModification,
+};
+
+pub const SummaryRow = struct {
+    conversation_id: []u8,
+    workspace_uris: []u8,
+    title: ?[]u8 = null,
+    preview: ?[]u8 = null,
+
+    pub fn deinit(self: *SummaryRow, allocator: std.mem.Allocator) void {
+        allocator.free(self.conversation_id);
+        allocator.free(self.workspace_uris);
+        if (self.title) |t| allocator.free(t);
+        if (self.preview) |p| allocator.free(p);
+        self.* = undefined;
+    }
+};
+
+pub const SummaryReadResult = struct {
+    rows: std.StringHashMapUnmanaged(SummaryRow) = .empty,
+    bytes_read: usize = 0,
+
+    pub fn deinit(self: *SummaryReadResult, allocator: std.mem.Allocator) void {
+        var it = self.rows.valueIterator();
+        while (it.next()) |row| row.deinit(allocator);
+        self.rows.deinit(allocator);
+        self.* = undefined;
+    }
+};
+
+const DbHeader = struct {
+    page_size: usize,
+    usable_size: usize,
+    change_counter: u32,
+    page_count: u32,
+};
+
+const WalState = struct {
+    endian: std.builtin.Endian = .little,
+    salt1: u32 = 0,
+    salt2: u32 = 0,
+    committed_frames: usize = 0,
+    effective_page_count: ?u32 = null,
+    pages: std.AutoHashMapUnmanaged(u32, u64) = .empty,
+    valid: bool = false,
+    wal_size: u64 = 0,
+
+    fn deinit(self: *WalState, allocator: std.mem.Allocator) void {
+        self.pages.deinit(allocator);
+        self.* = undefined;
+    }
+};
+
+const TableMeta = struct {
+    root_page: u32,
+    sql: []u8,
+
+    fn deinit(self: *TableMeta, allocator: std.mem.Allocator) void {
+        allocator.free(self.sql);
+        self.* = undefined;
+    }
+};
+
+const ColumnLayout = struct {
+    conversation_id: usize,
+    workspace_uris: usize,
+    title: ?usize = null,
+    preview: ?usize = null,
+};
+
+const PageReader = struct {
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    db_file: std.Io.File,
+    wal_file: ?std.Io.File,
+    db_size: u64,
+    header: DbHeader,
+    wal: WalState,
+    bytes_read: usize = 0,
+    pages_visited: usize = 0,
+    byte_limit: ?usize = null,
+
+    fn deinit(self: *PageReader) void {
+        self.wal.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    fn effectivePageCount(self: *const PageReader) u32 {
+        return self.wal.effective_page_count orelse self.header.page_count;
+    }
+
+    fn chargeBytes(self: *PageReader, n: usize) !void {
+        const next = std.math.add(usize, self.bytes_read, n) catch
+            return error.SqliteBoundsExceeded;
+        if (self.byte_limit) |lim| {
+            if (next > lim) return error.SqliteBoundsExceeded;
+        }
+        self.bytes_read = next;
+    }
+
+    fn readPage(self: *PageReader, page_no: u32, out: []u8) !void {
+        if (page_no == 0 or page_no > self.effectivePageCount()) {
+            return error.InvalidSqliteData;
+        }
+        if (self.pages_visited >= max_pages_visited) return error.SqliteBoundsExceeded;
+        if (out.len < self.header.page_size) return error.InvalidSqliteData;
+        const buf = out[0..self.header.page_size];
+        try self.chargeBytes(buf.len);
+        self.pages_visited += 1;
+        if (self.wal.valid) {
+            if (self.wal.pages.get(page_no)) |wal_off| {
+                const f = self.wal_file orelse return error.InvalidSqliteData;
+                const n = try f.readPositionalAll(self.io, buf, wal_off);
+                if (n != buf.len) return error.InvalidSqliteData;
+                return;
+            }
+        }
+        const offset = @as(u64, page_no - 1) * @as(u64, self.header.page_size);
+        if (offset + buf.len > self.db_size) return error.InvalidSqliteData;
+        const n = try self.db_file.readPositionalAll(self.io, buf, offset);
+        if (n != buf.len) return error.InvalidSqliteData;
+    }
+};
+
+pub fn readConversationSummaries(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    db_file: std.Io.File,
+    wal_file: ?std.Io.File,
+    byte_limit: ?usize,
+) !SummaryReadResult {
+    var total_bytes: usize = 0;
+    var attempt: usize = 0;
+    while (attempt < max_retries) : (attempt += 1) {
+        const rem = if (byte_limit) |lim| lim -| total_bytes else null;
+        var one = readSummariesOnce(io, allocator, db_file, wal_file, rem) catch |err| {
+            if (err == error.SqliteConcurrentModification and attempt + 1 < max_retries) {
+                continue;
+            }
+            return err;
+        };
+        total_bytes = std.math.add(usize, total_bytes, one.bytes_read) catch
+            return error.SqliteBoundsExceeded;
+        one.bytes_read = total_bytes;
+        return one;
+    }
+    return error.SqliteConcurrentModification;
+}
+
+fn readSummariesOnce(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    db_file: std.Io.File,
+    wal_file: ?std.Io.File,
+    byte_limit: ?usize,
+) !SummaryReadResult {
+    const db_stat = try db_file.stat(io);
+    if (db_stat.kind != .file or db_stat.size < 100) return error.InvalidSqliteHeader;
+    var hdr_buf: [100]u8 = undefined;
+    if (try db_file.readPositionalAll(io, &hdr_buf, 0) != 100) return error.InvalidSqliteHeader;
+    var header = try parseDbHeader(&hdr_buf, db_stat.size);
+    var wal = WalState{};
+    errdefer wal.deinit(allocator);
+    var wal_bytes: usize = 0;
+    if (wal_file) |wf| {
+        wal_bytes = try loadWalState(io, allocator, wf, header.page_size, byte_limit, &wal);
+        if (wal.valid) {
+            if (wal.pages.get(1)) |p1_off| {
+                if (try wf.readPositionalAll(io, &hdr_buf, p1_off) != 100) {
+                    return error.InvalidSqliteHeader;
+                }
+                header = try parseDbHeader(&hdr_buf, db_stat.size);
+            }
+        }
+    }
+    var pr = PageReader{
+        .io = io,
+        .allocator = allocator,
+        .db_file = db_file,
+        .wal_file = wal_file,
+        .db_size = db_stat.size,
+        .header = header,
+        .wal = wal,
+        .byte_limit = byte_limit,
+    };
+    defer pr.deinit();
+    try pr.chargeBytes(100 +| wal_bytes);
+    var meta = (try findTableMeta(&pr, "conversation_summaries")) orelse
+        return error.SqliteSchemaUnsupported;
+    defer meta.deinit(allocator);
+    const layout = try parseSummaryColumns(meta.sql);
+    var out = SummaryReadResult{};
+    errdefer out.deinit(allocator);
+    try scanSummaryTable(&pr, meta.root_page, layout, &out.rows);
+    if (!try snapshotUnchanged(io, db_file, wal_file, &pr)) {
+        return error.SqliteConcurrentModification;
+    }
+    out.bytes_read = pr.bytes_read;
+    return out;
+}
+
+fn snapshotUnchanged(
+    io: std.Io,
+    db_file: std.Io.File,
+    wal_file: ?std.Io.File,
+    pr: *const PageReader,
+) !bool {
+    const st = try db_file.stat(io);
+    if (st.size != pr.db_size) return false;
+    var hdr: [100]u8 = undefined;
+    if (try db_file.readPositionalAll(io, &hdr, 0) != 100) return false;
+    const cc = readU32Be(hdr[24..28]);
+    if (pr.wal.valid) {
+        const wf = wal_file orelse return false;
+        const wst = try wf.stat(io);
+        if (wst.size != pr.wal.wal_size) return false;
+        var wh: [32]u8 = undefined;
+        if (try wf.readPositionalAll(io, &wh, 0) != 32) return false;
+        if (readU32Be(wh[16..20]) != pr.wal.salt1 or readU32Be(wh[20..24]) != pr.wal.salt2) {
+            return false;
+        }
+        return true;
+    }
+    return cc == pr.header.change_counter;
+}
+
+fn parseDbHeader(buf: *const [100]u8, file_size: u64) Error!DbHeader {
+    if (!std.mem.eql(u8, buf[0..16], sqlite_magic)) return error.InvalidSqliteHeader;
+    const raw_ps = readU16Be(buf[16..18]);
+    const page_size: usize = if (raw_ps == 1) 65536 else raw_ps;
+    if (page_size < min_page_size or page_size > max_page_size or
+        !std.math.isPowerOfTwo(page_size))
+    {
+        return error.InvalidSqliteHeader;
+    }
+    const reserved: usize = buf[20];
+    if (reserved >= page_size or page_size - reserved < 480) return error.InvalidSqliteHeader;
+    const encoding = readU32Be(buf[56..60]);
+    if (encoding != 1 and encoding != 0) return error.UnsupportedSqliteEncoding;
+    const hdr_pages = readU32Be(buf[28..32]);
+    const file_pages_u64 = file_size / page_size;
+    const file_pages: u32 = std.math.cast(u32, file_pages_u64) orelse
+        return error.SqliteBoundsExceeded;
+    const page_count = if (hdr_pages > 0) @min(hdr_pages, file_pages) else file_pages;
+    if (page_count == 0) return error.InvalidSqliteHeader;
+    return .{
+        .page_size = page_size,
+        .usable_size = page_size - reserved,
+        .change_counter = readU32Be(buf[24..28]),
+        .page_count = page_count,
+    };
+}
+
+fn loadWalState(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    wal_file: std.Io.File,
+    page_size: usize,
+    byte_limit: ?usize,
+    out: *WalState,
+) !usize {
+    const st = try wal_file.stat(io);
+    if (st.kind != .file or st.size < 32) return 0;
+    out.wal_size = st.size;
+    var wh: [32]u8 = undefined;
+    if (try wal_file.readPositionalAll(io, &wh, 0) != 32) return 0;
+    const magic = readU32Be(wh[0..4]);
+    const endian: std.builtin.Endian = switch (magic) {
+        wal_magic_le => .little,
+        wal_magic_be => .big,
+        else => return 0,
+    };
+    if (readU32Be(wh[4..8]) != wal_format_version) return 0;
+    if (readU32Be(wh[8..12]) != page_size) return 0;
+    var s0: u32 = 0;
+    var s1: u32 = 0;
+    walChecksum(endian, &s0, &s1, wh[0..24]);
+    if (s0 != readU32Be(wh[24..28]) or s1 != readU32Be(wh[28..32])) return 0;
+    out.endian = endian;
+    out.salt1 = readU32Be(wh[16..20]);
+    out.salt2 = readU32Be(wh[20..24]);
+    out.valid = true;
+    return try walkWalFrames(io, allocator, wal_file, st.size, page_size, byte_limit, s0, s1, out);
+}
+
+fn walkWalFrames(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    wal_file: std.Io.File,
+    wal_size: u64,
+    page_size: usize,
+    byte_limit: ?usize,
+    init_s0: u32,
+    init_s1: u32,
+    out: *WalState,
+) !usize {
+    const Pending = struct { page_no: u32, off: u64 };
+    var pending: std.ArrayList(Pending) = .empty;
+    defer pending.deinit(allocator);
+    const frame_bytes: u64 = 24 + @as(u64, page_size);
+    const page_buf = try allocator.alloc(u8, page_size);
+    defer allocator.free(page_buf);
+    var s0 = init_s0;
+    var s1 = init_s1;
+    var total_read: usize = 32;
+    var frame_idx: usize = 0;
+    while (frame_idx < max_wal_frames) : (frame_idx += 1) {
+        const off = 32 + @as(u64, frame_idx) * frame_bytes;
+        if (off + frame_bytes > wal_size) break;
+        const step_bytes = 24 + page_size;
+        if (byte_limit) |lim| {
+            if (total_read +| step_bytes > lim) return error.SqliteBoundsExceeded;
+        }
+        var fh: [24]u8 = undefined;
+        if (try wal_file.readPositionalAll(io, &fh, off) != 24) break;
+        if (readU32Be(fh[8..12]) != out.salt1 or readU32Be(fh[12..16]) != out.salt2) break;
+        if (try wal_file.readPositionalAll(io, page_buf, off + 24) != page_size) break;
+        total_read += step_bytes;
+        var next_s0 = s0;
+        var next_s1 = s1;
+        walChecksum(out.endian, &next_s0, &next_s1, fh[0..8]);
+        walChecksum(out.endian, &next_s0, &next_s1, page_buf);
+        if (next_s0 != readU32Be(fh[16..20]) or next_s1 != readU32Be(fh[20..24])) break;
+        s0 = next_s0;
+        s1 = next_s1;
+        const page_no = readU32Be(fh[0..4]);
+        if (page_no == 0) return error.InvalidSqliteData;
+        try pending.append(allocator, .{ .page_no = page_no, .off = off + 24 });
+        const db_size = readU32Be(fh[4..8]);
+        if (db_size > 0) {
+            for (pending.items) |p| try out.pages.put(allocator, p.page_no, p.off);
+            pending.clearRetainingCapacity();
+            out.effective_page_count = db_size;
+            out.committed_frames = frame_idx + 1;
+        }
+    }
+    return total_read;
+}
+
+fn walChecksum(endian: std.builtin.Endian, s0: *u32, s1: *u32, data: []const u8) void {
+    var i: usize = 0;
+    while (i + 8 <= data.len) : (i += 8) {
+        const w0 = readU32(endian, data[i .. i + 4]);
+        const w1 = readU32(endian, data[i + 4 .. i + 8]);
+        s0.* = s0.* +% w0 +% s1.*;
+        s1.* = s1.* +% w1 +% s0.*;
+    }
+}
+
+const StackItem = struct { page_no: u32, depth: u8 };
+
+fn findTableMeta(pr: *PageReader, table_name: []const u8) !?TableMeta {
+    var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer visited.deinit(pr.allocator);
+    var stack: std.ArrayList(StackItem) = .empty;
+    defer stack.deinit(pr.allocator);
+    const page_buf = try pr.allocator.alloc(u8, pr.header.page_size);
+    defer pr.allocator.free(page_buf);
+    var payload_buf: std.ArrayList(u8) = .empty;
+    defer payload_buf.deinit(pr.allocator);
+    try stack.append(pr.allocator, .{ .page_no = 1, .depth = 0 });
+    while (stack.pop()) |item| {
+        if ((try visited.getOrPut(pr.allocator, item.page_no)).found_existing) {
+            return error.InvalidSqliteData;
+        }
+        try pr.readPage(item.page_no, page_buf);
+        const hdr_off: usize = if (item.page_no == 1) 100 else 0;
+        if (hdr_off + 8 > pr.header.usable_size) return error.InvalidSqliteData;
+        const ptype = page_buf[hdr_off];
+        if (ptype == 0x05) {
+            try pushInteriorChildren(
+                pr.allocator,
+                page_buf,
+                pr.header.usable_size,
+                hdr_off,
+                item.depth,
+                &stack,
+            );
+            continue;
+        }
+        if (ptype != 0x0d) return error.InvalidSqliteData;
+        if (try findTableInLeaf(pr, page_buf, hdr_off, table_name, &payload_buf)) |meta| {
+            return meta;
+        }
+    }
+    return null;
+}
+
+fn findTableInLeaf(
+    pr: *PageReader,
+    page: []const u8,
+    hdr_off: usize,
+    table_name: []const u8,
+    payload_buf: *std.ArrayList(u8),
+) !?TableMeta {
+    const cell_count = readU16Be(page[hdr_off + 3 .. hdr_off + 5]);
+    const ptr_base = hdr_off + 8;
+    if (ptr_base + @as(usize, cell_count) * 2 > pr.header.usable_size) {
+        return error.InvalidSqliteData;
+    }
+    for (0..cell_count) |i| {
+        const ptr_off = ptr_base + i * 2;
+        const cell_off = readU16Be(page[ptr_off .. ptr_off + 2]);
+        const rec = try readLeafCellPayload(pr, page, cell_off, payload_buf);
+        if (try matchSchemaRecord(pr.allocator, rec, table_name)) |meta| return meta;
+    }
+    return null;
+}
+
+fn matchSchemaRecord(
+    allocator: std.mem.Allocator,
+    rec: []const u8,
+    table_name: []const u8,
+) !?TableMeta {
+    var fields: [5]FieldVal = @splat(.none);
+    try decodeRecordFields(rec, &.{ 0, 1, 3, 4 }, &fields);
+    const kind = switch (fields[0]) {
+        .text => |t| t,
+        else => return null,
+    };
+    const name = switch (fields[1]) {
+        .text => |t| t,
+        else => return null,
+    };
+    if (!std.ascii.eqlIgnoreCase(kind, "table") or !std.ascii.eqlIgnoreCase(name, table_name)) {
+        return null;
+    }
+    const root_i = switch (fields[3]) {
+        .int => |v| v,
+        else => return error.SqliteSchemaUnsupported,
+    };
+    const root_page = std.math.cast(u32, root_i) orelse return error.SqliteSchemaUnsupported;
+    if (root_page == 0) return error.SqliteSchemaUnsupported;
+    const sql_text = switch (fields[4]) {
+        .text => |t| t,
+        else => return error.SqliteSchemaUnsupported,
+    };
+    return .{ .root_page = root_page, .sql = try allocator.dupe(u8, sql_text) };
+}
+
+fn scanSummaryTable(
+    pr: *PageReader,
+    root_page: u32,
+    layout: ColumnLayout,
+    rows: *std.StringHashMapUnmanaged(SummaryRow),
+) !void {
+    var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer visited.deinit(pr.allocator);
+    var stack: std.ArrayList(StackItem) = .empty;
+    defer stack.deinit(pr.allocator);
+    const page_buf = try pr.allocator.alloc(u8, pr.header.page_size);
+    defer pr.allocator.free(page_buf);
+    var payload_buf: std.ArrayList(u8) = .empty;
+    defer payload_buf.deinit(pr.allocator);
+    try stack.append(pr.allocator, .{ .page_no = root_page, .depth = 0 });
+    while (stack.pop()) |item| {
+        if ((try visited.getOrPut(pr.allocator, item.page_no)).found_existing) {
+            return error.InvalidSqliteData;
+        }
+        try pr.readPage(item.page_no, page_buf);
+        const hdr_off: usize = if (item.page_no == 1) 100 else 0;
+        if (hdr_off + 8 > pr.header.usable_size) return error.InvalidSqliteData;
+        const ptype = page_buf[hdr_off];
+        if (ptype == 0x05) {
+            try pushInteriorChildren(
+                pr.allocator,
+                page_buf,
+                pr.header.usable_size,
+                hdr_off,
+                item.depth,
+                &stack,
+            );
+            continue;
+        }
+        if (ptype != 0x0d) return error.InvalidSqliteData;
+        try scanSummaryLeaf(pr, page_buf, hdr_off, layout, &payload_buf, rows);
+    }
+}
+
+fn scanSummaryLeaf(
+    pr: *PageReader,
+    page: []const u8,
+    hdr_off: usize,
+    layout: ColumnLayout,
+    payload_buf: *std.ArrayList(u8),
+    rows: *std.StringHashMapUnmanaged(SummaryRow),
+) !void {
+    const cell_count = readU16Be(page[hdr_off + 3 .. hdr_off + 5]);
+    const ptr_base = hdr_off + 8;
+    if (ptr_base + @as(usize, cell_count) * 2 > pr.header.usable_size) {
+        return error.InvalidSqliteData;
+    }
+    for (0..cell_count) |i| {
+        if (rows.count() >= max_rows) return error.SqliteBoundsExceeded;
+        const ptr_off = ptr_base + i * 2;
+        const cell_off = readU16Be(page[ptr_off .. ptr_off + 2]);
+        const rec = try readLeafCellPayload(pr, page, cell_off, payload_buf);
+        try decodeSummaryRow(pr.allocator, rec, layout, rows);
+    }
+}
+
+fn decodeSummaryRow(
+    allocator: std.mem.Allocator,
+    rec: []const u8,
+    layout: ColumnLayout,
+    rows: *std.StringHashMapUnmanaged(SummaryRow),
+) !void {
+    var wanted_buf: [4]usize = undefined;
+    var wlen: usize = 0;
+    wanted_buf[wlen] = layout.conversation_id;
+    wlen += 1;
+    wanted_buf[wlen] = layout.workspace_uris;
+    wlen += 1;
+    if (layout.title) |t| {
+        wanted_buf[wlen] = t;
+        wlen += 1;
+    }
+    if (layout.preview) |p| {
+        wanted_buf[wlen] = p;
+        wlen += 1;
+    }
+    var vals: [4]FieldVal = @splat(.none);
+    try decodeRecordFieldsMapped(rec, wanted_buf[0..wlen], vals[0..wlen]);
+    const cid = switch (vals[0]) {
+        .text => |t| t,
+        else => return,
+    };
+    if (!claude_parser.isUuid(cid)) return;
+    const ws = switch (vals[1]) {
+        .text => |t| t,
+        else => "",
+    };
+    if (ws.len > max_text_field_bytes) return;
+    var title_slice: ?[]const u8 = null;
+    var preview_slice: ?[]const u8 = null;
+    var idx: usize = 2;
+    if (layout.title != null) {
+        if (vals[idx] == .text and vals[idx].text.len > 0 and
+            vals[idx].text.len <= max_text_field_bytes and
+            std.unicode.utf8ValidateSlice(vals[idx].text))
+        {
+            title_slice = vals[idx].text;
+        }
+        idx += 1;
+    }
+    if (layout.preview != null) {
+        if (vals[idx] == .text and vals[idx].text.len > 0 and
+            vals[idx].text.len <= max_text_field_bytes and
+            std.unicode.utf8ValidateSlice(vals[idx].text))
+        {
+            preview_slice = vals[idx].text;
+        }
+    }
+    var row = SummaryRow{
+        .conversation_id = try allocator.dupe(u8, cid),
+        .workspace_uris = try allocator.dupe(u8, ws),
+        .title = if (title_slice) |t| try allocator.dupe(u8, t) else null,
+        .preview = if (preview_slice) |p| try allocator.dupe(u8, p) else null,
+    };
+    errdefer row.deinit(allocator);
+    const gop = try rows.getOrPut(allocator, row.conversation_id);
+    if (gop.found_existing) {
+        gop.value_ptr.deinit(allocator);
+        gop.key_ptr.* = row.conversation_id;
+    }
+    gop.value_ptr.* = row;
+}
+
+fn pushInteriorChildren(
+    allocator: std.mem.Allocator,
+    page: []const u8,
+    usable_size: usize,
+    hdr_off: usize,
+    depth: u8,
+    stack: *std.ArrayList(StackItem),
+) !void {
+    if (depth >= max_btree_depth) return error.SqliteBoundsExceeded;
+    if (hdr_off + 12 > usable_size) return error.InvalidSqliteData;
+    const cell_count = readU16Be(page[hdr_off + 3 .. hdr_off + 5]);
+    const right_child = readU32Be(page[hdr_off + 8 .. hdr_off + 12]);
+    const ptr_base = hdr_off + 12;
+    if (ptr_base + @as(usize, cell_count) * 2 > usable_size) return error.InvalidSqliteData;
+    if (right_child == 0) return error.InvalidSqliteData;
+    try stack.append(allocator, .{ .page_no = right_child, .depth = depth + 1 });
+    var i: usize = cell_count;
+    while (i > 0) {
+        i -= 1;
+        const ptr_off = ptr_base + i * 2;
+        const cell_off = readU16Be(page[ptr_off .. ptr_off + 2]);
+        if (@as(usize, cell_off) + 4 > usable_size) return error.InvalidSqliteData;
+        const left_child = readU32Be(page[cell_off .. cell_off + 4]);
+        if (left_child == 0) return error.InvalidSqliteData;
+        try stack.append(allocator, .{ .page_no = left_child, .depth = depth + 1 });
+    }
+}
+
+fn readLeafCellPayload(
+    pr: *PageReader,
+    page: []const u8,
+    cell_off: u16,
+    overflow_buf: *std.ArrayList(u8),
+) ![]const u8 {
+    const usable = pr.header.usable_size;
+    var pos: usize = cell_off;
+    if (pos >= usable) return error.InvalidSqliteData;
+    const payload_size_u64 = try readVarint(page[0..usable], &pos);
+    _ = try readVarint(page[0..usable], &pos); // rowid
+    const payload_size = std.math.cast(usize, payload_size_u64) orelse
+        return error.SqliteBoundsExceeded;
+    if (payload_size > max_record_bytes) return error.SqliteBoundsExceeded;
+    const max_local = usable - 35;
+    if (payload_size <= max_local) {
+        if (pos + payload_size > usable) return error.InvalidSqliteData;
+        return page[pos .. pos + payload_size];
+    }
+    const min_local = ((usable - 12) * 32) / 255 - 23;
+    const k = min_local + ((payload_size - min_local) % (usable - 4));
+    const local_len = if (k <= max_local) k else min_local;
+    if (pos + local_len + 4 > usable) return error.InvalidSqliteData;
+    overflow_buf.clearRetainingCapacity();
+    try overflow_buf.ensureTotalCapacity(pr.allocator, payload_size);
+    overflow_buf.appendSliceAssumeCapacity(page[pos .. pos + local_len]);
+    const next_ovf = readU32Be(page[pos + local_len .. pos + local_len + 4]);
+    return try readOverflowChain(pr, next_ovf, payload_size, overflow_buf);
+}
+
+fn readOverflowChain(
+    pr: *PageReader,
+    first_page: u32,
+    payload_size: usize,
+    out: *std.ArrayList(u8),
+) ![]const u8 {
+    const usable = pr.header.usable_size;
+    const ovf_buf = try pr.allocator.alloc(u8, pr.header.page_size);
+    defer pr.allocator.free(ovf_buf);
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer seen.deinit(pr.allocator);
+    var cur = first_page;
+    var steps: usize = 0;
+    while (out.items.len < payload_size) {
+        if (cur == 0) return error.InvalidSqliteData;
+        if (steps >= max_overflow_pages) return error.SqliteBoundsExceeded;
+        if ((try seen.getOrPut(pr.allocator, cur)).found_existing) {
+            return error.InvalidSqliteData;
+        }
+        try pr.readPage(cur, ovf_buf);
+        const next_page = readU32Be(ovf_buf[0..4]);
+        const rem = payload_size - out.items.len;
+        const take = @min(rem, usable - 4);
+        out.appendSliceAssumeCapacity(ovf_buf[4 .. 4 + take]);
+        cur = next_page;
+        steps += 1;
+    }
+    return out.items;
+}
+
+const FieldVal = union(enum) {
+    none,
+    null_val,
+    int: i64,
+    text: []const u8,
+    other,
+};
+
+fn decodeRecordFields(rec: []const u8, cols: []const usize, out: []FieldVal) !void {
+    var hdr_pos: usize = 0;
+    const hdr_len_u64 = try readVarint(rec, &hdr_pos);
+    const hdr_len = std.math.cast(usize, hdr_len_u64) orelse return error.InvalidSqliteData;
+    if (hdr_len < hdr_pos or hdr_len > rec.len) return error.InvalidSqliteData;
+    var body_pos: usize = hdr_len;
+    var col_idx: usize = 0;
+    while (hdr_pos < hdr_len) : (col_idx += 1) {
+        const st = try readVarint(rec[0..hdr_len], &hdr_pos);
+        const flen = try serialTypeLen(st);
+        if (body_pos + flen > rec.len) return error.InvalidSqliteData;
+        for (cols) |target| {
+            if (target == col_idx and target < out.len) {
+                out[target] = decodeScalar(st, rec[body_pos .. body_pos + flen]);
+            }
+        }
+        body_pos += flen;
+    }
+}
+
+fn decodeRecordFieldsMapped(rec: []const u8, cols: []const usize, out: []FieldVal) !void {
+    var hdr_pos: usize = 0;
+    const hdr_len_u64 = try readVarint(rec, &hdr_pos);
+    const hdr_len = std.math.cast(usize, hdr_len_u64) orelse return error.InvalidSqliteData;
+    if (hdr_len < hdr_pos or hdr_len > rec.len) return error.InvalidSqliteData;
+    var body_pos: usize = hdr_len;
+    var col_idx: usize = 0;
+    while (hdr_pos < hdr_len) : (col_idx += 1) {
+        const st = try readVarint(rec[0..hdr_len], &hdr_pos);
+        const flen = try serialTypeLen(st);
+        if (body_pos + flen > rec.len) return error.InvalidSqliteData;
+        for (cols, 0..) |target, slot| {
+            if (target == col_idx) {
+                out[slot] = decodeScalar(st, rec[body_pos .. body_pos + flen]);
+            }
+        }
+        body_pos += flen;
+    }
+}
+
+fn serialTypeLen(st: u64) Error!usize {
+    return switch (st) {
+        0, 8, 9 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5 => 6,
+        6, 7 => 8,
+        10, 11 => error.InvalidSqliteData,
+        else => std.math.cast(usize, (st - 12) / 2) orelse error.SqliteBoundsExceeded,
+    };
+}
+
+fn decodeScalar(st: u64, bytes: []const u8) FieldVal {
+    return switch (st) {
+        0 => .null_val,
+        1...6 => .{ .int = decodeSignedBe(bytes) },
+        8 => .{ .int = 0 },
+        9 => .{ .int = 1 },
+        else => if (st >= 13 and (st & 1) == 1) .{ .text = bytes } else .other,
+    };
+}
+
+fn decodeSignedBe(bytes: []const u8) i64 {
+    if (bytes.len == 0) return 0;
+    var v: u64 = if ((bytes[0] & 0x80) != 0) std.math.maxInt(u64) else 0;
+    for (bytes) |b| v = (v << 8) | b;
+    return @bitCast(v);
+}
+
+fn readVarint(buf: []const u8, pos: *usize) Error!u64 {
+    var result: u64 = 0;
+    var count: usize = 0;
+    while (count < 9) : (count += 1) {
+        if (pos.* >= buf.len) return error.InvalidSqliteData;
+        const b = buf[pos.*];
+        pos.* += 1;
+        if (count == 8) {
+            result = (result << 8) | b;
+            return result;
+        }
+        result = (result << 7) | (b & 0x7f);
+        if ((b & 0x80) == 0) return result;
+    }
+    return error.InvalidSqliteData;
+}
+
+pub fn parseSummaryColumns(sql: []const u8) Error!ColumnLayout {
+    const open = findTopLevelParen(sql) orelse return error.SqliteSchemaUnsupported;
+    const body = sliceBalancedParens(sql, open) orelse return error.SqliteSchemaUnsupported;
+    var conv_id: ?usize = null;
+    var workspace_uris: ?usize = null;
+    var title: ?usize = null;
+    var preview: ?usize = null;
+    var col_idx: usize = 0;
+    var start: usize = 0;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i <= body.len) : (i += 1) {
+        if (i < body.len) {
+            if (skipSqlQuotedOrComment(body, &i)) continue;
+            if (body[i] == '(') {
+                depth += 1;
+                continue;
+            }
+            if (body[i] == ')') {
+                depth -|= 1;
+                continue;
+            }
+            if (body[i] != ',' or depth != 0) continue;
+        }
+        const part = std.mem.trim(u8, body[start..i], " \t\r\n");
+        start = i + 1;
+        if (part.len == 0) continue;
+        const ident = parseFirstSqlIdent(part) orelse continue;
+        if (!ident.quoted and isTableConstraintKeyword(ident.name)) continue;
+        if (std.ascii.eqlIgnoreCase(ident.name, "conversation_id")) conv_id = col_idx;
+        if (std.ascii.eqlIgnoreCase(ident.name, "workspace_uris")) workspace_uris = col_idx;
+        if (std.ascii.eqlIgnoreCase(ident.name, "title")) title = col_idx;
+        if (std.ascii.eqlIgnoreCase(ident.name, "preview")) preview = col_idx;
+        col_idx += 1;
+    }
+    return .{
+        .conversation_id = conv_id orelse return error.SqliteSchemaUnsupported,
+        .workspace_uris = workspace_uris orelse return error.SqliteSchemaUnsupported,
+        .title = title,
+        .preview = preview,
+    };
+}
+
+const SqlIdent = struct { name: []const u8, quoted: bool };
+
+fn parseFirstSqlIdent(s: []const u8) ?SqlIdent {
+    var i: usize = 0;
+    while (i < s.len and std.ascii.isWhitespace(s[i])) : (i += 1) {}
+    if (i >= s.len) return null;
+    const c = s[i];
+    if (c == '`' or c == '"' or c == '\'' or c == '[') {
+        const close: u8 = if (c == '[') ']' else c;
+        const start = i + 1;
+        i += 1;
+        while (i < s.len and s[i] != close) : (i += 1) {}
+        if (i >= s.len) return null;
+        return .{ .name = s[start..i], .quoted = true };
+    }
+    const start = i;
+    while (i < s.len and (std.ascii.isAlphanumeric(s[i]) or s[i] == '_')) : (i += 1) {}
+    if (i == start) return null;
+    return .{ .name = s[start..i], .quoted = false };
+}
+
+fn isTableConstraintKeyword(word: []const u8) bool {
+    const kws = [_][]const u8{ "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "CONSTRAINT" };
+    for (kws) |kw| {
+        if (std.ascii.eqlIgnoreCase(word, kw)) return true;
+    }
+    return false;
+}
+
+fn findTopLevelParen(sql: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < sql.len) : (i += 1) {
+        if (skipSqlQuotedOrComment(sql, &i)) continue;
+        if (sql[i] == '(') return i;
+    }
+    return null;
+}
+
+fn sliceBalancedParens(sql: []const u8, open: usize) ?[]const u8 {
+    var depth: usize = 0;
+    var i: usize = open;
+    while (i < sql.len) : (i += 1) {
+        if (skipSqlQuotedOrComment(sql, &i)) continue;
+        if (sql[i] == '(') {
+            depth += 1;
+        } else if (sql[i] == ')') {
+            depth -= 1;
+            if (depth == 0) return sql[open + 1 .. i];
+        }
+    }
+    return null;
+}
+
+fn skipSqlQuotedOrComment(s: []const u8, i: *usize) bool {
+    const c = s[i.*];
+    if (c == '\'' or c == '"' or c == '`' or c == '[') {
+        const close: u8 = if (c == '[') ']' else c;
+        i.* += 1;
+        while (i.* < s.len) : (i.* += 1) {
+            if (s[i.*] == close) {
+                if (close != ']' and i.* + 1 < s.len and s[i.* + 1] == close) {
+                    i.* += 1;
+                    continue;
+                }
+                return true;
+            }
+        }
+        return true;
+    }
+    if (c == '-' and i.* + 1 < s.len and s[i.* + 1] == '-') {
+        while (i.* < s.len and s[i.*] != '\n') : (i.* += 1) {}
+        return true;
+    }
+    if (c == '/' and i.* + 1 < s.len and s[i.* + 1] == '*') {
+        i.* += 2;
+        while (i.* + 1 < s.len and !(s[i.*] == '*' and s[i.* + 1] == '/')) : (i.* += 1) {}
+        if (i.* + 1 < s.len) i.* += 1;
+        return true;
+    }
+    return false;
+}
+
+fn readU16Be(b: []const u8) u16 {
+    return std.mem.readInt(u16, b[0..2], .big);
+}
+
+fn readU32Be(b: []const u8) u32 {
+    return std.mem.readInt(u32, b[0..4], .big);
+}
+
+fn readU32(endian: std.builtin.Endian, b: []const u8) u32 {
+    return std.mem.readInt(u32, b[0..4], endian);
+}
+
+// ---------- Synthetic SQLite3 + WAL builder & tests ----------
+
+fn encodeVarint(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u64) !void {
+    var tmp: [9]u8 = undefined;
+    var n: usize = 0;
+    var v = value;
+    if (v <= 0x7f) {
+        try out.append(allocator, @intCast(v));
+        return;
+    }
+    while (v > 0 and n < 8) : (n += 1) {
+        tmp[n] = @as(u8, @intCast(v & 0x7f)) | (if (n == 0) @as(u8, 0) else @as(u8, 0x80));
+        v >>= 7;
+    }
+    while (n > 0) {
+        n -= 1;
+        try out.append(allocator, tmp[n]);
+    }
+}
+
+fn buildRecord(allocator: std.mem.Allocator, cols: []const FieldVal) ![]u8 {
+    var hdr_body: std.ArrayList(u8) = .empty;
+    defer hdr_body.deinit(allocator);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    for (cols) |col| {
+        switch (col) {
+            .null_val, .none, .other => try encodeVarint(&hdr_body, allocator, 0),
+            .int => |v| {
+                if (v == 0) {
+                    try encodeVarint(&hdr_body, allocator, 8);
+                } else if (v == 1) {
+                    try encodeVarint(&hdr_body, allocator, 9);
+                } else {
+                    try encodeVarint(&hdr_body, allocator, 4);
+                    var b: [4]u8 = undefined;
+                    std.mem.writeInt(i32, &b, @intCast(v), .big);
+                    try body.appendSlice(allocator, &b);
+                }
+            },
+            .text => |t| {
+                try encodeVarint(&hdr_body, allocator, @as(u64, t.len) * 2 + 13);
+                try body.appendSlice(allocator, t);
+            },
+        }
+    }
+    const total_hdr: usize = if (hdr_body.items.len + 1 > 127)
+        hdr_body.items.len + 2
+    else
+        hdr_body.items.len + 1;
+    var rec: std.ArrayList(u8) = .empty;
+    errdefer rec.deinit(allocator);
+    try encodeVarint(&rec, allocator, total_hdr);
+    try rec.appendSlice(allocator, hdr_body.items);
+    try rec.appendSlice(allocator, body.items);
+    return rec.toOwnedSlice(allocator);
+}
+
+fn writeLeafPage(
+    allocator: std.mem.Allocator,
+    page: []u8,
+    hdr_off: usize,
+    records: []const []const u8,
+) !void {
+    @memset(page[hdr_off..], 0);
+    page[hdr_off] = 0x0d;
+    std.mem.writeInt(u16, page[hdr_off + 3 ..][0..2], @intCast(records.len), .big);
+    var content_end: usize = page.len;
+    for (records, 0..) |rec, idx| {
+        var cell: std.ArrayList(u8) = .empty;
+        defer cell.deinit(allocator);
+        try encodeVarint(&cell, allocator, rec.len);
+        try encodeVarint(&cell, allocator, idx + 1);
+        try cell.appendSlice(allocator, rec);
+        content_end -= cell.items.len;
+        @memcpy(page[content_end .. content_end + cell.items.len], cell.items);
+        const ptr_off = hdr_off + 8 + idx * 2;
+        std.mem.writeInt(u16, page[ptr_off..][0..2], @intCast(content_end), .big);
+    }
+    std.mem.writeInt(u16, page[hdr_off + 5 ..][0..2], @intCast(content_end), .big);
+}
+
+pub fn writeTestSummaryDb(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    sub_path: []const u8,
+    conv_id: []const u8,
+    workspace_uris_json: []const u8,
+    title: ?[]const u8,
+    preview: ?[]const u8,
+) !void {
+    const ps: usize = 4096;
+    const db = try allocator.alloc(u8, ps * 2);
+    defer allocator.free(db);
+    @memset(db, 0);
+    initTestDbHeader(db[0..ps], ps, 2);
+    const schema_sql =
+        "CREATE TABLE conversation_summaries (" ++
+        "conversation_id TEXT PRIMARY KEY, workspace_uris TEXT NOT NULL, " ++
+        "title TEXT, preview TEXT)";
+    const s_rec = try buildRecord(allocator, &.{
+        .{ .text = "table" },
+        .{ .text = "conversation_summaries" },
+        .{ .text = "conversation_summaries" },
+        .{ .int = 2 },
+        .{ .text = schema_sql },
+    });
+    defer allocator.free(s_rec);
+    try writeLeafPage(allocator, db[0..ps], 100, &.{s_rec});
+    const d_rec = try buildRecord(allocator, &.{
+        .{ .text = conv_id },
+        .{ .text = workspace_uris_json },
+        if (title) |t| .{ .text = t } else .null_val,
+        if (preview) |p| .{ .text = p } else .null_val,
+    });
+    defer allocator.free(d_rec);
+    try writeLeafPage(allocator, db[ps .. ps * 2], 0, &.{d_rec});
+    try dir.writeFile(io, .{ .sub_path = sub_path, .data = db });
+}
+
+fn initTestDbHeader(page1: []u8, page_size: u16, page_count: u32) void {
+    @memcpy(page1[0..16], sqlite_magic);
+    std.mem.writeInt(u16, page1[16..18], page_size, .big);
+    page1[18] = 2;
+    page1[19] = 2;
+    page1[20] = 0;
+    page1[21] = 64;
+    page1[22] = 32;
+    page1[23] = 32;
+    std.mem.writeInt(u32, page1[24..28], 1, .big);
+    std.mem.writeInt(u32, page1[28..32], page_count, .big);
+    std.mem.writeInt(u32, page1[56..60], 1, .big);
+}
+
+fn appendWalFrame(
+    allocator: std.mem.Allocator,
+    wal: *std.ArrayList(u8),
+    page_no: u32,
+    db_size: u32,
+    salt1: u32,
+    salt2: u32,
+    s0: *u32,
+    s1: *u32,
+    page: []const u8,
+) !void {
+    var fh: [24]u8 = @splat(0);
+    std.mem.writeInt(u32, fh[0..4], page_no, .big);
+    std.mem.writeInt(u32, fh[4..8], db_size, .big);
+    std.mem.writeInt(u32, fh[8..12], salt1, .big);
+    std.mem.writeInt(u32, fh[12..16], salt2, .big);
+    walChecksum(.little, s0, s1, fh[0..8]);
+    walChecksum(.little, s0, s1, page);
+    std.mem.writeInt(u32, fh[16..20], s0.*, .big);
+    std.mem.writeInt(u32, fh[20..24], s1.*, .big);
+    try wal.appendSlice(allocator, &fh);
+    try wal.appendSlice(allocator, page);
+}
+
+test "parseSummaryColumns handles quoted identifiers and table constraints" {
+    const sql =
+        "CREATE TABLE `conversation_summaries` (" ++
+        "`conversation_id` text, `title` text NOT NULL DEFAULT \"\", " ++
+        "`preview` text, `workspace_uris` text NOT NULL, " ++
+        "PRIMARY KEY (`conversation_id`))";
+    const cols = try parseSummaryColumns(sql);
+    try std.testing.expectEqual(@as(usize, 0), cols.conversation_id);
+    try std.testing.expectEqual(@as(usize, 1), cols.title.?);
+    try std.testing.expectEqual(@as(usize, 2), cols.preview.?);
+    try std.testing.expectEqual(@as(usize, 3), cols.workspace_uris);
+}
+
+fn buildWalTestFixture(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    id1: []const u8,
+    id2: []const u8,
+    id3: []const u8,
+) !void {
+    const ps: usize = 4096;
+    const sql =
+        "CREATE TABLE conversation_summaries " ++
+        "(conversation_id text, title text, preview text, workspace_uris text)";
+    const schema_rec = try buildRecord(allocator, &.{
+        .{ .text = "table" },
+        .{ .text = "conversation_summaries" },
+        .{ .text = "conversation_summaries" },
+        .{ .int = 2 },
+        .{ .text = sql },
+    });
+    defer allocator.free(schema_rec);
+    const rec1 = try buildRecord(allocator, &.{
+        .{ .text = id1 },
+        .{ .text = "Base Title" },
+        .{ .text = "Base Preview" },
+        .{ .text = "[\"file:///repo/base\"]" },
+    });
+    defer allocator.free(rec1);
+    const rec2 = try buildRecord(allocator, &.{
+        .{ .text = id2 },
+        .{ .text = "Committed WAL Title" },
+        .{ .text = "WAL Preview" },
+        .{ .text = "[\"file:///repo/wal\"]" },
+    });
+    defer allocator.free(rec2);
+    const rec3 = try buildRecord(allocator, &.{
+        .{ .text = id3 },
+        .{ .text = "Uncommitted" },
+        .{ .text = "Ignored" },
+        .{ .text = "[\"file:///repo/uncommitted\"]" },
+    });
+    defer allocator.free(rec3);
+
+    var db_bytes: [ps * 2]u8 = @splat(0);
+    initTestDbHeader(db_bytes[0..ps], ps, 2);
+    try writeLeafPage(allocator, db_bytes[0..ps], 100, &.{schema_rec});
+    try writeLeafPage(allocator, db_bytes[ps .. ps * 2], 0, &.{rec1});
+    try dir.writeFile(io, .{ .sub_path = "test.db", .data = &db_bytes });
+
+    var wal_page2: [ps]u8 = @splat(0);
+    try writeLeafPage(allocator, &wal_page2, 0, &.{ rec1, rec2 });
+    var wal_uncommitted: [ps]u8 = @splat(0);
+    try writeLeafPage(allocator, &wal_uncommitted, 0, &.{ rec1, rec2, rec3 });
+    try writeTestWalFile(io, dir, allocator, ps, &wal_page2, &wal_uncommitted);
+}
+
+fn writeTestWalFile(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    ps: usize,
+    committed_p2: []const u8,
+    uncommitted_p2: []const u8,
+) !void {
+    var wal_bytes: std.ArrayList(u8) = .empty;
+    defer wal_bytes.deinit(allocator);
+    var wh: [32]u8 = @splat(0);
+    std.mem.writeInt(u32, wh[0..4], wal_magic_le, .big);
+    std.mem.writeInt(u32, wh[4..8], wal_format_version, .big);
+    std.mem.writeInt(u32, wh[8..12], @intCast(ps), .big);
+    std.mem.writeInt(u32, wh[16..20], 0x12345678, .big);
+    std.mem.writeInt(u32, wh[20..24], 0x9abcdef0, .big);
+    var s0: u32 = 0;
+    var s1: u32 = 0;
+    walChecksum(.little, &s0, &s1, wh[0..24]);
+    std.mem.writeInt(u32, wh[24..28], s0, .big);
+    std.mem.writeInt(u32, wh[28..32], s1, .big);
+    try wal_bytes.appendSlice(allocator, &wh);
+    try appendWalFrame(allocator, &wal_bytes, 2, 2, 0x12345678, 0x9abcdef0, &s0, &s1, committed_p2);
+    try appendWalFrame(
+        allocator,
+        &wal_bytes,
+        2,
+        0,
+        0x12345678,
+        0x9abcdef0,
+        &s0,
+        &s1,
+        uncommitted_p2,
+    );
+    try dir.writeFile(io, .{ .sub_path = "test.db-wal", .data = wal_bytes.items });
+}
+
+test "readConversationSummaries overlays committed WAL frames and ignores uncommitted ones" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id1 = "11111111-1111-4111-8111-111111111111";
+    const id2 = "22222222-2222-4222-8222-222222222222";
+    const id3 = "33333333-3333-4333-8333-333333333333";
+    try buildWalTestFixture(io, tmp.dir, allocator, id1, id2, id3);
+
+    const dbf = try tmp.dir.openFile(io, "test.db", .{});
+    defer dbf.close(io);
+    const walf = try tmp.dir.openFile(io, "test.db-wal", .{});
+    defer walf.close(io);
+    var res = try readConversationSummaries(io, allocator, dbf, walf, null);
+    defer res.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), res.rows.count());
+    try std.testing.expectEqualStrings(
+        "[\"file:///repo/base\"]",
+        res.rows.get(id1).?.workspace_uris,
+    );
+    try std.testing.expectEqualStrings(
+        "[\"file:///repo/wal\"]",
+        res.rows.get(id2).?.workspace_uris,
+    );
+    try std.testing.expectEqualStrings("Committed WAL Title", res.rows.get(id2).?.title.?);
+    try std.testing.expect(res.rows.get(id3) == null);
+}
+
+test "readConversationSummaries traverses interior B-tree pages and overflow chains" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ps: usize = 512;
+    const sql = "CREATE TABLE conversation_summaries (conversation_id text, workspace_uris text)";
+    const schema_rec = try buildRecord(allocator, &.{
+        .{ .text = "table" },
+        .{ .text = "conversation_summaries" },
+        .{ .text = "conversation_summaries" },
+        .{ .int = 2 },
+        .{ .text = sql },
+    });
+    defer allocator.free(schema_rec);
+    const id1 = "44444444-4444-4444-8444-444444444444";
+    const id2 = "55555555-5555-4555-8555-555555555555";
+    const long_ws = "[\"file:///" ++ @as([600]u8, @splat('a')) ++ "\"]";
+    const rec1 = try buildRecord(allocator, &.{ .{ .text = id1 }, .{ .text = long_ws } });
+    defer allocator.free(rec1);
+    const rec2 = try buildRecord(allocator, &.{ .{ .text = id2 }, .{ .text = "[\"file:///b\"]" } });
+    defer allocator.free(rec2);
+
+    var db: [ps * 5]u8 = @splat(0);
+    initTestDbHeader(db[0..ps], ps, 5);
+    try writeLeafPage(allocator, db[0..ps], 100, &.{schema_rec});
+    // Page 2: interior page -> left child 3, right child 4
+    const p2 = db[ps .. ps * 2];
+    p2[0] = 0x05;
+    std.mem.writeInt(u16, p2[3..5], 1, .big);
+    std.mem.writeInt(u32, p2[8..12], 4, .big);
+    const icell_off: u16 = ps - 5;
+    std.mem.writeInt(u16, p2[12..14], icell_off, .big);
+    std.mem.writeInt(u32, p2[icell_off..][0..4], 3, .big);
+    p2[icell_off + 4] = 1;
+    // Page 3: leaf with overflow into page 5
+    const p3 = db[ps * 2 .. ps * 3];
+    p3[0] = 0x0d;
+    std.mem.writeInt(u16, p3[3..5], 1, .big);
+    const min_l = ((ps - 12) * 32) / 255 - 23;
+    const k = min_l + ((rec1.len - min_l) % (ps - 4));
+    const local_len = if (k <= ps - 35) k else min_l;
+    var cell: std.ArrayList(u8) = .empty;
+    defer cell.deinit(allocator);
+    try encodeVarint(&cell, allocator, rec1.len);
+    try encodeVarint(&cell, allocator, 1);
+    try cell.appendSlice(allocator, rec1[0..local_len]);
+    var ovf_ptr: [4]u8 = undefined;
+    std.mem.writeInt(u32, &ovf_ptr, 5, .big);
+    try cell.appendSlice(allocator, &ovf_ptr);
+    const c_off: usize = ps - cell.items.len;
+    @memcpy(p3[c_off .. c_off + cell.items.len], cell.items);
+    std.mem.writeInt(u16, p3[8..10], @intCast(c_off), .big);
+    // Page 4: right leaf
+    try writeLeafPage(allocator, db[ps * 3 .. ps * 4], 0, &.{rec2});
+    // Page 5: overflow payload remainder
+    const p5 = db[ps * 4 .. ps * 5];
+    @memcpy(p5[4 .. 4 + (rec1.len - local_len)], rec1[local_len..]);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "ovf.db", .data = &db });
+    const dbf = try tmp.dir.openFile(io, "ovf.db", .{});
+    defer dbf.close(io);
+    var res = try readConversationSummaries(io, allocator, dbf, null, null);
+    defer res.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), res.rows.count());
+    try std.testing.expectEqualStrings(long_ws, res.rows.get(id1).?.workspace_uris);
+    try std.testing.expectEqualStrings("[\"file:///b\"]", res.rows.get(id2).?.workspace_uris);
+}
+
+test "readConversationSummaries rejects corrupt header and page cycles without panic" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.db", .data = "not a sqlite database" });
+    const badf = try tmp.dir.openFile(io, "bad.db", .{});
+    defer badf.close(io);
+    try std.testing.expectError(
+        error.InvalidSqliteHeader,
+        readConversationSummaries(io, allocator, badf, null, null),
+    );
+
+    var cyc: [4096]u8 = @splat(0);
+    initTestDbHeader(&cyc, 4096, 1);
+    cyc[100] = 0x05;
+    std.mem.writeInt(u16, cyc[103..105], 0, .big);
+    std.mem.writeInt(u32, cyc[108..112], 1, .big);
+    try tmp.dir.writeFile(io, .{ .sub_path = "cyc.db", .data = &cyc });
+    const cycf = try tmp.dir.openFile(io, "cyc.db", .{});
+    defer cycf.close(io);
+    try std.testing.expectError(
+        error.InvalidSqliteData,
+        readConversationSummaries(io, allocator, cycf, null, null),
+    );
+}

@@ -614,7 +614,8 @@ fn fillSession(
             13 => try usizeInteger(records),
             19, 21, 22, 27 => .{ .boolean = false },
             23 => .{ .integer = 0 },
-            2...7, 9...12, 14...18, 20, 24...26, 28...32 => .null,
+            2...7, 9...12, 14...18, 20, 24...26, 28...32, 34...37 => .null,
+            33 => .{ .string = adapter_id },
             else => return error.InvalidOpenCodePhysicalFieldIndex,
         };
     }
@@ -673,6 +674,7 @@ fn fillMessage(
             5 => .null,
             7 => .{ .string = path },
             8 => .{ .boolean = false },
+            9 => .{ .string = adapter_id },
             else => return error.InvalidOpenCodePhysicalFieldIndex,
         };
     }
@@ -699,6 +701,7 @@ fn fillTurn(
             20 => .{ .boolean = false },
             24 => .{ .integer = 0 },
             4...6, 8, 10...18, 21...23, 25 => .null,
+            26 => .{ .string = adapter_id },
             else => return error.InvalidOpenCodePhysicalFieldIndex,
         };
     }
@@ -810,6 +813,8 @@ fn toolLifecycleValue(field: u16, values: ToolValues) !execution.Value {
         16 => .{ .string = values.status },
         17, 18 => try usizeInteger(values.record_index),
         19 => .{ .string = values.path },
+        21 => .{ .string = adapter_id },
+        22, 23 => .null,
         else => return error.InvalidOpenCodePhysicalFieldIndex,
     };
 }

@@ -666,6 +666,22 @@ pub const Queue = struct {
             tool.web_query = try dupOpt(self.allocator, stringField(args, "query"));
             return;
         }
+        const op: ?core.FileOp = if (std.mem.eql(u8, name, "read_file"))
+            .read
+        else if (std.mem.eql(u8, name, "edit_file"))
+            .edit
+        else if (std.mem.eql(u8, name, "write_file"))
+            .write
+        else
+            null;
+        if (op) |file_op| {
+            tool.file_op = file_op;
+            if (stringField(args, "Path") orelse stringField(args, "TargetFile") orelse
+                stringField(args, "path")) |path|
+            {
+                try core.appendUniquePath(self.allocator, &tool.touched_paths, path);
+            }
+        }
     }
 
     fn applyToolTiming(

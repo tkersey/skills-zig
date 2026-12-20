@@ -3,6 +3,10 @@ const builtin = @import("builtin");
 const jsonl_core = @import("jsonl_core");
 const claude_parser = @import("claude_parser.zig");
 const core = @import("root.zig");
+pub const summary_db = @import("antigravity_summary_db.zig");
+pub const SummaryDbState = summary_db.SummaryDbState;
+pub const SummaryDb = summary_db.SummaryDb;
+pub const SummaryDbCache = summary_db.SummaryDbCache;
 
 const stringField = claude_parser.stringField;
 const objectField = claude_parser.objectField;
@@ -42,6 +46,8 @@ pub const Limitations = struct {
     worker_parent_missing: bool = false,
     worker_parent_unread: bool = false,
     annotation_unreadable: bool = false,
+    summary_db_unavailable: bool = false,
+    summary_db_schema_unsupported: bool = false,
 };
 
 pub const PathIdentity = struct {
@@ -192,6 +198,12 @@ pub const Discovery = struct {
     annotation_mtime_ns: ?i128 = null,
     annotation_bytes: usize = 0,
     title: ?[]u8 = null,
+    summary_db_state: SummaryDbState = .absent,
+    summary_db_row_digest: [71]u8 = empty_digest,
+    workspace_paths: std.ArrayList([]u8) = .empty,
+    summary_title: ?[]u8 = null,
+    summary_preview: ?[]u8 = null,
+    artifact_paths: std.ArrayList([]u8) = .empty,
     child_sidecars_count: usize = 0,
     child_sidecars_digest: [71]u8 = empty_digest,
     child_sidecars_mtime_digest: ?[71]u8 = null,
@@ -256,6 +268,8 @@ pub const Discovery = struct {
             .annotation_digest = self.annotation_digest,
             .annotation_mtime_ns = self.annotation_mtime_ns,
             .annotation_bytes = self.annotation_bytes,
+            .summary_db_state = self.summary_db_state,
+            .summary_db_row_digest = self.summary_db_row_digest,
             .ancestry_digest = self.ancestry_digest,
             .ancestry_mtime_digest = self.ancestry_mtime_digest,
             .ancestry_bytes = self.ancestry_bytes,
@@ -272,6 +286,10 @@ pub const Discovery = struct {
         copy.agent_role = try dupOpt(allocator, self.agent_role);
         copy.worker_state = try dupOpt(allocator, self.worker_state);
         copy.title = try dupOpt(allocator, self.title);
+        try copyAncestors(allocator, &copy.workspace_paths, self.workspace_paths.items);
+        copy.summary_title = try dupOpt(allocator, self.summary_title);
+        copy.summary_preview = try dupOpt(allocator, self.summary_preview);
+        try copyAncestors(allocator, &copy.artifact_paths, self.artifact_paths.items);
         return copy;
     }
 
@@ -287,6 +305,12 @@ pub const Discovery = struct {
         freeOpt(allocator, self.agent_role);
         freeOpt(allocator, self.worker_state);
         freeOpt(allocator, self.title);
+        for (self.workspace_paths.items) |p| allocator.free(p);
+        self.workspace_paths.deinit(allocator);
+        freeOpt(allocator, self.summary_title);
+        freeOpt(allocator, self.summary_preview);
+        for (self.artifact_paths.items) |p| allocator.free(p);
+        self.artifact_paths.deinit(allocator);
         self.* = undefined;
     }
 };
@@ -923,7 +947,7 @@ fn openPinnedFile(io: std.Io, dir: std.Io.Dir, name: []const u8) !std.Io.File {
     return dir.openFile(io, name, .{ .allow_directory = false, .follow_symlinks = false });
 }
 
-fn openRegularInPinnedDir(
+pub fn openRegularInPinnedDir(
     io: std.Io,
     dir: std.Io.Dir,
     file_name: []const u8,
@@ -1141,6 +1165,17 @@ pub fn readHeaderUnreadableDiscovery(
     layout: PathIdentity,
     max_bytes: ?usize,
 ) !Discovery {
+    return readHeaderUnreadableDiscoveryWithSummary(io, dir, allocator, layout, max_bytes, null);
+}
+
+pub fn readHeaderUnreadableDiscoveryWithSummary(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    layout: PathIdentity,
+    max_bytes: ?usize,
+    summary_cache: ?*SummaryDbCache,
+) !Discovery {
     var result = Discovery{
         .queried = true,
         .queried_path_digest = try layout.discoveryKey(io, dir),
@@ -1152,6 +1187,22 @@ pub fn readHeaderUnreadableDiscovery(
     const brain_base = layout.brain_base orelse return result;
     var budget = ByteBudget{ .limit = max_bytes };
     try readAnnotationInto(io, dir, allocator, brain_base, conv_id, &budget, &result);
+    try summary_db.applySummaryDbInto(
+        io,
+        dir,
+        allocator,
+        brain_base,
+        conv_id,
+        summary_cache,
+        &result,
+    );
+    result.artifact_paths = try summary_db.readBrainArtifactsAlloc(
+        io,
+        dir,
+        allocator,
+        brain_base,
+        conv_id,
+    );
     return result;
 }
 
@@ -1188,6 +1239,32 @@ pub fn readDiscoveryTracked(
     ancestor_opened: ?*usize,
     admission: ?*const core.Admission,
 ) !Discovery {
+    return readDiscoveryTrackedWithSummary(
+        io,
+        dir,
+        allocator,
+        layout,
+        sender_parent,
+        first_line_is_user_input,
+        max_bytes,
+        ancestor_opened,
+        admission,
+        null,
+    );
+}
+
+pub fn readDiscoveryTrackedWithSummary(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    layout: PathIdentity,
+    sender_parent: ?[]const u8,
+    first_line_is_user_input: bool,
+    max_bytes: ?usize,
+    ancestor_opened: ?*usize,
+    admission: ?*const core.Admission,
+    summary_cache: ?*SummaryDbCache,
+) !Discovery {
     var result = Discovery{
         .queried = true,
         .queried_path_digest = try layout.discoveryKey(io, dir),
@@ -1200,6 +1277,22 @@ pub fn readDiscoveryTracked(
     const brain_base = layout.brain_base orelse return result;
     var budget = ByteBudget{ .limit = max_bytes, .ancestor_opened = ancestor_opened };
     try readAnnotationInto(io, dir, allocator, brain_base, conv_id, &budget, &result);
+    try summary_db.applySummaryDbInto(
+        io,
+        dir,
+        allocator,
+        brain_base,
+        conv_id,
+        summary_cache,
+        &result,
+    );
+    result.artifact_paths = try summary_db.readBrainArtifactsAlloc(
+        io,
+        dir,
+        allocator,
+        brain_base,
+        conv_id,
+    );
     if (sender_parent) |parent_id| {
         try probeParentSidecar(
             io,

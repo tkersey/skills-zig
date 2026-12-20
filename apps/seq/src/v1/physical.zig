@@ -123,6 +123,11 @@ const session_fields = [_]Field{
     .{ .name = "forked_from_session_id", .kind = .string },
     .{ .name = "subagent_history_start_ordinal", .kind = .integer },
     .{ .name = "token_usage_observation_count", .kind = .integer },
+    .{ .name = "source_adapter", .kind = .string },
+    .{ .name = "first_user_prompt", .kind = .string },
+    .{ .name = "last_user_prompt", .kind = .string },
+    .{ .name = "workspace_paths_json", .kind = .json },
+    .{ .name = "artifact_paths_json", .kind = .json },
 };
 
 const source_event_fields = [_]Field{
@@ -171,6 +176,7 @@ const turn_fields = [_]Field{
     .{ .name = "aborted_reason", .kind = .string },
     .{ .name = "spawned_worker_count", .kind = .integer, .nullable = false },
     .{ .name = "origin", .kind = .string },
+    .{ .name = "source_adapter", .kind = .string },
 };
 
 const message_fields = [_]Field{
@@ -183,6 +189,7 @@ const message_fields = [_]Field{
     .{ .name = "source_event_id", .kind = .string, .nullable = false },
     .{ .name = "path", .kind = .string, .nullable = false },
     .{ .name = "private", .kind = .boolean, .nullable = false },
+    .{ .name = "source_adapter", .kind = .string },
 };
 
 const tool_invocation_fields = [_]Field{
@@ -216,6 +223,9 @@ const tool_result_fields = [_]Field{
     .{ .name = "source_event_id", .kind = .string },
     .{ .name = "path", .kind = .string, .nullable = false },
     .{ .name = "output_parts_json", .kind = .json },
+    .{ .name = "source_adapter", .kind = .string },
+    .{ .name = "touched_paths_json", .kind = .json },
+    .{ .name = "file_op", .kind = .string },
 };
 
 const tool_lifecycle_fields = [_]Field{
@@ -240,6 +250,9 @@ const tool_lifecycle_fields = [_]Field{
     .{ .name = "finalized_line", .kind = .integer },
     .{ .name = "path", .kind = .string, .nullable = false },
     .{ .name = "output_parts_json", .kind = .json },
+    .{ .name = "source_adapter", .kind = .string },
+    .{ .name = "touched_paths_json", .kind = .json },
+    .{ .name = "file_op", .kind = .string },
 };
 
 const session_edge_fields = [_]Field{

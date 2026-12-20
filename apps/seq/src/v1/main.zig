@@ -22,8 +22,9 @@ const Help =
     \\
     \\observation commands:
     \\  seq observe --definition <file> --projection <name>
-    \\    [--source codex|claude-code|antigravity|pi | --root <dir>]
+    \\    [--source codex|claude-code|antigravity|pi|all ... | --root <dir>]
     \\    [--session-id <id> | --path <file>] [--repo <dir>]
+    \\    [--roots-only] [--exclude-current]
     \\    [--since <time>] [--until <time>] [--last <duration>]
     \\    [--input <name>=<file|->]... [--param <name>=<value>]...
     \\    [--format json]
@@ -100,6 +101,8 @@ const ObserveArgs = struct {
         return .{
             .ongoing_threshold_secs = ongoing_threshold_secs,
             .as_of_ns = @as(i128, self.as_of_ms) * std.time.ns_per_ms,
+            .antigravity_summary_cache = self.selectors.antigravity_summary_cache,
+            .repo_matcher = self.selectors.repo_matcher,
         };
     }
 
@@ -118,7 +121,9 @@ const ObserveArgs = struct {
         try self.selection().validateText();
         if (self.selectors.path != null) return;
         try validateDefaultObservationRootUtf8(allocator, self, io, dir);
-        if (self.selectors.root == null and self.selectors.source == .antigravity) {
+        if (self.selectors.root == null and self.selectors.sources.isMulti()) {
+            self.resolved_root = try allocator.dupe(u8, "multi-source");
+        } else if (self.selectors.root == null and self.selectors.source == .antigravity) {
             self.antigravity_roots = try seq.antigravity_native.resolveRootsAlloc(
                 allocator,
                 self.selectors.environment,
@@ -242,7 +247,7 @@ fn runSubcommand(
         var stdout_writer = std.Io.File.stdout().writer(io, &.{});
         var diagnostic: seq.native.SourceDiagnostic = .{ .allocator = allocator };
         defer diagnostic.deinit();
-        return seq.native.run(
+        return seq.native.runWithVersion(
             allocator,
             environment,
             command,
@@ -251,6 +256,7 @@ fn runSubcommand(
             io,
             dir,
             &diagnostic,
+            Version,
         ) catch |err| {
             if (diagnostic.path == null) return err;
             try emitSourceError(io, allocator, err, &diagnostic);
@@ -796,6 +802,15 @@ fn runObserve(
     args.selectors.environment = environment;
     var normalized_paths = try ObservationPaths.init(allocator, io, dir, &args.selectors);
     defer normalized_paths.deinit(allocator);
+    var summary_cache = seq.trace_core.antigravity_discovery.SummaryDbCache{};
+    defer summary_cache.deinit(allocator);
+    args.selectors.antigravity_summary_cache = &summary_cache;
+    var matcher_opt: ?seq.trace_core.git_repo.RepoMatcher = if (args.selectors.repo) |repo|
+        try seq.trace_core.git_repo.RepoMatcher.init(io, dir, allocator, repo, false)
+    else
+        null;
+    defer if (matcher_opt) |*m| m.deinit(allocator);
+    if (matcher_opt) |*m| args.selectors.repo_matcher = m;
     if (args.format != .json) return error.UnsupportedObservationRenderer;
     const projection_names = [_][]const u8{args.projection};
     var context = try loadDefinition(
@@ -1469,10 +1484,12 @@ fn graphSessionSelection(
     sessions_only: bool,
 ) seq.trace_adapter.SessionSelection {
     return switch (selection) {
-        .corpus => .{ .repo = selectors.repo },
+        .corpus => .{ .repo = selectors.repo, .repo_matcher = selectors.repo_matcher },
         .physical => .{
             .session_id = selectors.session_id,
             .repo = selectors.repo,
+            .repo_matcher = selectors.repo_matcher,
+            .roots_only = selectors.roots_only,
             .since_ms = selectors.since_ms,
             .until_ms = selectors.until_ms,
             .filter_time = sessions_only,
@@ -1500,7 +1517,11 @@ fn materializedSessionRejected(
     }
     if (trace.session.source_format == .antigravity_transcript_jsonl) {
         if (selectors.repo) |repo| {
-            return !seq.trace_adapter.pathMatchesRepo(trace.session.cwd, repo);
+            return !seq.trace_adapter.sessionMatchesRepo(
+                trace.session,
+                repo,
+                selectors.repo_matcher,
+            );
         }
     }
     return false;
@@ -1691,7 +1712,9 @@ fn executeMaterializedGraphObservation(
     );
     defer seq.native.freePaths(allocator, &paths);
     try rows.reserve(&graph, paths.items.len);
-    var metrics = PhysicalMetrics{};
+    var metrics = PhysicalMetrics{
+        .allow_mixed_adapters = physical_selection and args.selectors.sources.isMulti(),
+    };
     var digest_set = CorpusSetHasher{};
     try recordFamilyDiscovery(&metrics, &digest_set, family);
     const selection: GraphSelection = if (physical_selection) .physical else .corpus;
@@ -2711,7 +2734,9 @@ fn executePhysicalObservation(
         context.definition_plan.bounds.max_output_bytes,
     );
     errdefer runner.deinit();
-    var metrics = PhysicalMetrics{};
+    var metrics = PhysicalMetrics{
+        .allow_mixed_adapters = args.selectors.sources.isMulti(),
+    };
     var digest_set = CorpusSetHasher{};
     try recordFamilyDiscovery(&metrics, &digest_set, resolution_reads);
     var admission = try seq.native.physicalAdmission(
@@ -2781,6 +2806,8 @@ const PhysicalMetrics = struct {
     weak_codex: bool = false,
     weak_antigravity: bool = false,
     weak_other: ?[]const u8 = null,
+    allow_mixed_adapters: bool = false,
+    multi_adapter_seen: bool = false,
     claude: ClaudeLimitationCounts = .{},
     antigravity: AntigravityLimitationCounts = .{},
 
@@ -2790,6 +2817,7 @@ const PhysicalMetrics = struct {
     }
 
     fn reportedAdapter(self: PhysicalMetrics) ?[]const u8 {
+        if (self.multi_adapter_seen) return "seq-multi-source/v1";
         if (self.adapter) |strong| return strong;
         if (self.weak_antigravity) return seq.trace_adapter.antigravity_adapter_id;
         if (self.weak_other) |other| return other;
@@ -2804,19 +2832,32 @@ const PhysicalMetrics = struct {
             } else if (std.mem.eql(u8, vote, seq.trace_adapter.antigravity_adapter_id)) {
                 self.weak_antigravity = true;
             } else if (self.weak_other) |current| {
-                if (!std.mem.eql(u8, current, vote)) return error.MixedPhysicalSourceAdapters;
+                if (!std.mem.eql(u8, current, vote)) {
+                    if (self.allow_mixed_adapters) {
+                        self.multi_adapter_seen = true;
+                        return;
+                    }
+                    return error.MixedPhysicalSourceAdapters;
+                }
             } else {
                 self.weak_other = vote;
             }
         } else if (self.adapter) |current| {
-            if (!std.mem.eql(u8, current, vote)) return error.MixedPhysicalSourceAdapters;
+            if (!std.mem.eql(u8, current, vote)) {
+                if (self.allow_mixed_adapters) {
+                    self.multi_adapter_seen = true;
+                    return;
+                }
+                return error.MixedPhysicalSourceAdapters;
+            }
         } else {
             self.adapter = vote;
         }
         return self.validateAdapters();
     }
 
-    fn validateAdapters(self: PhysicalMetrics) !void {
+    fn validateAdapters(self: *PhysicalMetrics) !void {
+        if (self.allow_mixed_adapters) return;
         if (self.weak_antigravity and self.weak_other != null) {
             return error.MixedPhysicalSourceAdapters;
         }
@@ -2978,6 +3019,8 @@ fn physicalSessionSelection(
         .session_id = args.selectors.session_id,
         .exclude_session_id = prunableExcludedSessionId(args, program),
         .repo = args.selectors.repo,
+        .repo_matcher = args.selectors.repo_matcher,
+        .roots_only = args.selectors.roots_only,
         .since_ms = args.selectors.since_ms,
         .until_ms = args.selectors.until_ms,
         .filter_time = relation == .sessions,
@@ -3340,6 +3383,8 @@ const ObserveOption = enum {
     source,
     session_id,
     repo,
+    roots_only,
+    exclude_current,
     since,
     until,
     last,
@@ -3355,6 +3400,8 @@ const ObserveOption = enum {
         if (std.mem.eql(u8, token, "--source")) return .source;
         if (std.mem.eql(u8, token, "--session-id")) return .session_id;
         if (std.mem.eql(u8, token, "--repo")) return .repo;
+        if (std.mem.eql(u8, token, "--roots-only")) return .roots_only;
+        if (std.mem.eql(u8, token, "--exclude-current")) return .exclude_current;
         if (std.mem.eql(u8, token, "--since")) return .since;
         if (std.mem.eql(u8, token, "--until")) return .until;
         if (std.mem.eql(u8, token, "--last")) return .last;
@@ -3362,6 +3409,10 @@ const ObserveOption = enum {
         if (std.mem.eql(u8, token, "--param")) return .parameter;
         if (std.mem.eql(u8, token, "--format")) return .format;
         return error.UnknownOption;
+    }
+
+    fn requiresValue(self: ObserveOption) bool {
+        return self != .roots_only and self != .exclude_current;
     }
 };
 
@@ -3408,9 +3459,11 @@ const ObserveParseState = struct {
                 error.DuplicateRootOption,
             ),
             .source => {
-                if (self.selectors.source != null) return error.DuplicateSourceOption;
-                self.selectors.source = try seq.native.Source.parse(value);
+                try self.selectors.sources.add(value, error.DuplicateSourceOption);
+                self.selectors.source = self.selectors.sources.singleSource();
             },
+            .roots_only => self.selectors.roots_only = true,
+            .exclude_current => self.selectors.exclude_current = true,
             .session_id => try setOnce(
                 &self.selectors.session_id,
                 value,
@@ -3498,6 +3551,10 @@ fn parseObserveArgs(
     while (index < argv.len) {
         const option = try ObserveOption.parse(argv[index]);
         index += 1;
+        if (!option.requiresValue()) {
+            try state.apply(allocator, option, "");
+            continue;
+        }
         if (index >= argv.len) return error.MissingOptionValue;
         try state.apply(allocator, option, argv[index]);
         index += 1;
@@ -3508,9 +3565,12 @@ fn parseObserveArgs(
 fn hasPhysicalSelector(options: seq.native.Options) bool {
     return options.root != null or
         options.source != null or
+        options.sources.hasAny() or
         options.path != null or
         options.session_id != null or
         options.repo != null or
+        options.roots_only or
+        options.exclude_current or
         options.since != null or
         options.until != null or
         options.last != null;
@@ -3524,7 +3584,10 @@ fn validateSelectedSelectors(
         active: bool,
         selector: seq.definition.Selector,
     }{
-        .{ .active = options.root != null or options.source != null, .selector = .root },
+        .{
+            .active = options.root != null or options.source != null or options.sources.hasAny(),
+            .selector = .root,
+        },
         .{ .active = options.session_id != null, .selector = .session_id },
         .{ .active = options.path != null, .selector = .path },
         .{ .active = options.repo != null, .selector = .repo },
@@ -4751,6 +4814,8 @@ const AntigravityLimitationCounts = struct {
     worker_parent_unread: usize = 0,
     root_cwd_unavailable: usize = 0,
     annotation_unreadable: usize = 0,
+    summary_db_unavailable: usize = 0,
+    summary_db_schema_unsupported: usize = 0,
 
     fn add(
         self: *AntigravityLimitationCounts,
@@ -4768,6 +4833,17 @@ const AntigravityLimitationCounts = struct {
             self.annotation_unreadable = std.math.add(usize, self.annotation_unreadable, 1) catch
                 return error.ObservationMetricOverflow;
         }
+        if (file.summary_db_unavailable) {
+            self.summary_db_unavailable = std.math.add(usize, self.summary_db_unavailable, 1) catch
+                return error.ObservationMetricOverflow;
+        }
+        if (file.summary_db_schema_unsupported) {
+            self.summary_db_schema_unsupported = std.math.add(
+                usize,
+                self.summary_db_schema_unsupported,
+                1,
+            ) catch return error.ObservationMetricOverflow;
+        }
     }
 
     fn appendLimitations(
@@ -4780,6 +4856,11 @@ const AntigravityLimitationCounts = struct {
             .{ .name = "antigravity_worker_parent_unread", .count = self.worker_parent_unread },
             .{ .name = "antigravity_root_cwd_unavailable", .count = self.root_cwd_unavailable },
             .{ .name = "antigravity_annotation_unreadable", .count = self.annotation_unreadable },
+            .{ .name = "antigravity_summary_db_unavailable", .count = self.summary_db_unavailable },
+            .{
+                .name = "antigravity_summary_db_schema_unsupported",
+                .count = self.summary_db_schema_unsupported,
+            },
         };
         for (entries) |entry| {
             if (entry.count == 0) continue;
@@ -4826,7 +4907,9 @@ fn validateDefaultObservationRootUtf8(
     dir: std.Io.Dir,
 ) !void {
     if (args.selectors.root != null) return;
-    if ((args.selectors.source orelse .codex) == .antigravity) {
+    if ((args.selectors.source orelse .codex) == .antigravity or
+        args.selectors.sources.antigravity)
+    {
         try seq.native.validateAntigravityDefaultRootUtf8(
             allocator,
             args.selectors.environment,
@@ -7202,5 +7285,79 @@ test "observe --session-id rejects unparsed canonical antigravity and default-ro
         &stream,
         .{ .source = .antigravity, .session_id = valid_id },
         true,
+    );
+}
+
+test "observe --source all emits seq-multi-source/v1 while mixed --root stays strict" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    try tmp.dir.createDirPath(io, "codex/sessions/2026/12/19");
+    try tmp.dir.createDirPath(io, "claude/projects/-r");
+    try tmp.dir.createDirPath(io, "mixed");
+    const cx =
+        "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-19T10:00:00Z\"," ++
+        "\"payload\":{\"id\":\"cx-m\",\"cwd\":\"/repo\"}}\n";
+    const cl_id = "f2000000-0000-4000-8000-000000000002";
+    const cl =
+        "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"" ++ cl_id ++
+        "\",\"cwd\":\"/repo\",\"timestamp\":\"2026-12-19T10:01:00Z\"," ++
+        "\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "codex/sessions/2026/12/19/cx.jsonl", .data = cx });
+    try tmp.dir.writeFile(io, .{ .sub_path = "claude/projects/-r/" ++ cl_id ++ ".jsonl", .data = cl });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mixed/cx.jsonl", .data = cx });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mixed/" ++ cl_id ++ ".jsonl", .data = cl });
+    const def_json =
+        "{\"schema\":\"seq-observation-definition/v1\",\"id\":\"example/multi-test\"," ++
+        "\"requires\":{\"abi\":\"seq-observation-abi/v1\",\"operators\":[\"scan\",\"project\"]}," ++
+        "\"parameters\":{},\"selectors\":[\"root\"],\"inputs\":[]," ++
+        "\"relations\":[{\"name\":\"sessions\",\"fields\":[\"session_id\",\"source_adapter\"]}]," ++
+        "\"pipeline\":[{\"op\":\"scan\",\"relation\":\"sessions\",\"as\":\"s\"}," ++
+        "{\"op\":\"project\",\"input\":\"s\",\"as\":\"rows\"," ++
+        "\"fields\":[\"session_id\",\"source_adapter\"]}]," ++
+        "\"projections\":{\"rows\":{\"relation\":\"rows\",\"schema\":\"example/multi/v1\"," ++
+        "\"fields\":[\"session_id\",\"source_adapter\"],\"renderers\":[\"json\"]}}," ++
+        "\"bounds\":{\"max_rows\":32,\"max_output_bytes\":65536,\"max_fold_states\":4}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = def_json });
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    const codex_home = try std.fs.path.join(allocator, &.{ base, "codex" });
+    defer allocator.free(codex_home);
+    const claude_dir = try std.fs.path.join(allocator, &.{ base, "claude" });
+    defer allocator.free(claude_dir);
+    const cache_dir = try std.fs.path.join(allocator, &.{ base, "cache" });
+    defer allocator.free(cache_dir);
+    try env.put("HOME", base);
+    try env.put("CODEX_HOME", codex_home);
+    try env.put("CLAUDE_CONFIG_DIR", claude_dir);
+    try env.put("SEQ_CACHE_DIR", cache_dir);
+    var loaded = try loadDefinition(io, tmp.dir, allocator, &env, "def.json", .{});
+    defer loaded.deinit(allocator);
+    var prog = try seq.execution.compile(
+        allocator,
+        &loaded.definition_plan,
+        &loaded.native_plan,
+        &empty_test_bindings,
+        "rows",
+    );
+    defer prog.deinit(allocator);
+    const out = try allocator.alloc(seq.execution.Value, 64);
+    defer allocator.free(out);
+    var all_sources: seq.native.SourceSet = .{};
+    try all_sources.add("all", error.DuplicateSourceOption);
+    var multi_args = testObservation(.{ .sources = all_sources, .environment = &env });
+    multi_args.projection = "rows";
+    var multi_res = try executeObservation(io, tmp.dir, allocator, &multi_args, &loaded, &prog, out);
+    defer multi_res.deinit(allocator);
+    try std.testing.expectEqualStrings("seq-multi-source/v1", multi_res.corpus_adapter);
+    try std.testing.expectEqual(@as(usize, 2), multi_res.corpus_sessions);
+    var mixed_args = testObservation(.{ .root = "mixed", .environment = &env });
+    mixed_args.projection = "rows";
+    try std.testing.expectError(
+        error.MixedPhysicalSourceAdapters,
+        executeObservation(io, tmp.dir, allocator, &mixed_args, &loaded, &prog, out),
     );
 }

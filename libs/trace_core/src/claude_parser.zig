@@ -1447,6 +1447,12 @@ pub const ClaudeParser = struct {
             outcomes[turn].status == .ongoing
         else
             false;
+        for (self.records.items) |rec| {
+            if (!rec.isInput() or !rec.visibleOrigin()) continue;
+            if (rec.text) |text| {
+                try core.recordPromptExcerpt(self.allocator, session, text);
+            }
+        }
     }
 
     fn applyTotals(target: anytype, totals: tokens_mod.Totals) void {
@@ -1775,6 +1781,7 @@ pub const ClaudeParser = struct {
         if (std.mem.eql(u8, name, "Bash")) {
             tool.command_text = try dupOpt(self.allocator, block.command);
         }
+        try applyClaudeFileOp(self.allocator, &tool, name, block.input_json);
         tool.started_at = try dupOpt(self.allocator, record.timestamp);
         tool.cwd = try dupOpt(self.allocator, record.cwd);
         tool.lifecycle_status = .declared;
@@ -1910,11 +1917,36 @@ pub const ClaudeParser = struct {
 
 pub fn toolKind(name: []const u8) core.ToolKind {
     if (std.mem.eql(u8, name, "Bash")) return .exec_command;
-    if (oneOf(name, &.{ "Edit", "Write", "NotebookEdit" })) return .patch_apply;
+    if (oneOf(name, &.{ "Edit", "MultiEdit", "Write", "NotebookEdit" })) return .patch_apply;
     if (oneOf(name, &.{ "Agent", "Task" })) return .spawn_agent;
     if (std.mem.eql(u8, name, "WebSearch")) return .web_search;
     if (std.mem.startsWith(u8, name, "mcp__")) return .mcp_tool;
     return .unknown;
+}
+
+fn applyClaudeFileOp(
+    allocator: std.mem.Allocator,
+    tool: *core.ToolLifecycleRecord,
+    name: []const u8,
+    input_json: ?[]const u8,
+) !void {
+    const op: core.FileOp = if (std.mem.eql(u8, name, "Read"))
+        .read
+    else if (oneOf(name, &.{ "Edit", "MultiEdit", "NotebookEdit" }))
+        .edit
+    else if (std.mem.eql(u8, name, "Write"))
+        .write
+    else
+        return;
+    tool.file_op = op;
+    const raw = input_json orelse return;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return;
+    defer parsed.deinit();
+    const obj = valueObject(parsed.value) orelse return;
+    const path = stringField(obj, "file_path") orelse
+        stringField(obj, "notebook_path") orelse
+        stringField(obj, "path") orelse return;
+    try core.appendUniquePath(allocator, &tool.touched_paths, path);
 }
 
 pub fn reportedExitCode(first_text: ?[]const u8) ?i64 {
@@ -1965,6 +1997,34 @@ test "reported exit codes require the complete leading line" {
     try std.testing.expectEqual(@as(?i64, -1), reportedExitCode("Exit code -1"));
     try std.testing.expectEqual(@as(?i64, null), reportedExitCode("Exit code 2x"));
     try std.testing.expectEqual(@as(?i64, null), reportedExitCode("boom"));
+}
+
+test "claude prompts and file tools populate excerpts, file_op, and touched_paths_json" {
+    const allocator = std.testing.allocator;
+    const raw =
+        \\{"type":"user","uuid":"u1","parentUuid":null,"sessionId":"d1000000-0000-4000-8000-000000000001","cwd":"/repo","timestamp":"2026-12-19T10:00:00Z","message":{"role":"user","content":"Inspect files"}}
+        \\{"type":"assistant","uuid":"a1","parentUuid":"u1","sessionId":"d1000000-0000-4000-8000-000000000001","cwd":"/repo","timestamp":"2026-12-19T10:00:01Z","message":{"id":"m1","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"c1","name":"Read","input":{"file_path":"/repo/a.zig"}},{"type":"tool_use","id":"c2","name":"MultiEdit","input":{"file_path":"/repo/b.zig"}},{"type":"tool_use","id":"c3","name":"Write","input":{"file_path":"/repo/c.zig"}}]}}
+        \\{"type":"user","uuid":"u2","parentUuid":"a1","sessionId":"d1000000-0000-4000-8000-000000000001","cwd":"/repo","timestamp":"2026-12-19T10:00:02Z","message":{"role":"user","content":"Ship it"}}
+        \\
+    ;
+    var r: std.Io.Reader = .fixed(raw);
+    var trace = try core.parseSessionTraceReader(
+        std.testing.io,
+        allocator,
+        "d1000000-0000-4000-8000-000000000001.jsonl",
+        &r,
+        0,
+        .{},
+    );
+    defer trace.deinit(allocator);
+    try std.testing.expectEqualStrings("Inspect files", trace.session.first_user_prompt.?);
+    try std.testing.expectEqualStrings("Ship it", trace.session.last_user_prompt.?);
+    try std.testing.expectEqual(@as(usize, 3), trace.tools.items.len);
+    try std.testing.expectEqual(core.FileOp.read, trace.tools.items[0].file_op.?);
+    try std.testing.expectEqualStrings("[\"/repo/a.zig\"]", trace.tools.items[0].touched_paths_json.?);
+    try std.testing.expectEqual(core.FileOp.edit, trace.tools.items[1].file_op.?);
+    try std.testing.expectEqual(core.ToolKind.patch_apply, trace.tools.items[1].kind);
+    try std.testing.expectEqual(core.FileOp.write, trace.tools.items[2].file_op.?);
 }
 
 pub fn isPrefixSeed(root: std.json.ObjectMap) bool {

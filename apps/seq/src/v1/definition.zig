@@ -63,8 +63,9 @@ pub const Operator = enum {
 
     pub fn version(self: Operator) u16 {
         return switch (self) {
-            .scan, .aggregate, .ordered_fold => 2,
-            .filter, .derive => 3,
+            .scan, .aggregate => 2,
+            .filter, .ordered_fold => 3,
+            .derive => 4,
             else => 1,
         };
     }

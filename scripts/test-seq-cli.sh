@@ -782,7 +782,81 @@ index_output=$("$binary" index build \
 grep -Fq '"schema":"seq-index-result/v1"' <<<"$index_output"
 grep -Fq '"action":"build"' <<<"$index_output"
 grep -Fq '"files":1' <<<"$index_output"
+grep -Fq '"indexed":1' <<<"$index_output"
+grep -Fq '"parsed":1' <<<"$index_output"
 test ! -e "$cache_dir/sessions/.seq-index.jsonl"
+index_refresh=$("$binary" index refresh \
+  --root "$cache_dir/sessions" \
+  --format json)
+grep -Fq '"reused":1' <<<"$index_refresh"
+grep -Fq '"parsed":0' <<<"$index_refresh"
+
+multi_smoke=$("$binary" sessions \
+  --source codex --source claude-code \
+  --roots-only --exclude-current --format json \
+  2>/dev/null || true)
+multi_home="$cache_dir/multi-home"
+mkdir -p "$multi_home/codex/sessions/2026/12/19" "$multi_home/claude/projects/-r"
+cp "$rollout" "$multi_home/codex/sessions/2026/12/19/rollout.jsonl"
+cp "$claude_fixtures/fork-parent/$claude_current_id.jsonl" "$multi_home/claude/projects/-r/"
+multi_out=$(HOME="$multi_home" CODEX_HOME="$multi_home/codex" \
+  CLAUDE_CONFIG_DIR="$multi_home/claude" \
+  "$binary" sessions --source all --roots-only --format json)
+jq -e 'length == 2 and
+  any(.[]; .source_adapter == "codex-rollout-jsonl/v1") and
+  any(.[]; .source_adapter == "claude-code-transcript-jsonl/v1")' <<<"$multi_out" >/dev/null
+multi_excluded=$(HOME="$multi_home" CODEX_HOME="$multi_home/codex" \
+  CLAUDE_CONFIG_DIR="$multi_home/claude" CODEX_THREAD_ID="fixture-session" \
+  "$binary" sessions --source all --roots-only --exclude-current --format json)
+jq -e 'length == 1 and .[0].source_adapter == "claude-code-transcript-jsonl/v1"' \
+  <<<"$multi_excluded" >/dev/null
+
+suffix_def="$cache_dir/suffix-def.json"
+cat >"$suffix_def" <<'JSON'
+{
+  "schema": "seq-observation-definition/v1",
+  "id": "example/suffix-smoke",
+  "requires": {
+    "abi": "seq-observation-abi/v1",
+    "operators": ["scan", "derive", "project"]
+  },
+  "parameters": {},
+  "selectors": ["path"],
+  "relations": [
+    {"name": "messages", "fields": ["text", "source_adapter"]}
+  ],
+  "inputs": [],
+  "pipeline": [
+    {"op": "scan", "relation": "messages", "as": "m"},
+    {
+      "op": "derive",
+      "input": "m",
+      "as": "d",
+      "fields": [
+        {
+          "name": "tail",
+          "type": "string",
+          "expr": {"op": "text-suffix", "args": [{"field": "text"}, 8]}
+        }
+      ]
+    },
+    {"op": "project", "input": "d", "as": "out", "fields": ["tail", "source_adapter"]}
+  ],
+  "projections": {
+    "rows": {
+      "relation": "out",
+      "schema": "example/suffix-smoke/v1",
+      "fields": ["tail", "source_adapter"],
+      "renderers": ["json"]
+    }
+  },
+  "bounds": {"max_rows": 100, "max_output_bytes": 65536, "max_fold_states": 4}
+}
+JSON
+suffix_obs=$("$binary" observe --definition "$suffix_def" --projection rows \
+  --path "$rollout" --format json)
+jq -e 'any(.data.rows[]; .tail == "evidence" and .source_adapter == "codex-rollout-jsonl/v1")' \
+  <<<"$suffix_obs" >/dev/null
 
 capabilities=$("$binary" capabilities --format json)
 grep -Fq '"schema":"seq-capabilities/v1"' <<<"$capabilities"
@@ -790,14 +864,14 @@ grep -Fq '"observation_abis":["seq-observation-abi/v1"]' <<<"$capabilities"
 grep -Fq '"id":"scan","version":2' <<<"$capabilities"
 grep -Fq '"id":"filter","version":3' <<<"$capabilities"
 grep -Fq '"id":"project","version":1' <<<"$capabilities"
-grep -Fq '"id":"derive","version":3' <<<"$capabilities"
+grep -Fq '"id":"derive","version":4' <<<"$capabilities"
 grep -Fq '"id":"join","version":1' <<<"$capabilities"
 grep -Fq '"id":"aggregate","version":2' <<<"$capabilities"
 grep -Fq '"id":"sort","version":1' <<<"$capabilities"
 grep -Fq '"id":"top-k","version":1' <<<"$capabilities"
 grep -Fq '"id":"distinct","version":1' <<<"$capabilities"
 grep -Fq '"id":"union","version":1' <<<"$capabilities"
-grep -Fq '"id":"ordered-fold","version":2' <<<"$capabilities"
+grep -Fq '"id":"ordered-fold","version":3' <<<"$capabilities"
 grep -Fq '"source_encodings":["jsonl","jsonl.zst"]' <<<"$capabilities"
 grep -Fq '"id":"reachability","version":1' <<<"$capabilities"
 grep -Fq '"opencode-prompt-history-jsonl/v1"' <<<"$capabilities"

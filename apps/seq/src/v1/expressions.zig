@@ -113,6 +113,7 @@ const CompiledOp = enum {
     multiply,
     divide,
     text_prefix,
+    text_suffix,
 };
 
 pub const CompiledExpr = union(enum) {
@@ -271,6 +272,7 @@ fn parseCompiledOp(op: []const u8) ?CompiledOp {
     if (std.mem.eql(u8, op, "multiply")) return .multiply;
     if (std.mem.eql(u8, op, "divide")) return .divide;
     if (std.mem.eql(u8, op, "text-prefix")) return .text_prefix;
+    if (std.mem.eql(u8, op, "text-suffix")) return .text_suffix;
     return null;
 }
 
@@ -376,6 +378,7 @@ fn compiledOpName(op: CompiledOp) []const u8 {
         .and_op => "and",
         .or_op => "or",
         .text_prefix => "text-prefix",
+        .text_suffix => "text-suffix",
         else => @tagName(op),
     };
 }
@@ -689,6 +692,7 @@ fn compiledBinaryExpression(
         .and_op => .{ .boolean = truthy(left) and truthy(right) },
         .or_op => .{ .boolean = truthy(left) or truthy(right) },
         .text_prefix => textPrefix(left, right),
+        .text_suffix => textSuffix(left, right),
         .add, .subtract, .multiply, .divide => numericOperator(@tagName(op), left, right),
     };
 }
@@ -710,6 +714,20 @@ fn textPrefix(text_value: Value, bound_value: Value) !Value {
         end += width;
     }
     return .{ .string = text[0..end] };
+}
+
+fn textSuffix(text_value: Value, bound_value: Value) !Value {
+    if (bound_value != .integer) return error.ObservationExpressionTypeMismatch;
+    const bound = std.math.cast(usize, bound_value.integer) orelse
+        return error.InvalidObservationTextBound;
+    if (text_value == .null) return .null;
+    const text = valueText(text_value) orelse return error.ObservationExpressionTypeMismatch;
+    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidObservationText;
+    if (bound >= text.len) return .{ .string = text };
+    if (bound == 0) return .{ .string = text[text.len..] };
+    var start = text.len - bound;
+    while (start < text.len and (text[start] & 0xc0) == 0x80) : (start += 1) {}
+    return .{ .string = text[start..] };
 }
 
 pub fn evalExpr(
@@ -1041,4 +1059,41 @@ test "planner field queries agree with the compiler and the dynamic evaluator" {
             try std.testing.expectEqualStrings(row[full.find(name).?].string, value.string);
         }
     };
+}
+
+test "text-suffix returns UTF-8-safe bounded suffixes and rejects invalid bounds or UTF-8" {
+    try std.testing.expectEqualStrings("def", (try textSuffix(.{ .string = "abcdef" }, .{ .integer = 3 })).string);
+    try std.testing.expectEqualStrings("abcdef", (try textSuffix(.{ .string = "abcdef" }, .{ .integer = 20 })).string);
+    try std.testing.expectEqualStrings("", (try textSuffix(.{ .string = "abcdef" }, .{ .integer = 0 })).string);
+    try std.testing.expectEqual(Value.null, try textSuffix(.null, .{ .integer = 4 }));
+    // "a\u{20ac}b" is 5 bytes: 'a' (1), '€' (3: e2 82 ac), 'b' (1).
+    const utf8 = "a\xe2\x82\xacb";
+    try std.testing.expectEqualStrings("b", (try textSuffix(.{ .string = utf8 }, .{ .integer = 2 })).string);
+    try std.testing.expectEqualStrings("b", (try textSuffix(.{ .string = utf8 }, .{ .integer = 3 })).string);
+    try std.testing.expectEqualStrings("\xe2\x82\xacb", (try textSuffix(.{ .string = utf8 }, .{ .integer = 4 })).string);
+    try std.testing.expectError(
+        error.InvalidObservationTextBound,
+        textSuffix(.{ .string = "abc" }, .{ .integer = -1 }),
+    );
+    try std.testing.expectError(
+        error.InvalidObservationText,
+        textSuffix(.{ .string = "\xffabc" }, .{ .integer = 2 }),
+    );
+    var parsed = try parseConfig(
+        std.testing.allocator,
+        "{\"op\":\"text-suffix\",\"args\":[{\"field\":\"t\"},3]}",
+    );
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cols = [_]plan.Column{.{ .name = @constCast("t"), .kind = .string, .nullable = false }};
+    const schema: plan.Schema = .{ .columns = &cols };
+    const bindings: definition_core.parameters.Bindings = .{
+        .items = &.{},
+        .values_digest = @splat(0),
+    };
+    const compiled = try compileExpr(arena.allocator(), parsed.value, &schema, null, 0);
+    const row = [_]Value{.{ .string = "hello" }};
+    const res = try queryTestEvaluate(arena.allocator(), .{ .compiled = compiled }, &schema, &row, &bindings, 64);
+    try std.testing.expectEqualStrings("llo", res.string);
 }

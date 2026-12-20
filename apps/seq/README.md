@@ -370,12 +370,56 @@ warning in `seq-command-error/v1`; an error never follows partially emitted
 rows. `session-detail` exposes the trace and its warnings for investigation.
 Observations retain parser-warning counts separately from semantic contamination.
 
-The generic `text-prefix` expression returns a bounded UTF-8 prefix:
-`{"op":"text-prefix","args":[text, byte_limit]}`. It requires a nonnegative
-integer byte limit, preserves null text, and stops before splitting a codepoint.
-Compare the prefix with its input to detect truncation. Capabilities advertise
-this through `derive` version 3 and `ordered-fold` version 2. Bounded excerpts
-are not automatic redaction or semantic contamination classification.
+The generic `text-prefix` and `text-suffix` expressions return bounded UTF-8
+prefixes and suffixes:
+`{"op":"text-prefix","args":[text, byte_limit]}` and
+`{"op":"text-suffix","args":[text, byte_limit]}`. Both require a nonnegative
+integer byte limit, preserve null text, reject invalid UTF-8, and never split a
+codepoint. Compare the excerpt with its input to detect truncation. Capabilities
+advertise `text-suffix` through `derive` version 4 and `ordered-fold` version 3.
+Bounded excerpts are not automatic redaction or semantic contamination
+classification.
+
+## Cross-harness discovery, incremental indexing, and worktrees
+
+`--source` accepts `codex`, `claude-code`, `antigravity`, `pi`, `all`, or
+repeatable distinct source names (for example `--source codex --source claude-code`)
+on `sessions`, `turns`, `session-detail`, `tool-lifecycle`, `find-session`,
+`index`, and `observe`. `--source all` scans every available default harness root
+and skips absent roots; explicit source lists fail if a named root is missing.
+Physical rows expose `source_adapter` on `sessions`, `turns`, `messages`, and
+`tool_lifecycle`. Multi-source observations set `corpus.adapter` to
+`"seq-multi-source/v1"`, while single-source and explicit `--root` observations
+preserve strict `MixedPhysicalSourceAdapters` checks.
+
+`sessions`, `find-session`, and `observe` accept `--roots-only` (excluding
+external worker and child sessions) and `--exclude-current` (excluding any
+session matching `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`,
+`ANTIGRAVITY_CONVERSATION_ID`, `PI_SESSION_ID`, or `PI_SESSION_FILE`).
+`--exclude-current` also applies to `turns` and `tool-lifecycle`.
+`find-session` accepts `--repo <dir>` alongside `--prompt` or `--session-id`.
+
+`--repo <dir>` resolves Git worktree families and normalized `origin` remote URLs
+in pure Zig (reading `.git` files, `commondir`, `worktrees/*/gitdir`, and
+`config` directly without spawning `git`), so sessions recorded in sibling
+worktrees or same-origin checkouts match `--repo` without breaking non-Git
+prefix matching.
+
+`sessions` exposes `first_user_prompt`, `last_user_prompt`,
+`workspace_paths_json`, and `artifact_paths_json` (Antigravity
+`brain/<uuid>/*.md` regular files). `tool_lifecycle` exposes cross-harness
+`file_op` (`read`, `edit`, `write`, `delete`) and `touched_paths_json` across
+Codex (`apply_patch`, `patch_apply_*`, file tools), Claude Code
+(`Read`/`Edit`/`MultiEdit`/`Write`/`NotebookEdit`), Antigravity
+(`read_file`/`edit_file`/`write_file`), and Pi (`read`/`edit`/`write`).
+
+`seq index [build|refresh|status]` maintains a verified per-source session summary
+cache under `${SEQ_CACHE_DIR:-$XDG_CACHE_HOME/seq}/index` (`0o700`/`0o600`,
+SHA-256 envelope, no symlinks). Every cache hit verifies exact `(file_size,
+mtime_ns)`, relevant sidecar/annotation/conversation-dir mtimes, and Antigravity
+summary-DB row digests; files with warnings, limitations, or currently open turns
+bypass the cache. Single-source and `--source all` commands share the same
+per-source index buckets.
 
 `union` (capability version 1) concatenates two to sixteen relations into one,
 keeping every row: it never removes duplicates. Its inputs must carry the same
@@ -691,21 +735,29 @@ For a nonempty file, recognized records determine its format. Combining an empty
 canonical Antigravity transcript with a recognized file of another format in one
 observation reports `MixedPhysicalSourceAdapters`.
 
-Session metadata uses pure-file sidecars only: conversation UUIDs come from
+Session metadata uses pure-file sidecars and a pure-Zig read-only SQLite3/WAL
+reader for `<app_dir>/conversation_summaries.db`: conversation UUIDs come from
 canonical `brain/<uuid>/.system_generated/logs/transcript_full.jsonl(.zst)`
 paths, worker lineage and Tier 1 `cwd` come from
-`<parent>/.system_generated/subagents/<child>.json`, Tier 2 root `cwd` comes
-from inherited-workspace `invoke_subagent` results, and titles come
-opportunistically from `annotations/<uuid>.pbtxt`. Sidecar bytes and mtimes are
+`<parent>/.system_generated/subagents/<child>.json`, workspace URIs, fallback
+titles, and fallback previews come from `conversation_summaries.db` (reading
+committed `-wal` frames in memory without creating `-shm` or mutating the DB),
+Tier 2 root `cwd` falls back to inherited-workspace `invoke_subagent` results,
+and titles prioritize `annotations/<uuid>.pbtxt` over summary-DB titles.
+Regular `.md` files directly under `brain/<uuid>/` populate
+`artifact_paths_json`. Sidecar bytes, summary-DB row digests, and mtimes are
 bound into `corpus.digest` and `source_metadata_digest`. When streaming lineage
 uses a session for discovery alone, the corpus digest covers its parsed prefix,
-sidecars, and any matching repository probe. Unread transcript data stays outside
-the digest. Discovery reads do not increase the corpus file or byte counts.
-Single-agent root sessions have `cwd: null`. With `--repo`, excluded roots report
+sidecars, summary-DB row digest, and any matching repository probe. Unread
+transcript data stays outside the digest. Discovery reads do not increase the
+corpus file or byte counts. Root sessions with no workspace metadata from any
+source retain `cwd: null` and under `--repo` report
 `antigravity_root_cwd_unavailable`. Missing/unreadable worker sidecars or
 deleted parent transcripts set `lineage_conflict` and emit
 `antigravity_worker_parent_unread` or `antigravity_worker_parent_missing`.
-Unreadable annotations degrade cleanly and emit `antigravity_annotation_unreadable`.
+Unreadable annotations or summary databases degrade cleanly and emit
+`antigravity_annotation_unreadable`, `antigravity_summary_db_unavailable`, or
+`antigravity_summary_db_schema_unsupported`.
 
 `token_events` emits per-request rows (`usage_model = "per-request"`,
 `request_key = "<session_id>:step-<step_index>"`, `request_record = "here"` or

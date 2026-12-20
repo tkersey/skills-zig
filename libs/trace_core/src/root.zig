@@ -6,6 +6,8 @@ pub const antigravity_discovery = @import("antigravity_discovery.zig");
 pub const antigravity_parser = @import("antigravity_parser.zig");
 pub const claude_parser = @import("claude_parser.zig");
 pub const iso_time = @import("iso_time.zig");
+pub const git_repo = @import("git_repo.zig");
+pub const sqlite_readonly = @import("sqlite_readonly.zig");
 const usage_counters = @import("claude_usage.zig");
 const stringField = claude_parser.stringField;
 const objectField = claude_parser.objectField;
@@ -57,6 +59,22 @@ pub const ToolLifecycleStatus = enum {
     unknown,
 };
 
+pub const FileOp = enum {
+    read,
+    edit,
+    write,
+    delete,
+
+    pub fn asString(self: FileOp) []const u8 {
+        return switch (self) {
+            .read => "read",
+            .edit => "edit",
+            .write => "write",
+            .delete => "delete",
+        };
+    }
+};
+
 pub const TraceParseOptions = struct {
     max_input_bytes: usize = 64 * 1024 * 1024 * 1024,
     ongoing_threshold_secs: i64 = 60,
@@ -81,6 +99,7 @@ pub const TraceParseOptions = struct {
     discovery_object_free_eof: bool = false,
     claude_discovery: ?*const claude_parser.Discovery = null,
     antigravity_discovery: ?*const antigravity_parser.Discovery = null,
+    antigravity_summary_cache: ?*antigravity_discovery.SummaryDbCache = null,
     antigravity_ancestor_opened: ?*usize = null,
     antigravity_edge_repo_filter: ?[]const u8 = null,
     admission: ?*const Admission = null,
@@ -186,6 +205,12 @@ pub const SessionRecord = struct {
     token_usage_observation_count: i64 = 0,
     lineage_conflict: bool = false,
     service_tier: ?[]u8 = null,
+    first_user_prompt: ?[]u8 = null,
+    last_user_prompt: ?[]u8 = null,
+    workspace_paths: std.ArrayList([]u8) = .empty,
+    artifact_paths: std.ArrayList([]u8) = .empty,
+    workspace_paths_json: ?[]u8 = null,
+    artifact_paths_json: ?[]u8 = null,
 
     pub fn init(allocator: std.mem.Allocator, path: []const u8) !SessionRecord {
         return .{ .path = try allocator.dupe(u8, path) };
@@ -213,8 +238,86 @@ pub const SessionRecord = struct {
         freeOpt(allocator, self.control_parent_session_id);
         freeOpt(allocator, self.forked_from_session_id);
         freeOpt(allocator, self.service_tier);
+        freeOpt(allocator, self.first_user_prompt);
+        freeOpt(allocator, self.last_user_prompt);
+        for (self.workspace_paths.items) |p| allocator.free(p);
+        self.workspace_paths.deinit(allocator);
+        for (self.artifact_paths.items) |p| allocator.free(p);
+        self.artifact_paths.deinit(allocator);
+        freeOpt(allocator, self.workspace_paths_json);
+        freeOpt(allocator, self.artifact_paths_json);
     }
 };
+
+pub const prompt_excerpt_max_bytes: usize = 512;
+
+pub fn recordPromptExcerpt(
+    allocator: std.mem.Allocator,
+    session: *SessionRecord,
+    raw_text: []const u8,
+) !void {
+    const trimmed = std.mem.trim(u8, raw_text, " \t\r\n");
+    if (trimmed.len == 0) return;
+    const bounded = utf8PrefixBounded(trimmed, prompt_excerpt_max_bytes);
+    if (bounded.len == 0) return;
+    if (session.first_user_prompt == null) {
+        session.first_user_prompt = try allocator.dupe(u8, bounded);
+    }
+    try replaceOpt(allocator, &session.last_user_prompt, bounded);
+}
+
+fn isCodexInjectedUserText(text: []const u8) bool {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return true;
+    const prefixes = [_][]const u8{
+        "# AGENTS.md instructions",
+        "<environment_context>",
+        "<skill>",
+        "<user_instructions>",
+        "<INSTRUCTIONS>",
+        "<permissions",
+        "<subagent_notification>",
+        "<turn_aborted>",
+        "<collaboration_mode>",
+    };
+    for (prefixes) |prefix| {
+        if (std.mem.startsWith(u8, trimmed, prefix)) return true;
+    }
+    return false;
+}
+
+fn recordCodexUserMessage(
+    allocator: std.mem.Allocator,
+    session: *SessionRecord,
+    obj: std.json.ObjectMap,
+) !void {
+    const text = try messageTextAlloc(allocator, obj);
+    defer allocator.free(text);
+    if (isCodexInjectedUserText(text)) return;
+    try recordPromptExcerpt(allocator, session, text);
+}
+
+pub fn utf8PrefixBounded(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    var end = max_bytes;
+    while (end > 0 and (text[end] & 0xc0) == 0x80) : (end -= 1) {}
+    return text[0..end];
+}
+
+pub fn appendUniquePath(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList([]u8),
+    path: []const u8,
+) !void {
+    const trimmed = std.mem.trim(u8, path, " \t\r\n");
+    if (trimmed.len == 0) return;
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing, trimmed)) return;
+    }
+    const copy = try allocator.dupe(u8, trimmed);
+    errdefer allocator.free(copy);
+    try list.append(allocator, copy);
+}
 
 pub const TurnRecord = struct {
     session_id: ?[]u8 = null,
@@ -297,6 +400,9 @@ pub const ToolLifecycleRecord = struct {
     mcp_tool: ?[]u8 = null,
     patch_success: ?bool = null,
     patch_changes_json: ?[]u8 = null,
+    touched_paths: std.ArrayList([]u8) = .empty,
+    touched_paths_json: ?[]u8 = null,
+    file_op: ?FileOp = null,
     web_query: ?[]u8 = null,
     web_url: ?[]u8 = null,
     image_prompt: ?[]u8 = null,
@@ -326,6 +432,9 @@ pub const ToolLifecycleRecord = struct {
         freeOpt(allocator, self.mcp_server);
         freeOpt(allocator, self.mcp_tool);
         freeOpt(allocator, self.patch_changes_json);
+        for (self.touched_paths.items) |p| allocator.free(p);
+        self.touched_paths.deinit(allocator);
+        freeOpt(allocator, self.touched_paths_json);
         freeOpt(allocator, self.web_query);
         freeOpt(allocator, self.web_url);
         freeOpt(allocator, self.image_prompt);
@@ -1176,8 +1285,47 @@ pub fn parseSessionTraceReaderWithVisitorMetrics(
             try finalizeTrace(io, allocator, &trace, source_mtime_ns, options);
         },
     }
+    try finalizeCanonicalArrays(allocator, &trace);
     try trace.verifyAdmission(options.admission);
     return trace;
+}
+
+fn finalizeCanonicalArrays(
+    allocator: std.mem.Allocator,
+    trace: *CanonicalSessionTrace,
+) !void {
+    if (trace.session.workspace_paths.items.len > 0) {
+        const json = try serializeStringArrayAlloc(allocator, trace.session.workspace_paths.items);
+        errdefer allocator.free(json);
+        freeOpt(allocator, trace.session.workspace_paths_json);
+        trace.session.workspace_paths_json = json;
+    } else if (trace.session.cwd) |cwd| {
+        const one = [_][]const u8{cwd};
+        const json = try serializeStringArrayAlloc(allocator, &one);
+        errdefer allocator.free(json);
+        freeOpt(allocator, trace.session.workspace_paths_json);
+        trace.session.workspace_paths_json = json;
+    }
+    if (trace.session.artifact_paths.items.len > 0) {
+        const json = try serializeStringArrayAlloc(allocator, trace.session.artifact_paths.items);
+        errdefer allocator.free(json);
+        freeOpt(allocator, trace.session.artifact_paths_json);
+        trace.session.artifact_paths_json = json;
+    }
+    for (trace.tools.items) |*tool| {
+        if (tool.touched_paths.items.len == 0) continue;
+        const json = try serializeStringArrayAlloc(allocator, tool.touched_paths.items);
+        errdefer allocator.free(json);
+        freeOpt(allocator, tool.touched_paths_json);
+        tool.touched_paths_json = json;
+    }
+}
+
+pub fn serializeStringArrayAlloc(
+    allocator: std.mem.Allocator,
+    items: []const []const u8,
+) ![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, items, .{});
 }
 
 const PendingLine = struct {
@@ -1741,6 +1889,9 @@ const PiParser = struct {
                 }
             }
             const index = try self.newTurn(record, context);
+            const prompt_text = try messageTextAlloc(self.allocator, message);
+            defer self.allocator.free(prompt_text);
+            try recordPromptExcerpt(self.allocator, &self.trace.session, prompt_text);
             if (!self.summary and self.options.include_message_bodies) {
                 try applyResponseMessage(
                     self.allocator,
@@ -1926,6 +2077,7 @@ const PiParser = struct {
             tool.arguments_json = try stringifyJsonValue(self.allocator, arguments);
             try parseExecArgsIntoRecord(self.allocator, &tool, tool.arguments_json.?);
         }
+        try extractCodexToolFileOps(self.allocator, &tool, name);
         if (tool.cwd == null) tool.cwd = try dupOpt(self.allocator, self.trace.session.cwd);
         tool.lifecycle_status = .declared;
         tool.declared_line = @intCast(record.line_number);
@@ -2414,9 +2566,12 @@ const TraceParser = struct {
             .task_started => try self.start(record, payload),
             .user_message, .agent_message => {
                 const idx = try self.ensure(record, stringField(payload, "turn_id"));
-                if (!self.options.include_message_bodies) return;
                 const msg = stringField(payload, "message") orelse
                     stringField(payload, "text") orelse "";
+                if (kind == .user_message and !isCodexInjectedUserText(msg)) {
+                    try recordPromptExcerpt(self.allocator, &self.trace.session, msg);
+                }
+                if (!self.options.include_message_bodies) return;
                 const turn = &self.trace.turns.items[idx];
                 if (kind == .user_message) {
                     try replaceUserMessage(self.allocator, turn, msg);
@@ -2588,6 +2743,7 @@ const TraceParser = struct {
         else
             try self.ensure(record, null);
         const turn = &self.trace.turns.items[idx];
+        if (is_user) try recordCodexUserMessage(self.allocator, &self.trace.session, record.root);
         if (self.options.include_message_bodies) {
             const text = try messageTextAlloc(self.allocator, record.root);
             defer self.allocator.free(text);
@@ -2784,12 +2940,14 @@ pub fn parseSessionSummaryTraceReaderWithVisitorMetrics(
         ),
         .codex, .none => try parser.finish(io, source_mtime_ns, options),
     }
+    try finalizeCanonicalArrays(allocator, &trace);
     try trace.verifyAdmission(options.admission);
     return trace;
 }
 
 const SummaryEvent = enum {
     task_started,
+    user_message,
     task_complete,
     turn_aborted,
     @"error",
@@ -2830,7 +2988,21 @@ const SummaryParser = struct {
     fn apply(self: *SummaryParser, record: ParsedRecord) !void {
         if (record.isState()) return;
         try applySessionTimestamp(self.allocator, &self.trace.session, record.timestamp);
-        const entry_type = record.root_type orelse return;
+        const entry_type = record.root_type orelse {
+            if (std.mem.eql(u8, stringField(record.root, "role") orelse "", "user")) {
+                try recordCodexUserMessage(self.allocator, &self.trace.session, record.root);
+            }
+            return;
+        };
+        if (std.mem.eql(u8, entry_type, "response_item")) {
+            const payload = record.payload orelse return;
+            if (std.mem.eql(u8, stringField(payload, "type") orelse "", "message") and
+                std.mem.eql(u8, stringField(payload, "role") orelse "", "user"))
+            {
+                try recordCodexUserMessage(self.allocator, &self.trace.session, payload);
+            }
+            return;
+        }
         if (!std.mem.eql(u8, entry_type, "event_msg")) return;
         const payload = record.payload orelse return;
         try self.applyEvent(payload, record.timestamp);
@@ -2845,6 +3017,13 @@ const SummaryParser = struct {
         const kind = std.meta.stringToEnum(SummaryEvent, event_type) orelse return;
         const session = &self.trace.session;
         switch (kind) {
+            .user_message => {
+                const msg = stringField(payload, "message") orelse
+                    stringField(payload, "text") orelse "";
+                if (!isCodexInjectedUserText(msg)) {
+                    try recordPromptExcerpt(self.allocator, session, msg);
+                }
+            },
             .task_started, .@"error" => {
                 try noteSummaryTurn(
                     self.allocator,
@@ -3210,6 +3389,7 @@ const LinePayload = struct {
     object: bool = false,
     kind: ?[]const u8 = null,
     name: ?[]const u8 = null,
+    role: ?[]const u8 = null,
     complete: bool = false,
 };
 
@@ -3265,6 +3445,8 @@ fn scanLinePayload(
             payload.kind = try nextStringValue(scanner, allocator) orelse "";
         } else if (std.mem.eql(u8, key, "name")) {
             payload.name = try nextStringValue(scanner, allocator) orelse "";
+        } else if (std.mem.eql(u8, key, "role")) {
+            payload.role = try nextStringValue(scanner, allocator) orelse "";
         } else {
             try scanner.skipValue();
         }
@@ -3285,6 +3467,10 @@ fn summaryLineDecision(root_type: ?[]const u8, line_payload: ?LinePayload, pendi
     if (!response) {
         return std.meta.stringToEnum(SummaryEvent, kind) != null or
             std.meta.stringToEnum(WorkerEvent, kind) != null;
+    }
+    if (std.mem.eql(u8, kind, "message")) {
+        const role = payload.role orelse return if (payload.complete) false else null;
+        return std.mem.eql(u8, role, "user");
     }
     if (!oneOfString(kind, &spawn_declaration_kinds)) return false;
     const name = payload.name orelse return if (payload.complete) false else null;
@@ -4217,6 +4403,9 @@ fn applyResponseItem(
             stringField(payload, "turn_id"),
         );
     if (is_message) {
+        if (std.mem.eql(u8, role, "user")) {
+            try recordCodexUserMessage(allocator, &trace.session, payload);
+        }
         if (options.include_message_bodies) {
             try applyResponseMessage(
                 allocator,
@@ -4729,6 +4918,7 @@ fn declareTool(
     record.lifecycle_status = .declared;
     record.declared_line = @intCast(line_number);
     if (record.arguments_json) |args| try parseExecArgsIntoRecord(allocator, &record, args);
+    try extractCodexToolFileOps(allocator, &record, name);
     try trace.tools.append(allocator, record);
     record_owned = false;
     try lookup.remember(allocator, trace);
@@ -4870,6 +5060,13 @@ fn applyToolOutput(
         const json = try stringifyJsonValue(allocator, changes);
         defer allocator.free(json);
         try replaceOpt(allocator, &rec.patch_changes_json, json);
+        if (changes == .object) {
+            var it = changes.object.iterator();
+            while (it.next()) |kv| {
+                try appendUniquePath(allocator, &rec.touched_paths, kv.key_ptr.*);
+            }
+            if (rec.file_op == null and rec.touched_paths.items.len > 0) rec.file_op = .edit;
+        }
     }
     if (stringField(payload, "query")) |v| try replaceOpt(allocator, &rec.web_query, v);
     if (objectField(payload, "action")) |action| {
@@ -8012,6 +8209,123 @@ test "format probe reports the first positive signature without a canonical path
         try std.testing.expectEqual(case.source, probe.source);
         try std.testing.expectEqualSlices(u8, case.bytes, probe.bytes);
     }
+}
+
+test {
+    _ = git_repo;
+    _ = sqlite_readonly;
+    _ = antigravity_discovery.summary_db;
+}
+
+fn extractCodexToolFileOps(
+    allocator: std.mem.Allocator,
+    rec: *ToolLifecycleRecord,
+    name: []const u8,
+) !void {
+    if (rec.kind == .patch_apply or std.mem.eql(u8, name, "apply_patch")) {
+        if (rec.input_text) |patch| try extractApplyPatchPaths(allocator, rec, patch);
+        return;
+    }
+    const op: FileOp = if (oneOfString(name, &.{ "read_file", "view_file", "read" }))
+        .read
+    else if (oneOfString(name, &.{ "edit_file", "edit" }))
+        .edit
+    else if (oneOfString(name, &.{ "write_file", "write" }))
+        .write
+    else
+        return;
+    rec.file_op = op;
+    const raw = rec.arguments_json orelse return;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    const path = stringField(parsed.value.object, "path") orelse
+        stringField(parsed.value.object, "file_path") orelse
+        stringField(parsed.value.object, "Path") orelse return;
+    try appendUniquePath(allocator, &rec.touched_paths, path);
+}
+
+fn extractApplyPatchPaths(
+    allocator: std.mem.Allocator,
+    rec: *ToolLifecycleRecord,
+    patch: []const u8,
+) !void {
+    var saw_add = false;
+    var saw_update = false;
+    var saw_delete = false;
+    var lines = std.mem.splitScalar(u8, patch, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.startsWith(u8, line, "*** Add File: ")) {
+            try appendUniquePath(allocator, &rec.touched_paths, line["*** Add File: ".len..]);
+            saw_add = true;
+        } else if (std.mem.startsWith(u8, line, "*** Update File: ")) {
+            try appendUniquePath(allocator, &rec.touched_paths, line["*** Update File: ".len..]);
+            saw_update = true;
+        } else if (std.mem.startsWith(u8, line, "*** Delete File: ")) {
+            try appendUniquePath(allocator, &rec.touched_paths, line["*** Delete File: ".len..]);
+            saw_delete = true;
+        } else if (std.mem.startsWith(u8, line, "*** Move to: ")) {
+            try appendUniquePath(allocator, &rec.touched_paths, line["*** Move to: ".len..]);
+            saw_update = true;
+        }
+    }
+    if (saw_update or (saw_add and saw_delete)) {
+        rec.file_op = .edit;
+    } else if (saw_add) {
+        rec.file_op = .write;
+    } else if (saw_delete) {
+        rec.file_op = .delete;
+    }
+}
+
+test "codex response_item user prompts and apply_patch file_ops match full and summary" {
+    const allocator = std.testing.allocator;
+    const raw =
+        \\{"type":"session_meta","timestamp":"2026-12-19T10:00:00Z","payload":{"id":"cx-1","cwd":"/repo"}}
+        \\{"type":"response_item","timestamp":"2026-12-19T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /repo"}]}}
+        \\{"type":"response_item","timestamp":"2026-12-19T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"First real prompt"}]}}
+        \\{"type":"response_item","timestamp":"2026-12-19T10:00:03Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<skill>\n<name>seq</name>"}]}}
+        \\{"type":"response_item","timestamp":"2026-12-19T10:00:04Z","payload":{"type":"custom_tool_call","call_id":"c1","name":"apply_patch","input":"*** Begin Patch\n*** Update File: src/a.zig\n*** Add File: src/b.zig\n*** End Patch"}}
+        \\{"type":"response_item","timestamp":"2026-12-19T10:00:05Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Final follow-up"}]}}
+        \\
+    ;
+    var r_full: std.Io.Reader = .fixed(raw);
+    var full = try parseSessionTraceReader(std.testing.io, allocator, "cx.jsonl", &r_full, 0, .{});
+    defer full.deinit(allocator);
+    var r_sum: std.Io.Reader = .fixed(raw);
+    var sum = try parseSessionSummaryTraceReader(std.testing.io, allocator, "cx.jsonl", &r_sum, 0, .{});
+    defer sum.deinit(allocator);
+    try std.testing.expectEqualStrings("First real prompt", full.session.first_user_prompt.?);
+    try std.testing.expectEqualStrings("Final follow-up", full.session.last_user_prompt.?);
+    try std.testing.expectEqualStrings("First real prompt", sum.session.first_user_prompt.?);
+    try std.testing.expectEqualStrings("Final follow-up", sum.session.last_user_prompt.?);
+    try std.testing.expectEqualStrings("[\"/repo\"]", full.session.workspace_paths_json.?);
+    try std.testing.expectEqual(@as(usize, 1), full.tools.items.len);
+    try std.testing.expectEqual(FileOp.edit, full.tools.items[0].file_op.?);
+    try std.testing.expectEqualStrings("[\"src/a.zig\",\"src/b.zig\"]", full.tools.items[0].touched_paths_json.?);
+}
+
+test "pi file tools populate file_op and touched_paths_json" {
+    const allocator = std.testing.allocator;
+    const raw =
+        \\{"type":"session","version":3,"id":"pi-fp","timestamp":"2026-12-19T10:00:00Z","cwd":"/repo"}
+        \\{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-19T10:00:01Z","message":{"role":"user","content":"Check a.zig"}}
+        \\{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-19T10:00:02Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"t1","name":"read","arguments":{"path":"src/a.zig"}},{"type":"toolCall","id":"t2","name":"edit","arguments":{"path":"src/a.zig"}}],"stopReason":"toolUse"}}
+        \\
+    ;
+    var r: std.Io.Reader = .fixed(raw);
+    var trace = try parseSessionTraceReader(std.testing.io, allocator, "pi.jsonl", &r, 0, .{});
+    defer trace.deinit(allocator);
+    try std.testing.expectEqualStrings("Check a.zig", trace.session.first_user_prompt.?);
+    try std.testing.expectEqual(@as(usize, 2), trace.tools.items.len);
+    try std.testing.expectEqual(FileOp.read, trace.tools.items[0].file_op.?);
+    try std.testing.expectEqualStrings("[\"src/a.zig\"]", trace.tools.items[0].touched_paths_json.?);
+    try std.testing.expectEqual(FileOp.edit, trace.tools.items[1].file_op.?);
 }
 
 test "canonical empty fallback needs EOF and a bounded object check cannot mint metadata" {

@@ -28,8 +28,10 @@ pub const Options = struct {
     sidecar_dir: ?std.Io.Dir = null,
     claude_discovery: ?*const trace_core.claude_parser.Discovery = null,
     antigravity_discovery: ?*const trace_core.antigravity_parser.Discovery = null,
+    antigravity_summary_cache: ?*trace_core.antigravity_discovery.SummaryDbCache = null,
     antigravity_ancestor_opened: ?*usize = null,
     antigravity_edge_repo_filter: ?[]const u8 = null,
+    repo_matcher: ?*const trace_core.git_repo.RepoMatcher = null,
     admission: ?*const trace_core.Admission = null,
     discovery_failure_bytes: ?*?usize = null,
     bind_antigravity_seed: bool = false,
@@ -39,6 +41,8 @@ pub const SessionSelection = struct {
     session_id: ?[]const u8 = null,
     exclude_session_id: ?[]const u8 = null,
     repo: ?[]const u8 = null,
+    repo_matcher: ?*const trace_core.git_repo.RepoMatcher = null,
+    roots_only: bool = false,
     since_ms: ?i64 = null,
     until_ms: ?i64 = null,
     filter_time: bool = false,
@@ -130,6 +134,7 @@ fn buildSessionIdentity(
     prefix_len: usize,
     stat: std.Io.File.Stat,
     repo: ?[]const u8,
+    repo_matcher: ?*const trace_core.git_repo.RepoMatcher,
 ) !SessionIdentity {
     var identity: SessionIdentity = .{
         .session_id = null,
@@ -147,10 +152,13 @@ fn buildSessionIdentity(
             return error.ObservationInputByteBoundExceeded,
         .source_mtime_ns = stat.mtime.nanoseconds,
         .repo_matches = if (repo) |wanted|
-            if (summary.session.cwd) |cwd| pathEqualOrDescendant(cwd, wanted) else true
+            if (summary.session.cwd != null or summary.session.workspace_paths.items.len > 0)
+                sessionMatchesRepo(summary.session, wanted, repo_matcher)
+            else
+                true
         else
             true,
-        .cwd_known = summary.session.cwd != null,
+        .cwd_known = summary.session.cwd != null or summary.session.workspace_paths.items.len > 0,
     };
     errdefer identity.deinit(allocator);
     if (summary.claude_discovery) |facts| identity.claude_discovery = try facts.clone(allocator);
@@ -238,6 +246,7 @@ pub fn discoverSessionIdentityFromPrefix(
         selected.prefix.bytes.len,
         selected.stat,
         repo,
+        options.repo_matcher,
     );
     if (options.bind_antigravity_seed and identity.repo_matches and
         identity.source == .antigravity)
@@ -948,6 +957,7 @@ pub fn relationParseOptions(
         .sidecar_dir = options.sidecar_dir,
         .claude_discovery = options.claude_discovery,
         .antigravity_discovery = options.antigravity_discovery,
+        .antigravity_summary_cache = options.antigravity_summary_cache,
         .antigravity_ancestor_opened = options.antigravity_ancestor_opened,
         .antigravity_edge_repo_filter = options.antigravity_edge_repo_filter,
         .admission = options.admission,
@@ -1160,6 +1170,7 @@ fn requiresSummaryPreselection(selection: SessionSelection) bool {
     return selection.session_id != null or
         selection.exclude_session_id != null or
         selection.repo != null or
+        selection.roots_only or
         selection.filter_time;
 }
 
@@ -1185,6 +1196,7 @@ fn parseDiscoveryLine(
             .admission = options.admission,
             .claude_discovery = options.claude_discovery,
             .antigravity_discovery = options.antigravity_discovery,
+            .antigravity_summary_cache = options.antigravity_summary_cache,
             .antigravity_ancestor_opened = options.antigravity_ancestor_opened,
             .max_input_bytes = options.discovery_prefix_limit,
             .include_session_edges = false,
@@ -1252,9 +1264,17 @@ fn summaryPasses(summary: trace_core.CanonicalSessionTrace, selection: SessionSe
             }
         }
     }
+    if (selection.roots_only) {
+        if (summary.session.is_external_worker or
+            summary.session.parent_session_id != null or
+            summary.session.control_parent_session_id != null)
+        {
+            return false;
+        }
+    }
     if (selection.repo) |repo| {
-        if (summary.session.cwd) |cwd| {
-            if (!pathEqualOrDescendant(cwd, repo)) {
+        if (summary.session.cwd != null or summary.session.workspace_paths.items.len > 0) {
+            if (!sessionMatchesRepo(summary.session, repo, selection.repo_matcher)) {
                 return false;
             }
         }
@@ -1383,7 +1403,7 @@ pub fn resolveSessionRepoMatch(
     defer parsed.deinit(allocator);
     try identity.validateReopened(&parsed.trace);
     const session = parsed.trace.session;
-    const matches = pathMatchesRepo(session.cwd, repo);
+    const matches = sessionMatchesRepo(session, repo, options.repo_matcher);
     var digest: ?[71]u8 = null;
     if (matches) {
         if (identity.antigravity_seed_digest) |*prefix| {
@@ -1407,6 +1427,25 @@ pub fn resolveSessionRepoMatch(
 pub fn pathMatchesRepo(cwd: ?[]const u8, repo: []const u8) bool {
     const actual = cwd orelse return false;
     return pathEqualOrDescendant(actual, repo);
+}
+
+pub fn sessionMatchesRepo(
+    session: trace_core.SessionRecord,
+    repo: []const u8,
+    matcher: ?*const trace_core.git_repo.RepoMatcher,
+) bool {
+    if (matcher) |m| {
+        return m.matchesSession(
+            session.cwd,
+            session.workspace_paths.items,
+            session.git_repository_url,
+        );
+    }
+    if (pathMatchesRepo(session.cwd, repo)) return true;
+    for (session.workspace_paths.items) |ws| {
+        if (pathEqualOrDescendant(ws, repo)) return true;
+    }
+    return false;
 }
 
 fn pathEqualOrDescendant(path: []const u8, root: []const u8) bool {
@@ -1551,6 +1590,7 @@ const FeedContext = struct {
                     self.row,
                     fields,
                     self.trace.session,
+                    adapterIdForSource(self.trace.source),
                 );
                 _ = try self.feed();
             },
@@ -1569,7 +1609,7 @@ const FeedContext = struct {
             },
             .turns => for (self.trace.turns.items) |turn| {
                 if (!turnPassesSelection(turn, self.selection)) continue;
-                try fillTurn(self.row, fields, turn);
+                try fillTurn(self.row, fields, turn, adapterIdForSource(self.trace.source));
                 if (try self.feed()) break;
             },
             .messages => for (self.trace.occurrences.items) |*occurrence| {
@@ -1588,6 +1628,7 @@ const FeedContext = struct {
                     fields,
                     self.trace.session,
                     occurrence,
+                    adapterIdForSource(self.trace.source),
                 );
                 if (try self.feed()) break;
             },
@@ -1639,7 +1680,12 @@ const FeedContext = struct {
                     tool.started_at orelse tool.completed_at,
                     self.selection,
                 )) continue;
-                try fillToolLifecycle(self.row, fields, tool);
+                try fillToolLifecycle(
+                    self.row,
+                    fields,
+                    tool,
+                    adapterIdForSource(self.trace.source),
+                );
                 if (try self.feed()) break;
             },
             .session_edges => for (self.trace.graph_edges.items) |edge| {
@@ -1822,7 +1868,12 @@ const CollectContext = struct {
                 const timestamp = self.trace.session.start_time orelse
                     self.trace.session.end_time;
                 if (!timestampPassesSelection(timestamp, self.selection)) return;
-                try fillSession(self.values, self.indices, self.trace.session);
+                try fillSession(
+                    self.values,
+                    self.indices,
+                    self.trace.session,
+                    adapterIdForSource(self.trace.source),
+                );
                 try self.collect();
             },
             .source_events => for (self.trace.occurrences.items) |*occurrence| {
@@ -1837,7 +1888,7 @@ const CollectContext = struct {
             },
             .turns => for (self.trace.turns.items) |turn| {
                 if (!turnPassesSelection(turn, self.selection)) continue;
-                try fillTurn(self.values, self.indices, turn);
+                try fillTurn(self.values, self.indices, turn, adapterIdForSource(self.trace.source));
                 try self.collect();
             },
             .messages => for (self.trace.occurrences.items) |*occurrence| {
@@ -1849,6 +1900,7 @@ const CollectContext = struct {
                     self.indices,
                     self.trace.session,
                     occurrence,
+                    adapterIdForSource(self.trace.source),
                 );
                 try self.collect();
             },
@@ -1888,7 +1940,12 @@ const CollectContext = struct {
                     tool.started_at orelse tool.completed_at,
                     self.selection,
                 )) continue;
-                try fillToolLifecycle(self.values, self.indices, tool);
+                try fillToolLifecycle(
+                    self.values,
+                    self.indices,
+                    tool,
+                    adapterIdForSource(self.trace.source),
+                );
                 try self.collect();
             },
             .session_edges => for (self.trace.graph_edges.items) |edge| {
@@ -2001,13 +2058,18 @@ const WriteContext = struct {
                     timestamp,
                     self.selection,
                 )) return;
-                try fillSession(self.values, self.indices, self.trace.session);
+                try fillSession(
+                    self.values,
+                    self.indices,
+                    self.trace.session,
+                    adapterIdForSource(self.trace.source),
+                );
                 _ = try self.write();
             },
             .source_events => try self.writeSourceEvents(),
             .turns => for (self.trace.turns.items) |turn| {
                 if (!turnPassesSelection(turn, self.selection)) continue;
-                try fillTurn(self.values, self.indices, turn);
+                try fillTurn(self.values, self.indices, turn, adapterIdForSource(self.trace.source));
                 if (!try self.write()) break;
             },
             .messages => for (self.trace.occurrences.items) |*occurrence| {
@@ -2027,6 +2089,7 @@ const WriteContext = struct {
                     self.indices,
                     self.trace.session,
                     occurrence,
+                    adapterIdForSource(self.trace.source),
                 );
                 _ = try self.write();
             },
@@ -2099,7 +2162,12 @@ const WriteContext = struct {
                     tool.started_at orelse tool.completed_at,
                     self.selection,
                 )) continue;
-                try fillToolLifecycle(self.values, self.indices, tool);
+                try fillToolLifecycle(
+                    self.values,
+                    self.indices,
+                    tool,
+                    adapterIdForSource(self.trace.source),
+                );
                 _ = try self.write();
             },
             .session_edges => for (self.trace.graph_edges.items) |edge| {
@@ -2291,6 +2359,7 @@ pub fn traceParseOptions(
         .sidecar_dir = options.sidecar_dir,
         .claude_discovery = options.claude_discovery,
         .antigravity_discovery = options.antigravity_discovery,
+        .antigravity_summary_cache = options.antigravity_summary_cache,
         .antigravity_ancestor_opened = options.antigravity_ancestor_opened,
         .antigravity_edge_repo_filter = options.antigravity_edge_repo_filter,
         .admission = options.admission,
@@ -2400,6 +2469,11 @@ const CorpusHasher = struct {
                 self.hasher.update(&count_buf);
                 self.hasher.update(&facts.child_sidecars_digest);
             }
+            if (facts.summary_db_state != .absent) {
+                self.hasher.update("\x00agy-summary-db\x00");
+                self.hasher.update(&.{@backingInt(facts.summary_db_state)});
+                self.hasher.update(&facts.summary_db_row_digest);
+            }
         }
     }
 
@@ -2448,6 +2522,7 @@ fn fillSession(
     row: []execution.Value,
     fields: []const u16,
     session: trace_core.SessionRecord,
+    source_adapter: ?[]const u8,
 ) !void {
     for (fields, 0..) |field, index| {
         row[index] = switch (field) {
@@ -2490,9 +2565,24 @@ fn fillSession(
                 .null
             else
                 .{ .integer = session.token_usage_observation_count },
+            33 => optionalString(source_adapter orelse adapterIdForFormat(session.source_format)),
+            34 => optionalString(session.first_user_prompt),
+            35 => optionalString(session.last_user_prompt),
+            36 => optionalJson(session.workspace_paths_json),
+            37 => optionalJson(session.artifact_paths_json),
             else => return error.InvalidTracePhysicalFieldIndex,
         };
     }
+}
+
+pub fn adapterIdForFormat(format: trace_core.TraceFormat) ?[]const u8 {
+    return switch (format) {
+        .new_044_plus, .mid_payload_meta, .old_2025_08_root_meta => codex_adapter_id,
+        .pi_session_jsonl => "pi-session-jsonl/v1",
+        .claude_code_jsonl => claude_adapter_id,
+        .antigravity_transcript_jsonl => antigravity_adapter_id,
+        .unknown => null,
+    };
 }
 
 fn fillMessage(
@@ -2500,6 +2590,7 @@ fn fillMessage(
     fields: []const u16,
     session: trace_core.SessionRecord,
     occurrence: *const trace_core.TraceOccurrence,
+    source_adapter: ?[]const u8,
 ) !void {
     for (fields, 0..) |field, index| {
         row[index] = switch (field) {
@@ -2512,6 +2603,7 @@ fn fillMessage(
             6 => .{ .string = occurrence.sourceEventId() },
             7 => .{ .string = session.path },
             8 => .{ .boolean = occurrence.private },
+            9 => optionalString(source_adapter orelse adapterIdForFormat(session.source_format)),
             else => return error.InvalidTracePhysicalFieldIndex,
         };
     }
@@ -2521,6 +2613,7 @@ fn fillTurn(
     row: []execution.Value,
     fields: []const u16,
     turn: trace_core.TurnRecord,
+    source_adapter: ?[]const u8,
 ) !void {
     for (fields, 0..) |field, index| {
         row[index] = switch (field) {
@@ -2550,6 +2643,7 @@ fn fillTurn(
             23 => optionalString(turn.aborted_reason),
             24 => .{ .integer = turn.spawned_worker_count },
             25 => optionalString(turn.origin),
+            26 => optionalString(source_adapter),
             else => return error.InvalidTracePhysicalFieldIndex,
         };
     }
@@ -2618,6 +2712,7 @@ fn fillToolLifecycle(
     row: []execution.Value,
     fields: []const u16,
     tool: trace_core.ToolLifecycleRecord,
+    source_adapter: ?[]const u8,
 ) !void {
     for (fields, 0..) |field, index| {
         row[index] = switch (field) {
@@ -2642,6 +2737,9 @@ fn fillToolLifecycle(
             18 => optionalInteger(tool.finalized_line),
             19 => .{ .string = tool.path },
             20 => optionalJson(tool.output_parts_json),
+            21 => optionalString(source_adapter),
+            22 => optionalJson(tool.touched_paths_json),
+            23 => if (tool.file_op) |op| .{ .string = op.asString() } else .null,
             else => return error.InvalidTracePhysicalFieldIndex,
         };
     }

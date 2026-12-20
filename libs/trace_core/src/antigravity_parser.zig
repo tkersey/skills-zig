@@ -378,6 +378,10 @@ pub const AntigravityParser = struct {
     }
 
     fn applyUserInput(self: *AntigravityParser, ctx: RecordContext) !?usize {
+        if (ctx.content) |raw| {
+            const prompt = turns_mod.extractUserRequest(raw);
+            try core.recordPromptExcerpt(self.allocator, &self.trace.session, prompt);
+        }
         const turn_pos = try self.turns.onUserInput(ctx.step_index.?, ctx.created_at, ctx.content);
         const visible = ctx.content != null and ctx.content.?.len > 0;
         const occ_idx = try self.appendOccurrence(
@@ -693,15 +697,16 @@ pub const AntigravityParser = struct {
             }
         }
         const facts = if (header_unreadable)
-            try discovery_mod.readHeaderUnreadableDiscovery(
+            try discovery_mod.readHeaderUnreadableDiscoveryWithSummary(
                 io,
                 dir,
                 self.allocator,
                 layout,
                 discovery_budget,
+                self.options.antigravity_summary_cache,
             )
         else
-            try discovery_mod.readDiscoveryTracked(
+            try discovery_mod.readDiscoveryTrackedWithSummary(
                 io,
                 dir,
                 self.allocator,
@@ -711,6 +716,7 @@ pub const AntigravityParser = struct {
                 discovery_budget,
                 self.options.antigravity_ancestor_opened,
                 self.options.admission,
+                self.options.antigravity_summary_cache,
             );
         self.trace.antigravity_discovery_bytes = facts.totalBytes();
         return facts;
@@ -735,12 +741,7 @@ pub const AntigravityParser = struct {
             header_unreadable,
         );
         self.trace.antigravity_discovery = facts;
-        if (facts.annotation_state == .unreadable) {
-            self.trace.antigravity_limitations.annotation_unreadable = true;
-        }
-        if (facts.title) |title| {
-            try replaceOpt(self.allocator, &self.trace.session.thread_name, title);
-        }
+        try self.applySummaryAndArtifacts(facts);
         if (header_unreadable) {
             self.trace.session.lineage_conflict = true;
             self.trace.antigravity_limitations.worker_parent_unread = true;
@@ -764,15 +765,47 @@ pub const AntigravityParser = struct {
             self.trace.antigravity_limitations.worker_parent_unread = true;
             return;
         }
-        const parent_id = facts.parent_id orelse {
-            if (!self.trace.session.lineage_conflict) {
-                if (self.trace.session.session_id) |sid| {
-                    try replaceOpt(self.allocator, &self.trace.session.root_session_id, sid);
-                }
+        if (facts.parent_id) |parent_id| {
+            try self.applyWorkerParentLineage(layout, facts, parent_id);
+        } else if (!self.trace.session.lineage_conflict) {
+            if (self.trace.session.session_id) |sid| {
+                try replaceOpt(self.allocator, &self.trace.session.root_session_id, sid);
             }
-            return;
-        };
-        try self.applyWorkerParentLineage(layout, facts, parent_id);
+        }
+        if (self.trace.session.cwd == null and facts.workspace_paths.items.len > 0) {
+            const primary = facts.workspace_paths.items[0];
+            try replaceOpt(self.allocator, &self.trace.session.cwd, primary);
+        }
+    }
+
+    fn applySummaryAndArtifacts(
+        self: *AntigravityParser,
+        facts: discovery_mod.Discovery,
+    ) !void {
+        if (facts.annotation_state == .unreadable) {
+            self.trace.antigravity_limitations.annotation_unreadable = true;
+        }
+        switch (facts.summary_db_state) {
+            .unreadable => self.trace.antigravity_limitations.summary_db_unavailable = true,
+            .schema_unsupported => {
+                self.trace.antigravity_limitations.summary_db_schema_unsupported = true;
+            },
+            .absent, .parsed => {},
+        }
+        if (facts.title orelse facts.summary_title) |title| {
+            try replaceOpt(self.allocator, &self.trace.session.thread_name, title);
+        }
+        for (facts.workspace_paths.items) |ws| {
+            try core.appendUniquePath(self.allocator, &self.trace.session.workspace_paths, ws);
+        }
+        for (facts.artifact_paths.items) |art| {
+            try core.appendUniquePath(self.allocator, &self.trace.session.artifact_paths, art);
+        }
+        if (self.trace.session.first_user_prompt == null) {
+            if (facts.summary_preview) |preview| {
+                try core.recordPromptExcerpt(self.allocator, &self.trace.session, preview);
+            }
+        }
     }
 
     fn ancestorsAdmitted(
@@ -3560,4 +3593,82 @@ test "rejected unknown-source record does not poison seen_steps or steal native_
     try std.testing.expectEqualStrings("hi", t0.turns.items[0].user_message.?);
     try std.testing.expect(t0.occurrences.items[0].native_id == null);
     try std.testing.expectEqualStrings("step-0", t0.occurrences.items[1].native_id.?);
+}
+
+test "antigravity summary DB populates cwd, workspaces, title, preview, artifacts, and file_ops" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cid = "c1000000-0000-4000-8000-000000000001";
+    const log_dir = "app/brain/" ++ cid ++ "/.system_generated/logs";
+    try tmp.dir.createDirPath(io, log_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/brain/" ++ cid ++ "/plan.md", .data = "# Plan\n" });
+    const transcript =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\"," ++
+        "\"created_at\":\"2026-12-19T10:00:00Z\",\"content\":\"<USER_REQUEST>Build Option A</USER_REQUEST>\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\"," ++
+        "\"created_at\":\"2026-12-19T10:00:01Z\",\"tool_calls\":[" ++
+        "{\"name\":\"read_file\",\"args\":{\"Path\":\"/repo/a.zig\"}}," ++
+        "{\"name\":\"edit_file\",\"args\":{\"Path\":\"/repo/b.zig\"}}]}\n";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = log_dir ++ "/transcript_full.jsonl",
+        .data = transcript,
+    });
+    try core.sqlite_readonly.writeTestSummaryDb(
+        io,
+        tmp.dir,
+        allocator,
+        "app/conversation_summaries.db",
+        cid,
+        "[\"file:///repo\",\"file:///repo2\"]",
+        "DB Title",
+        "DB Preview",
+    );
+    var cache = discovery_mod.SummaryDbCache{};
+    defer cache.deinit(allocator);
+    var full = try core.parseSessionTrace(
+        io,
+        tmp.dir,
+        allocator,
+        log_dir ++ "/transcript_full.jsonl",
+        .{ .antigravity_summary_cache = &cache },
+    );
+    defer full.deinit(allocator);
+    try std.testing.expectEqualStrings("/repo", full.session.cwd.?);
+    try std.testing.expectEqualStrings("DB Title", full.session.thread_name.?);
+    try std.testing.expectEqualStrings("Build Option A", full.session.first_user_prompt.?);
+    try std.testing.expectEqualStrings("[\"/repo\",\"/repo2\"]", full.session.workspace_paths_json.?);
+    try std.testing.expect(full.session.artifact_paths_json != null);
+    try std.testing.expect(std.mem.indexOf(u8, full.session.artifact_paths_json.?, "plan.md") != null);
+    try std.testing.expectEqual(@as(usize, 2), full.tools.items.len);
+    try std.testing.expectEqual(core.FileOp.read, full.tools.items[0].file_op.?);
+    try std.testing.expectEqualStrings("[\"/repo/a.zig\"]", full.tools.items[0].touched_paths_json.?);
+    try std.testing.expectEqual(core.FileOp.edit, full.tools.items[1].file_op.?);
+}
+
+test "corrupt antigravity summary DB degrades softly with limitation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cid = "c2000000-0000-4000-8000-000000000002";
+    const log_dir = "app/brain/" ++ cid ++ "/.system_generated/logs";
+    try tmp.dir.createDirPath(io, log_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/conversation_summaries.db", .data = "not-sqlite" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = log_dir ++ "/transcript_full.jsonl",
+        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+            "\"status\":\"DONE\",\"content\":\"hi\"}\n",
+    });
+    var trace = try core.parseSessionSummaryTrace(
+        io,
+        tmp.dir,
+        allocator,
+        log_dir ++ "/transcript_full.jsonl",
+        .{},
+    );
+    defer trace.deinit(allocator);
+    try std.testing.expect(trace.session.cwd == null);
+    try std.testing.expect(trace.antigravity_limitations.summary_db_unavailable);
 }
