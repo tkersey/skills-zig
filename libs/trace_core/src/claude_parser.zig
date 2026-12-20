@@ -815,10 +815,31 @@ pub const PathIdentity = struct {
     agent: ?[]const u8 = null,
     current_layout: bool = false,
     layout_root: ?[]const u8 = null,
+    /// The run directory of a worker under `<session>/subagents/workflows/<run>/`.
+    workflow_run: ?[]const u8 = null,
     base: []const u8 = ".",
 
     pub fn layoutNamed(self: PathIdentity) bool {
         return self.transcript and (isUuid(self.stem) or self.agent != null);
+    }
+
+    /// Names `agent` under `root` as written beside this transcript. A workflow run keeps
+    /// its own directory, and Claude Code continues a resumed workflow worker in a direct
+    /// transcript with the same agent ID, so the run is part of the name.
+    pub fn workerSessionId(
+        self: PathIdentity,
+        allocator: std.mem.Allocator,
+        root: []const u8,
+        agent: []const u8,
+    ) ![]u8 {
+        if (self.workflow_run) |run| {
+            return std.fmt.allocPrint(allocator, "{s}/workflows/{s}/agent-{s}", .{
+                root,
+                run,
+                agent,
+            });
+        }
+        return std.fmt.allocPrint(allocator, "{s}/agent-{s}", .{ root, agent });
     }
 
     pub fn read(path: []const u8) PathIdentity {
@@ -834,9 +855,18 @@ pub const PathIdentity = struct {
         if (!std.mem.startsWith(u8, stem, "agent-") or stem.len == "agent-".len) return identity;
         identity.agent = stem["agent-".len..];
         const directory = std.fs.path.dirname(path) orelse return identity;
-        if (!std.mem.eql(u8, std.fs.path.basename(directory), "subagents")) return identity;
-        const session_directory = std.fs.path.dirname(directory) orelse return identity;
+        var subagents = directory;
+        var workflow_run: ?[]const u8 = null;
+        if (!eql(std.fs.path.basename(directory), "subagents")) {
+            const workflows = std.fs.path.dirname(directory) orelse return identity;
+            if (!eql(std.fs.path.basename(workflows), "workflows")) return identity;
+            subagents = std.fs.path.dirname(workflows) orelse return identity;
+            if (!eql(std.fs.path.basename(subagents), "subagents")) return identity;
+            workflow_run = std.fs.path.basename(directory);
+        }
+        const session_directory = std.fs.path.dirname(subagents) orelse return identity;
         identity.current_layout = true;
+        identity.workflow_run = workflow_run;
         identity.layout_root = std.fs.path.basename(session_directory);
         identity.base = std.fs.path.dirname(session_directory) orelse ".";
         return identity;
@@ -906,6 +936,47 @@ test "workflow journal paths require the session workflow layout" {
         "journal.jsonl",
     };
     for (other) |path| try std.testing.expect(!isWorkflowJournalPath(path));
+}
+
+test "worker layouts name direct and workflow workers apart" {
+    const project = "/p/-repo";
+    const session = "d0000000-0000-4000-8000-000000000001";
+    const Case = struct { path: []const u8, run: ?[]const u8, id: []const u8 };
+    const current = [_]Case{
+        .{
+            .path = project ++ "/" ++ session ++ "/subagents/agent-a1.jsonl",
+            .run = null,
+            .id = session ++ "/agent-a1",
+        },
+        .{
+            .path = project ++ "/" ++ session ++ "/subagents/workflows/wf_1/agent-a1.jsonl.zst",
+            .run = "wf_1",
+            .id = session ++ "/workflows/wf_1/agent-a1",
+        },
+    };
+    for (current) |case| {
+        const identity = PathIdentity.read(case.path);
+        try std.testing.expect(identity.current_layout);
+        try std.testing.expectEqualStrings(session, identity.layout_root.?);
+        try std.testing.expectEqualStrings(project, identity.base);
+        try std.testing.expectEqualDeep(case.run, identity.workflow_run);
+        const id = try identity.workerSessionId(std.testing.allocator, session, "a1");
+        defer std.testing.allocator.free(id);
+        try std.testing.expectEqualStrings(case.id, id);
+    }
+    const other = [_][]const u8{
+        project ++ "/" ++ session ++ "/subagents/workflows/agent-a1.jsonl",
+        project ++ "/" ++ session ++ "/subagents/other/wf_1/agent-a1.jsonl",
+        project ++ "/" ++ session ++ "/agents/workflows/wf_1/agent-a1.jsonl",
+        project ++ "/" ++ session ++ "/subagents/workflows/wf_1/nested/agent-a1.jsonl",
+        "workflows/wf_1/agent-a1.jsonl",
+        project ++ "/agent-a1.jsonl",
+    };
+    for (other) |path| {
+        const identity = PathIdentity.read(path);
+        try std.testing.expect(!identity.current_layout);
+        try std.testing.expectEqual(@as(?[]const u8, null), identity.workflow_run);
+    }
 }
 
 test "workflow journal records have a journal type and no source signature" {
@@ -1151,7 +1222,7 @@ pub const ClaudeParser = struct {
             self.prefix.first_session_id;
         session.is_external_worker = true;
         if (identity.root) |root| {
-            const id = try std.fmt.allocPrint(self.allocator, "{s}/agent-{s}", .{ root, agent });
+            const id = try path_identity.workerSessionId(self.allocator, root, agent);
             freeOpt(self.allocator, session.session_id);
             session.session_id = id;
             try replaceOpt(self.allocator, &session.root_session_id, root);
@@ -1213,10 +1284,8 @@ pub const ClaudeParser = struct {
             identity.sidecar_call = facts.tool_use;
             if (root) |value| {
                 if (facts.parent_agent) |parent| {
-                    const id = try std.fmt.allocPrint(self.allocator, "{s}/agent-{s}", .{
-                        value,
-                        parent,
-                    });
+                    // `parentAdmitted` finds the parent beside this transcript.
+                    const id = try layout.workerSessionId(self.allocator, value, parent);
                     freeOpt(self.allocator, session.control_parent_session_id);
                     session.control_parent_session_id = id;
                 } else {
@@ -1541,6 +1610,8 @@ pub const ClaudeParser = struct {
     ) ![]AdmittedSpawn {
         var admitted: std.ArrayList(AdmittedSpawn) = .empty;
         const root = self.trace.session.root_session_id;
+        // A spawned worker is written beside its spawner, as `parentAdmitted` assumes.
+        const layout = PathIdentity.read(self.trace.session.path);
         for (try self.collectSpawns(graph)) |spawn| {
             if (!accounting.here_records[spawn.declaration]) {
                 self.trace.claude_limitations.unlocated_spawn_count += 1;
@@ -1551,10 +1622,7 @@ pub const ClaudeParser = struct {
                 self.trace.claude_limitations.unlocated_spawn_count += 1;
                 continue;
             }
-            const worker = try std.fmt.allocPrint(self.arena(), "{s}/agent-{s}", .{
-                root.?,
-                agent,
-            });
+            const worker = try layout.workerSessionId(self.arena(), root.?, agent);
             try admitted.append(self.arena(), .{
                 .spawn = spawn,
                 .result = spawn.result.?,

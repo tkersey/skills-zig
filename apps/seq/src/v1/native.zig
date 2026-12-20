@@ -2886,10 +2886,15 @@ fn compareDates(left: seq_time.Date, right: seq_time.Date) std.math.Order {
     return std.math.order(left.day, right.day);
 }
 
+/// Accepts `<root>`, `<root>/agent-<id>` and `<root>/workflows/<run>/agent-<id>`; the
+/// identity probe of each candidate confirms the whole ID.
 fn claudeTranscriptStem(wanted: []const u8) ?[]const u8 {
-    if (trace_core.claude_parser.isUuid(wanted)) return wanted;
-    const separator = std.mem.indexOf(u8, wanted, "/agent-") orelse return null;
-    if (!trace_core.claude_parser.isUuid(wanted[0..separator])) return null;
+    const isUuid = trace_core.claude_parser.isUuid;
+    if (isUuid(wanted)) return wanted;
+    const root_len = 36;
+    if (wanted.len <= root_len or wanted[root_len] != '/') return null;
+    if (!isUuid(wanted[0..root_len])) return null;
+    const separator = std.mem.lastIndexOf(u8, wanted, "/agent-") orelse return null;
     if (wanted.len == separator + "/agent-".len) return null;
     return wanted[separator + 1 ..];
 }
@@ -4431,6 +4436,7 @@ pub fn claudeFamilyPathsAlloc(
     const workers = try std.fs.path.join(allocator, &.{ layout.base, root, "subagents" });
     defer allocator.free(workers);
     try appendClaudeWorkers(allocator, io, dir, workers, null, &paths, discovery);
+    try appendClaudeWorkflowWorkers(allocator, io, dir, workers, &paths, discovery);
     try appendClaudeWorkers(allocator, io, dir, layout.base, root, &paths, discovery);
     std.mem.sort([]u8, paths.items, {}, lessThanPath);
     for (paths.items) |path| {
@@ -4501,6 +4507,34 @@ fn appendClaudeWorkers(
             }
         }
         try paths.append(allocator, path);
+    }
+}
+
+/// Adds the workers of every run under `<subagents>/workflows/`.
+fn appendClaudeWorkflowWorkers(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    subagents: []const u8,
+    paths: *std.ArrayList([]u8),
+    discovery: *DiscoveryReads,
+) !void {
+    const workflows = try std.fs.path.join(allocator, &.{ subagents, "workflows" });
+    defer allocator.free(workflows);
+    var handle = dir.openDir(io, workflows, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return,
+        else => return err,
+    };
+    defer handle.close(io);
+    var entries = handle.iterate();
+    var visited: usize = 0;
+    while (try entries.next(io)) |entry| {
+        visited += 1;
+        if (visited > session_entry_visit_max) return error.SessionTraversalBoundExceeded;
+        if (entry.kind != .directory) continue;
+        const run_dir = try std.fs.path.join(allocator, &.{ workflows, entry.name });
+        defer allocator.free(run_dir);
+        try appendClaudeWorkers(allocator, io, dir, run_dir, null, paths, discovery);
     }
 }
 

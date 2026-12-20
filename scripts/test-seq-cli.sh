@@ -395,7 +395,9 @@ fi
 jq -e '.code == "MixedPhysicalSourceAdapters"' <<<"$pi_mixed" >/dev/null
 claude_workflow="$cache_dir/claude-workflow"
 claude_workflow_id=d0000000-0000-4000-8000-000000000010
-claude_workflow_worker=$claude_workflow_id/agent-c1c2c3c4c5c600002
+claude_workflow_worker=$claude_workflow_id/workflows/wf_0001/agent-c1c2c3c4c5c600002
+# The same worker resumed after its run continues in a direct transcript.
+claude_resumed_worker=$claude_workflow_id/agent-c1c2c3c4c5c600002
 claude_workflow_run="$claude_workflow/projects/-work-flow/$claude_workflow_id/subagents/workflows"
 cp -R "$claude_fixtures/workflow" "$claude_workflow"
 claude_workflow_env() {
@@ -406,8 +408,10 @@ for claude_workflow_selection in "--source=claude-code" "--root=$claude_workflow
   claude_workflow_selector=("${claude_workflow_selection%%=*}" "${claude_workflow_selection#*=}")
   claude_workflow_sessions=$(claude_workflow_env sessions "${claude_workflow_selector[@]}" \
     --format json)
-  jq -e --arg worker "$claude_workflow_worker" 'length == 3 and
-    any(.[]; .session_id == $worker) and all(.[]; .path | endswith("/journal.jsonl") | not)' \
+  jq -e --arg worker "$claude_workflow_worker" --arg resumed "$claude_resumed_worker" '
+    length == 4 and (map(.session_id) | unique | length == 4) and
+    any(.[]; .session_id == $worker) and any(.[]; .session_id == $resumed) and
+    all(.[]; .path | endswith("/journal.jsonl") | not)' \
     <<<"$claude_workflow_sessions" >/dev/null
   for claude_workflow_definition in session-exclusion session-self-join family-lineage; do
     claude_workflow_args=(--definition "$claude_definitions/$claude_workflow_definition.json")
@@ -416,8 +420,9 @@ for claude_workflow_selection in "--source=claude-code" "--root=$claude_workflow
     fi
     claude_workflow_observed=$(claude_workflow_env observe "${claude_workflow_args[@]}" \
       --projection rows "${claude_workflow_selector[@]}" --format json)
-    jq -e --arg worker "$claude_workflow_worker" '.corpus.files == 3 and
-      (.data.rows | any(.[]; .session_id == $worker)) and
+    jq -e --arg worker "$claude_workflow_worker" --arg resumed "$claude_resumed_worker" '
+      .corpus.files == 4 and (.data.rows | any(.[]; .session_id == $worker)) and
+      (.data.rows | any(.[]; .session_id == $resumed)) and
       (.limitations | index("claude_workflow_journals_excluded: 1") != null)' \
       <<<"$claude_workflow_observed" >/dev/null
   done

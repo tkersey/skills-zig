@@ -565,9 +565,16 @@ Codex, Pi, and OpenCode leave both fields null. Persisted branches stay in file 
 fields expose the recorded ancestry without reconstructing the active context.
 
 A main transcript's `session_id` is its filename stem. Worker transcripts are
-sessions named `<root-session>/agent-<id>`; their direct parent comes from the
-adjacent `agent-<id>.meta.json` sidecar, and their root from the directory (or,
-for legacy flat `agent-<id>.jsonl` files, from the recorded `sessionId`). A
+sessions named `<root-session>/agent-<id>`, and workflow workers under
+`<root-session>/subagents/workflows/<run>/` are named
+`<root-session>/workflows/<run>/agent-<id>` (Seq 1.9.1): Claude Code continues a
+workflow worker resumed after its run in a direct `subagents/agent-<id>.jsonl`
+with the same agent ID, so each transcript keeps its own session. Their direct
+parent comes from the adjacent `agent-<id>.meta.json` sidecar, and their root from
+the directory (or, for legacy flat `agent-<id>.jsonl` files, from the recorded
+`sessionId`). A worker's spawned children are named as written beside it, for both
+spawn edges and sidecar parents. A Claude session family includes the workers of every
+workflow run. A
 worker whose sidecar is missing or unreadable, whose recorded identity
 contradicts its path, or whose parent transcript is not admitted sets
 `lineage_conflict`. A parent is admitted when its transcript is among the paths
