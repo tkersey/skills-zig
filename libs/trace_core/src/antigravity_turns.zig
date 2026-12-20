@@ -197,10 +197,12 @@ const PostErrorBuffer = struct {
     summer: usage.Summer = .{},
     occ_indices: std.ArrayList(usize) = .empty,
     step_indices: std.ArrayList(i64) = .empty,
+    tool_lines: std.ArrayList(usize) = .empty,
 
     fn deinit(self: *PostErrorBuffer, allocator: std.mem.Allocator) void {
         self.occ_indices.deinit(allocator);
         self.step_indices.deinit(allocator);
+        self.tool_lines.deinit(allocator);
     }
 
     fn clear(self: *PostErrorBuffer) void {
@@ -208,6 +210,7 @@ const PostErrorBuffer = struct {
         self.summer = .{};
         self.occ_indices.clearRetainingCapacity();
         self.step_indices.clearRetainingCapacity();
+        self.tool_lines.clearRetainingCapacity();
     }
 };
 
@@ -269,6 +272,11 @@ pub const Machine = struct {
         if (self.summary or !self.inPostErrorGap()) return;
         try self.post_error.step_indices.append(self.allocator, step_index);
         if (occ_idx) |idx| try self.post_error.occ_indices.append(self.allocator, idx);
+    }
+
+    pub fn recordPostErrorTool(self: *Machine, line_number: usize) !void {
+        if (self.summary or !self.inPostErrorGap()) return;
+        try self.post_error.tool_lines.append(self.allocator, line_number);
     }
 
     pub fn hasPostErrorStep(self: *const Machine, step_index: i64) bool {
@@ -515,14 +523,30 @@ pub const Machine = struct {
         }
     }
 
-    fn foldPostError(self: *Machine, pos: usize) void {
+    fn foldPostError(self: *Machine, pos: usize) !void {
+        const owner = self.trace.turns.items[pos];
+        if (self.post_error.tool_lines.items.len > 0) {
+            for (self.trace.tools.items) |*tool| {
+                if (tool.turn_index != null) continue;
+                const finalized = tool.finalized_line orelse continue;
+                if (finalized < 0) continue;
+                const line: usize = @intCast(finalized);
+                const lines = self.post_error.tool_lines.items;
+                if (std.mem.indexOfScalar(usize, lines, line) == null) continue;
+                try replaceOpt(self.allocator, &tool.turn_id, owner.turn_id);
+                tool.turn_index = owner.turn_index;
+            }
+            const added: i64 = @intCast(self.post_error.tool_lines.items.len);
+            self.trace.turns.items[pos].tool_count += added;
+            self.post_error.tool_lines.clearRetainingCapacity();
+        }
         if (self.post_error.has_compaction) {
             self.trace.turns.items[pos].has_compaction = true;
         }
         self.turn_summers.items[pos].merge(self.post_error.summer);
         for (self.post_error.occ_indices.items) |idx| {
             if (idx < self.trace.occurrences.items.len) {
-                self.trace.occurrences.items[idx].turn_index = @intCast(pos + 1);
+                self.trace.occurrences.items[idx].turn_index = owner.turn_index;
             }
         }
         self.post_error.has_compaction = false;
@@ -534,7 +558,7 @@ pub const Machine = struct {
         if (self.pending_opener == null) {
             if (self.current_turn) |pos| {
                 if (self.state != .completed) {
-                    if (!self.summary) self.foldPostError(pos);
+                    if (!self.summary) try self.foldPostError(pos);
                     return pos;
                 }
             }

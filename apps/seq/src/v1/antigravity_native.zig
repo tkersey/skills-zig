@@ -860,10 +860,12 @@ fn speculativeBrainHasConversation(
     };
     if (edge.case_match != .exact) return false;
     if (edge.kind != .directory and edge.kind != .sym_link) return false;
-    var brain = parent.openDir(io, "brain", .{
-        .follow_symlinks = edge.kind == .sym_link,
-        .iterate = true,
-    }) catch |err| switch (err) {
+    var brain = discovery_mod.openIterateSearchDir(
+        io,
+        parent,
+        "brain",
+        edge.kind == .sym_link,
+    ) catch |err| switch (err) {
         error.Canceled => return err,
         else => return false,
     };
@@ -919,10 +921,12 @@ fn isAntigravityAppDir(
         linked.close(io);
         return true;
     }
-    const open_brain = handle.openDir(io, "brain", .{
-        .follow_symlinks = edge.kind == .sym_link,
-        .iterate = true,
-    });
+    const open_brain = discovery_mod.openIterateSearchDir(
+        io,
+        handle,
+        "brain",
+        edge.kind == .sym_link,
+    );
     var brain = open_brain catch |err|
         switch (err) {
             error.Canceled => return err,
@@ -6122,4 +6126,37 @@ test "structural case enforcement agrees on symlinked standard apps and non-gemi
     );
     defer native.freePaths(a, &wrapped);
     try std.testing.expectEqual(@as(usize, 1), wrapped.items.len);
+}
+
+test "speculative brain probe treats mode 0444 outside-root target as unreadable" {
+    if (builtin.os.tag == .windows) return;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "codex/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "codex/session.jsonl", .data = "{}\n" });
+    try tmp.dir.createDirPath(io, "locked_444");
+    for (0..20) |i| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "locked_444/file-{d}.txt", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+    }
+    var locked = try tmp.dir.openDir(io, "locked_444", .{ .iterate = true });
+    defer {
+        locked.setPermissions(io, .fromMode(0o700)) catch |err| {
+            std.debug.panic("restore locked_444: {t}", .{err});
+        };
+        locked.close(io);
+    }
+    try locked.setPermissions(io, .fromMode(0o444));
+    if (discovery_mod.openSearchDir(io, tmp.dir, "locked_444", false)) |opened| {
+        opened.close(io);
+        return;
+    } else |_| {}
+    try tmp.dir.symLink(io, "../../locked_444", "codex/sub/brain", .{});
+    var got = try collectPrunedJsonlPaths(a, io, tmp.dir, "codex", true, .auto, 16, 16);
+    defer native.freePaths(a, &got);
+    try std.testing.expectEqual(@as(usize, 1), got.items.len);
+    try std.testing.expectEqualStrings("codex/session.jsonl", got.items[0]);
 }

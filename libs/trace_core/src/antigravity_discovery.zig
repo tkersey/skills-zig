@@ -45,6 +45,7 @@ pub const Limitations = struct {
 };
 
 pub const PathIdentity = struct {
+    source_path: []const u8 = "",
     conversation_id: ?[]const u8 = null,
     brain_base: ?[]const u8 = null,
     is_compact: bool = false,
@@ -52,18 +53,23 @@ pub const PathIdentity = struct {
     canonical_layout: bool = false,
 
     pub fn read(path: []const u8) PathIdentity {
-        if (path.len == 0 or std.fs.path.isSep(path[path.len - 1])) return .{};
+        if (path.len == 0 or std.fs.path.isSep(path[path.len - 1])) return .{ .source_path = path };
         const name = std.fs.path.basename(path);
-        const stem = stripTranscriptExtension(name) orelse return .{};
+        const stem = stripTranscriptExtension(name) orelse return .{ .source_path = path };
         if (std.mem.eql(u8, stem, "transcript_full") or std.mem.eql(u8, stem, "transcript")) {
-            const logs_dir = parentDirectory(path) orelse return .{};
-            if (!std.mem.eql(u8, std.fs.path.basename(logs_dir), "logs")) return .{};
-            const sys_dir = parentDirectory(logs_dir) orelse return .{};
-            if (!std.mem.eql(u8, std.fs.path.basename(sys_dir), ".system_generated")) return .{};
-            const conv_dir = parentDirectory(sys_dir) orelse return .{};
+            const logs_dir = parentDirectory(path) orelse return .{ .source_path = path };
+            if (!std.mem.eql(u8, std.fs.path.basename(logs_dir), "logs")) {
+                return .{ .source_path = path };
+            }
+            const sys_dir = parentDirectory(logs_dir) orelse return .{ .source_path = path };
+            if (!std.mem.eql(u8, std.fs.path.basename(sys_dir), ".system_generated")) {
+                return .{ .source_path = path };
+            }
+            const conv_dir = parentDirectory(sys_dir) orelse return .{ .source_path = path };
             const conv_id = std.fs.path.basename(conv_dir);
-            if (!claude_parser.isUuid(conv_id)) return .{};
+            if (!claude_parser.isUuid(conv_id)) return .{ .source_path = path };
             return .{
+                .source_path = path,
                 .conversation_id = conv_id,
                 .brain_base = parentDirectory(conv_dir) orelse ".",
                 .is_compact = std.mem.eql(u8, stem, "transcript"),
@@ -73,11 +79,12 @@ pub const PathIdentity = struct {
         }
         if (claude_parser.isUuid(stem)) {
             return .{
+                .source_path = path,
                 .conversation_id = stem,
                 .is_compressed = core.SessionInput.isCompressed(path),
             };
         }
-        return .{};
+        return .{ .source_path = path };
     }
 
     fn parentDirectory(path: []const u8) ?[]const u8 {
@@ -210,10 +217,9 @@ pub const Discovery = struct {
         const key = self.queried_path_digest orelse return false;
         const current = try layout.discoveryKey(io, dir) orelse return false;
         if (!std.mem.eql(u8, &key, &current)) return false;
-        const base = layout.brain_base orelse return false;
         const queried = @min(self.ancestor_ids.items.len, ancestry_depth_max);
         for (self.ancestor_ids.items[0..queried], 0..) |id, i| {
-            const variants = try admittedVariants(allocator, base, id, admission);
+            const variants = try admittedVariants(allocator, layout, id, admission);
             if (!self.queried_variants[i].eql(variants)) return false;
         }
         return true;
@@ -1213,7 +1219,7 @@ pub fn readDiscoveryTracked(
             io,
             dir,
             allocator,
-            brain_base,
+            layout,
             conv_id,
             parent_id,
             admission,
@@ -1738,7 +1744,7 @@ fn resolveRootSession(
     io: std.Io,
     dir: std.Io.Dir,
     allocator: std.mem.Allocator,
-    brain_base: []const u8,
+    layout: PathIdentity,
     child_id: []const u8,
     parent_id: []const u8,
     admission: ?*const core.Admission,
@@ -1762,13 +1768,13 @@ fn resolveRootSession(
         }
         try visited.ensureUnusedCapacity(allocator, 1);
         visited.appendAssumeCapacity(try allocator.dupe(u8, current));
-        const variants = try admittedVariants(allocator, brain_base, current, admission);
+        const variants = try admittedVariants(allocator, layout, current, admission);
         result.queried_variants[depth] = variants;
         var next_step = try resolveNextAncestorHop(
             io,
             dir,
             allocator,
-            brain_base,
+            layout.brain_base.?,
             current,
             variants,
             budget,
@@ -1963,7 +1969,7 @@ pub fn resolveVerifiedParentStepAlloc(
         allocator,
         brain_base,
         conv_id,
-        .empty,
+        .full,
         &budget,
         &hashers,
         &scratch,
@@ -2060,6 +2066,7 @@ fn peekTranscriptHintsAlloc(
     variants: VariantSet,
     budget: *ByteBudget,
 ) !TranscriptHint {
+    if (variants.count() == 0) return .{ .kind = .absent };
     var logs_dir = switch (try openCanonicalSubdirChain(
         io,
         dir,
@@ -2075,7 +2082,7 @@ fn peekTranscriptHintsAlloc(
     var saw_non_regular = false;
     var first_non_regular_mt: ?i128 = null;
     for (transcript_variants, 0..) |name, index| {
-        if (variants.count() != 0 and !variants.isSet(index)) continue;
+        if (!variants.isSet(index)) continue;
         switch (try openRegularInPinnedDir(io, logs_dir, name, budget.ancestor_opened)) {
             .absent => continue,
             .non_regular => |mt| {
@@ -2432,17 +2439,20 @@ pub fn parentTranscriptPresent(
     parent_id: []const u8,
     admission: ?*const core.Admission,
 ) !bool {
-    const brain_base = layout.brain_base orelse return false;
-    return (try admittedVariants(allocator, brain_base, parent_id, admission)).count() != 0;
+    return (try admittedVariants(allocator, layout, parent_id, admission)).count() != 0;
 }
 
 fn admittedVariants(
     allocator: std.mem.Allocator,
-    brain_base: []const u8,
+    layout: PathIdentity,
     parent_id: []const u8,
     admission: ?*const core.Admission,
 ) !VariantSet {
-    const set = admission orelse return .empty;
+    const brain_base = layout.brain_base orelse return .empty;
+    const set = admission orelse return .full;
+    if (set.antigravity_ancestry == .discovered and set.admits(layout.source_path)) {
+        return .full;
+    }
     var variants: VariantSet = .empty;
     for (transcript_variants, 0..) |name, index| {
         const p = try std.fs.path.join(
@@ -4265,7 +4275,6 @@ test "bounded discovery binds the first excess byte on sidecar growth" {
     var bytes: [sidecar_bytes_max + 2]u8 = @splat('a');
     bytes[sidecar_bytes_max] = 'b';
     try tmp.dir.createDirPath(io, "d");
-    try tmp.dir.writeFile(io, .{ .sub_path = "d/file.pbtxt", .data = &bytes });
     const Probe = struct {
         var first: bool = true;
 
@@ -4279,22 +4288,25 @@ test "bounded discovery binds the first excess byte on sidecar growth" {
     var vtable = io.vtable.*;
     vtable.fileStat = Probe.stat;
     const growth: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
-    Probe.first = true;
-    var budget = ByteBudget{ .limit = sidecar_bytes_max + 1 };
-    var result = try readBoundedFileInChain(
-        growth,
-        tmp.dir,
-        allocator,
-        ".",
-        &.{"d"},
-        "file.pbtxt",
-        &budget,
-    );
-    defer result.deinit(allocator);
-    try std.testing.expectEqual(SidecarState.unreadable, result.state);
-    try std.testing.expectEqual(sidecar_bytes_max + 1, budget.used);
-    try std.testing.expectEqual(budget.used, result.bytes_read);
-    try std.testing.expectEqual(digestOf(bytes[0..budget.used]), result.digest);
+    for ([_]usize{ sidecar_bytes_max + 1, sidecar_bytes_max + 2 }) |grown_len| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "d/file.pbtxt", .data = bytes[0..grown_len] });
+        Probe.first = true;
+        var budget = ByteBudget{ .limit = sidecar_bytes_max + 1 };
+        var result = try readBoundedFileInChain(
+            growth,
+            tmp.dir,
+            allocator,
+            ".",
+            &.{"d"},
+            "file.pbtxt",
+            &budget,
+        );
+        defer result.deinit(allocator);
+        try std.testing.expectEqual(SidecarState.unreadable, result.state);
+        try std.testing.expectEqual(sidecar_bytes_max + 1, budget.used);
+        try std.testing.expectEqual(sidecar_bytes_max + 1, result.bytes_read);
+        try std.testing.expectEqual(digestOf(bytes[0 .. sidecar_bytes_max + 1]), result.digest);
+    }
     Probe.first = true;
     var tight = ByteBudget{ .limit = sidecar_bytes_max };
     try std.testing.expectError(
@@ -4434,6 +4446,42 @@ test "Antigravity discovery reports a missing or corrupt selected ancestor despi
         try std.testing.expectEqual(!corrupt, trace.antigravity_limitations.worker_parent_missing);
         try std.testing.expectEqual(corrupt, trace.antigravity_limitations.worker_parent_unread);
     }
+}
+
+test "corpus Admission excluding an ancestor reads zero bytes and avoids cache collisions" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = "66000000-0000-4000-8000-000000000041";
+    const mid = "66000000-0000-4000-8000-000000000042";
+    const leaf = "66000000-0000-4000-8000-000000000043";
+    try writeThreeLevelStub(io, tmp.dir, allocator, root, mid, leaf);
+    const root_log = "brain/" ++ root ++ "/.system_generated/logs/transcript_full.jsonl";
+    const mid_log = "brain/" ++ mid ++ "/.system_generated/logs/transcript_full.jsonl";
+    const path = "brain/" ++ leaf ++ "/.system_generated/logs/transcript_full.jsonl";
+    const msg = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"[Message] sender=";
+    const suffix = " content=go\"}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = root_log, .data = "broken\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = mid_log, .data = msg ++ root ++ suffix });
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = msg ++ mid ++ suffix });
+    var unrestricted = try core.parseSessionTrace(io, tmp.dir, allocator, path, .{});
+    defer unrestricted.deinit(allocator);
+    try std.testing.expect(unrestricted.antigravity_limitations.worker_parent_unread);
+    var adm = try core.Admission.initAlloc(allocator, &.{ mid_log, path });
+    defer adm.deinit(allocator);
+    var opened: usize = 0;
+    var scoped = try core.parseSessionTrace(io, tmp.dir, allocator, path, .{
+        .admission = &adm,
+        .antigravity_discovery = &unrestricted.antigravity_discovery.?,
+        .antigravity_ancestor_opened = &opened,
+    });
+    defer scoped.deinit(allocator);
+    try std.testing.expect(scoped.session.lineage_conflict);
+    try std.testing.expect(scoped.antigravity_limitations.worker_parent_missing);
+    try std.testing.expect(!scoped.antigravity_limitations.worker_parent_unread);
+    try std.testing.expectEqual(@as(usize, 1), opened);
 }
 
 test "a vanished ancestor sidecar retains its observed mtime separately from content" {

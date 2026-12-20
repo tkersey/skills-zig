@@ -493,6 +493,7 @@ pub const AntigravityParser = struct {
             turn_pos,
             occ_idx,
         );
+        if (turn_pos == null) try self.turns.recordPostErrorTool(ctx.line_number);
         return turn_pos;
     }
 
@@ -3363,4 +3364,60 @@ test "retried errored turns fold intervening compaction, attribution, and invali
     try std.testing.expect(!nr.turns.items[0].has_compaction);
     try std.testing.expectEqual(@as(?i64, 15), nr.turns.items[0].total_tokens);
     try std.testing.expectEqual(@as(?i64, 40), nr.turns.items[1].total_tokens);
+}
+
+test "retried errored turns fold post-error inferred tools and tool_count" {
+    const allocator = std.testing.allocator;
+    const head =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"go\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"ERROR\",\"error\":\"transient\"}\n" ++
+        "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"GENERIC\"," ++
+        "\"status\":\"DONE\",\"content\":\"late output\"}\n";
+    const retried = head ++
+        "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"content\":\"recovered\"}\n";
+    const parse = core.parseSessionTraceBytes;
+    var tr = try parse(std.testing.io, allocator, "retry-tool.jsonl", retried, 0, .{
+        .include_occurrences = true,
+    });
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), tr.turns.items.len);
+    try std.testing.expectEqual(@as(i64, 1), tr.turns.items[0].tool_count);
+    try std.testing.expectEqual(@as(usize, 1), tr.tools.items.len);
+    try std.testing.expectEqual(@as(?i64, 1), tr.tools.items[0].turn_index);
+    try std.testing.expectEqualStrings("step-0", tr.tools.items[0].turn_id.?);
+    try std.testing.expectEqual(@as(?i64, 1), tr.occurrences.items[2].turn_index);
+    var nr = try parse(std.testing.io, allocator, "nr-tool.jsonl", head, 0, .{
+        .include_occurrences = true,
+    });
+    defer nr.deinit(allocator);
+    try std.testing.expectEqual(@as(i64, 0), nr.turns.items[0].tool_count);
+    try std.testing.expectEqual(@as(?i64, null), nr.tools.items[0].turn_index);
+    try std.testing.expect(nr.tools.items[0].turn_id == null);
+}
+
+test "duplicate JSON keys with float counters are rejected before exactRoot" {
+    const allocator = std.testing.allocator;
+    const dup =
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"input_tokens\":null,\"input_tokens\":10.0,\"output_tokens\":5}\n";
+    const body =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"go\"}\n" ++ dup;
+    var trace = try core.parseSessionTraceBytes(
+        std.testing.io,
+        allocator,
+        "dup.jsonl",
+        body,
+        0,
+        .{},
+    );
+    defer trace.deinit(allocator);
+    try std.testing.expectEqual(core.TraceSource.antigravity, trace.source);
+    try std.testing.expectEqual(@as(usize, 1), trace.warnings.items.len);
+    try std.testing.expect(trace.session.total_tokens == null);
+    const raw = try core.parseRawTraceEvent(allocator, "dup.jsonl", 2, dup);
+    try std.testing.expect(raw == null);
 }
