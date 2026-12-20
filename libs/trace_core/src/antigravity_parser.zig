@@ -153,16 +153,15 @@ pub const AntigravityParser = struct {
             try self.warn(line_number, "Antigravity record missing or negative step_index");
             return self.rejectRecord(ctx, null);
         };
-        const step_entry = try self.seen_steps.getOrPut(self.allocator, step);
-        if (step_entry.found_existing) {
+        if (self.seen_steps.contains(step)) {
             try self.warn(line_number, "Duplicate Antigravity record step_index");
             return self.rejectRecord(ctx, step);
         }
-        step_entry.value_ptr.* = null;
         if (!isAntigravitySource(ctx.source)) {
             try self.warn(line_number, "Unknown Antigravity record source");
             return self.rejectRecord(ctx, null);
         }
+        try self.seen_steps.putNoClobber(self.allocator, step, null);
         try self.captureFirstLineHints(
             is_first_record and isAntigravitySignature(ctx.root),
             step,
@@ -261,7 +260,7 @@ pub const AntigravityParser = struct {
         duplicate_step: ?i64,
     ) !void {
         var rejected = ctx;
-        if (duplicate_step != null) rejected.step_index = null;
+        rejected.step_index = null;
         const occ_idx = try self.appendOccurrence(
             rejected,
             null,
@@ -3502,4 +3501,63 @@ test "EOF-flushed post-error inferred tools receive backfilled session_id and cw
     try std.testing.expectEqualStrings("step-5:inferred", eof_tool.call_id.?);
     try std.testing.expectEqualStrings(id, eof_tool.session_id.?);
     try std.testing.expectEqualStrings("/work/project", eof_tool.cwd.?);
+}
+
+test "rejected unknown-source record does not poison seen_steps or steal native_id" {
+    const allocator = std.testing.allocator;
+    const body =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"go\"}\n" ++
+        "{\"step_index\":1,\"source\":\"OTHER\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"model\":\"gemini-3\",\"input_tokens\":100," ++
+        "\"output_tokens\":50,\"content\":\"real answer\"}\n";
+    inline for (test_readers, 0..) |read, mode| {
+        var reader: std.Io.Reader = .fixed(body);
+        var trace = try read(
+            std.testing.io,
+            allocator,
+            "unknown-before-real.jsonl",
+            &reader,
+            0,
+            .{ .include_token_events = true },
+        );
+        defer trace.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), trace.warnings.items.len);
+        try std.testing.expectEqual(@as(i64, 1), trace.session.turn_count);
+        try std.testing.expectEqualStrings("gemini-3", trace.session.model.?);
+        try std.testing.expectEqual(@as(?i64, 150), trace.session.total_tokens);
+        if (mode == 0) {
+            try std.testing.expectEqual(core.TurnStatus.complete, trace.turns.items[0].status);
+            try std.testing.expectEqualStrings("real answer", trace.turns.items[0].final_answer.?);
+            try std.testing.expectEqual(@as(?i64, 150), trace.turns.items[0].total_tokens);
+            try std.testing.expect(trace.occurrences.items[1].native_id == null);
+            try std.testing.expectEqualStrings("step-1", trace.occurrences.items[2].native_id.?);
+            try std.testing.expect(trace.occurrences.items[2].message_visible);
+            try std.testing.expectEqual(@as(usize, 1), trace.token_events.items.len);
+            try std.testing.expect(trace.token_events.items[0].request_key != null);
+        }
+    }
+
+    const step0 =
+        "{\"step_index\":0,\"source\":\"OTHER\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\"}\n" ++
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"hi\"}\n";
+    var r0: std.Io.Reader = .fixed(step0);
+    var t0 = try core.parseSessionTraceReader(
+        std.testing.io,
+        allocator,
+        "unknown-step0.jsonl",
+        &r0,
+        0,
+        .{},
+    );
+    defer t0.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), t0.warnings.items.len);
+    try std.testing.expectEqual(@as(usize, 1), t0.turns.items.len);
+    try std.testing.expectEqualStrings("hi", t0.turns.items[0].user_message.?);
+    try std.testing.expect(t0.occurrences.items[0].native_id == null);
+    try std.testing.expectEqualStrings("step-0", t0.occurrences.items[1].native_id.?);
 }

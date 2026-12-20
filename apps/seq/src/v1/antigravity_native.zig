@@ -565,6 +565,37 @@ fn exactDirRealPathAlloc(
     return try allocator.dupe(u8, buf[0..len]);
 }
 
+fn sameDirIdentity(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    a_in: []const u8,
+    b_in: []const u8,
+) !bool {
+    var a = a_in;
+    var b = b_in;
+    const max_steps = std.Io.Dir.max_path_bytes / 2;
+    for (0..max_steps) |_| {
+        if (std.mem.eql(u8, a, b)) return true;
+        const a_real = try realDirPathAlloc(allocator, io, dir, a);
+        defer if (a_real) |p| allocator.free(p);
+        const b_real = try realDirPathAlloc(allocator, io, dir, b);
+        defer if (b_real) |p| allocator.free(p);
+        if (a_real != null or b_real != null) {
+            return a_real != null and b_real != null and std.mem.eql(u8, a_real.?, b_real.?);
+        }
+        const a_base = std.fs.path.basename(a);
+        const b_base = std.fs.path.basename(b);
+        if (a_base.len == 0 or !std.mem.eql(u8, a_base, b_base)) return false;
+        const a_parent = std.fs.path.dirname(a) orelse return false;
+        const b_parent = std.fs.path.dirname(b) orelse return false;
+        if (std.mem.eql(u8, a_parent, a) or std.mem.eql(u8, b_parent, b)) return false;
+        a = a_parent;
+        b = b_parent;
+    }
+    return false;
+}
+
 fn matchesStandardAppDir(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -572,35 +603,46 @@ fn matchesStandardAppDir(
     custom_app: []const u8,
     home_abs: []const u8,
 ) !bool {
-    var home_dir = discovery_mod.openSearchDir(io, dir, home_abs, true) catch |err| switch (err) {
-        error.Canceled => return err,
-        else => return false,
-    };
-    defer home_dir.close(io);
-    if (try realDirPathAlloc(allocator, io, dir, custom_app)) |custom_real| {
-        defer allocator.free(custom_real);
-        for ([_][]const u8{ "antigravity-cli", "antigravity" }) |app_name| {
-            const steps = [_]ChainStep{
-                .{ .name = ".gemini", .allow_symlink = true },
-                .{ .name = app_name, .allow_symlink = true },
-            };
-            if (try exactDirRealPathAlloc(allocator, io, home_dir, &steps)) |std_real| {
-                defer allocator.free(std_real);
-                if (std.mem.eql(u8, custom_real, std_real)) return true;
+    const base_name = std.fs.path.basename(custom_app);
+    const custom_parent = std.fs.path.dirname(custom_app);
+    const opened_home: ?std.Io.Dir =
+        discovery_mod.openSearchDir(io, dir, home_abs, true) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => null,
+        };
+    if (opened_home) |home_dir| {
+        defer home_dir.close(io);
+        if (try realDirPathAlloc(allocator, io, dir, custom_app)) |custom_real| {
+            defer allocator.free(custom_real);
+            for ([_][]const u8{ "antigravity-cli", "antigravity" }) |app_name| {
+                const steps = [_]ChainStep{
+                    .{ .name = ".gemini", .allow_symlink = true },
+                    .{ .name = app_name, .allow_symlink = true },
+                };
+                if (try exactDirRealPathAlloc(allocator, io, home_dir, &steps)) |std_real| {
+                    defer allocator.free(std_real);
+                    if (std.mem.eql(u8, custom_real, std_real)) return true;
+                }
+            }
+        }
+        if (isStandardAppName(base_name)) {
+            if (custom_parent) |parent| {
+                if (try realDirPathAlloc(allocator, io, dir, parent)) |parent_real| {
+                    defer allocator.free(parent_real);
+                    const gem_step = [_]ChainStep{.{ .name = ".gemini", .allow_symlink = true }};
+                    if (try exactDirRealPathAlloc(allocator, io, home_dir, &gem_step)) |gem_real| {
+                        defer allocator.free(gem_real);
+                        if (std.mem.eql(u8, parent_real, gem_real)) return true;
+                    }
+                }
             }
         }
     }
-    const base_name = std.fs.path.basename(custom_app);
     if (!isStandardAppName(base_name)) return false;
-    const custom_parent = std.fs.path.dirname(custom_app) orelse return false;
-    const parent_real = (try realDirPathAlloc(allocator, io, dir, custom_parent)) orelse
-        return false;
-    defer allocator.free(parent_real);
-    const gem_step = [_]ChainStep{.{ .name = ".gemini", .allow_symlink = true }};
-    const gem_real = (try exactDirRealPathAlloc(allocator, io, home_dir, &gem_step)) orelse
-        return false;
-    defer allocator.free(gem_real);
-    return std.mem.eql(u8, parent_real, gem_real);
+    const parent = custom_parent orelse return false;
+    if (!std.mem.eql(u8, std.fs.path.basename(parent), ".gemini")) return false;
+    const custom_home = std.fs.path.dirname(parent) orelse return false;
+    return sameDirIdentity(allocator, io, dir, custom_home, home_abs);
 }
 
 fn resolveStandardRootsAlloc(
@@ -820,7 +862,7 @@ fn dirHasAntigravityConversation(
     while (try iter.next(io)) |entry| {
         visited.* += 1;
         if (visited.* > entry_visit_max) return error.SessionTraversalBoundExceeded;
-        if (!isUuid(entry.name)) continue;
+        if (found or !isUuid(entry.name)) continue;
         const kind = (try resolveEntryKind(io, brain_dir, entry)) orelse continue;
         if (kind != .directory) continue;
         if (try hasConversationMarker(io, brain_dir, entry.name)) found = true;
@@ -6174,4 +6216,75 @@ test "UUID-named symlink alias to brain root is admitted consistently" {
     var got = try collectPrunedJsonlPaths(a, io, tmp.dir, "exports/" ++ id2, true, .auto, 16, 64);
     defer native.freePaths(a, &got);
     try std.testing.expectEqual(@as(usize, 1), got.items.len);
+}
+
+test "matchesStandardAppDir keeps canonicalized roots invariant without exact .gemini" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real_home");
+    try tmp.dir.symLink(io, "real_home", "link_home", .{});
+    const abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(abs);
+    const link_home = try std.fs.path.join(a, &.{ abs, "link_home" });
+    defer a.free(link_home);
+    const expected_display = try std.fs.path.join(a, &.{ link_home, ".gemini" });
+    defer a.free(expected_display);
+
+    var env_unset = std.process.Environ.Map.init(a);
+    defer env_unset.deinit();
+    try env_unset.put("HOME", link_home);
+    var unset_roots = try resolveRootsAlloc(a, &env_unset, io, tmp.dir);
+    defer unset_roots.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), unset_roots.brain_roots.len);
+    try std.testing.expectEqualStrings(expected_display, unset_roots.display_root);
+
+    for ([_][]const u8{ "antigravity-cli", "antigravity" }) |app_name| {
+        const real_app = try std.fs.path.join(a, &.{ abs, "real_home", ".gemini", app_name });
+        defer a.free(real_app);
+        var env = std.process.Environ.Map.init(a);
+        defer env.deinit();
+        try env.put("HOME", link_home);
+        try env.put("ANTIGRAVITY_APP_DATA_DIR", real_app);
+        var roots = try resolveRootsAlloc(a, &env, io, tmp.dir);
+        defer roots.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), roots.brain_roots.len);
+        try std.testing.expectEqualStrings(expected_display, roots.display_root);
+    }
+
+    const bad_name = "bad_\xff_home";
+    if (tmp.dir.symLink(io, "real_home", bad_name, .{})) |_| {
+        const bad_home = try std.fs.path.join(a, &.{ abs, bad_name });
+        defer a.free(bad_home);
+        const real_app = try std.fs.path.join(
+            a,
+            &.{ abs, "real_home", ".gemini", "antigravity-cli" },
+        );
+        defer a.free(real_app);
+        var bad_env = std.process.Environ.Map.init(a);
+        defer bad_env.deinit();
+        try bad_env.put("HOME", bad_home);
+        try bad_env.put("ANTIGRAVITY_APP_DATA_DIR", real_app);
+        try std.testing.expectError(
+            error.ObservationSelectionNotUtf8,
+            validateDefaultRootsUtf8(a, &bad_env, io, tmp.dir),
+        );
+    } else |_| {}
+
+    const id = "f5000000-0000-4000-8000-000000000001";
+    const sfx = "/.system_generated/logs/transcript_full.jsonl";
+    try writeEmptyRow(io, tmp.dir, "real_home/.Gemini/antigravity/brain/" ++ id ++ sfx);
+    if ((try statPathKindNoSymlink(io, tmp.dir, "real_home/.gemini")) == .directory) {
+        const real_app = try std.fs.path.join(a, &.{ abs, "real_home", ".gemini", "antigravity" });
+        defer a.free(real_app);
+        var env_ci = std.process.Environ.Map.init(a);
+        defer env_ci.deinit();
+        try env_ci.put("HOME", link_home);
+        try env_ci.put("ANTIGRAVITY_APP_DATA_DIR", real_app);
+        var roots = try resolveRootsAlloc(a, &env_ci, io, tmp.dir);
+        defer roots.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), roots.brain_roots.len);
+        try std.testing.expectEqualStrings(expected_display, roots.display_root);
+    }
 }
