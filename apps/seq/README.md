@@ -74,7 +74,13 @@ root and is null for an explicit root. `root_explicit` distinguishes default
 discovery from an explicit root selector. An
 external-only observation has no physical selection. Selection paths and the
 session ID must be valid UTF-8; otherwise the observation fails with
-`ObservationSelectionNotUtf8` before any corpus is read. `selection_digest` hashes
+`ObservationSelectionNotUtf8` before any corpus scan. For a lineage `--path`
+that could select either an Antigravity family or the default Codex corpus,
+Seq validates both candidate roots first. If the Codex root is invalid, Seq
+may probe only the selected file's bounded discovery prefix. An Antigravity
+signature or an empty canonical file permits family discovery. Otherwise
+the invalid root stops the observation before any family or corpus scan.
+`selection_digest` hashes
 these resolved values with a versioned, length-framed encoding. Equivalent
 `.`/`..` paths and time-zone spellings have the same selection identity; a
 different window does not reuse the identity merely because it visited the same
@@ -103,17 +109,26 @@ semantic analysis. The owning definition or analyst must assess that question.
 The former `contaminated` boolean is absent from v2.
 
 `bounds.max_input_bytes` applies to aggregate decoded JSONL admitted for parsing.
-Every strategy decides selection from a session's discovery prefix, its first line,
-before charging the file against that bound, so a file whose prefix places it outside
-the selectors cannot exhaust it. Discovery identity comes from the same line, and later
-lines in the same read never decide selection. Every parser takes a session's identity
-and lineage fields from that line too: a `session_meta` or Pi session header on a later
+Every strategy decides selection from a session's discovery prefix
+before charging the file against that bound. A file whose prefix places it outside
+the selectors cannot exhaust it. Codex and Pi identity comes from
+the first line. If a canonical Antigravity path reaches the detection limit
+without a JSON object, discovery checks for an object or EOF within the
+per-file byte limit. That check distinguishes an unresolved prefix from an
+empty transcript and never supplies late session fields. Every parser takes a session's identity
+and lineage fields from its adapter's prefix. A `session_meta` or Pi session header on a later
 line establishes none (a Codex `session_meta` there adds a warning), so that file is a
 session without an identity on every strategy. A prefix that omits a selected field,
 such as a legacy first line without `cwd` or a timestamp, cannot exclude its file,
-which is then read and charged. Linear and single-source strategies then drop that
-session when its parsed `cwd` or time fails the selectors; lineage and multi-scan
-graph scopes keep it.
+which is then read and charged against `bounds.max_input_bytes`. Linear and
+single-source strategies then drop that session when its parsed `cwd` or time fails
+the selectors. Its bytes still count toward the input limit, but it casts no
+adapter vote. For non-Antigravity adapters, lineage and multi-scan graph scopes keep
+it. Antigravity root transcripts carry no prefix `cwd`, so under `--repo` every
+strategy probes `cwd`-less Antigravity transcripts under the per-file
+`bounds.max_input_bytes` cap to resolve in-transcript `cwd`, excludes unmatched or
+`cwd`-less roots (reporting `antigravity_root_cwd_unavailable`), and charges those
+rejected probes to `discovery_bytes_read` rather than `corpus_bytes_read`.
 Plain-only streaming lineage execution reserves discovered file sizes before
 prefetch; compressed disk sizes are never substituted for decoded reservations.
 The unreserved remainder of the bound is spare: a session that grows after
@@ -123,7 +138,7 @@ corpus with compressed files is parsed sequentially, and each file may read the
 decoded budget that is neither admitted nor reserved by a later file. Growth
 beyond the spare fails with `ObservationInputByteBoundExceeded`; a failed read
 never yields a partial success. Each discovery read (a session identity or
-selection prefix) reads a file's first line under the parser's line limit: at most
+selection prefix) uses the parser's line limit of at most
 256 MiB of decoded bytes per file, not counting its newline. Discovery has no separate fixed
 total: it is bounded by that per-file limit and the native
 candidate limit of 1,000,000 session files. `stats.files_opened` counts source
@@ -405,8 +420,8 @@ their semantic owner.
 ## Source boundary
 
 Seq reads Codex rollout/session sources, upstream Pi session JSONL, Claude Code
-transcripts, supported OpenCode execution sources, and caller-supplied immutable
-relations. It does
+transcripts, Antigravity transcripts, supported OpenCode execution sources, and
+caller-supplied immutable relations. It does
 not scan memory roots, Ledger stores, artifact directories, or arbitrary durable
 stores implicitly.
 
@@ -525,7 +540,7 @@ come only from lines inside both bounds, so a first line larger than 4 MiB
 classifies the file but seeds nothing. Unknown record types are neutral. A later signature for another
 source fails with `UnsupportedSessionFormat`; non-empty input with no known
 signature fails with `UnclassifiedSessionFormat` before any row is emitted.
-Empty files keep their rows and cast no adapter vote.
+Empty Claude files keep their rows and cast no adapter vote.
 
 Claude corpus discovery (the default Claude Code root, or an explicit `--root`
 other than the live Codex session root) excludes Claude Code workflow journals
@@ -544,8 +559,9 @@ skipping the files.
 
 `source_events` carries nullable `native_id` and `native_parent_id` (Seq 1.6):
 each Claude record's `uuid` and physical `parentUuid`, for modeled and private
-records alike. A compaction's `logicalParentUuid` is not substituted. Other
-sources leave both fields null. Persisted branches stay in file order; these
+records alike. A compaction's `logicalParentUuid` is not substituted. Antigravity
+populates `native_id` as `step-<step_index>` and leaves `native_parent_id` null;
+Codex, Pi, and OpenCode leave both fields null. Persisted branches stay in file order; these
 fields expose the recorded ancestry without reconstructing the active context.
 
 A main transcript's `session_id` is its filename stem. Worker transcripts are
@@ -574,8 +590,8 @@ call), and marks every edge of a worker whose assertions disagree on its parent 
 `[contradiction=true]`; it never chooses between them. Because reconciliation needs every
 assertion, `--limit` bounds the printed edges of a corpus that holds Claude
 transcripts, not the files read. Assertions that name the
-same parent under different calls, such as a resumed worker, agree. The `seq/request-usage`
-definition treats such a worker as a lineage conflict for worker-scoped totals.
+same parent under different calls, such as a resumed worker, agree. The `seq/token-usage`
+definition treats a conflicted session's lineage as unresolved.
 Sidecar contents are discovery facts: they are read once, bound into the corpus
 digest, and reused by the body read, which also writes parent admission into the
 corpus digest. A streaming lineage plan's discovered `sessions` rows judge the
@@ -612,10 +628,10 @@ when the representative line records a stop reason, otherwise `provisional`
 `invalid`; `cache_creation_input_tokens` is separate. Normalized input is
 uncached + cache read + cache write; reasoning tokens are inside output.
 Session and turn token fields are physical sums that include copied history;
-they are not a session's own consumption. Use the `seq/request-usage`
+they are not a session's own consumption. Use the `seq/token-usage`
 definition (shipped with the Seq skill's standard definitions, not in this
-repository) for authored and observed request totals; `seq/token-usage` returns
-no valid total over Claude Code rows.
+repository; `seq-token-usage-result/v3`, Seq 1.7.0+) for authored and observed
+per-request and cumulative totals.
 
 An explicit Claude transcript path outside the default corpus admits its
 session family (the main transcript and its workers) for corpus graph
@@ -625,9 +641,77 @@ Observation limitations report `claude_inline_sidechain_records`,
 `claude_worker_parent_missing` and `claude_workflow_journals_excluded` counts. Claude Code's transcript format is
 internal and versioned; out-of-line tool output files are not read.
 
-`seq tail --current` reads `CLAUDE_CODE_SESSION_ID` beside the Codex and Pi
-families. With `--source`, only that family is read; without it, more than one
-present family is `AmbiguousCurrentSessionSource`.
+`seq tail --current` reads `CLAUDE_CODE_SESSION_ID` beside the Codex,
+Antigravity, and Pi families. With `--source`, only that family is read;
+without it, more than one present family is `AmbiguousCurrentSessionSource`.
+
+### Antigravity transcripts
+
+Require `antigravity-transcript-jsonl/v1` in `source_adapters` (`seq 1.9.0+`).
+Select the default Antigravity corpus with `--source antigravity`, or select a
+directory or file explicitly with `--root` or `--path`. When
+`ANTIGRAVITY_APP_DATA_DIR` points to a non-standard data directory,
+`--source antigravity` reads `<ANTIGRAVITY_APP_DATA_DIR>/brain`; when unset or
+pointing to either standard `$HOME/.gemini/antigravity-cli` or
+`$HOME/.gemini/antigravity`, it reads every existing standard `brain/` root so
+results remain caller-invariant across harnesses.
+
+Native Antigravity `--session-id` and `--current` lookups require a matching
+conversation UUID and a verified Antigravity transcript. A different adapter
+claiming that ID cannot satisfy the lookup. Explicit `--root` searches use
+content across adapters and report `AmbiguousSessionTarget` for duplicate IDs.
+Both modes recheck the selection when reading the chosen transcript. An empty or
+unparsed file cannot establish an Antigravity ID from its name alone.
+
+```bash
+seq sessions --source antigravity --last 1d --format json
+seq turns --source antigravity --session-id <conversation-uuid> --format json
+seq tail --once --current --source antigravity --format json
+```
+
+Corpus discovery prunes `chunks/`, `steps/`, `messages/`, `tasks/`,
+`.system_generated/subagents/`, `scratch/`, `conversations/`, `annotations/`,
+and root `history.jsonl`, preferring `transcript_full.jsonl(.zst)` over compact
+`transcript.jsonl(.zst)`. Compact transcripts and records carrying
+`truncated_fields` emit parser warnings. `PLANNER_RESPONSE.thinking` is omitted
+from `messages` and `source_events.payload_json`, remaining available only in
+an explicit `raw_json` selection. Antigravity `tail` and queries without
+an explicit `raw_json` projection leave that field null. Event and turn time
+filters use row timestamps even if a restored transcript has an older mtime.
+Across sources, `tail --limit N` returns the final N events in file order.
+An empty canonical Antigravity transcript supplies a weak format hint.
+For a nonempty file, recognized records determine its format. Combining an empty
+canonical Antigravity transcript with a recognized file of another format in one
+observation reports `MixedPhysicalSourceAdapters`.
+
+Session metadata uses pure-file sidecars only: conversation UUIDs come from
+canonical `brain/<uuid>/.system_generated/logs/transcript_full.jsonl(.zst)`
+paths, worker lineage and Tier 1 `cwd` come from
+`<parent>/.system_generated/subagents/<child>.json`, Tier 2 root `cwd` comes
+from inherited-workspace `invoke_subagent` results, and titles come
+opportunistically from `annotations/<uuid>.pbtxt`. Sidecar bytes and mtimes are
+bound into `corpus.digest` and `source_metadata_digest`. When streaming lineage
+uses a session for discovery alone, the corpus digest covers its parsed prefix,
+sidecars, and any matching repository probe. Unread transcript data stays outside
+the digest. Discovery reads do not increase the corpus file or byte counts.
+Single-agent root sessions have `cwd: null`. With `--repo`, excluded roots report
+`antigravity_root_cwd_unavailable`. Missing/unreadable worker sidecars or
+deleted parent transcripts set `lineage_conflict` and emit
+`antigravity_worker_parent_unread` or `antigravity_worker_parent_missing`.
+Unreadable annotations degrade cleanly and emit `antigravity_annotation_unreadable`.
+
+`token_events` emits per-request rows (`usage_model = "per-request"`,
+`request_key = "<session_id>:step-<step_index>"`, `request_record = "here"` or
+`"unplaced"` on lineage conflict) for both `PLANNER_RESPONSE` and usage-bearing
+`CHECKPOINT` compaction records, with `input_tokens = raw.input_tokens +
+raw.cache_read_tokens`, `cached_input_tokens = raw.cache_read_tokens`,
+`cache_creation_input_tokens = null`, and `reasoning_output_tokens = null`.
+An explicit canonical `--path` admits its Antigravity conversation family
+(ascending to the root and descending through `subagents/*.json`) for lineage
+observations. `seq session-graph --format dot` names an Antigravity corpus
+`antigravity_sessions`, deduplicating redundant call-less child edges when a
+parent-side call edge agrees and marking parent disagreements with
+`[contradiction=true]`. `seq tail --current` reads `ANTIGRAVITY_CONVERSATION_ID`.
 
 ### Explicit durable inputs
 

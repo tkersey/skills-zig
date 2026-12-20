@@ -5,7 +5,10 @@ pub const SessionInput = trace_core.SessionInput;
 pub const SessionRecord = trace_core.SessionRecord;
 pub const Admission = trace_core.Admission;
 pub const Trace = trace_core.CanonicalSessionTrace;
+pub const codex_adapter_id = "codex-rollout-jsonl/v1";
 pub const claude_adapter_id = trace_core.claude_parser.adapter_id;
+pub const antigravity_adapter_id = trace_core.antigravity_parser.adapter_id;
+pub const AntigravityLimitations = trace_core.antigravity_parser.Limitations;
 const definition = @import("definition.zig");
 const execution = @import("execution.zig");
 const physical = @import("physical.zig");
@@ -20,11 +23,16 @@ pub const Options = struct {
     as_of_ns: ?i128 = null,
     structured_limits: structured.Limits = .{},
     max_input_bytes: usize = 64 * 1024 * 1024 * 1024,
+    repo_probe_max_input_bytes: ?usize = null,
     discovery_prefix_limit: usize = max_discovery_prefix_bytes,
     sidecar_dir: ?std.Io.Dir = null,
     claude_discovery: ?*const trace_core.claude_parser.Discovery = null,
+    antigravity_discovery: ?*const trace_core.antigravity_parser.Discovery = null,
+    antigravity_ancestor_opened: ?*usize = null,
+    antigravity_edge_repo_filter: ?[]const u8 = null,
     admission: ?*const trace_core.Admission = null,
     discovery_failure_bytes: ?*?usize = null,
+    bind_antigravity_seed: bool = false,
 };
 
 pub const SessionSelection = struct {
@@ -34,12 +42,16 @@ pub const SessionSelection = struct {
     since_ms: ?i64 = null,
     until_ms: ?i64 = null,
     filter_time: bool = false,
+    antigravity_only: bool = false,
 };
 
 pub const SelectedParse = struct {
     parsed: ?ParsedTrace,
     discovery_bytes_read: usize,
+    cached_discovery_bytes: usize = 0,
     file_opened: bool,
+    ancestor_opened: usize = 0,
+    deferred_antigravity_repo: bool = false,
 };
 
 pub const SessionIdentity = struct {
@@ -48,18 +60,55 @@ pub const SessionIdentity = struct {
     root_session_id: ?[]u8 = null,
     start_time: ?[]u8 = null,
     source: trace_core.TraceSource = .none,
+    source_unparsed: bool = false,
     claude_discovery: ?trace_core.claude_parser.Discovery = null,
+    antigravity_discovery: ?trace_core.antigravity_parser.Discovery = null,
     control_parent_session_id: ?[]u8 = null,
     forked_from_session_id: ?[]u8 = null,
     parent_relation: ?[]u8 = null,
     subagent_history_start_ordinal: ?u64 = null,
     lineage_conflict: bool = false,
     claude_limitations: trace_core.claude_parser.Limitations = .{},
+    antigravity_limitations: trace_core.antigravity_parser.Limitations = .{},
     bytes_read: usize,
     file_size: usize,
     source_mtime_ns: i128 = 0,
     repo_matches: bool = true,
+    cwd_known: bool = false,
     sidecar_mtime_ns: ?i128 = null,
+    antigravity_seed_digest: ?[71]u8 = null,
+
+    const lineage_fields = .{
+        "session_id",             "parent_session_id", "control_parent_session_id",
+        "forked_from_session_id", "parent_relation",
+    };
+
+    pub fn matchesSessionId(
+        self: *const SessionIdentity,
+        wanted: []const u8,
+        antigravity_only: bool,
+    ) bool {
+        if (antigravity_only and self.source != .antigravity) return false;
+        if (self.source == .antigravity and self.source_unparsed) return false;
+        return std.mem.eql(u8, self.session_id orelse return false, wanted);
+    }
+
+    pub fn validateReopened(self: *const SessionIdentity, trace: *const Trace) !void {
+        const late_codex_vote = self.source == .none and trace.source == .codex;
+        if (self.source != trace.source and !late_codex_vote) return error.ObservationSourceChanged;
+        inline for (lineage_fields) |field| {
+            const expected = @field(self, field);
+            const actual = @field(trace.session, field);
+            if ((expected == null) != (actual == null) or
+                (expected != null and !std.mem.eql(u8, expected.?, actual.?)))
+            {
+                return error.ObservationSourceChanged;
+            }
+        }
+        if (self.subagent_history_start_ordinal != trace.session.subagent_history_start_ordinal) {
+            return error.ObservationSourceChanged;
+        }
+    }
 
     pub fn deinit(self: *SessionIdentity, allocator: std.mem.Allocator) void {
         if (self.session_id) |value| allocator.free(value);
@@ -70,9 +119,140 @@ pub const SessionIdentity = struct {
         if (self.root_session_id) |value| allocator.free(value);
         if (self.start_time) |value| allocator.free(value);
         if (self.claude_discovery) |*discovery| discovery.deinit(allocator);
+        if (self.antigravity_discovery) |*discovery| discovery.deinit(allocator);
         self.* = undefined;
     }
 };
+
+fn buildSessionIdentity(
+    allocator: std.mem.Allocator,
+    summary: *const trace_core.CanonicalSessionTrace,
+    prefix_len: usize,
+    stat: std.Io.File.Stat,
+    repo: ?[]const u8,
+) !SessionIdentity {
+    var identity: SessionIdentity = .{
+        .session_id = null,
+        .parent_session_id = null,
+        .lineage_conflict = summary.session.lineage_conflict,
+        .claude_limitations = summary.claude_limitations,
+        .antigravity_limitations = summary.antigravity_limitations,
+        .subagent_history_start_ordinal = summary.session.subagent_history_start_ordinal,
+        .bytes_read = prefix_len +| summary.claude_discovery_bytes +|
+            summary.antigravity_discovery_bytes,
+        .source = summary.source,
+        .source_unparsed = summary.source_unparsed,
+        .sidecar_mtime_ns = discoveryMtime(summary.claude_discovery),
+        .file_size = std.math.cast(usize, stat.size) orelse
+            return error.ObservationInputByteBoundExceeded,
+        .source_mtime_ns = stat.mtime.nanoseconds,
+        .repo_matches = if (repo) |wanted|
+            if (summary.session.cwd) |cwd| pathEqualOrDescendant(cwd, wanted) else true
+        else
+            true,
+        .cwd_known = summary.session.cwd != null,
+    };
+    errdefer identity.deinit(allocator);
+    if (summary.claude_discovery) |facts| identity.claude_discovery = try facts.clone(allocator);
+    if (summary.antigravity_discovery) |facts| {
+        identity.antigravity_discovery = try facts.clone(allocator);
+    }
+    inline for (SessionIdentity.lineage_fields ++ .{ "root_session_id", "start_time" }) |field| {
+        if (@field(summary.session, field)) |value| {
+            @field(identity, field) = try allocator.dupe(u8, value);
+        }
+    }
+    return identity;
+}
+
+pub const SelectedPrefix = struct {
+    stat: std.Io.File.Stat,
+    prefix: trace_core.DiscoveryPrefix,
+
+    pub fn deinit(self: *SelectedPrefix, allocator: std.mem.Allocator) void {
+        self.prefix.deinit(allocator);
+        self.* = undefined;
+    }
+};
+
+pub fn readSelectedPrefixAlloc(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    options: Options,
+) !SelectedPrefix {
+    var opened: usize = 0;
+    const open = trace_core.antigravity_discovery.openTranscriptFileTracked;
+    const file = open(io, dir, path, &opened) catch |err| {
+        if (options.discovery_failure_bytes) |sink| sink.* = if (opened == 0) null else 0;
+        return err;
+    };
+    defer file.close(io);
+    var raw = file.reader(io, &.{});
+    errdefer if (options.discovery_failure_bytes) |sink| {
+        sink.* = std.math.cast(usize, raw.logicalPos()) orelse std.math.maxInt(usize);
+    };
+    const stat = try file.stat(io);
+    var input = SessionInput.init(
+        allocator,
+        path,
+        &raw.interface,
+        options.discovery_prefix_limit,
+    ) catch |err| {
+        if (err == error.ReadFailed) if (raw.err) |io_err| return io_err;
+        return err;
+    };
+    defer input.deinit(allocator);
+    const prefix = readDiscoveryPrefixAlloc(allocator, path, input.reader(), options) catch |err| {
+        const resolved = input.sourceError(err);
+        if (resolved == error.ReadFailed) if (raw.err) |io_err| return io_err;
+        return resolved;
+    };
+    return .{ .stat = stat, .prefix = prefix };
+}
+
+pub fn discoverSessionIdentityFromPrefix(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    selected: SelectedPrefix,
+    options: Options,
+    repo: ?[]const u8,
+) !SessionIdentity {
+    var discovery_options = options;
+    discovery_options.sidecar_dir = dir;
+    var summary = try parseDiscoveryLine(
+        io,
+        allocator,
+        path,
+        selected.prefix,
+        selected.stat,
+        discovery_options,
+    );
+    defer summary.deinit(allocator);
+    var identity = try buildSessionIdentity(
+        allocator,
+        &summary,
+        selected.prefix.bytes.len,
+        selected.stat,
+        repo,
+    );
+    if (options.bind_antigravity_seed and identity.repo_matches and
+        identity.source == .antigravity)
+    {
+        var seed = CorpusHasher{};
+        seed.updateOptSlice("\x00antigravity-seed\x00", selected.prefix.parsed());
+        seed.hasher.update(&.{
+            @intFromBool(selected.prefix.prefix_exhausted),
+            @intFromBool(selected.prefix.object_free_eof),
+        });
+        seed.addDiscovery(&summary);
+        identity.antigravity_seed_digest = seed.digest();
+    }
+    return identity;
+}
 
 pub fn discoverSessionIdentity(
     io: std.Io,
@@ -82,64 +262,9 @@ pub fn discoverSessionIdentity(
     options: Options,
     repo: ?[]const u8,
 ) !SessionIdentity {
-    const file = try openTraceFile(io, dir, path);
-    defer file.close(io);
-    var raw = file.reader(io, &.{});
-    errdefer if (options.discovery_failure_bytes) |sink| {
-        sink.* = std.math.cast(usize, raw.logicalPos()) orelse std.math.maxInt(usize);
-    };
-    const stat = try file.stat(io);
-    var input = try SessionInput.init(
-        allocator,
-        path,
-        &raw.interface,
-        options.discovery_prefix_limit,
-    );
-    defer input.deinit(allocator);
-    var prefix = readDiscoveryPrefixAlloc(allocator, input.reader(), options) catch |err|
-        return input.sourceError(err);
-    defer prefix.deinit(allocator);
-    const mtime = stat.mtime.nanoseconds;
-    var discovery_options = options;
-    discovery_options.sidecar_dir = dir;
-    var summary = try parseDiscoveryLine(
-        io,
-        allocator,
-        path,
-        prefix.parsed(),
-        mtime,
-        discovery_options,
-    );
-    defer summary.deinit(allocator);
-    var identity: SessionIdentity = .{
-        .session_id = null,
-        .parent_session_id = null,
-        .lineage_conflict = summary.session.lineage_conflict,
-        .claude_limitations = summary.claude_limitations,
-        .subagent_history_start_ordinal = summary.session.subagent_history_start_ordinal,
-        .bytes_read = prefix.bytes.len +| summary.claude_discovery_bytes,
-        .source = summary.source,
-        .sidecar_mtime_ns = discoveryMtime(summary.claude_discovery),
-        .file_size = std.math.cast(usize, stat.size) orelse
-            return error.ObservationInputByteBoundExceeded,
-        .source_mtime_ns = stat.mtime.nanoseconds,
-        .repo_matches = if (repo) |wanted|
-            if (summary.session.cwd) |cwd| pathEqualOrDescendant(cwd, wanted) else true
-        else
-            true,
-    };
-    errdefer identity.deinit(allocator);
-    if (summary.claude_discovery) |facts| identity.claude_discovery = try facts.clone(allocator);
-    inline for (.{
-        "session_id",             "parent_session_id", "control_parent_session_id",
-        "forked_from_session_id", "parent_relation",   "root_session_id",
-        "start_time",
-    }) |field| {
-        if (@field(summary.session, field)) |value| {
-            @field(identity, field) = try allocator.dupe(u8, value);
-        }
-    }
-    return identity;
+    var selected = try readSelectedPrefixAlloc(io, dir, allocator, path, options);
+    defer selected.deinit(allocator);
+    return discoverSessionIdentityFromPrefix(io, dir, allocator, path, selected, options, repo);
 }
 
 pub const Observation = struct {
@@ -162,6 +287,19 @@ pub const ParsedTrace = struct {
     corpus_digest: [71]u8,
     source_mtime_ns: i128,
     sidecar_mtime_ns: ?i128 = null,
+    antigravity_subagent_state: u8 = 0,
+    antigravity_subagent_mtime_ns: ?i128 = null,
+    antigravity_annotation_state: u8 = 0,
+    antigravity_annotation_mtime_ns: ?i128 = null,
+    antigravity_child_sidecars_mtime_digest: ?[71]u8 = null,
+    antigravity_ancestry_mtime_digest: ?[71]u8 = null,
+
+    pub fn checkAncestorBudget(self: *const ParsedTrace, limit: usize) !void {
+        const facts = self.trace.antigravity_discovery orelse return;
+        const transcript = self.metrics.bytes_read - facts.totalBytes();
+        if (facts.ancestor_min_budget > limit -| transcript)
+            return error.ObservationInputByteBoundExceeded;
+    }
 
     pub fn deinit(self: *ParsedTrace, allocator: std.mem.Allocator) void {
         self.trace.deinit(allocator);
@@ -169,13 +307,18 @@ pub const ParsedTrace = struct {
     }
 };
 
-pub fn adapterId(trace: *const trace_core.CanonicalSessionTrace) ?[]const u8 {
-    return switch (trace.source) {
+pub fn adapterIdForSource(source: trace_core.TraceSource) ?[]const u8 {
+    return switch (source) {
         .pi => "pi-session-jsonl/v1",
         .claude => trace_core.claude_parser.adapter_id,
-        .codex => "codex-rollout-jsonl/v1",
+        .antigravity => trace_core.antigravity_parser.adapter_id,
+        .codex => codex_adapter_id,
         .none => null,
     };
+}
+
+pub fn adapterId(trace: *const trace_core.CanonicalSessionTrace) ?[]const u8 {
+    return adapterIdForSource(trace.source);
 }
 
 pub fn parseFile(
@@ -213,13 +356,13 @@ pub fn parseFileSelected(
     };
     if (!supported(relation)) return error.UnsupportedTracePhysicalRelation;
     return parseAdmittedFile(io, dir, allocator, path, options, selection, ProgramParser{
-        .program = program,
+        .fields = program.source_field_indices,
         .relation = relation,
     });
 }
 
 const ProgramParser = struct {
-    program: *const execution.Program,
+    fields: []const u16,
     relation: physical.Relation,
 
     fn parse(
@@ -234,7 +377,7 @@ const ProgramParser = struct {
         return parseSelectedReader(
             io,
             allocator,
-            self.program,
+            self.fields,
             self.relation,
             path,
             source_mtime_ns,
@@ -305,24 +448,44 @@ fn parseAdmittedFile(
     const file = try openTraceFile(io, dir, path);
     defer file.close(io);
     const stat = try file.stat(io);
+    const filter = if (requiresSummaryPreselection(selection orelse .{})) selection else null;
+    const max_read = if (filter != null) @max(
+        options.max_input_bytes,
+        options.repo_probe_max_input_bytes orelse 0,
+        options.discovery_prefix_limit,
+    ) else options.max_input_bytes;
     var raw = file.reader(io, &.{});
     var input = try SessionInput.init(
         allocator,
         path,
         &raw.interface,
-        @max(options.max_input_bytes, options.discovery_prefix_limit),
+        max_read,
     );
     defer input.deinit(allocator);
-    return admitSelectedInput(
+    var local: usize = 0;
+    const opened = options.antigravity_ancestor_opened orelse &local;
+    const before = opened.*;
+    admitted_options.antigravity_ancestor_opened = opened;
+    var result = admitSelectedInput(
         io,
         allocator,
         path,
         stat,
-        input.reader(),
+        &input,
         admitted_options,
-        selection,
+        filter,
         parser,
     ) catch |err| return input.sourceError(err);
+    if (result.deferred_antigravity_repo) {
+        const parsed = &result.parsed.?;
+        errdefer parsed.deinit(allocator);
+        if (pathMatchesRepo(parsed.trace.session.cwd, filter.?.repo.?)) {
+            try input.restrictEncodedBytes(options.max_input_bytes);
+            try parsed.checkAncestorBudget(options.max_input_bytes);
+        }
+    }
+    result.ancestor_opened = opened.* - before;
+    return result;
 }
 
 fn admitSelectedInput(
@@ -330,40 +493,50 @@ fn admitSelectedInput(
     allocator: std.mem.Allocator,
     path: []const u8,
     stat: std.Io.File.Stat,
-    source: *std.Io.Reader,
+    input: *SessionInput,
     options: Options,
-    selection: ?SessionSelection,
+    filter: ?SessionSelection,
     parser: anytype,
 ) !SelectedParse {
-    var prefix = try readSelectionPrefixAlloc(allocator, source, selection, options);
+    var limited = input.reader().limited(.limited(options.max_input_bytes +| 1), &.{});
+    const source = if (filter != null) input.reader() else &limited.interface;
+    const inspect = filter != null or options.antigravity_discovery != null;
+    var prefix: trace_core.DiscoveryPrefix = if (inspect)
+        try readDiscoveryPrefixAlloc(allocator, path, source, options)
+    else
+        .{ .bytes = &.{}, .parse_len = 0 };
     defer prefix.deinit(allocator);
-    var preselection = if (selection) |selected|
-        try preselectSession(
-            io,
-            allocator,
-            path,
-            stat.mtime.nanoseconds,
-            options,
-            selected,
-            prefix,
-        )
+    if (filter == null and prefix.bytes.len > options.max_input_bytes) {
+        return error.ObservationInputByteBoundExceeded;
+    }
+    var preselection = if (inspect)
+        try preselectSession(io, allocator, path, stat, options, filter orelse .{}, prefix)
     else
         Preselection{};
     defer preselection.deinit(allocator);
-    if (!preselection.passes) {
-        return skippedSelection(true, preselection.bytes_read);
-    }
+    if (!preselection.passes) return skippedSelection(true, preselection.bytes_read);
     var body_options = options;
     if (body_options.claude_discovery == null) {
         if (preselection.discovery) |*facts| body_options.claude_discovery = facts;
     }
-    if (!SessionInput.isCompressed(path) and stat.size > options.max_input_bytes) {
+    if (preselection.antigravity_discovery) |*facts| body_options.antigravity_discovery = facts;
+    if (preselection.deferred_antigravity_repo) {
+        body_options.antigravity_edge_repo_filter = filter.?.repo;
+        body_options.max_input_bytes = options.repo_probe_max_input_bytes orelse
+            options.max_input_bytes;
+    }
+    const effective_bound = body_options.max_input_bytes;
+    if (preselection.discovery_bytes > effective_bound)
+        return error.ObservationInputByteBoundExceeded;
+    const parse_max_bytes = effective_bound - preselection.discovery_bytes;
+    if (preselection.antigravity_discovery == null) body_options.max_input_bytes = parse_max_bytes;
+    if (prefix.bytes.len > parse_max_bytes or
+        (!SessionInput.isCompressed(path) and stat.size > parse_max_bytes))
+    {
         return error.ObservationInputByteBoundExceeded;
     }
-    var remainder = source.limited(
-        .limited((options.max_input_bytes +| 1) -| prefix.bytes.len),
-        &.{},
-    );
+    try input.restrictEncodedBytes(effective_bound);
+    var remainder = source.limited(.limited((parse_max_bytes +| 1) -| prefix.bytes.len), &.{});
     var replay_reader = PrefixReader.init(prefix.bytes, &remainder.interface);
     var parsed = try parser.parse(
         io,
@@ -375,13 +548,13 @@ fn admitSelectedInput(
     );
     errdefer parsed.deinit(allocator);
     parsed.metrics.bytes_read +|= preselection.discovery_bytes;
-    if (parsed.metrics.bytes_read > options.max_input_bytes) {
-        return error.ObservationInputByteBoundExceeded;
-    }
+    if (parsed.metrics.bytes_read > effective_bound) return error.ObservationInputByteBoundExceeded;
     return .{
         .parsed = parsed,
         .discovery_bytes_read = 0,
         .file_opened = true,
+        .cached_discovery_bytes = preselection.cached_discovery_bytes,
+        .deferred_antigravity_repo = preselection.deferred_antigravity_repo,
     };
 }
 
@@ -396,7 +569,7 @@ fn parseSelectedRelations(
 ) !ParsedTrace {
     var metrics = trace_core.StreamMetrics{};
     var corpus_hasher = CorpusHasher{};
-    var trace = try trace_core.parseSessionTraceReaderWithVisitorMetrics(
+    var trace = trace_core.parseSessionTraceReaderWithVisitorMetrics(
         io,
         allocator,
         path,
@@ -406,22 +579,58 @@ fn parseSelectedRelations(
         &corpus_hasher,
         CorpusHasher.visit,
         &metrics,
-    );
+    ) catch |err| return switch (err) {
+        error.SessionInputByteBoundExceeded => error.ObservationInputByteBoundExceeded,
+        else => err,
+    };
     errdefer trace.deinit(allocator);
     if (metrics.bytes_read > options.max_input_bytes) {
         return error.ObservationInputByteBoundExceeded;
     }
     corpus_hasher.addDiscovery(&trace);
-    metrics.bytes_read +|= trace.claude_discovery_bytes;
+    metrics.bytes_read +|= trace.claude_discovery_bytes +| trace.antigravity_discovery_bytes;
     if (metrics.bytes_read > options.max_input_bytes) {
         return error.ObservationInputByteBoundExceeded;
     }
+    return buildParsedTrace(trace, metrics, corpus_hasher.digest(), modified_at);
+}
+
+fn buildParsedTrace(
+    trace: trace_core.CanonicalSessionTrace,
+    metrics: trace_core.StreamMetrics,
+    corpus_digest: [71]u8,
+    source_mtime_ns: i128,
+) ParsedTrace {
     return .{
         .trace = trace,
         .metrics = metrics,
-        .corpus_digest = corpus_hasher.digest(),
-        .source_mtime_ns = modified_at,
+        .corpus_digest = corpus_digest,
+        .source_mtime_ns = source_mtime_ns,
         .sidecar_mtime_ns = discoveryMtime(trace.claude_discovery),
+        .antigravity_subagent_state = if (trace.antigravity_discovery) |d|
+            @backingInt(d.subagent_state)
+        else
+            0,
+        .antigravity_subagent_mtime_ns = if (trace.antigravity_discovery) |d|
+            d.subagent_mtime_ns
+        else
+            null,
+        .antigravity_annotation_state = if (trace.antigravity_discovery) |d|
+            @backingInt(d.annotation_state)
+        else
+            0,
+        .antigravity_annotation_mtime_ns = if (trace.antigravity_discovery) |d|
+            d.annotation_mtime_ns
+        else
+            null,
+        .antigravity_child_sidecars_mtime_digest = if (trace.antigravity_discovery) |d|
+            d.child_sidecars_mtime_digest
+        else
+            null,
+        .antigravity_ancestry_mtime_digest = if (trace.antigravity_discovery) |d|
+            d.ancestry_mtime_digest
+        else
+            null,
     };
 }
 
@@ -521,6 +730,7 @@ test "a discovery read admits exactly the first lines the parser's line limit ad
         var reader = std.Io.Reader.fixed(source.items);
         const result = readDiscoveryPrefixAlloc(
             allocator,
+            "test.jsonl",
             &reader,
             .{ .discovery_prefix_limit = limit },
         );
@@ -635,6 +845,56 @@ test "identity discovery releases copies on every allocation failure" {
     );
 }
 
+test "selection bounds encoded bytes fetched before and after the first decoded chunk" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = "session.jsonl.zst";
+    const decoded = 64 * 1024;
+    const encoded_limit = 2 * decoded + 1024 * 1024;
+    const header = "\x28\xb5\x2f\xfd\x00\x40\x01\x00\x08";
+    const record = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"selected\"}}\n";
+    const bytes = try allocator.alloc(u8, encoded_limit + 1);
+    defer allocator.free(bytes);
+    for ([_]bool{ true, false }) |skip_first| {
+        for ([_]usize{ encoded_limit, encoded_limit + 1 }) |size| {
+            const frame_len = header.len + decoded;
+            const frame = bytes[if (skip_first) size - frame_len else 0..][0..frame_len];
+            const skip = bytes[if (skip_first) 0 else frame_len..][0 .. size - frame_len];
+            @memset(bytes, ' ');
+            @memcpy(frame[0..header.len], header);
+            @memcpy(frame[header.len..][0..record.len], record);
+            @memcpy(skip[0..4], "\x50\x2a\x4d\x18");
+            std.mem.writeInt(u32, skip[4..8], @intCast(skip.len - 8), .little);
+            try tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes[0..size] });
+            for ([_][]const u8{ "other", "selected" }, 0..) |id, index| {
+                const over = index == 1 and size > encoded_limit;
+                var result = parseRelationsFileSelected(
+                    io,
+                    tmp.dir,
+                    allocator,
+                    &.{.sessions},
+                    path,
+                    .{ .max_input_bytes = decoded },
+                    .{ .session_id = id },
+                ) catch |err| {
+                    if (over and err == error.CompressedSessionInputByteBoundExceeded) continue;
+                    return err;
+                };
+                defer if (result.parsed) |*parsed| parsed.deinit(allocator);
+                try std.testing.expect(!over);
+                if (index == 0) {
+                    try std.testing.expect(result.parsed == null);
+                    try std.testing.expectEqual(decoded, result.discovery_bytes_read);
+                } else {
+                    try std.testing.expectEqual(decoded, result.parsed.?.metrics.bytes_read);
+                }
+            }
+        }
+    }
+}
+
 test "compressed discovery and execution count decoded bytes" {
     const source = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"compressed\"}}\n";
     const block: u24 = source.len * 8 + 1;
@@ -687,10 +947,15 @@ pub fn relationParseOptions(
         .as_of_ns = options.as_of_ns,
         .sidecar_dir = options.sidecar_dir,
         .claude_discovery = options.claude_discovery,
+        .antigravity_discovery = options.antigravity_discovery,
+        .antigravity_ancestor_opened = options.antigravity_ancestor_opened,
+        .antigravity_edge_repo_filter = options.antigravity_edge_repo_filter,
         .admission = options.admission,
+        .max_input_bytes = options.max_input_bytes,
         .include_occurrences = false,
         .include_message_bodies = false,
         .include_tool_output_parts = false,
+        .include_session_edges = false,
     };
     for (relations) |relation| {
         result.include_raw = result.include_raw or relation == .source_events;
@@ -709,6 +974,8 @@ pub fn relationParseOptions(
             relation == .tool_results or relation == .tool_lifecycle;
         result.include_message_bodies = result.include_message_bodies or
             relation == .turns or relation == .messages;
+        result.include_session_edges = result.include_session_edges or
+            relation == .session_edges;
     }
     result.include_occurrence_payloads = for (relations) |relation| {
         if (relation != .token_events) break true;
@@ -724,36 +991,21 @@ test "token event parsing omits unused occurrence payload copies" {
     try std.testing.expect(message_options.include_occurrence_payloads);
 }
 
-fn readSelectionPrefixAlloc(
-    allocator: std.mem.Allocator,
-    reader: *std.Io.Reader,
-    selection: ?SessionSelection,
-    options: Options,
-) !trace_core.DiscoveryPrefix {
-    if (selection != null and requiresSummaryPreselection(selection.?)) {
-        return readDiscoveryPrefixAlloc(allocator, reader, options);
-    }
-    return .{ .bytes = try allocator.alloc(u8, 0), .parse_len = 0 };
-}
-
 fn readDiscoveryPrefixAlloc(
     allocator: std.mem.Allocator,
+    path: []const u8,
     source: *std.Io.Reader,
     options: Options,
 ) !trace_core.DiscoveryPrefix {
     const limit = options.discovery_prefix_limit;
-    return trace_core.readDiscoveryPrefixAlloc(allocator, source, limit) catch |err| switch (err) {
+    const read = trace_core.readSessionDiscoveryPrefixAlloc;
+    return read(allocator, path, source, limit) catch |err| switch (err) {
         error.LineTooLong => error.ObservationDiscoveryByteBoundExceeded,
         else => err,
     };
 }
 
-fn openTraceFile(io: std.Io, dir: std.Io.Dir, path: []const u8) !std.Io.File {
-    return if (std.fs.path.isAbsolute(path))
-        std.Io.Dir.openFileAbsolute(io, path, .{})
-    else
-        dir.openFile(io, path, .{});
-}
+const openTraceFile = trace_core.antigravity_discovery.openTranscriptFile;
 
 fn skippedSelection(file_opened: bool, bytes_read: usize) SelectedParse {
     return .{
@@ -766,7 +1018,7 @@ fn skippedSelection(file_opened: bool, bytes_read: usize) SelectedParse {
 fn parseSelectedReader(
     io: std.Io,
     allocator: std.mem.Allocator,
-    program: *const execution.Program,
+    fields: []const u16,
     relation: physical.Relation,
     path: []const u8,
     source_mtime_ns: i128,
@@ -774,14 +1026,10 @@ fn parseSelectedReader(
     options: Options,
 ) !ParsedTrace {
     var metrics = trace_core.StreamMetrics{};
-    const parse_options = traceParseOptions(
-        relation,
-        program.source_field_indices,
-        options,
-    );
+    const parse_options = traceParseOptions(relation, fields, options);
     var corpus_hasher = CorpusHasher{};
-    var trace = if (relation == .sessions)
-        try trace_core.parseSessionSummaryTraceReaderWithVisitorMetrics(
+    var trace = (if (relation == .sessions)
+        trace_core.parseSessionSummaryTraceReaderWithVisitorMetrics(
             io,
             allocator,
             path,
@@ -793,7 +1041,7 @@ fn parseSelectedReader(
             &metrics,
         )
     else
-        try trace_core.parseSessionTraceReaderWithVisitorMetrics(
+        trace_core.parseSessionTraceReaderWithVisitorMetrics(
             io,
             allocator,
             path,
@@ -803,33 +1051,34 @@ fn parseSelectedReader(
             &corpus_hasher,
             CorpusHasher.visit,
             &metrics,
-        );
+        )) catch |err| return switch (err) {
+        error.SessionInputByteBoundExceeded => error.ObservationInputByteBoundExceeded,
+        else => err,
+    };
     errdefer trace.deinit(allocator);
     if (metrics.bytes_read > options.max_input_bytes) {
         return error.ObservationInputByteBoundExceeded;
     }
     corpus_hasher.addDiscovery(&trace);
-    metrics.bytes_read +|= trace.claude_discovery_bytes;
+    metrics.bytes_read +|= trace.claude_discovery_bytes +| trace.antigravity_discovery_bytes;
     if (metrics.bytes_read > options.max_input_bytes) {
         return error.ObservationInputByteBoundExceeded;
     }
-    return ParsedTrace{
-        .trace = trace,
-        .metrics = metrics,
-        .corpus_digest = corpus_hasher.digest(),
-        .source_mtime_ns = source_mtime_ns,
-        .sidecar_mtime_ns = discoveryMtime(trace.claude_discovery),
-    };
+    return buildParsedTrace(trace, metrics, corpus_hasher.digest(), source_mtime_ns);
 }
 
 const Preselection = struct {
     passes: bool = true,
     bytes_read: usize = 0,
     discovery: ?trace_core.claude_parser.Discovery = null,
+    antigravity_discovery: ?trace_core.antigravity_parser.Discovery = null,
     discovery_bytes: usize = 0,
+    cached_discovery_bytes: usize = 0,
+    deferred_antigravity_repo: bool = false,
 
     fn deinit(self: *Preselection, allocator: std.mem.Allocator) void {
         if (self.discovery) |*facts| facts.deinit(allocator);
+        if (self.antigravity_discovery) |*facts| facts.deinit(allocator);
     }
 };
 
@@ -918,61 +1167,81 @@ fn parseDiscoveryLine(
     io: std.Io,
     allocator: std.mem.Allocator,
     path: []const u8,
-    prefix: []const u8,
-    source_mtime_ns: i128,
+    prefix: trace_core.DiscoveryPrefix,
+    stat: std.Io.File.Stat,
     options: Options,
 ) !trace_core.CanonicalSessionTrace {
-    var reader = std.Io.Reader.fixed(prefix);
+    var reader = std.Io.Reader.fixed(prefix.parsed());
     return trace_core.parseSessionSummaryTraceReader(
         io,
         allocator,
         path,
         &reader,
-        source_mtime_ns,
+        stat.mtime.nanoseconds,
         .{
             .ongoing_threshold_secs = options.ongoing_threshold_secs,
             .as_of_ns = options.as_of_ns,
             .sidecar_dir = options.sidecar_dir,
             .admission = options.admission,
             .claude_discovery = options.claude_discovery,
+            .antigravity_discovery = options.antigravity_discovery,
+            .antigravity_ancestor_opened = options.antigravity_ancestor_opened,
+            .max_input_bytes = options.discovery_prefix_limit,
+            .include_session_edges = false,
             .discovery_prefix = true,
+            .discovery_prefix_exhausted = prefix.prefix_exhausted,
+            .discovery_object_free_eof = prefix.object_free_eof,
         },
-    );
+    ) catch |err| return switch (err) {
+        error.SessionInputByteBoundExceeded => error.ObservationDiscoveryByteBoundExceeded,
+        else => err,
+    };
 }
 
 fn preselectSession(
     io: std.Io,
     allocator: std.mem.Allocator,
     path: []const u8,
-    source_mtime_ns: i128,
+    stat: std.Io.File.Stat,
     options: Options,
     selection: SessionSelection,
     discovery: trace_core.DiscoveryPrefix,
 ) !Preselection {
-    if (!requiresSummaryPreselection(selection)) {
-        return .{};
-    }
     var summary = try parseDiscoveryLine(
         io,
         allocator,
         path,
-        discovery.parsed(),
-        source_mtime_ns,
+        discovery,
+        stat,
         options,
     );
     defer summary.deinit(allocator);
-    const read_bytes = discovery.bytes.len +| summary.claude_discovery_bytes;
+    const disc_bytes = summary.claude_discovery_bytes +| summary.antigravity_discovery_bytes;
+    const read_bytes = discovery.bytes.len +| disc_bytes;
     if (!summaryPasses(summary, selection)) return .{ .passes = false, .bytes_read = read_bytes };
-    return .{
+    const cached = if (summary.antigravity_discovery) |facts|
+        facts.totalBytes() - summary.antigravity_discovery_bytes
+    else
+        0;
+    var out = Preselection{
         .bytes_read = discovery.bytes.len,
-        .discovery = if (summary.claude_discovery) |facts| try facts.clone(allocator) else null,
-        .discovery_bytes = summary.claude_discovery_bytes,
+        .discovery_bytes = disc_bytes +| cached,
+        .cached_discovery_bytes = cached,
+        .deferred_antigravity_repo = selection.repo != null and
+            summary.source == .antigravity and
+            summary.session.cwd == null,
     };
+    errdefer out.deinit(allocator);
+    if (summary.claude_discovery) |facts| out.discovery = try facts.clone(allocator);
+    if (summary.antigravity_discovery) |facts| {
+        out.antigravity_discovery = try facts.clone(allocator);
+    }
+    return out;
 }
 
 fn summaryPasses(summary: trace_core.CanonicalSessionTrace, selection: SessionSelection) bool {
     if (selection.session_id) |wanted| {
-        if (!exactSessionPasses(summary.session.session_id, wanted)) {
+        if (!summary.matchesSessionId(wanted, selection.antigravity_only)) {
             return false;
         }
     }
@@ -1008,20 +1277,31 @@ fn summaryPasses(summary: trace_core.CanonicalSessionTrace, selection: SessionSe
     return true;
 }
 
-fn exactSessionPasses(actual: ?[]const u8, wanted: []const u8) bool {
-    return actual != null and std.mem.eql(u8, actual.?, wanted);
-}
-
 test "exact session selection rejects unidentified traces" {
-    try std.testing.expect(!exactSessionPasses(null, "session-wanted"));
-    try std.testing.expect(!exactSessionPasses(
-        "session-other",
-        "session-wanted",
-    ));
-    try std.testing.expect(exactSessionPasses(
-        "session-wanted",
-        "session-wanted",
-    ));
+    var empty_path = [_]u8{};
+    var other_id = "session-other".*;
+    var wanted_id = "session-wanted".*;
+    const empty_trace: trace_core.CanonicalSessionTrace = .{ .session = .{ .path = &empty_path } };
+    try std.testing.expect(!summaryPasses(empty_trace, .{ .session_id = "session-wanted" }));
+    const other_trace: trace_core.CanonicalSessionTrace = .{
+        .session = .{ .path = &empty_path, .session_id = &other_id },
+    };
+    try std.testing.expect(!summaryPasses(other_trace, .{ .session_id = "session-wanted" }));
+    const wanted_trace: trace_core.CanonicalSessionTrace = .{
+        .session = .{ .path = &empty_path, .session_id = &wanted_id },
+        .source = .codex,
+    };
+    try std.testing.expect(summaryPasses(wanted_trace, .{ .session_id = "session-wanted" }));
+    try std.testing.expect(!summaryPasses(wanted_trace, .{
+        .session_id = "session-wanted",
+        .antigravity_only = true,
+    }));
+    const unparsed_agy: trace_core.CanonicalSessionTrace = .{
+        .session = .{ .path = &empty_path, .session_id = &wanted_id },
+        .source = .antigravity,
+        .source_unparsed = true,
+    };
+    try std.testing.expect(!summaryPasses(unparsed_agy, .{ .session_id = "session-wanted" }));
 }
 
 const PrefixReader = struct {
@@ -1076,6 +1356,58 @@ const PrefixReader = struct {
         return written + count;
     }
 };
+
+pub const RepoMatchResolution = struct {
+    repo_matches: bool,
+    bytes_read: usize,
+    source: trace_core.TraceSource,
+    is_external_worker: bool,
+    cwd_missing: bool,
+    antigravity_seed_digest: ?[71]u8,
+};
+
+pub fn resolveSessionRepoMatch(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    options: Options,
+    repo: []const u8,
+    identity: *const SessionIdentity,
+) !RepoMatchResolution {
+    const selected = try parseAdmittedFile(io, dir, allocator, path, options, null, ProgramParser{
+        .fields = &.{},
+        .relation = .sessions,
+    });
+    var parsed = selected.parsed orelse unreachable;
+    defer parsed.deinit(allocator);
+    try identity.validateReopened(&parsed.trace);
+    const session = parsed.trace.session;
+    const matches = pathMatchesRepo(session.cwd, repo);
+    var digest: ?[71]u8 = null;
+    if (matches) {
+        if (identity.antigravity_seed_digest) |*prefix| {
+            var seed = CorpusHasher{};
+            seed.hasher.update("\x00antigravity-repo-seed\x00");
+            seed.hasher.update(prefix);
+            seed.hasher.update(&parsed.corpus_digest);
+            digest = seed.digest();
+        }
+    }
+    return .{
+        .repo_matches = matches,
+        .antigravity_seed_digest = digest,
+        .bytes_read = parsed.metrics.bytes_read - selected.cached_discovery_bytes,
+        .source = parsed.trace.source,
+        .is_external_worker = session.is_external_worker,
+        .cwd_missing = session.cwd == null,
+    };
+}
+
+pub fn pathMatchesRepo(cwd: ?[]const u8, repo: []const u8) bool {
+    const actual = cwd orelse return false;
+    return pathEqualOrDescendant(actual, repo);
+}
 
 fn pathEqualOrDescendant(path: []const u8, root: []const u8) bool {
     if (std.mem.eql(u8, path, root)) return true;
@@ -1371,6 +1703,7 @@ pub const RowSelection = struct {
     status: ?[]const u8 = null,
     contains: ?[]const u8 = null,
     remaining: ?*usize = null,
+    tail_limit: ?usize = null,
 };
 
 pub fn writeRelationRowsJsonSelected(
@@ -1671,20 +2004,7 @@ const WriteContext = struct {
                 try fillSession(self.values, self.indices, self.trace.session);
                 _ = try self.write();
             },
-            .source_events => for (self.trace.occurrences.items) |*occurrence| {
-                if (self.exhausted()) break;
-                if (!timestampPassesSelection(
-                    occurrence.timestamp,
-                    self.selection,
-                )) continue;
-                try fillSourceEvent(
-                    self.values,
-                    self.indices,
-                    self.trace.session,
-                    occurrence,
-                );
-                _ = try self.write();
-            },
+            .source_events => try self.writeSourceEvents(),
             .turns => for (self.trace.turns.items) |turn| {
                 if (!turnPassesSelection(turn, self.selection)) continue;
                 try fillTurn(self.values, self.indices, turn);
@@ -1711,6 +2031,30 @@ const WriteContext = struct {
                 _ = try self.write();
             },
             else => unreachable,
+        }
+    }
+
+    fn writeSourceEvents(self: *WriteContext) !void {
+        var skip: usize = 0;
+        if (self.selection.tail_limit) |tail_limit| {
+            var matching: usize = 0;
+            for (self.trace.occurrences.items) |*occurrence| {
+                if (timestampPassesSelection(occurrence.timestamp, self.selection)) {
+                    matching += 1;
+                }
+            }
+            skip = matching -| tail_limit;
+        }
+        var seen: usize = 0;
+        for (self.trace.occurrences.items) |*occurrence| {
+            if (self.exhausted()) break;
+            if (!timestampPassesSelection(occurrence.timestamp, self.selection)) continue;
+            if (seen < skip) {
+                seen += 1;
+                continue;
+            }
+            try fillSourceEvent(self.values, self.indices, self.trace.session, occurrence);
+            _ = try self.write();
         }
     }
 
@@ -1946,7 +2290,11 @@ pub fn traceParseOptions(
         .as_of_ns = options.as_of_ns,
         .sidecar_dir = options.sidecar_dir,
         .claude_discovery = options.claude_discovery,
+        .antigravity_discovery = options.antigravity_discovery,
+        .antigravity_ancestor_opened = options.antigravity_ancestor_opened,
+        .antigravity_edge_repo_filter = options.antigravity_edge_repo_filter,
         .admission = options.admission,
+        .max_input_bytes = options.max_input_bytes,
         .include_raw = relation == .source_events and
             containsField(demanded_fields, 8),
         .include_occurrence_payloads = (relation == .source_events and
@@ -1966,6 +2314,7 @@ pub fn traceParseOptions(
         .include_message_bodies = relation == .turns and
             (containsField(demanded_fields, 9) or
                 containsField(demanded_fields, 10)),
+        .include_session_edges = relation == .session_edges,
     };
 }
 
@@ -2003,13 +2352,55 @@ const CorpusHasher = struct {
         self.hasher.update(line);
     }
 
+    fn updateOptSlice(self: *CorpusHasher, tag: []const u8, opt: ?[]const u8) void {
+        if (opt) |slice| {
+            var length: [8]u8 = undefined;
+            std.mem.writeInt(u64, &length, @intCast(slice.len), .big);
+            self.hasher.update(tag);
+            self.hasher.update(&length);
+            self.hasher.update(slice);
+        }
+    }
+
     fn addDiscovery(self: *CorpusHasher, trace: *const trace_core.CanonicalSessionTrace) void {
-        const facts = trace.claude_discovery orelse return;
-        self.hasher.update("\x00claude-discovery\x00");
-        const state: u8 = if (facts.sidecar) |value| @as(u8, @backingInt(value)) + 1 else 0;
-        const missing = trace.claude_limitations.worker_parent_missing;
-        self.hasher.update(&.{ state, @intFromBool(missing) });
-        self.hasher.update(&facts.sidecar_digest);
+        if (trace.claude_discovery) |facts| {
+            self.hasher.update("\x00claude-discovery\x00");
+            const state: u8 = if (facts.sidecar) |value| @as(u8, @backingInt(value)) + 1 else 0;
+            const missing = trace.claude_limitations.worker_parent_missing;
+            self.hasher.update(&.{ state, @intFromBool(missing) });
+            self.hasher.update(&facts.sidecar_digest);
+        }
+        if (trace.antigravity_discovery) |facts| {
+            self.hasher.update("\x00antigravity-discovery\x00");
+            const sub_state: u8 = @backingInt(facts.subagent_state);
+            const ann_state: u8 = @backingInt(facts.annotation_state);
+            const missing = trace.antigravity_limitations.worker_parent_missing;
+            self.hasher.update(&.{
+                sub_state,
+                @intFromBool(missing),
+                ann_state,
+                @intFromBool(facts.parent_cycle),
+                @intFromBool(facts.sibling_probe_unreadable),
+                @intFromBool(facts.sibling_ambiguous),
+                @intFromBool(facts.sibling_worker_evidence),
+                @intFromBool(facts.ancestor_unreadable),
+            });
+            self.hasher.update(&facts.subagent_digest);
+            self.hasher.update(&facts.annotation_digest);
+            self.updateOptSlice("\x00agy-parent\x00", facts.parent_id);
+            self.updateOptSlice("\x00agy-root\x00", facts.root_session_id);
+            if (facts.ancestry_digest) |ancestry| {
+                self.hasher.update("\x00agy-ancestry\x00");
+                self.hasher.update(&ancestry);
+            }
+            if (facts.child_sidecars_count > 0) {
+                var count_buf: [8]u8 = undefined;
+                std.mem.writeInt(u64, &count_buf, @intCast(facts.child_sidecars_count), .big);
+                self.hasher.update("\x00antigravity-child-sidecars\x00");
+                self.hasher.update(&count_buf);
+                self.hasher.update(&facts.child_sidecars_digest);
+            }
+        }
     }
 
     fn digest(self: CorpusHasher) [71]u8 {
@@ -2810,8 +3201,156 @@ test "trace adapter applies temporal selectors to physical event rows" {
     );
 }
 
+test "stale antigravity_discovery cache adopts refreshed preselection without double charging" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p_id = "b0000000-0000-4000-8000-000000000001";
+    const c_id = "b0000000-0000-4000-8000-000000000002";
+    try tmp.dir.createDirPath(io, "annotations");
+    try tmp.dir.createDirPath(io, "brain/" ++ p_id ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "brain/" ++ p_id ++ "/.system_generated/subagents");
+    try tmp.dir.createDirPath(io, "brain/" ++ c_id ++ "/.system_generated/logs");
+    const ann = "title: \"Cached Title\"\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "annotations/" ++ c_id ++ ".pbtxt", .data = ann });
+    const p_body = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"root\"}\n";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p_id ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = p_body,
+    });
+    const sub = "{\"conversationId\":\"" ++ c_id ++
+        "\",\"workspaceUris\":[\"file:///repo-fresh\"]}\n";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p_id ++ "/.system_generated/subagents/" ++ c_id ++ ".json",
+        .data = sub,
+    });
+    const pad: [256]u8 = @splat('x');
+    const c_body = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"content\":\"[Message] sender=" ++ p_id ++
+        " content=" ++ &pad ++ "\"}\n";
+    const c_path = "brain/" ++ c_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    try tmp.dir.writeFile(io, .{ .sub_path = c_path, .data = c_body });
+
+    const stale = trace_core.antigravity_parser.Discovery{
+        .queried = true,
+        .queried_first_line_is_user_input = true,
+        .annotation_bytes = 4096,
+    };
+    const exact_budget = c_body.len + ann.len + sub.len + p_body.len;
+    var selected = try parseRelationsFileSelected(
+        io,
+        tmp.dir,
+        allocator,
+        &.{.sessions},
+        c_path,
+        .{ .max_input_bytes = exact_budget, .antigravity_discovery = &stale },
+        .{ .repo = "/repo-fresh" },
+    );
+    defer if (selected.parsed) |*parsed| parsed.deinit(allocator);
+    try std.testing.expect(selected.parsed != null);
+    try std.testing.expectEqual(exact_budget, selected.parsed.?.metrics.bytes_read);
+    try std.testing.expectEqual(0, selected.cached_discovery_bytes);
+    try std.testing.expectEqual(1, selected.ancestor_opened);
+
+    const limit_ok = Options{ .discovery_prefix_limit = c_body.len - 1 };
+    var identity = try discoverSessionIdentity(io, tmp.dir, allocator, c_path, limit_ok, null);
+    defer identity.deinit(allocator);
+    try std.testing.expectEqualStrings(p_id, identity.root_session_id.?);
+    try checkCachedWorkerBudget(tmp.dir, c_path, &identity, exact_budget, c_body.len);
+
+    const limit_short = Options{ .discovery_prefix_limit = ann.len + sub.len + p_body.len - 1 };
+    try std.testing.expectError(
+        error.ObservationDiscoveryByteBoundExceeded,
+        discoverSessionIdentity(io, tmp.dir, allocator, c_path, limit_short, null),
+    );
+}
+
+fn checkCachedWorkerBudget(
+    dir: std.Io.Dir,
+    path: []const u8,
+    identity: *const SessionIdentity,
+    budget: usize,
+    transcript_size: usize,
+) !void {
+    const options = Options{
+        .max_input_bytes = budget,
+        .antigravity_discovery = &identity.antigravity_discovery.?,
+    };
+    for ([_]?SessionSelection{ null, .{ .repo = "/repo-fresh" } }) |filter| {
+        var result = try parseRelationsFileSelected(
+            std.testing.io,
+            dir,
+            std.testing.allocator,
+            &.{.sessions},
+            path,
+            options,
+            filter,
+        );
+        defer result.parsed.?.deinit(std.testing.allocator);
+        try std.testing.expectEqual(budget, result.parsed.?.metrics.bytes_read);
+        try std.testing.expectEqual(budget - transcript_size, result.cached_discovery_bytes);
+        try std.testing.expectEqual(0, result.ancestor_opened);
+        var short = options;
+        short.max_input_bytes -= 1;
+        const over = parseRelationsFileSelected(
+            std.testing.io,
+            dir,
+            std.testing.allocator,
+            &.{.sessions},
+            path,
+            short,
+            filter,
+        );
+        try std.testing.expectError(error.ObservationInputByteBoundExceeded, over);
+    }
+}
+
 pub fn discoveryMtime(discovery: ?trace_core.claude_parser.Discovery) ?i128 {
     const facts = discovery orelse return null;
     return facts.sidecarMtime();
 }
 pub const ClaudeLimitations = trace_core.claude_parser.Limitations;
+
+test "canonical exhausted discovery defers late records and replays every consumed byte" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "brain/50000000-0000-4000-8000-000000000005/.system_generated/logs";
+    const path = base ++ "/transcript_full.jsonl";
+    const event = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, base);
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(allocator);
+    for ([_]usize{ 256, 257, 65538, trace_core.claude_parser.prefix_bytes_max }) |count| {
+        data.clearRetainingCapacity();
+        try data.append(allocator, '\n');
+        const byte_bound = count == trace_core.claude_parser.prefix_bytes_max;
+        try data.appendNTimes(allocator, if (byte_bound) ' ' else '\n', count - 1);
+        if (count != 256) try data.appendSlice(allocator, "malformed\n[]\n");
+        try data.appendSlice(allocator, event);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = data.items });
+        var identity = try discoverSessionIdentity(io, tmp.dir, allocator, path, .{}, null);
+        defer identity.deinit(allocator);
+        try std.testing.expectEqual(trace_core.TraceSource.none, identity.source);
+        try std.testing.expect(identity.antigravity_discovery == null);
+        try std.testing.expect(identity.session_id == null);
+        try std.testing.expectEqual(data.items.len, identity.bytes_read);
+        var selected = try parseRelationsFileSelected(
+            io,
+            tmp.dir,
+            allocator,
+            &.{.sessions},
+            path,
+            .{},
+            .{ .exclude_session_id = "skip" },
+        );
+        defer selected.parsed.?.deinit(allocator);
+        const parsed = selected.parsed.?;
+        try std.testing.expectEqual(trace_core.TraceSource.codex, parsed.trace.source);
+        try std.testing.expectEqual(data.items.len, parsed.metrics.bytes_read);
+        try std.testing.expectEqual(0, selected.discovery_bytes_read);
+    }
+}

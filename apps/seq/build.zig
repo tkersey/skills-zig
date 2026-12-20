@@ -41,14 +41,26 @@ pub fn build(b: *std.Build) void {
         .root_module = root_module,
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
+    const seq_core_tests = b.addTest(.{
+        .root_module = modules.seq_core,
+    });
+    const run_seq_core_tests = b.addRunArtifact(seq_core_tests);
+    const trace_core_tests = b.addTest(.{
+        .root_module = modules.trace_core,
+    });
+    const run_trace_core_tests = b.addRunArtifact(trace_core_tests);
+    run_trace_core_tests.setCwd(b.path("../.."));
     const test_step = b.step("test", "Run Seq 1.0 tests");
     test_step.dependOn(&run_unit_tests.step);
+    test_step.dependOn(&run_seq_core_tests.step);
+    test_step.dependOn(&run_trace_core_tests.step);
 }
 
 const CoreModules = struct {
     durable_store: *std.Build.Module,
     definition_core: *std.Build.Module,
     seq_core: *std.Build.Module,
+    trace_core: *std.Build.Module,
     test_support: *std.Build.Module,
 };
 
@@ -116,6 +128,7 @@ fn createCoreModules(
         .durable_store = durable_store,
         .definition_core = definition_core,
         .seq_core = seq_core,
+        .trace_core = trace_core,
         .test_support = test_support,
     };
 }
