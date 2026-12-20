@@ -1437,6 +1437,10 @@ fn resolveGraphPaths(
 
 const GraphSelection = enum { corpus, physical };
 
+fn observesAntigravityDefaultRoot(selectors: seq.native.Options) bool {
+    return selectors.root == null and selectors.source == .antigravity;
+}
+
 fn graphSessionSelection(
     selectors: seq.native.Options,
     selection: GraphSelection,
@@ -1450,6 +1454,7 @@ fn graphSessionSelection(
             .since_ms = selectors.since_ms,
             .until_ms = selectors.until_ms,
             .filter_time = sessions_only,
+            .antigravity_only = observesAntigravityDefaultRoot(selectors),
         },
     };
 }
@@ -1458,16 +1463,23 @@ fn materializedSessionRejected(
     selection: GraphSelection,
     sessions_only: bool,
     selectors: seq.native.Options,
-    session: seq.trace_adapter.SessionRecord,
+    trace: *const seq.trace_adapter.Trace,
 ) bool {
     if (selection == .physical) {
+        if (selectors.session_id) |wanted| {
+            if (!trace.matchesSessionId(wanted, observesAntigravityDefaultRoot(selectors))) {
+                return true;
+            }
+        }
         return !(if (sessions_only)
-            seq.native.sessionPasses(session, selectors)
+            seq.native.sessionPasses(trace.session, selectors)
         else
-            seq.native.sessionMetadataPasses(session, selectors));
+            seq.native.sessionMetadataPasses(trace.session, selectors));
     }
-    if (session.source_format == .antigravity_transcript_jsonl) {
-        if (selectors.repo) |repo| return !seq.trace_adapter.pathMatchesRepo(session.cwd, repo);
+    if (trace.session.source_format == .antigravity_transcript_jsonl) {
+        if (selectors.repo) |repo| {
+            return !seq.trace_adapter.pathMatchesRepo(trace.session.cwd, repo);
+        }
     }
     return false;
 }
@@ -1538,7 +1550,7 @@ fn readMaterializedGraphPaths(
             selection,
             sessions_only,
             selectors,
-            parsed.trace.session,
+            &parsed.trace,
         )) {
             try recordRejectedTrace(metrics, selected, selectors.repo, parsed, input_bound);
             continue;
@@ -1977,6 +1989,7 @@ fn createStreamingParseTasks(
         graph.args.selectors.session_id,
         graph.args.selectors.path,
         paths,
+        observesAntigravityDefaultRoot(graph.args.selectors),
     );
     defer graph.allocator.free(selected);
     const ranks = try partitionRanks(graph.allocator, schedule.partition_order, discovered);
@@ -2413,7 +2426,7 @@ fn executeStreamingGraphObservation(
         .session_seed = &session_seed[0],
         .seed_columns = .init(context, session_seed[0].stage_index),
     };
-    if (args.selectors.session_id) |wanted| try requireDiscoveredSession(&discovered, wanted);
+    try requireDiscoveredSession(&discovered, args.selectors);
     try state.recordDiscovery(&discovered, paths.items);
     defer state.deinit();
     try recordFamilyDiscovery(&state.metrics, &state.digest_set, family);
@@ -2452,11 +2465,15 @@ fn corpusEntryLessThan(
     return left.path_index < right.path_index;
 }
 
-fn requireDiscoveredSession(discovered: *const DiscoveredSessions, wanted: []const u8) !void {
+fn requireDiscoveredSession(
+    discovered: *const DiscoveredSessions,
+    selectors: seq.native.Options,
+) !void {
+    const wanted = selectors.session_id orelse return;
+    const antigravity_only = observesAntigravityDefaultRoot(selectors);
     for (discovered.items) |item| {
         if (!item.identity.repo_matches) continue;
-        const actual = item.identity.session_id orelse continue;
-        if (std.mem.eql(u8, actual, wanted)) return;
+        if (item.identity.matchesSessionId(wanted, antigravity_only)) return;
     }
     return error.SessionNotFound;
 }
@@ -2468,6 +2485,7 @@ fn sessionSelectionClosure(
     selected_session_id: ?[]const u8,
     selected_path: ?[]const u8,
     paths: []const []const u8,
+    antigravity_only: bool,
 ) ![]bool {
     const needed = try allocator.alloc(bool, sessions.len);
     errdefer allocator.free(needed);
@@ -2477,7 +2495,7 @@ fn sessionSelectionClosure(
     defer allocator.free(scope);
     for (sessions, scope) |session, *state| {
         const id_matches = if (selected_session_id) |wanted|
-            if (session.identity.session_id) |actual| std.mem.eql(u8, wanted, actual) else false
+            session.identity.matchesSessionId(wanted, antigravity_only)
         else
             false;
         const path_matches = if (selected_path) |wanted|
@@ -2906,6 +2924,7 @@ fn openCodeSessionPasses(
     const wanted = args.selectors.session_id;
     const excluded = prunableExcludedSessionId(args, program);
     if (wanted == null and excluded == null) return true;
+    if (wanted != null and observesAntigravityDefaultRoot(args.selectors)) return false;
     var buffer: [64]u8 = undefined;
     const actual = try seq.opencode_adapter.sessionId(&buffer, path);
     if (wanted) |value| {
@@ -2940,6 +2959,7 @@ fn physicalSessionSelection(
         .since_ms = args.selectors.since_ms,
         .until_ms = args.selectors.until_ms,
         .filter_time = relation == .sessions,
+        .antigravity_only = observesAntigravityDefaultRoot(args.selectors),
     };
 }
 
@@ -2972,7 +2992,11 @@ fn feedTraceFile(
     try recordTraceRead(metrics, selected);
     var parsed = selected.parsed orelse return .continue_scanning;
     defer parsed.deinit(allocator);
-    const passes = if (relation == .sessions)
+    const id_ok = if (args.selectors.session_id) |wanted|
+        parsed.trace.matchesSessionId(wanted, observesAntigravityDefaultRoot(args.selectors))
+    else
+        true;
+    const passes = id_ok and if (relation == .sessions)
         seq.native.sessionPasses(parsed.trace.session, args.selectors)
     else
         seq.native.sessionMetadataPasses(parsed.trace.session, args.selectors);
@@ -4373,6 +4397,7 @@ const SessionFixture = struct {
             session_id,
             path,
             paths,
+            false,
         );
     }
 };
@@ -6961,5 +6986,140 @@ test "deferred workspace lookup rejects a different session on reopen" {
             "/repo",
             &identity,
         ),
+    );
+}
+
+const session_id_linear_def =
+    \\{"schema":"seq-observation-definition/v1","id":"test/sid-linear",
+    \\ "requires":{"abi":"seq-observation-abi/v1","operators":["scan"]},
+    \\ "parameters":{},"selectors":["root","session-id"],"inputs":[],
+    \\ "relations":[{"name":"sessions","fields":["session_id"]}],
+    \\ "pipeline":[{"op":"scan","relation":"sessions","as":"rows"}],
+    \\ "projections":{"rows":{"relation":"rows","schema":"test/sid-linear/v1",
+    \\   "fields":["session_id"],"renderers":["json"]}},
+    \\ "bounds":{"max_rows":32,"max_output_bytes":65536,"max_fold_states":4}}
+;
+
+const session_id_materialized_def =
+    \\{"schema":"seq-observation-definition/v1","id":"test/sid-mat",
+    \\ "requires":{"abi":"seq-observation-abi/v1","operators":["scan","derive"]},
+    \\ "parameters":{},"selectors":["root","session-id"],"inputs":[],
+    \\ "relations":[{"name":"sessions","fields":["session_id"]}],
+    \\ "pipeline":[{"op":"scan","relation":"sessions","as":"src"},
+    \\   {"op":"derive","input":"src","as":"rows","preserve_input":true,
+    \\    "fields":[{"name":"tag","type":"string","nullable":false,"expr":"ok"}]}],
+    \\ "projections":{"rows":{"relation":"rows","schema":"test/sid-mat/v1",
+    \\   "fields":["session_id","tag"],"renderers":["json"]}},
+    \\ "bounds":{"max_rows":32,"max_output_bytes":65536,"max_fold_states":4}}
+;
+
+fn runSessionIdStrategyCheck(
+    dir: std.Io.Dir,
+    env: *std.process.Environ.Map,
+    linear: *const seq.compiled_plan.PlanSet,
+    mat: *const seq.compiled_plan.PlanSet,
+    stream: *const seq.compiled_plan.PlanSet,
+    selectors: seq.native.Options,
+    expect_found: bool,
+) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var prog = try seq.execution.compile(
+        a,
+        &linear.definition_plan,
+        &linear.native_plan,
+        &empty_test_bindings,
+        "rows",
+    );
+    defer prog.deinit(a);
+    const out = try a.alloc(seq.execution.Value, 32);
+    defer a.free(out);
+    var opts = selectors;
+    opts.environment = env;
+    var lin_args = testObservation(opts);
+    lin_args.projection = "rows";
+    var mat_args = testObservation(opts);
+    mat_args.projection = "rows";
+    var str_args = testObservation(opts);
+    str_args.projection = "rows";
+    if (!expect_found) {
+        try std.testing.expectError(
+            error.SessionNotFound,
+            executeObservation(io, dir, a, &lin_args, linear, &prog, out),
+        );
+        try std.testing.expectError(
+            error.SessionNotFound,
+            executeGraphObservation(io, dir, a, &mat_args, mat, &empty_test_bindings),
+        );
+        try std.testing.expectError(
+            error.SessionNotFound,
+            executeGraphObservation(io, dir, a, &str_args, stream, &empty_test_bindings),
+        );
+        return;
+    }
+    var r1 = try executeObservation(io, dir, a, &lin_args, linear, &prog, out);
+    defer r1.deinit(a);
+    var r2 = try executeGraphObservation(io, dir, a, &mat_args, mat, &empty_test_bindings);
+    defer r2.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), r1.corpus_sessions);
+    try std.testing.expectEqual(@as(usize, 1), r2.corpus_sessions);
+    if (opts.source == .antigravity) {
+        var r3 = try executeGraphObservation(io, dir, a, &str_args, stream, &empty_test_bindings);
+        defer r3.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r3.corpus_sessions);
+    }
+}
+
+test "observe --session-id rejects unparsed canonical antigravity and default-root foreign files" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const empty_id = "c1000000-0000-4000-8000-000000000001";
+    const codex_id = "c1000000-0000-4000-8000-000000000002";
+    const valid_id = "c1000000-0000-4000-8000-000000000003";
+    const brain = ".gemini/antigravity/brain";
+    try TranscriptFamily.write(tmp.dir, brain ++ "/" ++ empty_id ++ TranscriptFamily.suffix, "");
+    try TranscriptFamily.write(
+        tmp.dir,
+        brain ++ "/" ++ codex_id ++ TranscriptFamily.suffix,
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"" ++ codex_id ++ "\"}}\n",
+    );
+    try TranscriptFamily.write(
+        tmp.dir,
+        brain ++ "/" ++ valid_id ++ TranscriptFamily.suffix,
+        TranscriptFamily.first,
+    );
+    const home_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(home_abs);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home_abs);
+    try tmp.dir.writeFile(io, .{ .sub_path = "lin.json", .data = session_id_linear_def });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mat.json", .data = session_id_materialized_def });
+    var linear = try loadDefinition(io, tmp.dir, a, &env, "lin.json", .{});
+    defer linear.deinit(a);
+    var mat = try loadDefinition(io, tmp.dir, a, &env, "mat.json", .{});
+    defer mat.deinit(a);
+    var stream = try UnreadSeeds.load(tmp.dir, &env);
+    defer stream.deinit(a);
+    const cases = [_]struct { seq.native.Options, bool }{
+        .{ .{ .root = brain, .session_id = empty_id }, false },
+        .{ .{ .source = .antigravity, .session_id = empty_id }, false },
+        .{ .{ .source = .antigravity, .session_id = codex_id }, false },
+        .{ .{ .root = brain, .session_id = codex_id }, true },
+    };
+    for (cases) |c| {
+        try runSessionIdStrategyCheck(tmp.dir, &env, &linear, &mat, &stream, c[0], c[1]);
+    }
+    try tmp.dir.deleteFile(io, brain ++ "/" ++ codex_id ++ TranscriptFamily.suffix);
+    try runSessionIdStrategyCheck(
+        tmp.dir,
+        &env,
+        &linear,
+        &mat,
+        &stream,
+        .{ .source = .antigravity, .session_id = valid_id },
+        true,
     );
 }

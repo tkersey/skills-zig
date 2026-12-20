@@ -42,6 +42,7 @@ pub const SessionSelection = struct {
     since_ms: ?i64 = null,
     until_ms: ?i64 = null,
     filter_time: bool = false,
+    antigravity_only: bool = false,
 };
 
 pub const SelectedParse = struct {
@@ -81,6 +82,16 @@ pub const SessionIdentity = struct {
         "session_id",             "parent_session_id", "control_parent_session_id",
         "forked_from_session_id", "parent_relation",
     };
+
+    pub fn matchesSessionId(
+        self: *const SessionIdentity,
+        wanted: []const u8,
+        antigravity_only: bool,
+    ) bool {
+        if (antigravity_only and self.source != .antigravity) return false;
+        if (self.source == .antigravity and self.source_unparsed) return false;
+        return std.mem.eql(u8, self.session_id orelse return false, wanted);
+    }
 
     pub fn validateReopened(self: *const SessionIdentity, trace: *const Trace) !void {
         const late_codex_vote = self.source == .none and trace.source == .codex;
@@ -1185,7 +1196,7 @@ fn preselectSession(
 
 fn summaryPasses(summary: trace_core.CanonicalSessionTrace, selection: SessionSelection) bool {
     if (selection.session_id) |wanted| {
-        if (!exactSessionPasses(summary.session.session_id, wanted)) {
+        if (!summary.matchesSessionId(wanted, selection.antigravity_only)) {
             return false;
         }
     }
@@ -1221,20 +1232,31 @@ fn summaryPasses(summary: trace_core.CanonicalSessionTrace, selection: SessionSe
     return true;
 }
 
-fn exactSessionPasses(actual: ?[]const u8, wanted: []const u8) bool {
-    return actual != null and std.mem.eql(u8, actual.?, wanted);
-}
-
 test "exact session selection rejects unidentified traces" {
-    try std.testing.expect(!exactSessionPasses(null, "session-wanted"));
-    try std.testing.expect(!exactSessionPasses(
-        "session-other",
-        "session-wanted",
-    ));
-    try std.testing.expect(exactSessionPasses(
-        "session-wanted",
-        "session-wanted",
-    ));
+    var empty_path = [_]u8{};
+    var other_id = "session-other".*;
+    var wanted_id = "session-wanted".*;
+    const empty_trace: trace_core.CanonicalSessionTrace = .{ .session = .{ .path = &empty_path } };
+    try std.testing.expect(!summaryPasses(empty_trace, .{ .session_id = "session-wanted" }));
+    const other_trace: trace_core.CanonicalSessionTrace = .{
+        .session = .{ .path = &empty_path, .session_id = &other_id },
+    };
+    try std.testing.expect(!summaryPasses(other_trace, .{ .session_id = "session-wanted" }));
+    const wanted_trace: trace_core.CanonicalSessionTrace = .{
+        .session = .{ .path = &empty_path, .session_id = &wanted_id },
+        .source = .codex,
+    };
+    try std.testing.expect(summaryPasses(wanted_trace, .{ .session_id = "session-wanted" }));
+    try std.testing.expect(!summaryPasses(wanted_trace, .{
+        .session_id = "session-wanted",
+        .antigravity_only = true,
+    }));
+    const unparsed_agy: trace_core.CanonicalSessionTrace = .{
+        .session = .{ .path = &empty_path, .session_id = &wanted_id },
+        .source = .antigravity,
+        .source_unparsed = true,
+    };
+    try std.testing.expect(!summaryPasses(unparsed_agy, .{ .session_id = "session-wanted" }));
 }
 
 const PrefixReader = struct {

@@ -445,8 +445,9 @@ pub const Machine = struct {
             self.trace.turns.items[self.current_turn.?].status_reason
         else
             self.summary_status_reason;
-        if (final_reason) |reason| {
-            try replaceOpt(self.allocator, &self.trace.session.status_reason, reason);
+        const reason: ?[]const u8 = final_reason orelse if (count == 0) "no_turns" else null;
+        if (reason) |text| {
+            try replaceOpt(self.allocator, &self.trace.session.status_reason, text);
         }
     }
 
@@ -1235,4 +1236,21 @@ test "system messages unwrap only the content field of a leading header" {
         "Do not set content=debug",
         extractSystemMessageBody("[Message] sender=scheduler content=Do not set content=debug"),
     );
+}
+
+test "zero-turn sessions record no_turns status_reason in full and summary modes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |summary| {
+        var trace = core.CanonicalSessionTrace{
+            .session = .{ .path = try allocator.dupe(u8, "empty.jsonl") },
+        };
+        defer trace.deinit(allocator);
+        var machine = Machine.init(allocator, &trace, .{}, summary);
+        defer machine.deinit();
+        try machine.finish(io, 10 * std.time.ns_per_s);
+        try std.testing.expectEqual(@as(i64, 0), trace.session.turn_count);
+        try std.testing.expect(!trace.session.is_ongoing);
+        try std.testing.expectEqualStrings("no_turns", trace.session.status_reason.?);
+    }
 }

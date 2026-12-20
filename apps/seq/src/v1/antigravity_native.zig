@@ -853,14 +853,12 @@ fn hasSystemGeneratedDir(io: std.Io, handle: std.Io.Dir) !bool {
 fn speculativeBrainHasConversation(
     io: std.Io,
     parent: std.Io.Dir,
-    allow_symlink: bool,
 ) !bool {
     const edge = switch (try inspectEdge(io, parent, "brain")) {
         .present => |e| e,
         .absent, .unreadable => return false,
     };
     if (edge.case_match != .exact) return false;
-    if (edge.kind == .sym_link and !allow_symlink) return false;
     if (edge.kind != .directory and edge.kind != .sym_link) return false;
     var brain = parent.openDir(io, "brain", .{
         .follow_symlinks = edge.kind == .sym_link,
@@ -908,16 +906,36 @@ fn isAntigravityAppDir(
         .absent, .unreadable => return false,
     };
     if (edge.case_match != .exact) return false;
-    if (edge.kind == .sym_link) return speculativeBrainHasConversation(io, handle, true);
-    if (edge.kind != .directory) return false;
-    if (prune_mode == .antigravity) return true;
-    const open_brain = handle.openDir(io, "brain", .{ .follow_symlinks = false, .iterate = true });
+    if (edge.kind != .directory and edge.kind != .sym_link) return false;
+    if (prune_mode == .antigravity) {
+        if (edge.kind == .directory) return true;
+        var linked = discovery_mod.openSearchDir(io, handle, "brain", true) catch |err|
+            switch (err) {
+                error.Canceled => return err,
+                error.AccessDenied,
+                error.PermissionDenied,
+                error.FileNotFound,
+                error.NotDir,
+                error.SymLinkLoop,
+                => return false,
+                else => return err,
+            };
+        linked.close(io);
+        return true;
+    }
+    const open_brain = handle.openDir(io, "brain", .{
+        .follow_symlinks = edge.kind == .sym_link,
+        .iterate = true,
+    });
     var brain = open_brain catch |err|
         switch (err) {
             error.Canceled => return err,
-            error.AccessDenied, error.PermissionDenied, error.FileNotFound, error.NotDir => {
-                return false;
-            },
+            error.AccessDenied,
+            error.PermissionDenied,
+            error.FileNotFound,
+            error.NotDir,
+            error.SymLinkLoop,
+            => return false,
             else => return err,
         };
     defer brain.close(io);
@@ -1095,9 +1113,16 @@ fn configuredRole(mode: PruneMode, root: []const u8, rel_dir: []const u8) ?DirRo
 }
 
 fn matchesWalkPath(path: []const u8, root: []const u8, rel_dir: []const u8) bool {
-    if (rel_dir.len == 0) return std.mem.eql(u8, path, root);
-    return path.len == root.len + 1 + rel_dir.len and
-        std.mem.startsWith(u8, path, root) and std.fs.path.isSep(path[root.len]) and
+    var root_end = root.len;
+    while (root_end > 1 and std.fs.path.isSep(root[root_end - 1])) root_end -= 1;
+    const trimmed = root[0..root_end];
+    if (rel_dir.len == 0) return std.mem.eql(u8, path, trimmed);
+    if (trimmed.len == 1 and std.fs.path.isSep(trimmed[0])) {
+        return path.len == 1 + rel_dir.len and std.fs.path.isSep(path[0]) and
+            std.mem.endsWith(u8, path, rel_dir);
+    }
+    return path.len == trimmed.len + 1 + rel_dir.len and
+        std.mem.startsWith(u8, path, trimmed) and std.fs.path.isSep(path[trimmed.len]) and
         std.mem.endsWith(u8, path, rel_dir);
 }
 
@@ -1223,13 +1248,51 @@ fn verifyWrongCaseStructuralRoot(io: std.Io, dir: std.Io.Dir, root: []const u8) 
     }
 }
 
-fn isAppAuxiliary(name: []const u8) bool {
+fn canonicalAppAuxiliary(name: []const u8) ?[]const u8 {
     for ([_][]const u8{
         "annotations", "conversations", "scratch", "tasks", "messages", "steps", "chunks",
     }) |aux| {
-        if (std.mem.eql(u8, aux, name)) return true;
+        if (std.ascii.eqlIgnoreCase(aux, name)) return aux;
     }
-    return false;
+    return null;
+}
+
+fn isAppAuxiliary(name: []const u8) bool {
+    const aux = canonicalAppAuxiliary(name) orelse return false;
+    return std.mem.eql(u8, aux, name);
+}
+
+fn isAppAuxiliaryCaseFolded(
+    io: std.Io,
+    dir: std.Io.Dir,
+    seg_path: []const u8,
+    seg_name: []const u8,
+    is_lexical: bool,
+) !bool {
+    const aux = canonicalAppAuxiliary(seg_name) orelse return false;
+    if (std.mem.eql(u8, aux, seg_name)) return true;
+    if (!is_lexical) return false;
+    const peeled = peelTrailingComponent(seg_path) orelse return false;
+    var owned_parent: ?std.Io.Dir = null;
+    defer if (owned_parent) |*p| p.close(io);
+    const parent = if (std.mem.eql(u8, peeled.parent, ".")) dir else blk: {
+        const opened = discovery_mod.openSearchDir(io, dir, peeled.parent, true) catch |err|
+            switch (err) {
+                error.Canceled => return err,
+                else => return false,
+            };
+        owned_parent = opened;
+        break :blk opened;
+    };
+    const requested = switch (try inspectEdge(io, parent, seg_name)) {
+        .present => |e| e,
+        .absent, .unreadable => return false,
+    };
+    if (requested.case_match != .wrong_case) return false;
+    return switch (try inspectEdge(io, parent, aux)) {
+        .present => |e| e.case_match == .exact,
+        .absent, .unreadable => false,
+    };
 }
 
 fn inheritChildRole(
@@ -1248,7 +1311,10 @@ fn inheritChildRole(
         .app_root => if (std.ascii.eqlIgnoreCase(seg_name, "brain")) blk: {
             if (is_lexical) try requireExactEdge(io, dir, seg_path, true);
             break :blk if (std.mem.eql(u8, seg_name, "brain")) .brain_root else .unrestricted;
-        } else if (isAppAuxiliary(seg_name)) .excluded else .unrestricted,
+        } else if (try isAppAuxiliaryCaseFolded(io, dir, seg_path, seg_name, is_lexical))
+            .excluded
+        else
+            .unrestricted,
         .brain_root => if (isUuid(seg_name)) blk: {
             if (is_lexical) try requireExactEdge(io, dir, seg_path, false);
             break :blk .conv_root;
@@ -1339,7 +1405,7 @@ fn speculativeAncestorIsAppDir(
         error.Canceled => return err,
         else => {},
     }
-    return speculativeBrainHasConversation(io, opened, true);
+    return speculativeBrainHasConversation(io, opened);
 }
 
 fn speculativePathGeminiHasStandardApp(
@@ -1422,7 +1488,7 @@ fn tryEnterRoleAtPart(
         }
     }
     if (next_name) |next| {
-        if (isAppAuxiliary(next) or
+        if (canonicalAppAuxiliary(next) != null or
             (mode == .configured and std.ascii.eqlIgnoreCase(next, "brain")))
         {
             if (try speculativeAncestorIsAppDir(io, dir, part_path, mode)) return .app_root;
@@ -1484,6 +1550,25 @@ fn peekNonDotNext(parts: std.fs.path.NativeComponentIterator) ?[]const u8 {
     return null;
 }
 
+fn isUuidIgnoreCase(name: []const u8) bool {
+    if (name.len != 36) return false;
+    var low: [36]u8 = undefined;
+    for (name, &low) |c, *o| o.* = std.ascii.toLower(c);
+    return isUuid(&low);
+}
+
+fn isStructuralNameForRole(role: DirRole, name: []const u8) bool {
+    return switch (role) {
+        .gemini_root => std.ascii.eqlIgnoreCase(name, ".gemini"),
+        .app_root => isStandardAppNameIgnoreCase(name),
+        .brain_root => std.ascii.eqlIgnoreCase(name, "brain"),
+        .conv_root => isUuidIgnoreCase(name),
+        .system_generated => std.ascii.eqlIgnoreCase(name, ".system_generated"),
+        .canonical_logs => std.ascii.eqlIgnoreCase(name, "logs"),
+        .unrestricted, .excluded => false,
+    };
+}
+
 fn configuredRoleAtPath(
     io: std.Io,
     dir: std.Io.Dir,
@@ -1493,7 +1578,12 @@ fn configuredRoleAtPath(
     may_differ: bool,
 ) !?DirRole {
     if (mode != .configured) return null;
-    if (configuredRole(mode, part_path, "")) |cfg| return cfg;
+    if (configuredRole(mode, part_path, "")) |cfg| {
+        if (isStructuralNameForRole(cfg, part_name)) {
+            try requireExactEdge(io, dir, part_path, true);
+        }
+        return cfg;
+    }
     if (!may_differ) return null;
     const app_base = std.fs.path.basename(mode.configured.app);
     const brain_hit = mode.configured.brain != null and
@@ -1504,13 +1594,18 @@ fn configuredRoleAtPath(
     }
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const actual = (try probeAncestorRealPath(io, dir, part_path, &buf)) orelse return null;
-    return configuredRole(mode, actual, "");
+    const cfg = configuredRole(mode, actual, "") orelse return null;
+    if (isStructuralNameForRole(cfg, part_name)) {
+        try requireExactEdge(io, dir, part_path, true);
+    }
+    return cfg;
 }
 
 fn resolveSymlinkRole(
     io: std.Io,
     dir: std.Io.Dir,
     part_path: []const u8,
+    part_name: []const u8,
     next_name: []const u8,
     mode: PruneMode,
     leaf_cache: *LeafBrainCache,
@@ -1522,7 +1617,7 @@ fn resolveSymlinkRole(
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const actual = (try probeAncestorRealPath(io, dir, part_path, &buf)) orelse
         return .unrestricted;
-    return tracePhysicalRole(
+    const resolved = try tracePhysicalRole(
         io,
         dir,
         actual,
@@ -1533,6 +1628,10 @@ fn resolveSymlinkRole(
         visited,
         entry_visit_max,
     );
+    if (isStructuralNameForRole(resolved, part_name) and edge.present.case_match != .exact) {
+        return error.SessionPathNonCanonical;
+    }
+    return resolved;
 }
 
 fn resolveUnrestrictedLexicalRole(
@@ -1556,6 +1655,7 @@ fn resolveUnrestrictedLexicalRole(
             io,
             dir,
             part_path,
+            part_name,
             next_name.?,
             mode,
             leaf_cache,
@@ -1603,11 +1703,15 @@ fn traceLexicalRootRole(
         }
         const next_name = peekNonDotNext(parts);
         if (role != .unrestricted) {
-            const cfg = if (role != .app_root)
-                try configuredRoleAtPath(io, dir, mode, part.path, part.name, may_differ)
-            else
-                null;
-            role = cfg orelse try inheritChildRole(io, dir, role, part.path, part.name, true);
+            const next = try inheritChildRole(io, dir, role, part.path, part.name, true);
+            role = (try configuredRoleAtPath(
+                io,
+                dir,
+                mode,
+                part.path,
+                part.name,
+                may_differ,
+            )) orelse next;
             prev_exact_brain = std.mem.eql(u8, part.name, "brain");
             continue;
         }
@@ -2432,9 +2536,15 @@ pub fn probeSelectedFormat(
     defer file.close(io);
     var raw = file.reader(io, &.{});
     const limit = trace_adapter.max_discovery_prefix_bytes;
-    var input = try trace_core.SessionInput.init(allocator, path, &raw.interface, limit);
+    var input = trace_core.SessionInput.init(allocator, path, &raw.interface, limit) catch |err| {
+        if (err == error.ReadFailed) if (raw.err) |io_err| return io_err;
+        return err;
+    };
     defer input.deinit(allocator);
-    var prefix = try trace_core.readDiscoveryPrefixAlloc(allocator, input.reader(), limit);
+    var prefix = trace_core.readDiscoveryPrefixAlloc(allocator, input.reader(), limit) catch |err| {
+        if (err == error.ReadFailed) if (raw.err) |io_err| return io_err;
+        return err;
+    };
     defer prefix.deinit(allocator);
     try discovery.charge(prefix.bytes.len);
     return prefix.source == .antigravity or prefix.bytes.len == 0;
@@ -5450,14 +5560,294 @@ fn runConfinementPropertyTrial(
     try std.testing.expect(std.mem.startsWith(u8, exp.items[0], lex_brain));
 }
 
+fn runConfiguredPropertyTrial(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    aux: []const u8,
+    override_aux: bool,
+) !void {
+    const id1 = "ea100000-0000-4000-8000-000000000001";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const app = "root/.gemini/antigravity-cli";
+    try writeEmptyRow(
+        io,
+        tmp.dir,
+        app ++ "/brain/" ++ id1 ++ "/.system_generated/logs/transcript_full.jsonl",
+    );
+    try writeEmptyRow(io, tmp.dir, "ext/leak.jsonl");
+    const sub = if (override_aux) aux else "secondary";
+    const sub_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ app, sub });
+    defer allocator.free(sub_path);
+    const sub_log = try std.fmt.allocPrint(
+        allocator,
+        "{s}/brain/{s}/.system_generated/logs/transcript_full.jsonl",
+        .{ sub_path, id1 },
+    );
+    defer allocator.free(sub_log);
+    try writeEmptyRow(io, tmp.dir, sub_log);
+    const sub_stray = try std.fmt.allocPrint(allocator, "{s}/history.jsonl", .{sub_path});
+    defer allocator.free(sub_stray);
+    try writeEmptyRow(io, tmp.dir, sub_stray);
+    var cfg = try configuredMode(allocator, io, tmp.dir, sub_path);
+    defer cfg.deinit(allocator);
+    var found = try collectPrunedJsonlPaths(allocator, io, tmp.dir, sub_path, true, cfg, 16, 64);
+    defer native.freePaths(allocator, &found);
+    try std.testing.expectEqual(@as(usize, 1), found.items.len);
+    const link_aux = if (std.mem.eql(u8, aux, "tasks")) "annotations" else "tasks";
+    const aux_link = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ app, link_aux });
+    defer allocator.free(aux_link);
+    try tmp.dir.symLink(io, "../../../ext", aux_link, .{});
+    var std_cfg = try configuredMode(allocator, io, tmp.dir, app);
+    defer std_cfg.deinit(allocator);
+    var pruned = try collectPrunedJsonlPaths(
+        allocator,
+        io,
+        tmp.dir,
+        aux_link,
+        true,
+        std_cfg,
+        16,
+        64,
+    );
+    defer native.freePaths(allocator, &pruned);
+    try std.testing.expectEqual(@as(usize, 0), pruned.items.len);
+}
+
 test "seeded path symlink role property generator upholds confinement laws" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var prng = std.Random.DefaultPrng.init(0x5e0a_1642);
     const rng = prng.random();
     const aux_names = [_][]const u8{ "scratch", "artifacts", "tasks" };
+    const cfg_aux = [_][]const u8{ "scratch", "tasks", "annotations" };
     for (0..12) |_| {
         const aux = aux_names[rng.uintLessThan(usize, aux_names.len)];
         try runConfinementPropertyTrial(allocator, io, aux, rng.boolean(), rng.boolean());
+        const caux = cfg_aux[rng.uintLessThan(usize, cfg_aux.len)];
+        try runConfiguredPropertyTrial(allocator, io, caux, rng.boolean());
     }
+}
+
+test "configuredMode rescues direct-child app and brain overrides" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id1 = "eb000000-0000-4000-8000-000000000001";
+    const sfx = "/.system_generated/logs/transcript_full.jsonl";
+    try writeEmptyRow(io, tmp.dir, ".gemini/antigravity-cli/brain/" ++ id1 ++ sfx);
+    try writeEmptyRow(io, tmp.dir, ".gemini/antigravity-cli/scratch/brain/" ++ id1 ++ sfx);
+    try writeEmptyRow(io, tmp.dir, ".gemini/antigravity-cli/secondary/brain/" ++ id1 ++ sfx);
+    try writeEmptyRow(io, tmp.dir, ".gemini/antigravity-cli/secondary/history.jsonl");
+    try writeEmptyRow(io, tmp.dir, ".gemini/antigravity-cli/secondary/brain/stray.jsonl");
+    try writeEmptyRow(io, tmp.dir, "app3/brain_store/" ++ id1 ++ sfx);
+    try writeEmptyRow(io, tmp.dir, "app3/brain_store/stray.jsonl");
+    try tmp.dir.symLink(io, "brain_store", "app3/brain", .{});
+
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ ".gemini/antigravity-cli/scratch", ".gemini/antigravity-cli/scratch" },
+        .{ ".gemini/antigravity-cli/secondary", ".gemini/antigravity-cli/secondary" },
+        .{ "app3", "app3/brain_store" },
+    };
+    for (cases) |c| {
+        var cfg = try configuredMode(a, io, tmp.dir, c[0]);
+        defer cfg.deinit(a);
+        var res = try collectPrunedJsonlPaths(a, io, tmp.dir, c[1], true, cfg, 16, 64);
+        defer native.freePaths(a, &res);
+        try std.testing.expectEqual(@as(usize, 1), res.items.len);
+    }
+}
+
+test "configuredMode enforces exact-case structural edges on standard apps and symlinked brains" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id1 = "eb000000-0000-4000-8000-000000000001";
+    const id2 = "eb000000-0000-4000-8000-000000000002";
+    const sfx = "/.system_generated/logs/transcript_full.jsonl";
+    try writeEmptyRow(io, tmp.dir, ".gemini/antigravity-cli/brain/" ++ id1 ++ sfx);
+    try writeEmptyRow(io, tmp.dir, "store/brain/" ++ id2 ++ sfx);
+    try tmp.dir.createDirPath(io, "app");
+    try tmp.dir.symLink(io, "../store/brain", "app/brain", .{});
+    try writeEmptyRow(io, tmp.dir, "store2/Brain/" ++ id2 ++ sfx);
+    try tmp.dir.createDirPath(io, "app2");
+    try tmp.dir.symLink(io, "../store2/Brain", "app2/brain", .{});
+    if ((try statPathKindNoSymlink(io, tmp.dir, ".gemini/Antigravity-Cli")) != .directory) return;
+
+    var std_cfg = try configuredMode(a, io, tmp.dir, ".gemini/antigravity-cli");
+    defer std_cfg.deinit(a);
+    try std.testing.expectError(
+        error.SessionPathNonCanonical,
+        collectPrunedJsonlPaths(
+            a,
+            io,
+            tmp.dir,
+            ".gemini/Antigravity-Cli/brain",
+            true,
+            std_cfg,
+            16,
+            64,
+        ),
+    );
+    var app_cfg = try configuredMode(a, io, tmp.dir, "app");
+    defer app_cfg.deinit(a);
+    try std.testing.expectError(
+        error.SessionPathNonCanonical,
+        collectPrunedJsonlPaths(a, io, tmp.dir, "store/Brain", true, app_cfg, 16, 64),
+    );
+    var app2_cfg = try configuredMode(a, io, tmp.dir, "app2");
+    defer app2_cfg.deinit(a);
+    try std.testing.expectError(
+        error.SessionPathNonCanonical,
+        collectPrunedJsonlPaths(a, io, tmp.dir, "store2/brain", true, app2_cfg, 16, 64),
+    );
+    var ok2 = try collectPrunedJsonlPaths(a, io, tmp.dir, "store2/Brain", true, app2_cfg, 16, 64);
+    defer native.freePaths(a, &ok2);
+    try std.testing.expectEqual(@as(usize, 1), ok2.items.len);
+}
+
+test "resolveSymlinkRole enforces exact case on structural symlinks" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id1 = "ec000000-0000-4000-8000-000000000001";
+    const id2 = "ec000000-0000-4000-8000-000000000002";
+    const sfx = "/.system_generated/logs/transcript_full.jsonl";
+    try writeEmptyRow(io, tmp.dir, "dotfiles/.gemini/antigravity/brain/" ++ id1 ++ sfx);
+    try tmp.dir.symLink(io, "dotfiles/.gemini", ".gemini", .{});
+    try writeEmptyRow(io, tmp.dir, "store/brain/" ++ id1 ++ sfx);
+    try writeEmptyRow(io, tmp.dir, "store/brain/" ++ id1 ++ "/scratch/" ++ id2 ++ sfx);
+    try tmp.dir.createDirPath(io, "app");
+    try tmp.dir.symLink(io, "../store/brain", "app/brain", .{});
+    if ((try statPathKindNoSymlink(io, tmp.dir, ".Gemini")) != .sym_link) return;
+
+    try std.testing.expectError(
+        error.SessionPathNonCanonical,
+        collectPrunedJsonlPaths(a, io, tmp.dir, ".Gemini/antigravity/brain", true, .auto, 16, 64),
+    );
+    try std.testing.expectError(
+        error.SessionPathNonCanonical,
+        collectPrunedJsonlPaths(
+            a,
+            io,
+            tmp.dir,
+            "app/Brain/" ++ id1 ++ "/scratch",
+            true,
+            .auto,
+            16,
+            64,
+        ),
+    );
+}
+
+test "auxiliary pruning blocks case-folded outward symlinks while keeping capitalized dirs" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id1 = "ec000000-0000-4000-8000-000000000001";
+    const sfx = "/.system_generated/logs/transcript_full.jsonl";
+    try writeEmptyRow(io, tmp.dir, "dotfiles/.gemini/antigravity/brain/" ++ id1 ++ sfx);
+    try writeEmptyRow(io, tmp.dir, "ext/leak.jsonl");
+    try tmp.dir.symLink(io, "../../../ext", "dotfiles/.gemini/antigravity/annotations", .{});
+    try writeEmptyRow(io, tmp.dir, "app2/brain/" ++ id1 ++ sfx);
+    try tmp.dir.symLink(io, "../ext", "app2/tasks", .{});
+    try writeEmptyRow(io, tmp.dir, "app3/brain/" ++ id1 ++ sfx);
+    try writeEmptyRow(io, tmp.dir, "app3/Annotations/notes.jsonl");
+
+    var keep_cap = try collectPrunedJsonlPaths(
+        a,
+        io,
+        tmp.dir,
+        "app3/Annotations",
+        true,
+        .auto,
+        16,
+        64,
+    );
+    defer native.freePaths(a, &keep_cap);
+    try std.testing.expectEqual(@as(usize, 1), keep_cap.items.len);
+    if ((try statPathKindNoSymlink(io, tmp.dir, "app2/Tasks")) != .sym_link) return;
+
+    var ann = try collectPrunedJsonlPaths(
+        a,
+        io,
+        tmp.dir,
+        "dotfiles/.gemini/antigravity/Annotations",
+        true,
+        .auto,
+        16,
+        64,
+    );
+    defer native.freePaths(a, &ann);
+    try std.testing.expectEqual(@as(usize, 0), ann.items.len);
+    var tsk = try collectPrunedJsonlPaths(a, io, tmp.dir, "app2/Tasks", true, .auto, 16, 64);
+    defer native.freePaths(a, &tsk);
+    try std.testing.expectEqual(@as(usize, 0), tsk.items.len);
+}
+
+test "symlinked brain probes honor antigravity mode and entry_visit_max" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id1 = "ed000000-0000-4000-8000-000000000001";
+    try writeEmptyRow(io, tmp.dir, "store/" ++ id1 ++ ".jsonl");
+    try writeEmptyRow(io, tmp.dir, "app/history.jsonl");
+    try tmp.dir.symLink(io, "../store", "app/brain", .{});
+
+    var agy = try collectPrunedJsonlPaths(a, io, tmp.dir, "app", true, .antigravity, 16, 64);
+    defer native.freePaths(a, &agy);
+    try std.testing.expectEqual(@as(usize, 1), agy.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, agy.items[0], id1 ++ ".jsonl"));
+
+    try tmp.dir.createDirPath(io, "many");
+    for (0..20) |i| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "many/f{d}.txt", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+    }
+    try tmp.dir.createDirPath(io, "app_many");
+    try tmp.dir.symLink(io, "../many", "app_many/brain", .{});
+    try std.testing.expectError(
+        error.SessionTraversalBoundExceeded,
+        collectPrunedJsonlPaths(a, io, tmp.dir, "app_many", true, .auto, 16, 8),
+    );
+}
+
+test "matchesWalkPath handles root slash and trailing separators" {
+    try std.testing.expect(matchesWalkPath("/app", "/", "app"));
+    try std.testing.expect(matchesWalkPath("/app/brain", "/", "app/brain"));
+    try std.testing.expect(matchesWalkPath("/app/brain", "/app/", "brain"));
+    try std.testing.expect(matchesWalkPath("/app", "/app/", ""));
+    try std.testing.expect(!matchesWalkPath("/appx", "/", "app"));
+}
+
+test "probeSelectedFormat propagates canceled read errors" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "s.jsonl", .data = "{}\n" });
+    const CancelRead = struct {
+        fn readPositional(
+            _: ?*anyopaque,
+            _: std.Io.File,
+            _: []const []u8,
+            _: u64,
+        ) std.Io.File.ReadPositionalError!usize {
+            return error.Canceled;
+        }
+    };
+    var vt = io.vtable.*;
+    vt.fileReadPositional = CancelRead.readPositional;
+    const cancel_io: std.Io = .{ .userdata = io.userdata, .vtable = &vt };
+    var reads = native.DiscoveryReads{};
+    try std.testing.expectError(
+        error.Canceled,
+        probeSelectedFormat(a, cancel_io, tmp.dir, "s.jsonl", &reads),
+    );
 }

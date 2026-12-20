@@ -666,6 +666,10 @@ pub const Queue = struct {
                 if (claude_parser.eql(tool.tool_name, "run_command")) {
                     const unwrapped = unwrapCommandOutput(body);
                     tool.exit_code = unwrapped.exit_code;
+                    const failed = (unwrapped.exit_code orelse 0) != 0;
+                    if (tool.lifecycle_status != .inferred and failed) {
+                        tool.lifecycle_status = .failed;
+                    }
                     try replaceOpt(self.allocator, &tool.output_text, unwrapped.output_text);
                 } else {
                     try replaceOpt(self.allocator, &tool.output_text, body);
@@ -859,4 +863,39 @@ test "only a spawn result can supply a worker id" {
         defer if (result) |*spawn| spawn.deinit(std.testing.allocator);
         try std.testing.expectEqual(valid, result != null);
     }
+}
+
+test "run_command non-zero exit code marks completed tool failed" {
+    const allocator = std.testing.allocator;
+    const body =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"run\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"tool_calls\":[" ++
+        "{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"false\"}}," ++
+        "{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"true\"}}]}\n" ++
+        "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"GENERIC\",\"status\":\"DONE\"," ++
+        "\"content\":\"Command exited with code 2.\\n\\nCommand output:\\nfail\"}\n" ++
+        "{\"step_index\":3,\"source\":\"SYSTEM\",\"type\":\"GENERIC\",\"status\":\"DONE\"," ++
+        "\"content\":\"Command exited with code 0.\\n\\nCommand output:\\nok\"}\n";
+    var trace = try core.parseSessionTraceBytes(
+        std.testing.io,
+        allocator,
+        "cmd-exit-status.jsonl",
+        body,
+        0,
+        .{},
+    );
+    defer trace.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), trace.tools.items.len);
+    try std.testing.expectEqual(@as(?i64, 2), trace.tools.items[0].exit_code);
+    try std.testing.expectEqual(
+        core.ToolLifecycleStatus.failed,
+        trace.tools.items[0].lifecycle_status,
+    );
+    try std.testing.expectEqual(@as(?i64, 0), trace.tools.items[1].exit_code);
+    try std.testing.expectEqual(
+        core.ToolLifecycleStatus.completed,
+        trace.tools.items[1].lifecycle_status,
+    );
 }

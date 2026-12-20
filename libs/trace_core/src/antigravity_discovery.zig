@@ -603,16 +603,22 @@ pub fn openSearchDir(
     try io.checkCancel();
     const is_abs = std.fs.path.isAbsolute(path);
     const effective_parent = if (is_abs) std.Io.Dir.cwd() else parent;
-    const opened = if (is_abs)
+    const opened = (if (is_abs)
         std.Io.Dir.openDirAbsolute(io, path, .{ .follow_symlinks = follow_symlinks })
     else
-        parent.openDir(io, path, .{ .follow_symlinks = follow_symlinks });
-    return opened catch |err| {
+        parent.openDir(io, path, .{ .follow_symlinks = follow_symlinks })) catch |err| {
         if (builtin.os.tag != .macos or err != error.AccessDenied) return err;
         const native_opener = comptime std.Io.Threaded.io(undefined).vtable.dirOpenDir;
         if (io.vtable.dirOpenDir != native_opener) return err;
         return openDarwinSearchDir(io, effective_parent, path, follow_symlinks);
     };
+    if (builtin.os.tag == .linux) {
+        opened.access(io, ".", .{ .execute = true }) catch |err| {
+            opened.close(io);
+            return err;
+        };
+    }
+    return opened;
 }
 
 noinline fn openDarwinSearchDir(
@@ -4087,6 +4093,41 @@ test "openCanonicalSubdirChainFromDir checks ancestor case on unreadable exact-c
         io,
         try openCanonicalSubdirChainFromDir(io, tmp.dir, &exact_segs, false),
         .unreadable,
+    );
+}
+
+test "openSearchDir and openCanonicalSubdirChainFromDir reject mode 0000 and admit 0111" {
+    if (builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "exact/.system_generated/logs");
+    var logs = try tmp.dir.openDir(io, "exact/.system_generated/logs", .{ .iterate = true });
+    defer {
+        logs.setPermissions(io, .fromMode(0o700)) catch |err| {
+            std.debug.panic("restore permissions: {t}", .{err});
+        };
+        logs.close(io);
+    }
+    try logs.setPermissions(io, .fromMode(0o000));
+    if (!dirMode000Enforced(io, tmp.dir, "exact/.system_generated/logs")) return;
+    try std.testing.expectError(
+        error.AccessDenied,
+        openSearchDir(io, tmp.dir, "exact/.system_generated/logs", false),
+    );
+    const exact_segs = [_][]const u8{ "exact", ".system_generated", "logs" };
+    try expectChainResultTag(
+        io,
+        try openCanonicalSubdirChainFromDir(io, tmp.dir, &exact_segs, false),
+        .unreadable,
+    );
+    try logs.setPermissions(io, .fromMode(0o111));
+    var searchable = try openSearchDir(io, tmp.dir, "exact/.system_generated/logs", false);
+    searchable.close(io);
+    try expectChainResultTag(
+        io,
+        try openCanonicalSubdirChainFromDir(io, tmp.dir, &exact_segs, false),
+        .opened,
     );
 }
 
