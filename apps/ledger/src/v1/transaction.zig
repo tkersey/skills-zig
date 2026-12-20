@@ -393,8 +393,8 @@ const TransactionPaths = struct {
         return true;
     }
 
-    // Cold adoption rejects a preparation sidecar in an ordinary repository.
-    // Reacquire the existing recovery lock before inspecting pending work.
+    // In an unmarked repository, reacquire the recovery lock before checking
+    // pending work and hold it through publication.
     fn lockRecoveredRepository(
         self: *const TransactionPaths,
         scope: *storage_root.Scope,
