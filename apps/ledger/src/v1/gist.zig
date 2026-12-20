@@ -4,10 +4,14 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Writer = Io.Writer;
 
-pub const max_files = 16;
-pub const max_file_bytes = 256 * 1024;
-pub const max_total_bytes = 1024 * 1024;
-pub const max_json_bytes = 8 * 1024 * 1024;
+// Beyond these GitHub's REST transport requires a clone to guarantee complete data.
+// https://docs.github.com/en/rest/gists/gists#truncation
+pub const max_files = 300;
+pub const max_file_bytes = 10 * 1024 * 1024;
+// One full file even at six JSON bytes per input byte, plus room for metadata.
+// Operators can budget for larger collections without changing the protocol.
+const default_budget_bytes = 64 * 1024 * 1024;
+const raw_origin = "https://gist.githubusercontent.com";
 pub const request_timeout_ms = 30_000;
 pub const max_error_document_bytes = 1024;
 
@@ -22,8 +26,10 @@ pub const help =
     \\
     \\Read returns complete text at one immutable revision. Without --revision,
     \\the current revision is resolved once, then fetched by SHA.
-    \\Limits: 16 files, 256 KiB per file, 1 MiB total text, 8 MiB JSON.
-    \\Truncated or unsupported contents fail; remote URLs are never followed.
+    \\Up to 300 files, 10 MiB each. A truncated file is fetched anonymously
+    \\at the pinned revision. Incomplete file lists and redirects fail.
+    \\LEDGER_GIST_MAX_BYTES sets the budget for each JSON document received or
+    \\submitted and for aggregate file contents (default 64 MiB, decimal bytes).
     \\
     \\Authentication: LEDGER_GITHUB_TOKEN, then GH_TOKEN, then GITHUB_TOKEN;
     \\empty variables are ignored.
@@ -36,6 +42,7 @@ pub const help =
 
 pub const Diagnostics = struct {
     attempted_create: bool = false,
+    writing_output: bool = false,
     id: [64]u8 = undefined,
     id_len: u8 = 0,
     revision: ?[40]u8 = null,
@@ -183,8 +190,25 @@ const Create = struct {
     files: std.json.ArrayHashMap(File),
 };
 
+fn budgetFromEnvironment(environment: *const std.process.Environ.Map) !usize {
+    const value = environment.get("LEDGER_GIST_MAX_BYTES") orelse return default_budget_bytes;
+    for (value) |char| if (!std.ascii.isDigit(char)) return error.InvalidGistBudget;
+    const bytes = std.fmt.parseInt(usize, value, 10) catch return error.InvalidGistBudget;
+    // Keep space for the end-of-input probe and the unlimited sentinel.
+    if (bytes == 0 or bytes > std.math.maxInt(usize) - 2) return error.InvalidGistBudget;
+    return bytes;
+}
+
 pub fn parseCreate(allocator: Allocator, bytes: []const u8) !std.json.Parsed(Create) {
-    if (bytes.len > max_json_bytes) return error.GistJsonLimitExceeded;
+    return parseRequest(allocator, bytes, default_budget_bytes);
+}
+
+fn parseRequest(
+    allocator: Allocator,
+    bytes: []const u8,
+    budget_bytes: usize,
+) !std.json.Parsed(Create) {
+    if (bytes.len > budget_bytes) return error.GistJsonLimitExceeded;
     const parsed = try std.json.parseFromSlice(Create, allocator, bytes, .{
         .allocate = .alloc_always,
         .duplicate_field_behavior = .@"error",
@@ -193,13 +217,11 @@ pub fn parseCreate(allocator: Allocator, bytes: []const u8) !std.json.Parsed(Cre
     try validateText(parsed.value.description, 2048);
     if (parsed.value.files.map.count() == 0 or parsed.value.files.map.count() > max_files)
         return error.GistFileLimitExceeded;
-    var total: usize = 0;
+    // The bounded request JSON is at least as large as all its decoded text.
     var files = parsed.value.files.map.iterator();
     while (files.next()) |entry| {
         try validateFilename(entry.key_ptr.*);
         try validateText(entry.value_ptr.content, max_file_bytes);
-        total += entry.value_ptr.content.len;
-        if (total > max_total_bytes) return error.GistTextLimitExceeded;
     }
     return parsed;
 }
@@ -227,17 +249,17 @@ pub fn runCommand(
     args: []const []const u8,
     output: *Writer,
 ) !u8 {
-    var document: Writer.Allocating = .init(allocator);
-    defer document.deinit();
     var diagnostics: Diagnostics = .{};
-    run(io, dir, allocator, environment, args, &document.writer, &diagnostics) catch |err| {
+    // Validate the entire document before the first write. Once output starts,
+    // a failing sink must never receive a second, misleading JSON document.
+    run(io, dir, allocator, environment, args, output, &diagnostics) catch |err| {
+        if (diagnostics.writing_output and err == error.WriteFailed) return err;
         var buffer: [max_error_document_bytes]u8 = undefined;
         var failure: Writer = .fixed(&buffer);
         try writeError(&failure, err, &diagnostics);
         try output.writeAll(failure.buffered());
         return 2;
     };
-    try output.writeAll(document.written());
     return 0;
 }
 
@@ -273,25 +295,32 @@ fn execute(
     allocator: Allocator,
     environment: *const std.process.Environ.Map,
     args: []const []const u8,
-    transport: Transport,
+    backend: Transport,
     output: *Writer,
     diagnostics: *Diagnostics,
 ) !void {
     const options = try parseArgs(args);
-    if (options == .help) return output.writeAll(help);
+    if (options == .help) {
+        diagnostics.writing_output = true;
+        return output.writeAll(help);
+    }
     if (options == .read) {
         diagnostics.remember(options.read.id);
         if (options.read.revision) |sha| diagnostics.revision = sha[0..40].*;
     }
+    var transport = backend;
+    transport.budget_bytes = try budgetFromEnvironment(environment);
     const token = try tokenFromEnvironment(environment);
     var document = switch (options) {
         .help => unreachable,
         .read => |ref| try read(allocator, io, transport, ref, token, diagnostics),
         .create => |path| created: {
             if (token == null) return error.GistTokenRequired;
-            const bytes = try readRequest(io, dir, allocator, path);
-            defer allocator.free(bytes);
-            var input = try parseCreate(allocator, bytes);
+            var input = parsed: {
+                const bytes = try readRequest(io, dir, allocator, path, transport.budget_bytes);
+                defer allocator.free(bytes);
+                break :parsed try parseRequest(allocator, bytes, transport.budget_bytes);
+            };
             defer input.deinit();
             break :created try create(
                 allocator,
@@ -304,24 +333,48 @@ fn execute(
         },
     };
     defer document.deinit();
+    diagnostics.writing_output = true;
     try document.write(allocator, output);
 }
 
-fn readRequest(io: Io, dir: Io.Dir, allocator: Allocator, path: []const u8) ![]u8 {
-    return dir.readFileAlloc(io, path, allocator, .limited(max_json_bytes + 1)) catch |err|
+fn readRequest(
+    io: Io,
+    dir: Io.Dir,
+    allocator: Allocator,
+    path: []const u8,
+    budget_bytes: usize,
+) ![]u8 {
+    return dir.readFileAlloc(io, path, allocator, .limited(budget_bytes + 1)) catch |err|
         return if (err == error.StreamTooLong) error.GistJsonLimitExceeded else err;
 }
 
+const RawFile = struct {
+    owner: []const u8,
+    id: []const u8,
+    revision: [40]u8,
+    filename: []const u8,
+    destination: []u8,
+};
+
 const ApiRequest = struct {
-    operation: union(enum) { create: []const u8, latest: []const u8, read: Ref },
+    operation: union(enum) { create: []const u8, latest: []const u8, read: Ref, raw: RawFile },
     token: ?[]const u8,
+    budget_bytes: usize = default_budget_bytes,
 
     fn validate(self: ApiRequest) !void {
         if (self.token) |token| try validateToken(token);
         switch (self.operation) {
             .create => |bytes| {
                 if (self.token == null) return error.GistTokenRequired;
-                if (bytes.len > max_json_bytes) return error.GistJsonLimitExceeded;
+                if (bytes.len > self.budget_bytes) return error.GistJsonLimitExceeded;
+            },
+            .raw => |file| {
+                if (self.token != null) return error.UnexpectedAuthorization;
+                if (!validOwner(file.owner) or !validId(file.id)) return error.InvalidGistUrl;
+                if (!validRevision(&file.revision)) return error.InvalidGistRevision;
+                try validateFilename(file.filename);
+                if (file.destination.len > @min(max_file_bytes, self.budget_bytes))
+                    return error.GistTextLimitExceeded;
             },
             .latest => |id| if (!validId(id)) return error.InvalidGistId,
             .read => |ref| {
@@ -345,12 +398,18 @@ const Response = struct {
 };
 
 const Transport = struct {
+    budget_bytes: usize = default_budget_bytes,
     context: *anyopaque,
     request_fn: *const fn (*anyopaque, Allocator, Io, ApiRequest) anyerror!Response,
 
     fn request(self: Transport, allocator: Allocator, io: Io, value: ApiRequest) !Response {
-        try value.validate();
-        return self.request_fn(self.context, allocator, io, value);
+        var request_value = value;
+        request_value.budget_bytes = self.budget_bytes;
+        try request_value.validate();
+        var response = try self.request_fn(self.context, allocator, io, request_value);
+        errdefer response.deinit();
+        if (response.body.len > self.budget_bytes) return error.GistJsonLimitExceeded;
+        return response;
     }
 };
 
@@ -365,6 +424,7 @@ const RemoteFile = struct {
 const Remote = struct {
     id: []const u8,
     public: bool,
+    owner: ?struct { login: []const u8 } = null,
     description: ?[]const u8 = null,
     truncated: bool,
     files: std.json.ArrayHashMap(RemoteFile),
@@ -374,8 +434,13 @@ const Document = struct {
     parsed: std.json.Parsed(Remote),
     revision: [40]u8,
 
-    fn parse(allocator: Allocator, bytes: []const u8, ref: Ref) !Document {
-        if (bytes.len > max_json_bytes) return error.GistJsonLimitExceeded;
+    fn parse(
+        allocator: Allocator,
+        bytes: []const u8,
+        ref: Ref,
+        budget_bytes: usize,
+    ) !Document {
+        if (bytes.len > budget_bytes) return error.GistJsonLimitExceeded;
         const parsed = try std.json.parseFromSlice(Remote, allocator, bytes, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
@@ -390,21 +455,50 @@ const Document = struct {
         if (value.files.map.count() == 0 or value.files.map.count() > max_files)
             return error.GistFileLimitExceeded;
         try validateText(value.description orelse "", 2048);
-        var total: usize = 0;
+        var remaining = budget_bytes;
         var files = value.files.map.iterator();
         while (files.next()) |entry| {
             try validateFilename(entry.key_ptr.*);
             const file = entry.value_ptr.*;
             if (!std.mem.eql(u8, file.filename, entry.key_ptr.*))
                 return error.GistFilenameMismatch;
-            if (file.truncated) return error.GistContentTruncated;
+            if (file.size > @min(remaining, max_file_bytes)) return error.GistTextLimitExceeded;
+            remaining -= file.size;
             if (!std.mem.eql(u8, file.encoding, "utf-8")) return error.InvalidGistText;
             try validateText(file.content, max_file_bytes);
-            if (file.size != file.content.len) return error.GistContentSizeMismatch;
-            total += file.content.len;
-            if (total > max_total_bytes) return error.GistTextLimitExceeded;
+            if (file.size < file.content.len or (!file.truncated and file.size != file.content.len))
+                return error.GistContentSizeMismatch;
+            if (file.truncated) {
+                const owner = value.owner orelse return error.GistContentTruncated;
+                if (!validOwner(owner.login)) return error.InvalidGistUrl;
+            }
         }
         return .{ .parsed = parsed, .revision = revision[0..40].* };
+    }
+
+    // Only the pinned response can identify a file. Never follow a returned URL,
+    // resolve the tip again, or forward API credentials to the raw content host.
+    fn complete(self: *Document, allocator: Allocator, io: Io, transport: Transport) !void {
+        const value = self.parsed.value;
+        var files = value.files.map.iterator();
+        while (files.next()) |entry| {
+            const file = entry.value_ptr;
+            if (!file.truncated) continue;
+            const body = try self.parsed.arena.allocator().alloc(u8, file.size);
+            const raw: RawFile = .{
+                .owner = value.owner.?.login,
+                .id = value.id,
+                .revision = self.revision,
+                .filename = file.filename,
+                .destination = body,
+            };
+            var response = try fetch(allocator, io, transport, .{ .raw = raw }, null);
+            defer response.deinit();
+            try validateText(body, max_file_bytes);
+            if (!std.mem.startsWith(u8, body, file.content)) return error.GistContentMismatch;
+            file.content = body;
+            file.truncated = false;
+        }
     }
 
     fn deinit(self: *Document) void {
@@ -480,9 +574,14 @@ fn read(
     } else revision = try latestRevision(allocator, io, transport, ref.id, token);
     if (diagnostics) |known| known.revision = revision;
     const pinned: Ref = .{ .id = ref.id, .revision = &revision };
-    var response = try fetch(allocator, io, transport, .{ .read = pinned }, token);
-    defer response.deinit();
-    return Document.parse(allocator, response.body, pinned);
+    var document = parsed: {
+        var response = try fetch(allocator, io, transport, .{ .read = pinned }, token);
+        defer response.deinit();
+        break :parsed try Document.parse(allocator, response.body, pinned, transport.budget_bytes);
+    };
+    errdefer document.deinit();
+    try document.complete(allocator, io, transport);
+    return document;
 }
 
 fn latestRevision(
@@ -494,7 +593,6 @@ fn latestRevision(
 ) ![40]u8 {
     var response = try fetch(allocator, io, transport, .{ .latest = id }, token);
     defer response.deinit();
-    if (response.body.len > max_json_bytes) return error.GistJsonLimitExceeded;
     const commits = try std.json.parseFromSlice(
         []const struct { version: []const u8 },
         allocator,
@@ -531,6 +629,23 @@ fn create(
     token: []const u8,
     diagnostics: *Diagnostics,
 ) !Document {
+    try post(allocator, io, transport, input, token, diagnostics);
+    const ref: Ref = .{ .id = diagnostics.gistId().? };
+    var confirmed = read(allocator, io, transport, ref, token, diagnostics) catch
+        return error.GistCreatedButUnverified;
+    errdefer confirmed.deinit();
+    confirmed.matches(input) catch return error.GistCreatedButUnverified;
+    return confirmed;
+}
+
+fn post(
+    allocator: Allocator,
+    io: Io,
+    transport: Transport,
+    input: Create,
+    token: []const u8,
+    diagnostics: *Diagnostics,
+) !void {
     try validateToken(token);
     const payload = try std.json.Stringify.valueAlloc(allocator, .{
         .description = input.description,
@@ -538,7 +653,7 @@ fn create(
         .public = false,
     }, .{});
     defer allocator.free(payload);
-    if (payload.len > max_json_bytes) return error.GistJsonLimitExceeded;
+    if (payload.len > transport.budget_bytes) return error.GistJsonLimitExceeded;
     diagnostics.attempted_create = true;
     var response = transport.request(allocator, io, .{
         .operation = .{ .create = payload },
@@ -554,16 +669,9 @@ fn create(
     }
     rememberCreatedId(allocator, response.body, diagnostics) catch
         return error.GistCreatedButUnverified;
-    const ref: Ref = .{ .id = diagnostics.gistId().? };
-    var confirmed = read(allocator, io, transport, ref, token, diagnostics) catch
-        return error.GistCreatedButUnverified;
-    errdefer confirmed.deinit();
-    confirmed.matches(input) catch return error.GistCreatedButUnverified;
-    return confirmed;
 }
 
 fn rememberCreatedId(allocator: Allocator, bytes: []const u8, diagnostics: *Diagnostics) !void {
-    if (bytes.len > max_json_bytes) return error.GistJsonLimitExceeded;
     const parsed = try std.json.parseFromSlice(struct { id: []const u8 }, allocator, bytes, .{
         .ignore_unknown_fields = true,
         .duplicate_field_behavior = .@"error",
@@ -588,6 +696,11 @@ fn apiUrl(allocator: Allocator, request: ApiRequest) ![]u8 {
     try request.validate();
     return switch (request.operation) {
         .create => allocator.dupe(u8, "https://api.github.com/gists"),
+        .raw => |file| std.fmt.allocPrint(
+            allocator,
+            raw_origin ++ "/{s}/{s}/raw/{s}/{s}",
+            .{ file.owner, file.id, file.revision, file.filename },
+        ),
         .latest => |id| std.fmt.allocPrint(
             allocator,
             "https://api.github.com/gists/{s}/commits?per_page=1",
@@ -674,7 +787,7 @@ const Job = struct {
         };
         const payload: ?[]const u8 = switch (self.request.operation) {
             .create => |bytes| bytes,
-            .latest, .read => null,
+            .latest, .read, .raw => null,
         };
         var request = try client.request(if (payload == null) .GET else .POST, self.uri, .{
             .redirect_behavior = .unhandled,
@@ -716,13 +829,26 @@ const Job = struct {
         }
         if (response.head.content_encoding != .identity) return error.InvalidGistEncoding;
         var transfer: [4096]u8 = undefined;
-        const bytes = try response.reader(&transfer).allocRemaining(
-            self.allocator,
-            .limited(max_json_bytes),
-        );
+        const bytes = try receiveBody(self.allocator, response.reader(&transfer), self.request);
         self.response = .{ .allocator = self.allocator, .status = status, .body = bytes };
     }
 };
+
+// Stream raw bytes straight into the final, budgeted file allocation. An exact
+// length without an end-of-body check would silently accept an oversized reply.
+fn receiveBody(allocator: Allocator, reader: *Io.Reader, request: ApiRequest) ![]u8 {
+    if (request.operation != .raw) {
+        return reader.allocRemaining(allocator, .limited(request.budget_bytes)) catch |err|
+            if (err == error.StreamTooLong) error.GistJsonLimitExceeded else err;
+    }
+    reader.readSliceAll(request.operation.raw.destination) catch |err|
+        return if (err == error.EndOfStream) error.GistContentSizeMismatch else err;
+    _ = reader.peekByte() catch |err| switch (err) {
+        error.EndOfStream => return &.{},
+        else => return err,
+    };
+    return error.GistContentSizeMismatch;
+}
 
 const test_id = "0123456789abcdef0123456789abcdef";
 const test_revision = "0123456789abcdef0123456789abcdef01234567";
@@ -788,6 +914,53 @@ test "gist request admission excludes public controls paths duplicate fields and
         error.GistTextLimitExceeded,
         validateText(oversized, max_file_bytes),
     );
+}
+
+test "gist file count follows the complete REST manifest boundary" {
+    const allocator = std.testing.allocator;
+    for ([_]usize{ 17, max_files - 1, max_files, max_files + 1 }) |count| {
+        var output: Writer.Allocating = .init(allocator);
+        defer output.deinit();
+        const writer = &output.writer;
+        try writer.writeAll("{\"files\":{");
+        for (0..count) |index| {
+            if (index != 0) try writer.writeByte(',');
+            try writer.print("\"{d}.txt\":{{\"content\":\"x\"}}", .{index});
+        }
+        try writer.writeAll("}}");
+        if (count > max_files) {
+            try std.testing.expectError(
+                error.GistFileLimitExceeded,
+                parseCreate(allocator, output.written()),
+            );
+        } else {
+            var input = try parseCreate(allocator, output.written());
+            defer input.deinit();
+            try std.testing.expectEqual(count, input.value.files.map.count());
+        }
+    }
+}
+
+test "gist budget is explicit and independent of file size and encoded JSON limits" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    const key = "LEDGER_GIST_MAX_BYTES";
+    try std.testing.expectEqual(default_budget_bytes, try budgetFromEnvironment(&env));
+    for ([_][]const u8{ "", "0", "-1", "1_000", "+1", "xyz", "18446744073709551616" }) |bad| {
+        try env.put(key, bad);
+        try std.testing.expectError(error.InvalidGistBudget, budgetFromEnvironment(&env));
+    }
+    try env.put(key, "134217728");
+    try std.testing.expectEqual(128 * 1024 * 1024, try budgetFromEnvironment(&env));
+    try env.put(key, "1");
+    try std.testing.expectEqual(1, try budgetFromEnvironment(&env));
+    const allocator = std.testing.allocator;
+    const content = try allocator.alloc(u8, max_file_bytes + 1);
+    defer allocator.free(content);
+    @memset(content, 'x');
+    try validateText(content[0 .. max_file_bytes - 1], max_file_bytes);
+    try validateText(content[0..max_file_bytes], max_file_bytes);
+    try std.testing.expectError(error.GistTextLimitExceeded, validateText(content, max_file_bytes));
 }
 
 test "gist references retain explicit revision and reject alternate authorities" {
@@ -863,25 +1036,30 @@ test "gist request files admit exactly the JSON bound and name the excess" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const max_json_bytes = 8 * 1024 * 1024 + 1;
     const exact = try allocator.alloc(u8, max_json_bytes);
     defer allocator.free(exact);
     @memset(exact, ' ');
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "exact.json", .data = exact });
-    const bytes = try readRequest(std.testing.io, tmp.dir, allocator, "exact.json");
+    const bytes = try readRequest(std.testing.io, tmp.dir, allocator, "exact.json", max_json_bytes);
     defer allocator.free(bytes);
     try std.testing.expectEqual(max_json_bytes, bytes.len);
+    try std.testing.expectError(
+        error.GistJsonLimitExceeded,
+        readRequest(std.testing.io, tmp.dir, allocator, "exact.json", max_json_bytes - 1),
+    );
     const excess = try allocator.alloc(u8, max_json_bytes + 1);
     defer allocator.free(excess);
     @memset(excess, ' ');
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "excess.json", .data = excess });
     try std.testing.expectError(
         error.GistJsonLimitExceeded,
-        readRequest(std.testing.io, tmp.dir, allocator, "excess.json"),
+        readRequest(std.testing.io, tmp.dir, allocator, "excess.json", max_json_bytes),
     );
 }
 
 const MockReply = struct {
-    operation: enum { create, latest, revision },
+    operation: enum { create, latest, revision, raw },
     status: u16 = 200,
     body: []const u8 = "",
     fail: bool = false,
@@ -916,6 +1094,21 @@ const Mock = struct {
                 try std.testing.expect(value.operation == .latest);
                 try std.testing.expectEqualStrings(test_id, value.operation.latest);
             },
+            .raw => {
+                try std.testing.expect(value.operation == .raw);
+                try std.testing.expect(value.token == null);
+                const file = value.operation.raw;
+                try std.testing.expectEqualStrings(test_revision, &file.revision);
+                try std.testing.expectEqualStrings(test_id, file.id);
+                if (reply.status == 200 and !reply.fail) {
+                    var reader = Io.Reader.fixed(reply.body);
+                    return .{
+                        .allocator = allocator,
+                        .status = reply.status,
+                        .body = try receiveBody(allocator, &reader, value),
+                    };
+                }
+            },
             .revision => {
                 try std.testing.expect(value.operation == .read);
                 try std.testing.expectEqualStrings(test_id, value.operation.read.id);
@@ -930,6 +1123,150 @@ const Mock = struct {
         };
     }
 };
+
+fn testPartial(owner: []const u8, prefix: []const u8, size: usize) ![]u8 {
+    return std.json.Stringify.valueAlloc(std.testing.allocator, .{
+        .id = test_id,
+        .public = false,
+        .description = "handoff",
+        .truncated = false,
+        .owner = .{ .login = owner },
+        .files = .{ .@"handoff.md" = .{
+            .filename = "handoff.md",
+            .size = size,
+            .truncated = true,
+            .content = prefix,
+            .raw_url = "https://untrusted.invalid/do-not-fetch",
+        } },
+    }, .{});
+}
+
+test "gist verifies a large create from a pinned raw file and never repeats the post" {
+    const allocator = std.testing.allocator;
+    const content = try allocator.alloc(u8, 8 * 1024 * 1024 + 1);
+    defer allocator.free(content);
+    @memset(content, 'x');
+    const input_json = try std.json.Stringify.valueAlloc(allocator, .{
+        .description = "handoff",
+        .files = .{ .@"handoff.md" = File{ .content = content } },
+    }, .{});
+    defer allocator.free(input_json);
+    var input = try parseCreate(allocator, input_json);
+    defer input.deinit();
+    const manifest = try testPartial("owner", content[0..512], content.len);
+    defer allocator.free(manifest);
+    for ([_]bool{ true, false }) |matches| {
+        if (!matches) content[content.len - 1] = 'y';
+        var mock: Mock = .{ .replies = &.{
+            .{ .operation = .create, .status = 201, .body = manifest },
+            .{ .operation = .latest, .body = test_commits },
+            .{ .operation = .revision, .body = manifest },
+            .{ .operation = .raw, .body = content },
+        } };
+        var diagnostics: Diagnostics = .{};
+        const result = create(
+            allocator,
+            std.testing.io,
+            mock.transport(),
+            input.value,
+            "synthetic-token",
+            &diagnostics,
+        );
+        if (matches) {
+            var document = try result;
+            defer document.deinit();
+            const file = document.parsed.value.files.map.get("handoff.md").?;
+            try std.testing.expectEqualStrings(content, file.content);
+        } else try std.testing.expectError(error.GistCreatedButUnverified, result);
+        try std.testing.expectEqualStrings(test_id, diagnostics.gistId().?);
+        try std.testing.expectEqualStrings(test_revision, &diagnostics.revision.?);
+        try std.testing.expectEqual(@as(usize, 4), mock.calls);
+    }
+}
+
+test "gist refuses raw errors and mismatches without emitting partial contents" {
+    const allocator = std.testing.allocator;
+    const manifest = try testPartial("owner", "abc", 4);
+    defer allocator.free(manifest);
+    var env: std.process.Environ.Map = .init(allocator);
+    defer env.deinit();
+    const Case = struct { body: []const u8, status: u16 = 200, err: anyerror };
+    for ([_]Case{
+        .{ .body = "abc", .err = error.GistContentSizeMismatch },
+        .{ .body = "abcde", .err = error.GistContentSizeMismatch },
+        .{ .body = "xbcd", .err = error.GistContentMismatch },
+        .{ .body = "abc\xff", .err = error.InvalidGistText },
+        .{ .body = "abc\x00", .err = error.InvalidGistText },
+        .{ .body = "abcd", .status = 404, .err = error.GistNotFound },
+    }) |case| {
+        var mock: Mock = .{ .replies = &.{
+            .{ .operation = .revision, .body = manifest },
+            .{ .operation = .raw, .body = case.body, .status = case.status },
+        } };
+        var diagnostics: Diagnostics = .{};
+        var output: Writer.Allocating = .init(allocator);
+        defer output.deinit();
+        try std.testing.expectError(case.err, execute(
+            std.testing.io,
+            Io.Dir.cwd(),
+            allocator,
+            &env,
+            &.{ "read", "--gist", test_id, "--revision", test_revision },
+            mock.transport(),
+            &output.writer,
+            &diagnostics,
+        ));
+        try std.testing.expectEqual(@as(usize, 2), mock.calls);
+        try std.testing.expectEqual(@as(usize, 0), output.written().len);
+        try std.testing.expectEqualStrings(test_revision, &diagnostics.revision.?);
+    }
+}
+
+test "gist checks all declared sizes and path components before issuing any raw read" {
+    const allocator = std.testing.allocator;
+    const ref: Ref = .{ .id = test_id, .revision = test_revision };
+    const Case = struct { owner: []const u8, size: usize, err: anyerror };
+    for ([_]Case{
+        .{ .owner = "owner/../other", .size = 10, .err = error.InvalidGistUrl },
+        .{ .owner = "owner", .size = max_file_bytes + 1, .err = error.GistTextLimitExceeded },
+        .{ .owner = "owner", .size = 1, .err = error.GistContentSizeMismatch },
+    }) |case| {
+        const body = try testPartial(case.owner, "abc", case.size);
+        defer allocator.free(body);
+        var mock: Mock = .{ .replies = &.{.{ .operation = .revision, .body = body }} };
+        const result = read(allocator, std.testing.io, mock.transport(), ref, null, null);
+        try std.testing.expectError(case.err, result);
+        try std.testing.expectEqual(@as(usize, 1), mock.calls);
+    }
+    const mixed =
+        \\{"id":"0123456789abcdef0123456789abcdef","owner":{"login":"owner"},
+        \\"public":false,"truncated":false,"files":{
+        \\"handoff.md":{"filename":"handoff.md","truncated":true,"size":4096,"content":"x"},
+        \\"b.txt":{"filename":"b.txt","truncated":false,"size":1,"content":"y"}}}
+    ;
+    var content: [4096]u8 = @splat('x');
+    content[4095] = 'z';
+    for ([_]usize{ 4096, 4097, 4098 }) |budget| {
+        var mock: Mock = .{ .replies = &.{
+            .{ .operation = .revision, .body = mixed },
+            .{ .operation = .raw, .body = &content },
+        } };
+        var transport = mock.transport();
+        transport.budget_bytes = budget;
+        const result = read(allocator, std.testing.io, transport, ref, null, null);
+        if (budget < 4097) {
+            try std.testing.expectError(error.GistTextLimitExceeded, result);
+            try std.testing.expectEqual(@as(usize, 1), mock.calls);
+        } else {
+            var doc = try result;
+            defer doc.deinit();
+            const files = doc.parsed.value.files.map;
+            try std.testing.expectEqualStrings(&content, files.get("handoff.md").?.content);
+            try std.testing.expectEqualStrings("y", files.get("b.txt").?.content);
+            try std.testing.expectEqual(@as(usize, 2), mock.calls);
+        }
+    }
+}
 
 test "gist create verifies secret content with an immutable read before success" {
     const allocator = std.testing.allocator;
@@ -1167,9 +1504,11 @@ const HttpFixture = struct {
         const self: *HttpFixture = @ptrCast(@alignCast(context));
         const canonical = try apiUrl(allocator, value);
         defer allocator.free(canonical);
-        var buffer: [256]u8 = undefined;
+        const origin = if (value.operation == .raw) raw_origin else "https://api.github.com";
+        try std.testing.expect(std.mem.startsWith(u8, canonical, origin));
+        var buffer: [512]u8 = undefined;
         const url = try std.fmt.bufPrint(&buffer, "http://127.0.0.1:{d}{s}", .{
-            self.server.socket.address.getPort(), canonical["https://api.github.com".len..],
+            self.server.socket.address.getPort(), canonical[origin.len..],
         });
         return Http.exchangeAt(allocator, io, value, try std.Uri.parse(url), 1_000);
     }
@@ -1193,19 +1532,21 @@ const HttpFixture = struct {
                 .create => "/gists",
                 .latest => "/gists/" ++ test_id ++ "/commits?per_page=1",
                 .revision => "/gists/" ++ test_id ++ "/" ++ test_revision,
+                .raw => "/owner/" ++ test_id ++ "/raw/" ++ test_revision ++ "/handoff.md",
             };
             try std.testing.expectEqualStrings(target, incoming.head.target);
             var headers = incoming.iterateHeaders();
+            const auth = if (reply.operation == .raw) null else self.authorization;
             var authorization_count: usize = 0;
             while (headers.next()) |header| {
                 if (std.ascii.eqlIgnoreCase(header.name, "authorization")) {
                     authorization_count += 1;
-                    const expected = self.authorization orelse return error.UnexpectedAuthorization;
+                    const expected = auth orelse return error.UnexpectedAuthorization;
                     try std.testing.expectEqualStrings(expected, header.value);
                 }
             }
             try std.testing.expectEqual(
-                @as(usize, if (self.authorization == null) 0 else 1),
+                @as(usize, if (auth == null) 0 else 1),
                 authorization_count,
             );
             const body_reader = incoming.server.reader.bodyReader(
@@ -1215,7 +1556,7 @@ const HttpFixture = struct {
             );
             const payload = try body_reader.allocRemaining(
                 std.testing.allocator,
-                .limited(max_json_bytes),
+                .limited(default_budget_bytes),
             );
             defer std.testing.allocator.free(payload);
             if (reply.operation == .create) {
@@ -1242,6 +1583,38 @@ const HttpFixture = struct {
         }
     }
 };
+
+test "native HTTP authenticates only the API and streams a revision-pinned raw file" {
+    const allocator = std.testing.allocator;
+    const content = try allocator.alloc(u8, 1024 * 1024 + 37);
+    defer allocator.free(content);
+    @memset(content, 'x');
+    content[content.len - 1] = 'z';
+    const manifest = try testPartial("owner", content[0..1024], content.len);
+    defer allocator.free(manifest);
+    var fixture = try HttpFixture.open(&.{
+        .{ .operation = .latest, .body = test_commits },
+        .{ .operation = .revision, .body = manifest },
+        .{ .operation = .raw, .body = content },
+    });
+    defer fixture.server.deinit(std.testing.io);
+    var worker = try std.testing.io.concurrent(HttpFixture.serve, .{&fixture});
+    defer _ = worker.cancel(std.testing.io) catch null;
+    var document = try read(
+        allocator,
+        std.testing.io,
+        fixture.transport(),
+        .{ .id = test_id },
+        "synthetic-token",
+        null,
+    );
+    defer document.deinit();
+    try worker.await(std.testing.io);
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls.load(.monotonic));
+    const file = document.parsed.value.files.map.get("handoff.md").?;
+    try std.testing.expectEqualStrings(content, file.content);
+    try std.testing.expectEqualStrings(test_revision, &document.revision);
+}
 
 test "native HTTP creates secret payload and reads exact revision without external commands" {
     const allocator = std.testing.allocator;
