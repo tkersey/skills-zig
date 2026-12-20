@@ -2092,8 +2092,19 @@ fn runIndex(
 ) !void {
     if (options.format != .json) return error.UnsupportedNativeFormat;
     const source = options.source orelse .codex;
-    const root = try resolveSourceRootAlloc(allocator, options, source, io, dir);
-    defer allocator.free(root);
+    const use_agy = source == .antigravity and
+        options.root == null and options.antigravity_brains == null;
+    var agy_roots = if (use_agy)
+        try antigravity_native.resolveRootsAlloc(allocator, options.environment, io, dir)
+    else
+        null;
+    defer if (agy_roots) |*roots| roots.deinit(allocator);
+    const owned_root = if (agy_roots == null)
+        try resolveSourceRootAlloc(allocator, options, source, io, dir)
+    else
+        null;
+    defer if (owned_root) |path| allocator.free(path);
+    const root = if (agy_roots) |roots| roots.display_root else owned_root.?;
     const action = options.action orelse "build";
     if (!std.mem.eql(u8, action, "build") and
         !std.mem.eql(u8, action, "refresh") and
@@ -2101,7 +2112,9 @@ fn runIndex(
     {
         return error.UnknownIndexAction;
     }
-    var paths = try resolveTargetPaths(allocator, io, dir, options, false);
+    var target_options = options;
+    if (agy_roots) |roots| target_options.antigravity_brains = roots.brain_roots;
+    var paths = try resolveTargetPaths(allocator, io, dir, target_options, false);
     defer freePaths(allocator, &paths);
     var total_bytes: u64 = 0;
     var newest_mtime_ns: i128 = 0;

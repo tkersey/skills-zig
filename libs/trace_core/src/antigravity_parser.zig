@@ -331,7 +331,6 @@ pub const AntigravityParser = struct {
         }
         try self.applyDiscoveryAndLineage(io, layout, transcript_bytes_read, header_unreadable);
         try self.applyDerivedCwd();
-        try self.backfillMetadata();
         self.trace.session.token_usage_observation_count = self.token_observation_count;
         try self.applySpawnCounts();
         if (!self.summary) {
@@ -342,6 +341,7 @@ pub const AntigravityParser = struct {
         }
         self.session_summer.applySession(&self.trace.session);
         try self.turns.finish(io, source_mtime_ns);
+        try self.backfillMetadata();
         try self.tools.finish();
     }
 
@@ -3474,4 +3474,32 @@ test "post-error inferred tools survive max_tools until retry folding or flush" 
     defer nr1.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), nr1.tools.items.len);
     try std.testing.expectEqualStrings("step-1:call-0", nr1.tools.items[0].call_id.?);
+}
+
+test "EOF-flushed post-error inferred tools receive backfilled session_id and cwd" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "99000000-0000-4000-8000-000000000001";
+    const path = "brain/" ++ id ++ "/.system_generated/logs/transcript_full.jsonl";
+    try tmp.dir.createDirPath(io, "brain/" ++ id ++ "/.system_generated/logs");
+    const body =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"go\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"invoke_subagent\",\"args\":{}}]}\n" ++
+        spawn_result ++ "\n" ++
+        "{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"ERROR\",\"error\":\"transient\"}\n" ++
+        "{\"step_index\":5,\"source\":\"SYSTEM\",\"type\":\"GENERIC\"," ++
+        "\"status\":\"DONE\",\"content\":\"late\"}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = body });
+    var trace = try core.parseSessionTrace(io, tmp.dir, allocator, path, .{});
+    defer trace.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), trace.tools.items.len);
+    const eof_tool = trace.tools.items[1];
+    try std.testing.expectEqualStrings("step-5:inferred", eof_tool.call_id.?);
+    try std.testing.expectEqualStrings(id, eof_tool.session_id.?);
+    try std.testing.expectEqualStrings("/work/project", eof_tool.cwd.?);
 }

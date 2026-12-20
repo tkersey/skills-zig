@@ -1852,8 +1852,7 @@ fn rootTailRole(root: []const u8, role: DirRole) DirRole {
     if (isSystemGeneratedDir(root, "")) return .system_generated;
     const tail = lastThreeComponents(root, "");
     if (isUuid(tail.last orelse return .unrestricted) and
-        (role == .conv_root or role == .brain_root or
-            std.mem.eql(u8, tail.prev orelse "", "brain"))) return .conv_root;
+        (role == .conv_root or std.mem.eql(u8, tail.prev orelse "", "brain"))) return .conv_root;
     return .unrestricted;
 }
 
@@ -6159,4 +6158,20 @@ test "speculative brain probe treats mode 0444 outside-root target as unreadable
     defer native.freePaths(a, &got);
     try std.testing.expectEqual(@as(usize, 1), got.items.len);
     try std.testing.expectEqualStrings("codex/session.jsonl", got.items[0]);
+}
+
+test "UUID-named symlink alias to brain root is admitted consistently" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id1 = "f4000000-0000-4000-8000-000000000001";
+    const id2 = "f4000000-0000-4000-8000-000000000002";
+    const sfx = "/.system_generated/logs/transcript_full.jsonl";
+    try writeEmptyRow(io, tmp.dir, "app/brain/" ++ id1 ++ sfx);
+    try tmp.dir.createDirPath(io, "exports");
+    try tmp.dir.symLink(io, "../app/brain", "exports/" ++ id2, .{});
+    var got = try collectPrunedJsonlPaths(a, io, tmp.dir, "exports/" ++ id2, true, .auto, 16, 64);
+    defer native.freePaths(a, &got);
+    try std.testing.expectEqual(@as(usize, 1), got.items.len);
 }

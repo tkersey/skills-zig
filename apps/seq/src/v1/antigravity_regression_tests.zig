@@ -1512,3 +1512,61 @@ test "direct antigravity session-id misses stay isolated from unreadable sibling
         native.resolveTargetPaths(allocator, testing.io, tmp.dir, opts, true),
     );
 }
+
+test "seq index --source antigravity resolves default roots once per invocation" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sfx = "/.system_generated/logs/transcript_full.jsonl";
+    try writeFixtureFile(tmp.dir, "home/.gemini/antigravity/brain/" ++ root_id ++ sfx, fx_root);
+    try writeFixtureFile(tmp.dir, "staged/brain/" ++ worker_id ++ sfx, fx_worker);
+    const home = try tmp.dir.realPathFileAlloc(testing.io, "home", allocator);
+    defer allocator.free(home);
+    const cli_target = try std.fs.path.join(allocator, &.{ home, ".gemini", "antigravity-cli" });
+    defer allocator.free(cli_target);
+    const staged = try tmp.dir.realPathFileAlloc(testing.io, "staged", allocator);
+    defer allocator.free(staged);
+    const Hook = struct {
+        var armed: bool = false;
+        var dst: []const u8 = "";
+        var src: []const u8 = "";
+
+        fn statFile(
+            ud: ?*anyopaque,
+            dir: std.Io.Dir,
+            sub_path: []const u8,
+            opts: std.Io.Dir.StatFileOptions,
+        ) std.Io.Dir.StatFileError!std.Io.File.Stat {
+            const res = testing.io.vtable.dirStatFile(ud, dir, sub_path, opts);
+            if (armed and std.mem.eql(u8, sub_path, "antigravity-cli")) {
+                armed = false;
+                std.Io.Dir.cwd().symLink(testing.io, src, dst, .{}) catch |err| {
+                    std.debug.panic("create cli symlink: {t}", .{err});
+                };
+            }
+            return res;
+        }
+    };
+    Hook.armed = true;
+    Hook.dst = cli_target;
+    Hook.src = staged;
+    var vt = testing.io.vtable.*;
+    vt.dirStatFile = Hook.statFile;
+    const hooked_io: std.Io = .{ .userdata = testing.io.userdata, .vtable = &vt };
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", home);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const rc = try native.run(
+        allocator,
+        &env,
+        .index,
+        &.{ "--source", "antigravity", "--format", "json" },
+        &out.writer,
+        hooked_io,
+        tmp.dir,
+        null,
+    );
+    try testing.expectEqual(@as(u8, 0), rc);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\"files\":1,") != null);
+}
