@@ -52,6 +52,7 @@ pub const PathIdentity = struct {
     canonical_layout: bool = false,
 
     pub fn read(path: []const u8) PathIdentity {
+        if (path.len == 0 or std.fs.path.isSep(path[path.len - 1])) return .{};
         const name = std.fs.path.basename(path);
         const stem = stripTranscriptExtension(name) orelse return .{};
         if (std.mem.eql(u8, stem, "transcript_full") or std.mem.eql(u8, stem, "transcript")) {
@@ -4500,5 +4501,48 @@ test "losing an annotation during open preserves its observed mtime" {
         try std.testing.expectEqual(.unreadable, facts.annotation_state);
         try std.testing.expectEqual(stat.mtime.nanoseconds, facts.annotation_mtime_ns.?);
         try std.testing.expectEqual(0, facts.annotation_bytes);
+    }
+}
+
+test "trailing path separators reject canonical and standalone transcript paths consistently" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "66000000-0000-4000-8000-000000000021";
+    const logs = "brain/" ++ id ++ "/.system_generated/logs";
+    try tmp.dir.createDirPath(io, logs);
+    const body = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"ok\"}\n";
+    const block: u24 = body.len * 8 + 1;
+    const zst_frame = "\x28\xb5\x2f\xfd" ++ [_]u8{ 0x20, body.len } ++
+        [_]u8{ @truncate(block), @truncate(block >> 8), @truncate(block >> 16) } ++ body;
+    for (transcript_variants) |name| {
+        const sub = try std.fs.path.join(allocator, &.{ logs, name });
+        defer allocator.free(sub);
+        const data: []const u8 = if (std.mem.endsWith(u8, name, ".zst")) zst_frame else body;
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = data });
+        for ([_][]const u8{ "/", "//" }) |slash| {
+            const bad = try std.mem.concat(allocator, u8, &.{ sub, slash });
+            defer allocator.free(bad);
+            const pid = PathIdentity.read(bad);
+            try std.testing.expect(!pid.canonical_layout);
+            try std.testing.expect(!pid.is_compressed);
+            try std.testing.expect(pid.conversation_id == null);
+            try std.testing.expectError(
+                error.NotDir,
+                openTranscriptFileTracked(io, tmp.dir, bad, null),
+            );
+            try std.testing.expectError(
+                error.NotDir,
+                core.parseSessionTrace(io, tmp.dir, allocator, bad, .{}),
+            );
+        }
+    }
+    for ([_][]const u8{ id ++ ".jsonl/", id ++ ".jsonl.zst/", id ++ ".jsonl.zst//" }) |bad| {
+        const pid = PathIdentity.read(bad);
+        try std.testing.expect(!pid.canonical_layout);
+        try std.testing.expect(!pid.is_compressed);
+        try std.testing.expect(pid.conversation_id == null);
     }
 }
