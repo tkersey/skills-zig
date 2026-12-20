@@ -273,9 +273,11 @@ ledger migrate-segmented \
 
 For a conditional append, put `"expected_revision_param": "revision"` on the
 `compare-and-append` effect. A `digest` parameter requires an existing slot at
-that revision. From Ledger 1.11, a `string` parameter also accepts the exact
-value `absent` for a first append. Declare it optional without a default if
-other operations need to run without it. The append still requires a value.
+that revision and retains support for digest defaults. From Ledger 1.11, a
+`string` parameter accepts either the current digest or the exact value `absent`
+for a first append. Ledger rejects any default on this string parameter.
+You can declare the string optional for other operations. Supply it explicitly
+on every append that uses it.
 
 Pass `--param revision=absent` for a missing slot or
 `--param revision=sha256:…` for the revision you inspected. A projection can
@@ -284,9 +286,11 @@ report the digest of empty bytes for a missing log. Use the selected slot's
 Keep the store, definition and input fixed with that decision.
 
 Ledger checks the expectation after recovery and protects the slot and binding
-through publication. A mismatch refuses this append even when recovery published
-an earlier write. On a conflict, inspect the resulting state before deciding
-again. Never attach a newer revision to a stale decision.
+through publication. Concurrent writers to the same store can receive `LockBusy`.
+A mismatch refuses this append. Recovery of an earlier write or creation of a
+coordination file can still result in `storage_mutated: true`. On a conflict,
+inspect the resulting state before deciding again. Never attach a newer
+revision to a stale decision.
 
 Segmented event-log slots use 64 MiB event segments, resumable checkpoints,
 and an explicit atomic migration. Ordinary replay reads only the checkpoint and
