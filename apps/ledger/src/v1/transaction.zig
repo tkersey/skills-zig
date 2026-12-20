@@ -292,11 +292,13 @@ const TransactionPaths = struct {
     revisions: []u8,
     storage_mutated: bool = false,
 
+    const Purpose = enum { recovery, publication, publication_with_revisions };
+
     fn init(
         scope: *storage_root.Scope,
         allocator: std.mem.Allocator,
         repo_root: []const u8,
-        operation: ?*const storage.Operation,
+        purpose: Purpose,
     ) !TransactionPaths {
         const ledger_root = try std.fs.path.join(
             allocator,
@@ -331,7 +333,7 @@ const TransactionPaths = struct {
             &.{ ledger_root, ".revisions" },
         );
         errdefer allocator.free(initialized.revisions);
-        initialized.ensure(scope, allocator, repo_root, operation) catch |err| {
+        initialized.ensure(scope, allocator, repo_root, purpose) catch |err| {
             if (initialized.storage_mutated)
                 markStorageMutated(scope)
             else
@@ -346,13 +348,13 @@ const TransactionPaths = struct {
         scope: *storage_root.Scope,
         allocator: std.mem.Allocator,
         repo_root: []const u8,
-        operation: ?*const storage.Operation,
+        purpose: Purpose,
     ) !void {
-        const revisions = if (operation) |op| operationNeedsRevisionArchive(op) else false;
-        try ensureTransactionDirectories(scope, self, revisions);
+        const publishes = purpose != .recovery;
+        try ensureTransactionDirectories(scope, self, purpose == .publication_with_revisions);
         // Recovery alone can already be inside a preparation workspace. Only
         // publishers need exclusion from the final pending check through commit.
-        if (operation != null and try managedStore(scope, allocator, repo_root)) {
+        if (publishes and try managedStore(scope, allocator, repo_root)) {
             const workspace = try std.fs.path.join(
                 allocator,
                 &.{ self.ledger_root, preparation_work.workspace_path },
@@ -367,7 +369,7 @@ const TransactionPaths = struct {
         }
         errdefer if (self.guard) |guard| guard.close(self.io);
         try self.recover(scope, allocator);
-        if (operation != null and self.guard == null) {
+        if (publishes and self.guard == null) {
             self.guard = try self.lockRecoveredRepository(scope, allocator);
         }
         try durable_store.ensureNoPendingTransactions(scope.fs, allocator, self.transactions);
@@ -484,10 +486,33 @@ pub fn recoverRepositoryTransactions(
     allocator: std.mem.Allocator,
     repo_root: []const u8,
 ) !bool {
-    var paths = try TransactionPaths.init(scope, allocator, repo_root, null);
+    var paths = try TransactionPaths.init(scope, allocator, repo_root, .recovery);
     defer paths.deinit(allocator);
     return paths.storage_mutated;
 }
+
+// Startup recovery for a publisher that commits outside transact. Other
+// publishers to this store stay excluded from its pending check until deinit.
+pub const Publication = struct {
+    paths: TransactionPaths,
+
+    pub fn begin(
+        scope: *storage_root.Scope,
+        allocator: std.mem.Allocator,
+        repo_root: []const u8,
+    ) !Publication {
+        return .{ .paths = try TransactionPaths.init(scope, allocator, repo_root, .publication) };
+    }
+
+    pub fn storageMutated(self: *const Publication) bool {
+        return self.paths.storage_mutated;
+    }
+
+    pub fn deinit(self: *Publication, allocator: std.mem.Allocator) void {
+        self.paths.deinit(allocator);
+        self.* = undefined;
+    }
+};
 
 test "managed publication excludes repository writes and native preparation after startup" {
     const allocator = std.testing.allocator;
@@ -511,9 +536,8 @@ test "managed publication excludes repository writes and native preparation afte
         plans.execute(null, "bind-existing", &.{}, &parameters),
     );
     try std.testing.expectEqual(@as(?bool, true), lastMutationState(&scope));
-    const append = plans.storage_plan.findOperation("append").?;
     {
-        var held = try TransactionPaths.init(&managed, allocator, ".", append);
+        var held = try TransactionPaths.init(&managed, allocator, ".", .publication);
         defer held.deinit(allocator);
         try std.testing.expect(!held.storage_mutated);
         try std.testing.expectError(error.LockBusy, plans.execute(
@@ -552,19 +576,18 @@ test "ordinary publication holds only its repository recovery lock after the pen
     var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
     var plans = try TransactionTestPlans.init(&scope, basic_event_definition, "append.json");
     defer plans.deinit();
-    const append = plans.storage_plan.findOperation("append").?;
     var other = std.testing.tmpDir(.{});
     defer other.cleanup();
     const root = try other.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(root);
     {
-        var held = try TransactionPaths.init(&scope, allocator, plans.repo_root, append);
+        var held = try TransactionPaths.init(&scope, allocator, plans.repo_root, .publication);
         defer held.deinit(allocator);
         try std.testing.expectError(
             error.LockBusy,
             durable_store.recoverAndCompactTransactions(scope.fs, allocator, held.transactions),
         );
-        var independent = try TransactionPaths.init(&scope, allocator, root, append);
+        var independent = try TransactionPaths.init(&scope, allocator, root, .publication);
         defer independent.deinit(allocator);
         try std.testing.expectError(error.FileNotFound, plans.repo_tmp.dir.statFile(
             io,
@@ -573,6 +596,50 @@ test "ordinary publication holds only its repository recovery lock after the pen
         ));
     }
     try std.testing.expect(!try recoverRepositoryTransactions(&scope, allocator, plans.repo_root));
+}
+
+test "a publisher outside transact shares the publication exclusion of its store" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
+    var plans = try TransactionTestPlans.init(&scope, plain_event_definition, "protocol.json");
+    defer plans.deinit();
+    var parameters = try plans.bind(&.{});
+    defer parameters.deinit(allocator);
+    try plans.repo_tmp.dir.writeFile(io, .{
+        .sub_path = storage_root.marker_name,
+        .data = "{\"schema\":\"ledger-storage-root/v1\",\"store_id\":\"managed\"}",
+    });
+    var other = std.testing.tmpDir(.{});
+    defer other.cleanup();
+    const root = try other.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    {
+        var publication = try Publication.begin(&scope, allocator, plans.repo_root);
+        defer publication.deinit(allocator);
+        try std.testing.expect(publication.storageMutated());
+        try std.testing.expectError(error.LockBusy, plans.execute(
+            null,
+            "append",
+            &.{.{ .name = "request", .bytes = plain_event_request }},
+            &parameters,
+        ));
+        // An ordinary store stays independent and holds its own recovery lock.
+        var independent = try Publication.begin(&scope, allocator, root);
+        defer independent.deinit(allocator);
+        try std.testing.expectError(error.LockBusy, durable_store.recoverAndCompactTransactions(
+            scope.fs,
+            allocator,
+            independent.paths.transactions,
+        ));
+    }
+    // A transaction past its pending check refuses a later publisher's startup.
+    var held = try TransactionPaths.init(&scope, allocator, plans.repo_root, .publication);
+    defer held.deinit(allocator);
+    try std.testing.expectError(
+        error.LockBusy,
+        Publication.begin(&scope, allocator, plans.repo_root),
+    );
 }
 
 test "startup recovery exposes control path mutations to its caller" {
@@ -632,7 +699,7 @@ fn runStartupRecoveryWorker(context: *StartupRecoveryWorker) void {
         scope,
         std.heap.smp_allocator,
         context.repo_root,
-        null,
+        .recovery,
     ) catch |err| {
         context.result = err;
         return;
@@ -713,7 +780,7 @@ test "known recovery mutation survives later commit uncertainty" {
         scope,
         allocator,
         root,
-        null,
+        .recovery,
     );
     defer paths.deinit(allocator);
     scope.mutation_state = true;
@@ -784,7 +851,7 @@ test "created control paths survive later recovery uncertainty" {
             scope,
             allocator,
             root,
-            null,
+            .recovery,
         ),
     );
     try std.testing.expect(lastMutationState(scope).?);
@@ -827,7 +894,7 @@ test "failed control path creation remains uncertain" {
             scope,
             allocator,
             root,
-            null,
+            .recovery,
         ),
     );
     try std.testing.expectEqual(
@@ -888,7 +955,8 @@ fn transactValidated(
     transaction_generated: []const protocol.GeneratedOutput,
 ) !Result {
     scope.mutation_state = null;
-    var paths = try TransactionPaths.init(scope, allocator, repo_root, operation);
+    const purpose = publicationPurpose(operation);
+    var paths = try TransactionPaths.init(scope, allocator, repo_root, purpose);
     defer paths.deinit(allocator);
     scope.mutation_state = paths.storage_mutated;
     var archive = try definition_archive.prepare(
@@ -1122,11 +1190,11 @@ fn rejectSegmentedRebindOperation(
     }
 }
 
-fn operationNeedsRevisionArchive(operation: *const storage.Operation) bool {
+fn publicationPurpose(operation: *const storage.Operation) TransactionPaths.Purpose {
     for (operation.effects) |effect| {
-        if (effect.kind == .compare_replace) return true;
+        if (effect.kind == .compare_replace) return .publication_with_revisions;
     }
-    return false;
+    return .publication;
 }
 
 fn bindExisting(
@@ -1144,7 +1212,8 @@ fn bindExisting(
     parameters: *const definition_core.parameters.Bindings,
 ) !Result {
     scope.mutation_state = null;
-    var paths = try TransactionPaths.init(scope, allocator, repo_root, operation);
+    // A binding operation holds only binding effects, which archive no revision.
+    var paths = try TransactionPaths.init(scope, allocator, repo_root, .publication);
     defer paths.deinit(allocator);
     scope.mutation_state = paths.storage_mutated;
     var archive = try definition_archive.prepare(

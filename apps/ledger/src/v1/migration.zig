@@ -49,11 +49,11 @@ pub fn execute(
     )) {
         return error.DefinitionClosureDigestMismatch;
     }
-    if (try transaction.recoverRepositoryTransactions(
-        scope,
-        allocator,
-        repo_root,
-    )) transaction.markStorageMutated(scope);
+    // Both commit routes publish to the bound log. Exclude its other publishers
+    // from this pending check until return, as an ordinary transaction does.
+    var publication = try transaction.Publication.begin(scope, allocator, repo_root);
+    defer publication.deinit(allocator);
+    if (publication.storageMutated()) transaction.markStorageMutated(scope);
     var resolved = try storage.resolve(allocator, storage_plan, parameters);
     defer resolved.deinit(allocator);
     const event_plan = event_protocol orelse
