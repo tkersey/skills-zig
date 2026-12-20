@@ -1392,6 +1392,14 @@ const flow_files = embedTree("workflow/", &.{
     flow_run ++ "journal.jsonl",
 });
 const flow_journal = flow_files[5];
+const workflow_worker_id = root_f ++ "/workflows/wf_0001/agent-c1c2c3c4c5c600002";
+const resumed_worker_id = root_f ++ "/agent-c1c2c3c4c5c600002";
+// Claude Code continues a workflow worker resumed after its run in a direct transcript
+// whose first record links into the workflow transcript; both carry one agent ID.
+const resumed_files = flow_files ++ embedTree("workflow/", &.{
+    flow_base ++ root_f ++ "/subagents/agent-c1c2c3c4c5c600002.jsonl",
+    flow_base ++ root_f ++ "/subagents/agent-c1c2c3c4c5c600002.meta.json",
+});
 
 const FlowCorpus = struct {
     paths: std.ArrayList([]u8),
@@ -1457,10 +1465,83 @@ test "workflow: Claude corpus discovery excludes the journal and reads every tra
     const root_argv = [_][]const u8{ "--root", projects, "--format", "json" };
     const sessions = try runNative(&environment, .sessions, &root_argv);
     defer allocator.free(sessions);
-    const workflow_worker = "\"session_id\":\"" ++ root_f ++ "/agent-c1c2c3c4c5c600002\"";
+    const workflow_worker = "\"session_id\":\"" ++ workflow_worker_id ++ "\"";
     try testing.expect(std.mem.indexOf(u8, sessions, workflow_worker) != null);
     try testing.expectEqual(@as(usize, 3), std.mem.count(u8, sessions, "\"session_id\":"));
     try testing.expect(std.mem.indexOf(u8, sessions, "journal.jsonl") == null);
+}
+
+test "workflow: a resumed worker and its workflow transcript keep distinct identities" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try support.writeTree(tmp.dir, &resumed_files);
+    const projects = try tmp.dir.realPathFileAlloc(testing.io, "projects", allocator);
+    defer allocator.free(projects);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const argv = [_][]const u8{ "--root", projects, "--format", "json" };
+    const output = try runNative(&environment, .sessions, &argv);
+    defer allocator.free(output);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, output, .{});
+    defer parsed.deinit();
+    const rows = parsed.value.array.items;
+    const workers = [_][]const u8{
+        root_f ++ "/agent-c1c2c3c4c5c600001",
+        workflow_worker_id,
+        resumed_worker_id,
+    };
+    try testing.expectEqual(workers.len + 1, rows.len);
+    for (rows) |row| try testing.expect(!row.object.get("lineage_conflict").?.bool);
+    for (workers) |id| {
+        var matches: usize = 0;
+        for (rows) |row| {
+            if (!std.mem.eql(u8, row.object.get("session_id").?.string, id)) continue;
+            matches += 1;
+            const parent = row.object.get("control_parent_session_id").?.string;
+            try testing.expectEqualStrings(root_f, parent);
+        }
+        try testing.expectEqual(@as(usize, 1), matches);
+    }
+}
+
+test "workflow: every member of a Claude family reads its workflow workers" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try support.writeTree(tmp.dir, &resumed_files);
+    const members = [_]usize{ 0, 1, 3, 6 };
+    var family: [members.len][]const u8 = undefined;
+    for (members, &family) |index, *path| path.* = resumed_files[index].path;
+    for (family) |selected| try expectFamily(tmp.dir, selected, &family, 1);
+}
+
+test "workflow: worker session IDs resolve to their own transcripts" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try support.writeTree(tmp.dir, &resumed_files);
+    const config = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(config);
+    const projects = try std.fs.path.join(allocator, &.{ config, "projects" });
+    defer allocator.free(projects);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    try environment.put("CLAUDE_CONFIG_DIR", config);
+    const Case = struct { session_id: []const u8, expected: []const u8 };
+    const cases = [_]Case{
+        .{ .session_id = workflow_worker_id, .expected = resumed_files[3].path },
+        .{ .session_id = resumed_worker_id, .expected = resumed_files[6].path },
+    };
+    for (cases) |case| {
+        const selections = [_]native.Options{
+            .{ .root = projects, .session_id = case.session_id },
+            .{ .source = .claude_code, .environment = &environment, .session_id = case.session_id },
+        };
+        for (selections) |options| {
+            var corpus = try FlowCorpus.resolve(options);
+            defer corpus.deinit();
+            try testing.expectEqual(@as(usize, 1), corpus.paths.items.len);
+            try testing.expect(corpus.has(case.expected));
+        }
+    }
 }
 
 test "workflow: an explicit journal path and other unclassifiable files still fail" {
