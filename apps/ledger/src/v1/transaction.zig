@@ -374,7 +374,14 @@ const TransactionPaths = struct {
         try self.recover(scope, allocator);
         // The root marker lies outside this control directory and can differ
         // between two publishers, so it cannot choose their common exclusion.
-        if (publishes) self.recovery_lock = try self.lockRecoveredRepository(scope, allocator);
+        if (publishes) {
+            const path = try std.fs.path.join(
+                allocator,
+                &.{ self.transactions, recovery_lock_name },
+            );
+            defer allocator.free(path);
+            self.recovery_lock = try lockRecoveredRepository(self.io, scope.fs.directory(), path);
+        }
         try durable_store.ensureNoPendingTransactions(scope.fs, allocator, self.transactions);
     }
 
@@ -402,26 +409,6 @@ const TransactionPaths = struct {
             else => return err,
         };
         return true;
-    }
-
-    // Reacquire the lock that startup recovery released before checking pending
-    // work. Every publisher of this control directory holds it through commit.
-    fn lockRecoveredRepository(
-        self: *const TransactionPaths,
-        scope: *storage_root.Scope,
-        allocator: std.mem.Allocator,
-    ) !std.Io.File {
-        const path = try std.fs.path.join(allocator, &.{ self.transactions, ".recovery.advisory" });
-        defer allocator.free(path);
-        return scope.fs.directory().openFile(self.io, path, .{
-            .allow_directory = false,
-            .follow_symlinks = false,
-            .lock = .exclusive,
-            .lock_nonblocking = true,
-        }) catch |err| switch (err) {
-            error.WouldBlock => return error.LockBusy,
-            else => return err,
-        };
     }
 
     fn recover(
@@ -484,6 +471,57 @@ const TransactionPaths = struct {
         self.* = undefined;
     }
 };
+
+const recovery_lock_name = ".recovery.advisory";
+
+// Every publisher holds the recovery lock from its final pending check through commit.
+fn lockRecoveredRepository(io: std.Io, dir: std.Io.Dir, path: []const u8) !std.Io.File {
+    return dir.openFile(io, path, .{
+        .allow_directory = false,
+        .follow_symlinks = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    }) catch |err| switch (err) {
+        error.WouldBlock => return error.LockBusy,
+        else => return err,
+    };
+}
+
+// The workspace already holds the preparation guard. A fresh target may never
+// have run recovery, so create only the missing coordination resources.
+pub fn lockPreparationPublication(workspace: *const preparation_work.Workspace) !std.Io.File {
+    const scope = workspace.scope;
+    const fs = scope.fs;
+    var created = false;
+    defer if (created) markStorageMutated(scope);
+    durable_store.ensureDirectoryPathNoSymlinksObserved(fs, ".transactions", &created) catch |err| {
+        markStorageMutationUnknown(scope);
+        return err;
+    };
+    const dir = try fs.directory().openDir(fs.io, ".transactions", .{ .follow_symlinks = false });
+    defer dir.close(fs.io);
+    const file = dir.createFile(fs.io, recovery_lock_name, .{
+        .exclusive = true,
+        .read = true,
+        .truncate = false,
+    }) catch |err| switch (err) {
+        error.PathAlreadyExists => {
+            const stat = try dir.statFile(fs.io, recovery_lock_name, .{ .follow_symlinks = false });
+            if (stat.kind == .sym_link) return error.SymlinkComponent;
+            if (stat.kind != .file) return error.NotFile;
+            return lockRecoveredRepository(fs.io, dir, recovery_lock_name);
+        },
+        else => {
+            markStorageMutationUnknown(scope);
+            return err;
+        },
+    };
+    // A competing opener can win the lock even when we created the file.
+    created = true;
+    errdefer file.close(fs.io);
+    if (!try file.tryLock(fs.io, .exclusive)) return error.LockBusy;
+    return file;
+}
 
 const StartupRecoveryWorker = struct {
     scope: *storage_root.Scope,
@@ -640,6 +678,84 @@ test "marked and unmarked publishers of one control directory share its recovery
         error.LockBusy,
         durable_store.recoverAndCompactTransactions(scope.fs, allocator, unmarked.transactions),
     );
+}
+
+test "first preparation holds the native recovery lock and reports its creation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scope = storage_root.Scope.init(.anchored(io, tmp.dir));
+    var workspace = try preparation_work.Workspace.acquire(&scope, allocator);
+    defer workspace.deinit();
+    resetMutationState(&scope);
+    {
+        const lock = try lockPreparationPublication(&workspace);
+        defer lock.close(io);
+        try std.testing.expectEqual(@as(?bool, true), lastMutationState(&scope));
+        try std.testing.expectError(
+            error.LockBusy,
+            durable_store.recoverAndCompactTransactions(scope.fs, allocator, ".transactions"),
+        );
+    }
+    resetMutationState(&scope);
+    const existing = try lockPreparationPublication(&workspace);
+    defer existing.close(io);
+    try std.testing.expectEqual(@as(?bool, false), lastMutationState(&scope));
+}
+
+test "preparation cannot install over a publisher that started before managed admission" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
+    var source = try TransactionTestPlans.init(&scope, plain_event_definition, "protocol.json");
+    defer source.deinit();
+    var parameters = try source.bind(&.{});
+    defer parameters.deinit(allocator);
+    var appended = try source.execute(
+        null,
+        "append",
+        &.{.{ .name = "request", .bytes = plain_event_request }},
+        &parameters,
+    );
+    defer appended.deinit(allocator);
+
+    var target = std.testing.tmpDir(.{});
+    defer target.cleanup();
+    const root = try target.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    var writer = try TransactionPaths.init(&scope, allocator, root, .publication);
+    defer writer.deinit(allocator);
+    try std.testing.expect(writer.preparation_guard == null);
+    try target.dir.writeFile(io, .{
+        .sub_path = storage_root.marker_name,
+        .data = "{\"schema\":\"ledger-storage-root/v1\",\"store_id\":\"managed\"}",
+    });
+    var selection = try storage_root.prepare(allocator, io, &.{
+        "ledger", "prepare", "--store-root", root, "--store-id", "managed",
+    });
+    defer selection.deinit(allocator);
+    var managed = selection.invocationScope(std.Io.Dir.cwd());
+    selection.enterControl(&managed);
+    var result = try @import("preparation.zig").execute(
+        &managed,
+        &selection,
+        allocator,
+        &source.definition_plan,
+        &source.storage_plan,
+        &parameters,
+        false,
+        &.{.{ .root = source.repo_root }},
+        .{ .apply = true },
+    );
+    defer result.deinit(allocator);
+    try std.testing.expectEqualStrings("busy", result.outcome);
+    try std.testing.expectEqualStrings("LockBusy", result.error_code.?);
+    try std.testing.expectEqual(@as(?bool, true), result.storage_mutated);
+    try std.testing.expect(result.transaction_id == null);
+    try durable_store.ensureNoPendingTransactions(managed.fs, allocator, ".transactions");
+    var workspace = try preparation_work.Workspace.acquire(&managed, allocator);
+    defer workspace.deinit();
 }
 
 test "a publisher outside transact shares the publication exclusion of its store" {
