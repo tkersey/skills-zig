@@ -284,7 +284,10 @@ fn transactResolved(
 
 const TransactionPaths = struct {
     io: std.Io,
-    guard: ?std.Io.File = null,
+    // A managed publisher excludes native preparation from before its recovery.
+    preparation_guard: ?std.Io.File = null,
+    // Every publisher holds this from its final pending check through commit.
+    recovery_lock: ?std.Io.File = null,
     ledger_root: []u8,
     transactions: []u8,
     bindings: []u8,
@@ -351,6 +354,7 @@ const TransactionPaths = struct {
         purpose: Purpose,
     ) !void {
         const publishes = purpose != .recovery;
+        errdefer self.release();
         try ensureTransactionDirectories(scope, self, purpose == .publication_with_revisions);
         // Recovery alone can already be inside a preparation workspace. Only
         // publishers need exclusion from the final pending check through commit.
@@ -360,19 +364,26 @@ const TransactionPaths = struct {
                 &.{ self.ledger_root, preparation_work.workspace_path },
             );
             defer allocator.free(workspace);
-            self.guard = try durable_store.acquireCasAdvisoryLockObserved(
+            self.preparation_guard = try durable_store.acquireCasAdvisoryLockObserved(
                 scope.fs,
                 allocator,
                 workspace,
                 &self.storage_mutated,
             );
         }
-        errdefer if (self.guard) |guard| guard.close(self.io);
         try self.recover(scope, allocator);
-        if (publishes and self.guard == null) {
-            self.guard = try self.lockRecoveredRepository(scope, allocator);
-        }
+        // The root marker lies outside this control directory and can differ
+        // between two publishers, so it cannot choose their common exclusion.
+        if (publishes) self.recovery_lock = try self.lockRecoveredRepository(scope, allocator);
         try durable_store.ensureNoPendingTransactions(scope.fs, allocator, self.transactions);
+    }
+
+    // Closing a guard releases its advisory lock, in reverse acquisition order.
+    fn release(self: *TransactionPaths) void {
+        if (self.recovery_lock) |lock| lock.close(self.io);
+        self.recovery_lock = null;
+        if (self.preparation_guard) |guard| guard.close(self.io);
+        self.preparation_guard = null;
     }
 
     // --repo can name the same store as an anchored managed invocation.
@@ -393,8 +404,8 @@ const TransactionPaths = struct {
         return true;
     }
 
-    // In an unmarked repository, reacquire the recovery lock before checking
-    // pending work and hold it through publication.
+    // Reacquire the lock that startup recovery released before checking pending
+    // work. Every publisher of this control directory holds it through commit.
     fn lockRecoveredRepository(
         self: *const TransactionPaths,
         scope: *storage_root.Scope,
@@ -464,7 +475,7 @@ const TransactionPaths = struct {
         self: *TransactionPaths,
         allocator: std.mem.Allocator,
     ) void {
-        if (self.guard) |guard| guard.close(self.io);
+        self.release();
         allocator.free(self.ledger_root);
         allocator.free(self.transactions);
         allocator.free(self.bindings);
@@ -596,6 +607,39 @@ test "ordinary publication holds only its repository recovery lock after the pen
         ));
     }
     try std.testing.expect(!try recoverRepositoryTransactions(&scope, allocator, plans.repo_root));
+}
+
+test "marked and unmarked publishers of one control directory share its recovery lock" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = storage_root.marker_name,
+        .data = "{\"schema\":\"ledger-storage-root/v1\",\"store_id\":\"managed\"}",
+    });
+    {
+        var marked = try TransactionPaths.init(&scope, allocator, root, .publication);
+        defer marked.deinit(allocator);
+        try std.testing.expect(marked.preparation_guard != null);
+        // A publisher starting after the marker is gone takes no preparation
+        // guard. Its startup recovery is still refused until this one exits.
+        try tmp.dir.deleteFile(io, storage_root.marker_name);
+        try std.testing.expectError(
+            error.LockBusy,
+            durable_store.recoverAndCompactTransactions(scope.fs, allocator, marked.transactions),
+        );
+    }
+    var unmarked = try TransactionPaths.init(&scope, allocator, root, .publication);
+    defer unmarked.deinit(allocator);
+    try std.testing.expect(unmarked.preparation_guard == null);
+    try std.testing.expectError(
+        error.LockBusy,
+        durable_store.recoverAndCompactTransactions(scope.fs, allocator, unmarked.transactions),
+    );
 }
 
 test "a publisher outside transact shares the publication exclusion of its store" {
