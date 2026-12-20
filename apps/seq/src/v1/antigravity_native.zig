@@ -1518,12 +1518,9 @@ fn tracePhysicalRole(
         }
         const next_name = peekNonDotNext(parts) orelse trailing_child;
         if (role != .unrestricted) {
-            if (configuredRole(mode, part.path, "")) |cfg| {
-                role = cfg;
-            } else {
-                role = try inheritChildRole(io, dir, role, part.path, part.name, false);
-            }
-            continue;
+            const next = try inheritChildRole(io, dir, role, part.path, part.name, false);
+            role = configuredRole(mode, part.path, "") orelse next;
+            if (role != .unrestricted) continue;
         }
         role = try tryEnterRoleAtPart(
             io,
@@ -1604,9 +1601,10 @@ fn configuredRoleAtPath(
 fn resolveSymlinkRole(
     io: std.Io,
     dir: std.Io.Dir,
+    root_dir: ?std.Io.Dir,
     part_path: []const u8,
     part_name: []const u8,
-    next_name: []const u8,
+    next_name: ?[]const u8,
     mode: PruneMode,
     leaf_cache: *LeafBrainCache,
     visited: *usize,
@@ -1621,7 +1619,7 @@ fn resolveSymlinkRole(
         io,
         dir,
         actual,
-        null,
+        root_dir,
         next_name,
         mode,
         leaf_cache,
@@ -1650,13 +1648,14 @@ fn resolveUnrestrictedLexicalRole(
     if (try configuredRoleAtPath(io, dir, mode, part_path, part_name, may_differ)) |cfg| {
         return cfg;
     }
-    if (next_name != null and may_differ) {
+    if (may_differ) {
         const linked = try resolveSymlinkRole(
             io,
             dir,
+            if (next_name == null) root_dir else null,
             part_path,
             part_name,
-            next_name.?,
+            next_name,
             mode,
             leaf_cache,
             visited,
@@ -1712,8 +1711,11 @@ fn traceLexicalRootRole(
                 part.name,
                 may_differ,
             )) orelse next;
-            prev_exact_brain = std.mem.eql(u8, part.name, "brain");
-            continue;
+            if (role != .unrestricted) {
+                prev_exact_brain = std.mem.eql(u8, part.name, "brain");
+                continue;
+            }
+            prev_exact_brain = false;
         }
         if (prev_exact_brain and isUuid(part.name)) {
             switch (try inspectEdgeAt(io, dir, part.path)) {
@@ -5850,4 +5852,80 @@ test "probeSelectedFormat propagates canceled read errors" {
         error.Canceled,
         probeSelectedFormat(a, cancel_io, tmp.dir, "s.jsonl", &reads),
     );
+}
+
+test "leaf structural symlinks enforce exact case in auto mode" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id1 = "ef000000-0000-4000-8000-000000000001";
+    const conv = "dotfiles/.gemini/antigravity/brain/" ++ id1;
+    try writeEmptyRow(io, tmp.dir, conv ++ "/.system_generated/logs/transcript_full.jsonl");
+    try writeEmptyRow(io, tmp.dir, "dotfiles/.gemini/antigravity-cli/brain/" ++ id1 ++ ".jsonl");
+    try tmp.dir.createDirPath(io, "export");
+    try tmp.dir.symLink(io, "../dotfiles/.gemini/antigravity", "export/antigravity", .{});
+    try tmp.dir.symLink(io, "../dotfiles/.gemini/antigravity-cli/brain", "export/brain", .{});
+    try tmp.dir.symLink(io, "../" ++ conv ++ "/.system_generated", "export/.system_generated", .{});
+    try tmp.dir.symLink(io, "../" ++ conv ++ "/.system_generated/logs", "export/logs", .{});
+    if ((try statPathKindNoSymlink(io, tmp.dir, "export/Antigravity")) != .sym_link) return;
+    for ([_][]const u8{
+        "export/Antigravity",
+        "export/Brain",
+        "export/.System_Generated",
+        "export/Logs",
+    }) |wrong| {
+        try std.testing.expectError(
+            error.SessionPathNonCanonical,
+            collectPrunedJsonlPaths(a, io, tmp.dir, wrong, true, .auto, 16, 64),
+        );
+    }
+}
+
+test "exiting app_root to unrestricted re-enters role and confinement checks" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id1 = "f1000000-0000-4000-8000-000000000001";
+    const id2 = "f1000000-0000-4000-8000-000000000002";
+    const app = ".gemini/antigravity";
+    const sfx = "/.system_generated/logs/transcript_full.jsonl";
+    try writeEmptyRow(io, tmp.dir, app ++ "/brain/" ++ id1 ++ sfx);
+    try writeEmptyRow(io, tmp.dir, app ++ "/brain/brain/" ++ id2 ++ sfx);
+    try tmp.dir.symLink(io, "brain", app ++ "/saved", .{});
+    try writeEmptyRow(io, tmp.dir, app ++ "/profiles/brain/" ++ id2 ++ sfx);
+    try writeEmptyRow(io, tmp.dir, app ++ "/profiles/annotations/noise.jsonl");
+    try tmp.dir.symLink(io, app ++ "/profiles/annotations", "ann_alias", .{});
+    try writeEmptyRow(io, tmp.dir, app ++ "/" ++ id2 ++ sfx);
+    try writeEmptyRow(io, tmp.dir, app ++ "/" ++ id2 ++ "/scratch/noise.jsonl");
+    try writeEmptyRow(io, tmp.dir, app ++ "/.gemini/antigravity/brain/" ++ id2 ++ sfx);
+
+    for ([_][]const u8{
+        app ++ "/saved/brain",
+        app ++ "/profiles/annotations",
+        "ann_alias",
+    }) |excluded| {
+        var res = try collectPrunedJsonlPaths(a, io, tmp.dir, excluded, true, .auto, 16, 64);
+        defer native.freePaths(a, &res);
+        try std.testing.expectEqual(@as(usize, 0), res.items.len);
+    }
+    var conv = try collectPrunedJsonlPaths(a, io, tmp.dir, app ++ "/" ++ id2, true, .auto, 16, 64);
+    defer native.freePaths(a, &conv);
+    try std.testing.expectEqual(@as(usize, 1), conv.items.len);
+    if ((try statPathKindNoSymlink(io, tmp.dir, app ++ "/.Gemini")) == .directory) {
+        try std.testing.expectError(
+            error.SessionPathNonCanonical,
+            collectPrunedJsonlPaths(
+                a,
+                io,
+                tmp.dir,
+                app ++ "/.Gemini/antigravity/brain",
+                true,
+                .auto,
+                16,
+                64,
+            ),
+        );
+    }
 }

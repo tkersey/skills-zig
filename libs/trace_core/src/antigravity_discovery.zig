@@ -612,7 +612,7 @@ pub fn openSearchDir(
         if (io.vtable.dirOpenDir != native_opener) return err;
         return openDarwinSearchDir(io, effective_parent, path, follow_symlinks);
     };
-    if (builtin.os.tag == .linux) {
+    if (builtin.os.tag != .windows) {
         opened.access(io, ".", .{ .execute = true }) catch |err| {
             opened.close(io);
             return err;
@@ -4116,6 +4116,16 @@ test "openSearchDir and openCanonicalSubdirChainFromDir reject mode 0000 and adm
         openSearchDir(io, tmp.dir, "exact/.system_generated/logs", false),
     );
     const exact_segs = [_][]const u8{ "exact", ".system_generated", "logs" };
+    try expectChainResultTag(
+        io,
+        try openCanonicalSubdirChainFromDir(io, tmp.dir, &exact_segs, false),
+        .unreadable,
+    );
+    try logs.setPermissions(io, .fromMode(0o444));
+    try std.testing.expectError(
+        error.AccessDenied,
+        openSearchDir(io, tmp.dir, "exact/.system_generated/logs", false),
+    );
     try expectChainResultTag(
         io,
         try openCanonicalSubdirChainFromDir(io, tmp.dir, &exact_segs, false),
