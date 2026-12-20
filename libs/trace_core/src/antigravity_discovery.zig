@@ -159,6 +159,7 @@ pub const Discovery = struct {
     queried_path_digest: ?[32]u8 = null,
     queried_variants: [ancestry_depth_max]VariantSet = @splat(.empty),
     queried_sender_parent: ?[]u8 = null,
+    probed_parent_id: ?[]u8 = null,
     queried_first_line_is_user_input: bool = false,
     queried_header_unreadable: bool = false,
     subagent_state: SidecarState = .absent,
@@ -256,6 +257,7 @@ pub const Discovery = struct {
         };
         errdefer copy.deinit(allocator);
         copy.queried_sender_parent = try dupOpt(allocator, self.queried_sender_parent);
+        copy.probed_parent_id = try dupOpt(allocator, self.probed_parent_id);
         copy.parent_id = try dupOpt(allocator, self.parent_id);
         copy.root_session_id = try dupOpt(allocator, self.root_session_id);
         try copyAncestors(allocator, &copy.ancestor_ids, self.ancestor_ids.items);
@@ -269,6 +271,7 @@ pub const Discovery = struct {
 
     pub fn deinit(self: *Discovery, allocator: std.mem.Allocator) void {
         freeOpt(allocator, self.queried_sender_parent);
+        freeOpt(allocator, self.probed_parent_id);
         freeOpt(allocator, self.parent_id);
         freeOpt(allocator, self.root_session_id);
         for (self.ancestor_ids.items) |anc| allocator.free(anc);
@@ -1253,6 +1256,8 @@ fn probeParentSidecar(
     result.subagent_mtime_ns = read.mtime_ns;
     result.subagent_digest = read.digest;
     result.subagent_bytes = read.bytes_len;
+    freeOpt(allocator, result.probed_parent_id);
+    result.probed_parent_id = try allocator.dupe(u8, parent_id);
     if (read.info) |*info| {
         result.parent_id = try allocator.dupe(u8, parent_id);
         result.cwd = info.cwd;
