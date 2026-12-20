@@ -427,16 +427,74 @@ pub const Queue = struct {
             .{step_index},
         );
         defer self.allocator.free(inferred_id);
-        var tool = try self.newToolRecord(inferred_id, turn_pos);
+        var tool = try self.buildInferredToolWithIdAlloc(
+            inferred_id,
+            line_number,
+            timestamp,
+            status,
+            envelope,
+            err_text,
+            turn_pos,
+            occurrence_index,
+        );
         var owned = true;
         errdefer if (owned) tool.deinit(self.allocator);
-        tool.lifecycle_status = .inferred;
         try self.trace.tools.append(self.allocator, tool);
         owned = false;
         if (turn_pos) |pos| self.trace.turns.items[pos].tool_count += 1;
-        _ = try self.retainAppended(inferred_id) orelse return;
+        _ = try self.retainAppended(inferred_id);
+    }
+
+    pub fn buildInferredToolAlloc(
+        self: *Queue,
+        step_index: i64,
+        line_number: usize,
+        timestamp: ?[]const u8,
+        status: []const u8,
+        content: ?[]const u8,
+        err_text: ?[]const u8,
+        turn_pos: ?usize,
+        occurrence_index: ?usize,
+    ) !?core.ToolLifecycleRecord {
+        if (self.summary) return null;
+        const envelope: ?GenericEnvelope = if (content) |raw|
+            parseGenericEnvelope(raw)
+        else
+            null;
+        const inferred_id = try std.fmt.allocPrint(
+            self.allocator,
+            "step-{d}:inferred",
+            .{step_index},
+        );
+        defer self.allocator.free(inferred_id);
+        return try self.buildInferredToolWithIdAlloc(
+            inferred_id,
+            line_number,
+            timestamp,
+            status,
+            envelope,
+            err_text,
+            turn_pos,
+            occurrence_index,
+        );
+    }
+
+    fn buildInferredToolWithIdAlloc(
+        self: *Queue,
+        inferred_id: []const u8,
+        line_number: usize,
+        timestamp: ?[]const u8,
+        status: []const u8,
+        envelope: ?GenericEnvelope,
+        err_text: ?[]const u8,
+        turn_pos: ?usize,
+        occurrence_index: ?usize,
+    ) !core.ToolLifecycleRecord {
+        var tool = try self.newToolRecord(inferred_id, turn_pos);
+        errdefer tool.deinit(self.allocator);
+        tool.lifecycle_status = .inferred;
         try self.applyResultToTool(
-            &self.trace.tools.items[self.trace.tools.items.len - 1],
+            &tool,
             line_number,
             timestamp,
             status,
@@ -444,6 +502,7 @@ pub const Queue = struct {
             err_text,
             occurrence_index,
         );
+        return tool;
     }
 
     pub fn finish(self: *Queue) !void {

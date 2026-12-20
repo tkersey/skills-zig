@@ -481,7 +481,24 @@ pub const AntigravityParser = struct {
             true,
             false,
         );
-        if (turn_pos == null) try self.turns.recordPostError(ctx.step_index.?, occ_idx);
+        if (turn_pos == null and self.turns.inPostErrorGap()) {
+            std.debug.assert(self.tools.pending_head == self.tools.pending.items.len);
+            try self.turns.recordPostError(ctx.step_index.?, occ_idx);
+            try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, null);
+            if (try self.tools.buildInferredToolAlloc(
+                ctx.step_index.?,
+                ctx.line_number,
+                ctx.created_at,
+                ctx.status,
+                ctx.content,
+                ctx.err_text,
+                null,
+                occ_idx,
+            )) |tool| {
+                try self.turns.bufferPostErrorTool(tool);
+            }
+            return null;
+        }
         try self.recordUnaccountableUsage(occ_idx, turn_pos, ctx, null);
         try self.tools.finalizeNext(
             ctx.step_index.?,
@@ -493,7 +510,6 @@ pub const AntigravityParser = struct {
             turn_pos,
             occ_idx,
         );
-        if (turn_pos == null) try self.turns.recordPostErrorTool(ctx.line_number);
         return turn_pos;
     }
 
@@ -3420,4 +3436,42 @@ test "duplicate JSON keys with float counters are rejected before exactRoot" {
     try std.testing.expect(trace.session.total_tokens == null);
     const raw = try core.parseRawTraceEvent(allocator, "dup.jsonl", 2, dup);
     try std.testing.expect(raw == null);
+}
+
+test "post-error inferred tools survive max_tools until retry folding or flush" {
+    const allocator = std.testing.allocator;
+    const prefix =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"t1\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"read_file\"}]}\n" ++
+        "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"GENERIC\"," ++
+        "\"status\":\"DONE\",\"content\":\"old\"}\n" ++
+        "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"content\":\"done1\"}\n" ++
+        "{\"step_index\":4,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"content\":\"t2\"}\n" ++
+        "{\"step_index\":5,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"ERROR\",\"error\":\"transient\"}\n" ++
+        "{\"step_index\":6,\"source\":\"SYSTEM\",\"type\":\"GENERIC\"," ++
+        "\"status\":\"DONE\",\"content\":\"late\"}\n";
+    const retried = prefix ++
+        "{\"step_index\":7,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"content\":\"recovered\"}\n";
+    const parse = core.parseSessionTraceBytes;
+    var tr = try parse(std.testing.io, allocator, "cap1.jsonl", retried, 0, .{ .max_tools = 1 });
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), tr.tools.items.len);
+    try std.testing.expectEqualStrings("step-6:inferred", tr.tools.items[0].call_id.?);
+    try std.testing.expectEqual(@as(?i64, 2), tr.tools.items[0].turn_index);
+    try std.testing.expectEqualStrings("step-4", tr.tools.items[0].turn_id.?);
+    try std.testing.expectEqual(@as(i64, 1), tr.turns.items[1].tool_count);
+    var nr2 = try parse(std.testing.io, allocator, "nr2.jsonl", prefix, 0, .{ .max_tools = 2 });
+    defer nr2.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), nr2.tools.items.len);
+    try std.testing.expectEqual(@as(?i64, null), nr2.tools.items[1].turn_index);
+    var nr1 = try parse(std.testing.io, allocator, "nr1.jsonl", prefix, 0, .{ .max_tools = 1 });
+    defer nr1.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), nr1.tools.items.len);
+    try std.testing.expectEqualStrings("step-1:call-0", nr1.tools.items[0].call_id.?);
 }

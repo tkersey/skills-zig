@@ -1626,6 +1626,11 @@ fn probeSiblingParents(
                 hashers.noteTag("\x00sibling-vanished\x00", match.parent_id.?);
                 hashOptMtime(&hashers.mtime, match.parent_mtime_ns);
                 hashers.apply(result);
+            } else if (result.subagent_state == .unreadable) {
+                var hashers = AncestryHashers{};
+                hashers.noteTag("\x00sibling-unreadable\x00", match.parent_id.?);
+                hashOptMtime(&hashers.mtime, match.parent_mtime_ns);
+                hashers.apply(result);
             }
         },
     }
@@ -4678,4 +4683,44 @@ test "trailing path separators reject canonical and standalone transcript paths 
         try std.testing.expect(!pid.is_compressed);
         try std.testing.expect(pid.conversation_id == null);
     }
+}
+
+test "unreadable sibling-discovered sidecar binds probed parent identity and stat mtime" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p1 = "66000000-0000-4000-8000-000000000051";
+    const p2 = "66000000-0000-4000-8000-000000000052";
+    const child = "66000000-0000-4000-8000-000000000053";
+    const c_log = "brain/" ++ child ++ "/.system_generated/logs/transcript_full.jsonl";
+    const s1 = "brain/" ++ p1 ++ "/.system_generated/subagents/" ++ child ++ ".json";
+    const s2 = "brain/" ++ p2 ++ "/.system_generated/subagents/" ++ child ++ ".json";
+    try tmp.dir.createDirPath(io, "brain/" ++ child ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "brain/" ++ p1 ++ "/.system_generated/subagents");
+    try tmp.dir.createDirPath(io, "brain/" ++ p2 ++ "/.system_generated/subagents");
+    try tmp.dir.writeFile(io, .{ .sub_path = c_log, .data = "\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = s1, .data = "{bad" });
+    const stamp: std.Io.Timestamp = .{ .nanoseconds = 1_700_000_000 * std.time.ns_per_s };
+    var f1 = try tmp.dir.openFile(io, s1, .{ .mode = .read_write });
+    try f1.setTimestamps(io, .{ .modify_timestamp = .{ .new = stamp } });
+    f1.close(io);
+    const layout = PathIdentity.read(c_log);
+    var d1 = try readDiscovery(io, tmp.dir, allocator, layout, null, false, null);
+    defer d1.deinit(allocator);
+    try std.testing.expectEqual(SidecarState.unreadable, d1.subagent_state);
+    try std.testing.expect(d1.ancestry_digest != null);
+    try std.testing.expect(d1.ancestry_mtime_digest != null);
+    try tmp.dir.deleteFile(io, s1);
+    try tmp.dir.writeFile(io, .{ .sub_path = s2, .data = "{bad" });
+    var f2 = try tmp.dir.openFile(io, s2, .{ .mode = .read_write });
+    try f2.setTimestamps(io, .{ .modify_timestamp = .{ .new = stamp } });
+    f2.close(io);
+    var d2 = try readDiscovery(io, tmp.dir, allocator, layout, null, false, null);
+    defer d2.deinit(allocator);
+    try std.testing.expectEqual(SidecarState.unreadable, d2.subagent_state);
+    try std.testing.expect(!std.mem.eql(u8, &d1.ancestry_digest.?, &d2.ancestry_digest.?));
+    try std.testing.expect(
+        !std.mem.eql(u8, &d1.ancestry_mtime_digest.?, &d2.ancestry_mtime_digest.?),
+    );
 }

@@ -197,20 +197,24 @@ const PostErrorBuffer = struct {
     summer: usage.Summer = .{},
     occ_indices: std.ArrayList(usize) = .empty,
     step_indices: std.ArrayList(i64) = .empty,
-    tool_lines: std.ArrayList(usize) = .empty,
+    deferred_tool_count: i64 = 0,
+    deferred_tools: std.ArrayList(core.ToolLifecycleRecord) = .empty,
 
     fn deinit(self: *PostErrorBuffer, allocator: std.mem.Allocator) void {
         self.occ_indices.deinit(allocator);
         self.step_indices.deinit(allocator);
-        self.tool_lines.deinit(allocator);
+        for (self.deferred_tools.items) |*tool| tool.deinit(allocator);
+        self.deferred_tools.deinit(allocator);
     }
 
-    fn clear(self: *PostErrorBuffer) void {
+    fn clear(self: *PostErrorBuffer, allocator: std.mem.Allocator) void {
         self.has_compaction = false;
         self.summer = .{};
         self.occ_indices.clearRetainingCapacity();
         self.step_indices.clearRetainingCapacity();
-        self.tool_lines.clearRetainingCapacity();
+        self.deferred_tool_count = 0;
+        for (self.deferred_tools.items) |*tool| tool.deinit(allocator);
+        self.deferred_tools.clearRetainingCapacity();
     }
 };
 
@@ -274,9 +278,30 @@ pub const Machine = struct {
         if (occ_idx) |idx| try self.post_error.occ_indices.append(self.allocator, idx);
     }
 
-    pub fn recordPostErrorTool(self: *Machine, line_number: usize) !void {
-        if (self.summary or !self.inPostErrorGap()) return;
-        try self.post_error.tool_lines.append(self.allocator, line_number);
+    pub fn bufferPostErrorTool(self: *Machine, tool_in: core.ToolLifecycleRecord) !void {
+        var tool = tool_in;
+        var owned = true;
+        errdefer if (owned) tool.deinit(self.allocator);
+        if (self.summary or !self.inPostErrorGap()) {
+            tool.deinit(self.allocator);
+            return;
+        }
+        self.post_error.deferred_tool_count += 1;
+        if (self.options.max_tools) |limit| {
+            if (self.post_error.deferred_tools.items.len >= limit) {
+                if (tool.call_id) |call_id| {
+                    if (!self.trace.omitted_tool_call_ids.contains(call_id)) {
+                        const copy = try self.allocator.dupe(u8, call_id);
+                        errdefer self.allocator.free(copy);
+                        try self.trace.omitted_tool_call_ids.put(self.allocator, copy, {});
+                    }
+                }
+                tool.deinit(self.allocator);
+                return;
+            }
+        }
+        try self.post_error.deferred_tools.append(self.allocator, tool);
+        owned = false;
     }
 
     pub fn hasPostErrorStep(self: *const Machine, step_index: i64) bool {
@@ -353,7 +378,8 @@ pub const Machine = struct {
     ) !?usize {
         try self.closeOpenAsSuperseded();
         self.clearPendingOpener();
-        self.post_error.clear();
+        try self.flushDeferredTools(null);
+        self.post_error.clear(self.allocator);
         const prompt = if (content) |raw| extractUserRequest(raw) else null;
         const turn_pos = try self.openTurn(step_index, timestamp, "user", prompt);
         self.state = .awaiting_model;
@@ -371,7 +397,8 @@ pub const Machine = struct {
         if (self.awaitingResponse()) return self.current_turn;
         const text = content orelse return null;
         self.clearPendingOpener();
-        self.post_error.clear();
+        try self.flushDeferredTools(null);
+        self.post_error.clear(self.allocator);
         const message = SystemMessage.parse(text);
         const origin: []const u8 = if (message.sender != null) "peer" else "system";
         const body = try self.allocator.dupe(u8, message.body);
@@ -486,6 +513,8 @@ pub const Machine = struct {
     }
 
     pub fn finish(self: *Machine, io: std.Io, source_mtime_ns: i128) !void {
+        try self.flushDeferredTools(null);
+        self.post_error.clear(self.allocator);
         const count: i64 = if (self.summary)
             self.summary_turn_count
         else
@@ -523,23 +552,34 @@ pub const Machine = struct {
         }
     }
 
-    fn foldPostError(self: *Machine, pos: usize) !void {
-        const owner = self.trace.turns.items[pos];
-        if (self.post_error.tool_lines.items.len > 0) {
-            for (self.trace.tools.items) |*tool| {
-                if (tool.turn_index != null) continue;
-                const finalized = tool.finalized_line orelse continue;
-                if (finalized < 0) continue;
-                const line: usize = @intCast(finalized);
-                const lines = self.post_error.tool_lines.items;
-                if (std.mem.indexOfScalar(usize, lines, line) == null) continue;
+    fn flushDeferredTools(self: *Machine, turn_pos: ?usize) !void {
+        if (self.summary or self.post_error.deferred_tools.items.len == 0) return;
+        var moved: usize = 0;
+        defer {
+            for (self.post_error.deferred_tools.items[moved..]) |*t| t.deinit(self.allocator);
+            self.post_error.deferred_tools.clearRetainingCapacity();
+        }
+        for (self.post_error.deferred_tools.items) |*item| {
+            var tool = item.*;
+            moved += 1;
+            var owned = true;
+            errdefer if (owned) tool.deinit(self.allocator);
+            if (turn_pos) |pos| {
+                const owner = self.trace.turns.items[pos];
                 try replaceOpt(self.allocator, &tool.turn_id, owner.turn_id);
                 tool.turn_index = owner.turn_index;
             }
-            const added: i64 = @intCast(self.post_error.tool_lines.items.len);
-            self.trace.turns.items[pos].tool_count += added;
-            self.post_error.tool_lines.clearRetainingCapacity();
+            try self.trace.tools.append(self.allocator, tool);
+            owned = false;
+            try core.retainNewestTools(self.allocator, self.trace, self.options.max_tools);
         }
+    }
+
+    fn foldPostError(self: *Machine, pos: usize) !void {
+        const owner = self.trace.turns.items[pos];
+        try self.flushDeferredTools(pos);
+        self.trace.turns.items[pos].tool_count += self.post_error.deferred_tool_count;
+        self.post_error.deferred_tool_count = 0;
         if (self.post_error.has_compaction) {
             self.trace.turns.items[pos].has_compaction = true;
         }
@@ -602,7 +642,8 @@ pub const Machine = struct {
         origin: []const u8,
         prompt: ?[]const u8,
     ) !usize {
-        self.post_error.clear();
+        try self.flushDeferredTools(null);
+        self.post_error.clear(self.allocator);
         if (self.summary) {
             const idx: usize = @intCast(self.summary_turn_count);
             self.summary_turn_count += 1;
