@@ -1010,9 +1010,8 @@ fn validateCacheEffectParameters(
         const declaration =
             definition_plan.parameter_declarations.find(name) orelse
             return error.CacheStoragePlanMismatch;
-        if (declaration.kind != .digest) {
+        validateRevisionParameter(effect.kind, declaration) catch
             return error.CacheStoragePlanMismatch;
-        }
     }
     if (effect.idempotency_parameter) |name| {
         const declaration =
@@ -2522,6 +2521,7 @@ fn compileEffect(
         allocator,
         definition_plan,
         object,
+        target.kind,
         "expected_revision_param",
     );
     errdefer if (expected_revision_parameter) |name| allocator.free(name);
@@ -2529,6 +2529,7 @@ fn compileEffect(
         allocator,
         definition_plan,
         object,
+        target.kind,
         "idempotency_param",
     );
     errdefer if (idempotency_parameter) |name| allocator.free(name);
@@ -4911,20 +4912,31 @@ fn deinitNames(
     allocator.free(names);
 }
 
+fn validateRevisionParameter(
+    kind: EffectKind,
+    declaration: *const definition_core.parameters.Declaration,
+) !void {
+    if (declaration.kind == .digest) return;
+    if (kind != .compare_append or declaration.kind != .string) {
+        return error.ExpectedRevisionParameterMustBeDigest;
+    }
+    // Binding fills in defaults before admission, losing their origin.
+    if (declaration.default_value != null) return error.ExpectedRevisionParameterHasDefault;
+}
+
 fn optionalParameterName(
     allocator: std.mem.Allocator,
     definition_plan: *const definition.Plan,
     object: std.json.ObjectMap,
+    kind: EffectKind,
     field: []const u8,
 ) !?[]u8 {
     const raw = object.get(field) orelse return null;
     const name = try definition_core.json.string(raw);
     const declaration = definition_plan.parameter_declarations.find(name) orelse
         return error.UnknownOperationParameter;
-    if (std.mem.eql(u8, field, "expected_revision_param") and
-        declaration.kind != .digest)
-    {
-        return error.ExpectedRevisionParameterMustBeDigest;
+    if (std.mem.eql(u8, field, "expected_revision_param")) {
+        try validateRevisionParameter(kind, declaration);
     }
     if (std.mem.eql(u8, field, "idempotency_param")) {
         if (!definition_plan.requires(.idempotency_key)) {
@@ -5886,6 +5898,65 @@ test "storage compiler binds generic slots and atomic effects" {
         &parameters,
     );
     defer resolved.deinit(failing.allocator());
+}
+
+test "only digest revisions allow a default" {
+    const allocator = std.testing.allocator;
+    const digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const original = "\"type\":\"digest\"";
+    const source = try std.mem.replaceOwned(
+        u8,
+        allocator,
+        storage_protocol_definition,
+        original,
+        original ++ ",\"default\":\"" ++ digest ++ "\"",
+    );
+    defer allocator.free(source);
+    var legacy = try StorageTestPlan.init(source);
+    defer legacy.deinit();
+    try validateCachePlan(&legacy.plan, &legacy.definition_plan);
+
+    inline for (.{ "absent", digest }) |value| {
+        const invalid = try std.mem.replaceOwned(
+            u8,
+            allocator,
+            storage_protocol_definition,
+            original,
+            "\"type\":\"string\",\"default\":\"" ++ value ++ "\"",
+        );
+        defer allocator.free(invalid);
+        try expectStorageCompileError(error.ExpectedRevisionParameterHasDefault, invalid);
+    }
+}
+
+test "cached string revisions require an append and an explicit value" {
+    const allocator = std.testing.allocator;
+    const source = try std.mem.replaceOwned(
+        u8,
+        allocator,
+        storage_protocol_definition,
+        "\"type\":\"digest\"",
+        "\"type\":\"string\"",
+    );
+    defer allocator.free(source);
+    var fixture = try StorageTestPlan.init(source);
+    defer fixture.deinit();
+    try validateCachePlan(&fixture.plan, &fixture.definition_plan);
+    var effect = fixture.plan.operations[0].effects[1];
+    for ([_]EffectKind{ .create_new, .compare_replace, .bind_existing, .rebind_existing }) |kind| {
+        effect.kind = kind;
+        try std.testing.expectError(
+            error.CacheStoragePlanMismatch,
+            validateCacheEffectParameters(effect, &fixture.definition_plan),
+        );
+    }
+    fixture.definition_plan.parameter_declarations.items[0].default_value = .{
+        .string = try allocator.dupe(u8, "absent"),
+    };
+    try std.testing.expectError(
+        error.CacheStoragePlanMismatch,
+        validateCachePlan(&fixture.plan, &fixture.definition_plan),
+    );
 }
 
 test "segmented event layout is explicit and cache stable" {

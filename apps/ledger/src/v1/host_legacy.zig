@@ -661,7 +661,8 @@ pub fn coldInventory(
             var skip = below(local, ".transactions") or below(local, ".fencing.counter");
             if (std.mem.endsWith(u8, local, advisory)) {
                 const original = local[0 .. local.len - advisory.len];
-                var selected_advisory = archivedControl(local);
+                var selected_advisory = archivedControl(local) or
+                    (entry.size == 0 and std.mem.eql(u8, original, ".preparation"));
                 for (slots) |slot| selected_advisory = selected_advisory or
                     std.mem.eql(u8, original, slot);
                 skip = skip or selected_advisory;
@@ -865,6 +866,8 @@ test "legacy cold adoption retains covered bytes and excludes transient advisory
     const io = std.testing.io;
     const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(root);
+    const advisory = ".ledger/.preparation.cas.lock.advisory";
+    try testWrite(root, advisory, "");
     try testWrite(root, ".ledger/owner/events.jsonl", "a\n");
     try testWrite(root, ".ledger/owner/events.jsonl.cas.lock.advisory", "");
     try testWrite(root, ".ledger/.transactions/stale", "transport must omit");
@@ -874,6 +877,9 @@ test "legacy cold adoption retains covered bytes and excludes transient advisory
         @as(usize, 1),
         snapshot.sources.map.values()[0].entries.map.count(),
     );
+    const entries = snapshot.sources.map.values()[0].entries;
+    try std.testing.expect(entries.map.contains(".ledger/owner/events.jsonl"));
+    try std.testing.expect(!entries.map.contains(advisory));
     const destination = try std.fs.path.join(allocator, &.{ root, "cold" });
     defer allocator.free(destination);
     try copyCold(allocator, io, &snapshot, 0, destination);
@@ -883,6 +889,18 @@ test "legacy cold adoption retains covered bytes and excludes transient advisory
         coldInventory(allocator, io, &.{root}, &.{"owner/events.jsonl"}, .{}),
     );
     try tmp.dir.deleteFile(io, ".ledger/unselected");
+    try testWrite(root, advisory, "foreign data");
+    try std.testing.expectError(
+        error.UncoveredLegacyFile,
+        coldInventory(allocator, io, &.{root}, &.{"owner/events.jsonl"}, .{}),
+    );
+    try testWrite(root, advisory, "");
+    try testWrite(root, ".ledger/owner/.preparation.cas.lock.advisory", "");
+    try std.testing.expectError(
+        error.UncoveredLegacyFile,
+        coldInventory(allocator, io, &.{root}, &.{"owner/events.jsonl"}, .{}),
+    );
+    try tmp.dir.deleteFile(io, ".ledger/owner/.preparation.cas.lock.advisory");
     try testWrite(root, ".ledger/owner/events.jsonl.cas.lock", "lease");
     try std.testing.expectError(
         error.LegacyLeaseRequiresRecovery,

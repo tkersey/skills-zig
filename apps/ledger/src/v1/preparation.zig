@@ -304,9 +304,8 @@ const Execution = struct {
         return self.result;
     }
 
-    fn resolvePriorWork(self: *Execution) !bool {
-        self.result.phase = "prior-inspection";
-        var needed = durable_store.hasPendingTransactions(
+    fn pendingTransactions(self: *Execution) !bool {
+        return durable_store.hasPendingTransactions(
             self.scope.fs,
             self.allocator,
             ".transactions",
@@ -314,6 +313,11 @@ const Execution = struct {
             self.retainPriorFailure(err);
             return err;
         };
+    }
+
+    fn resolvePriorWork(self: *Execution) !bool {
+        self.result.phase = "prior-inspection";
+        var needed = try self.pendingTransactions();
         if (!needed) {
             var observation: ?work.Report = null;
             defer self.retainPriorObservation(observation);
@@ -339,11 +343,11 @@ const Execution = struct {
             return false;
         }
         try self.acquireWorkspace();
+        try self.reconcileWorkspace();
         return true;
     }
 
     fn acquireWorkspace(self: *Execution) !void {
-        if (self.workspace != null) return;
         self.workspace = try work.Workspace.acquire(self.scope, self.allocator);
         if (try durable_store.hasPendingTransactions(
             self.scope.fs,
@@ -358,6 +362,9 @@ const Execution = struct {
                 transaction.markStorageMutated(self.scope);
             } else self.result.reclaimed_bytes = previous_reclaimed;
         }
+    }
+
+    fn reconcileWorkspace(self: *Execution) !void {
         self.result.phase = "prior-reconciliation";
         var observation: ?work.Report = null;
         defer self.retainPriorObservation(observation);
@@ -561,6 +568,19 @@ const Execution = struct {
         if (self.options.apply) try self.install(chosen);
     }
 
+    fn lockInstallation(self: *Execution) !std.Io.File {
+        const reconciled = self.workspace != null;
+        if (!reconciled) try self.acquireWorkspace();
+        const lock = try transaction.lockPreparationPublication(&self.workspace.?);
+        errdefer lock.close(self.scope.fs.io);
+        // Reconciliation checks pending journals. If it ran before source
+        // admission, repeat just that check under the publication lock.
+        if (!reconciled) {
+            try self.reconcileWorkspace();
+        } else if (try self.pendingTransactions()) return error.TransactionRecoveryRequired;
+        return lock;
+    }
+
     fn install(self: *Execution, chosen: *const History) !void {
         if (self.result.free_bytes) |available| {
             if (available < self.result.estimated_peak_additional_bytes) {
@@ -574,7 +594,8 @@ const Execution = struct {
             self.opened.items,
             self.histories.items,
         );
-        try self.acquireWorkspace();
+        const lock = try self.lockInstallation();
+        defer lock.close(self.scope.fs.io);
         var refreshed = self.capture(self.scope, false) catch |err| switch (err) {
             error.StoreBindingWithoutSlot => History{},
             else => return err,

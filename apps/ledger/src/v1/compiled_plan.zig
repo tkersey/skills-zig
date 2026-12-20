@@ -13,7 +13,7 @@ const validation = @import("validation.zig");
 
 // Bump whenever code changes what a cached plan may contain or admit, so plans
 // written by earlier code under the same runtime version are recompiled.
-const payload_version: u16 = 37;
+const payload_version: u16 = 38;
 const locator_version: u16 = 1;
 const cache_limits: definition_core.cache.Limits = .{};
 const locator_max_payload_bytes: usize = 2 * 1024 * 1024;
