@@ -69,14 +69,29 @@ commit list, then fetches it by SHA; it never relies on the version-dependent
 `history` field. Reading does not run commands, install files, or restore native
 sessions.
 
-The transport admits at most 16 files, 256 KiB per file, 1 MiB of decoded text,
-and 8 MiB of JSON. It rejects unsafe filenames, invalid UTF-8, truncated responses,
-and file-size disagreements. It does not follow redirects or remote `raw_url`
-values. A command makes at most three requests: create posts once, resolves the
-new revision, and reads it back; read resolves the revision unless pinned, then
-fetches it. Each request has a 30-second deadline, although blocking host name
-resolution (as on macOS) can outlast it. Failure emits one structured
-`ledger-gist-error/v1` result without partial file contents or server response bodies.
+Ledger supports up to 300 files of 10 MiB each within
+[GitHub's REST transport](https://docs.github.com/en/rest/gists/gists#truncation).
+It rejects incomplete file lists, unsafe names, invalid UTF-8, NULs and size
+disagreements. If GitHub truncates a file, Ledger obtains the complete bytes
+from `gist.githubusercontent.com` using the validated owner, gist ID, exact
+revision and filename. It sends no credentials on that request, ignores
+`raw_url` and refuses redirects. The body must have the declared size and
+match the inline prefix. A failed fetch fails the entire operation.
+
+Set `LEDGER_GIST_MAX_BYTES` to a positive decimal byte count to change the
+local budget. It bounds each JSON input, submission and response separately
+and also the sum of decoded file sizes. The default of 64 MiB leaves room
+for a full 10 MiB file even at six JSON bytes per input byte. Allow for JSON
+escaping and metadata when sizing a batch. This is a data budget. Parsing,
+serialization and transport buffers also consume memory.
+
+Creation posts once, resolves the revision and reads it back. Reads resolve
+the revision only when unpinned. Each truncated file adds one raw GET.
+Ledger streams each raw response into its final allocation and starts writing
+the result only after validating every file. Each request has a 30-second
+deadline, although blocking host name resolution can outlast it. Transport
+and validation errors yield one `ledger-gist-error/v1` document without
+partial contents or server response bodies.
 
 Publication may have happened even when verification fails. An ambiguous POST
 returns `GistCreateOutcomeUnknown`; a known creation whose contents could not be

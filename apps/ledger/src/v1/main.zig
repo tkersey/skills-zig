@@ -18,7 +18,8 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "gist")) {
-        var output = std.Io.File.stdout().writer(init.io, &.{});
+        var buffer: [16 * 1024]u8 = undefined;
+        var output = std.Io.File.stdout().writer(init.io, &buffer);
         const code = gist.runCommand(
             init.io,
             std.Io.Dir.cwd(),
@@ -30,6 +31,10 @@ pub fn main(init: std.process.Init) !void {
             const write_err = output.err orelse return err;
             if (cli.isClosedPipe(write_err)) return;
             return write_err;
+        };
+        output.flush() catch |err| {
+            if (cli.isClosedPipe(err)) return;
+            return err;
         };
         if (code != 0) std.process.exit(code);
         return;

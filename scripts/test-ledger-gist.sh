@@ -19,6 +19,7 @@ gist_help=$("$binary" gist --help)
 grep -Fq 'ledger gist create' <<<"$gist_help"
 grep -Fq 'ledger gist read' <<<"$gist_help"
 grep -Fq 'LEDGER_GITHUB_TOKEN' <<<"$gist_help"
+grep -Fq 'LEDGER_GIST_MAX_BYTES' <<<"$gist_help"
 test "$("$binary" gist create --help)" = "$gist_help"
 test "$("$binary" gist read --help)" = "$gist_help"
 
@@ -52,6 +53,18 @@ if missing_id=$("$binary" gist read --format json); then
 fi
 jq -e '.schema == "ledger-gist-error/v1" and .error == "MissingGistId" and
   .attempted_create == false' <<<"$missing_id" >/dev/null
+
+# Invalid JSON cannot publish even if budget admission regresses.
+printf 'invalid' > "$work/invalid.json"
+for entry in '0 InvalidGistBudget' '6 GistJsonLimitExceeded' '7 SyntaxError'; do
+  read -r limit expected <<<"$entry"
+  if result=$(LEDGER_GITHUB_TOKEN=synthetic LEDGER_GIST_MAX_BYTES="$limit" \
+    "$binary" gist create --input "$work/invalid.json" --format json); then
+    exit 1
+  fi
+  jq -e --arg expected "$expected" '.error == $expected and .attempted_create == false' \
+    <<<"$result" >/dev/null
+done
 
 test ! -e "$work/cache"
 shopt -s nullglob dotglob
