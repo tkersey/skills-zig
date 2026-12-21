@@ -7288,16 +7288,10 @@ test "observe --session-id rejects unparsed canonical antigravity and default-ro
     );
 }
 
-test "observe --source all emits seq-multi-source/v1 while mixed --root stays strict" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(base);
-    try tmp.dir.createDirPath(io, "codex/sessions/2026/12/19");
-    try tmp.dir.createDirPath(io, "claude/projects/-r");
-    try tmp.dir.createDirPath(io, "mixed");
+fn writeMultiSourceObserveFixture(io: std.Io, dir: std.Io.Dir) !void {
+    try dir.createDirPath(io, "codex/sessions/2026/12/19");
+    try dir.createDirPath(io, "claude/projects/-r");
+    try dir.createDirPath(io, "mixed");
     const cx =
         "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-19T10:00:00Z\"," ++
         "\"payload\":{\"id\":\"cx-m\",\"cwd\":\"/repo\"}}\n";
@@ -7306,10 +7300,10 @@ test "observe --source all emits seq-multi-source/v1 while mixed --root stays st
         "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"" ++ cl_id ++
         "\",\"cwd\":\"/repo\",\"timestamp\":\"2026-12-19T10:01:00Z\"," ++
         "\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n";
-    try tmp.dir.writeFile(io, .{ .sub_path = "codex/sessions/2026/12/19/cx.jsonl", .data = cx });
-    try tmp.dir.writeFile(io, .{ .sub_path = "claude/projects/-r/" ++ cl_id ++ ".jsonl", .data = cl });
-    try tmp.dir.writeFile(io, .{ .sub_path = "mixed/cx.jsonl", .data = cx });
-    try tmp.dir.writeFile(io, .{ .sub_path = "mixed/" ++ cl_id ++ ".jsonl", .data = cl });
+    try dir.writeFile(io, .{ .sub_path = "codex/sessions/2026/12/19/cx.jsonl", .data = cx });
+    try dir.writeFile(io, .{ .sub_path = "claude/projects/-r/" ++ cl_id ++ ".jsonl", .data = cl });
+    try dir.writeFile(io, .{ .sub_path = "mixed/cx.jsonl", .data = cx });
+    try dir.writeFile(io, .{ .sub_path = "mixed/" ++ cl_id ++ ".jsonl", .data = cl });
     const def_json =
         "{\"schema\":\"seq-observation-definition/v1\",\"id\":\"example/multi-test\"," ++
         "\"requires\":{\"abi\":\"seq-observation-abi/v1\",\"operators\":[\"scan\",\"project\"]}," ++
@@ -7321,7 +7315,17 @@ test "observe --source all emits seq-multi-source/v1 while mixed --root stays st
         "\"projections\":{\"rows\":{\"relation\":\"rows\",\"schema\":\"example/multi/v1\"," ++
         "\"fields\":[\"session_id\",\"source_adapter\"],\"renderers\":[\"json\"]}}," ++
         "\"bounds\":{\"max_rows\":32,\"max_output_bytes\":65536,\"max_fold_states\":4}}";
-    try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = def_json });
+    try dir.writeFile(io, .{ .sub_path = "def.json", .data = def_json });
+}
+
+test "observe --source all emits seq-multi-source/v1 while mixed --root stays strict" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    try writeMultiSourceObserveFixture(io, tmp.dir);
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
     const codex_home = try std.fs.path.join(allocator, &.{ base, "codex" });
@@ -7350,7 +7354,15 @@ test "observe --source all emits seq-multi-source/v1 while mixed --root stays st
     try all_sources.add("all", error.DuplicateSourceOption);
     var multi_args = testObservation(.{ .sources = all_sources, .environment = &env });
     multi_args.projection = "rows";
-    var multi_res = try executeObservation(io, tmp.dir, allocator, &multi_args, &loaded, &prog, out);
+    var multi_res = try executeObservation(
+        io,
+        tmp.dir,
+        allocator,
+        &multi_args,
+        &loaded,
+        &prog,
+        out,
+    );
     defer multi_res.deinit(allocator);
     try std.testing.expectEqualStrings("seq-multi-source/v1", multi_res.corpus_adapter);
     try std.testing.expectEqual(@as(usize, 2), multi_res.corpus_sessions);

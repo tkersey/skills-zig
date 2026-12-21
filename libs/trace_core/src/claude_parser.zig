@@ -2021,7 +2021,10 @@ test "claude prompts and file tools populate excerpts, file_op, and touched_path
     try std.testing.expectEqualStrings("Ship it", trace.session.last_user_prompt.?);
     try std.testing.expectEqual(@as(usize, 3), trace.tools.items.len);
     try std.testing.expectEqual(core.FileOp.read, trace.tools.items[0].file_op.?);
-    try std.testing.expectEqualStrings("[\"/repo/a.zig\"]", trace.tools.items[0].touched_paths_json.?);
+    try std.testing.expectEqualStrings(
+        "[\"/repo/a.zig\"]",
+        trace.tools.items[0].touched_paths_json.?,
+    );
     try std.testing.expectEqual(core.FileOp.edit, trace.tools.items[1].file_op.?);
     try std.testing.expectEqual(core.ToolKind.patch_apply, trace.tools.items[1].kind);
     try std.testing.expectEqual(core.FileOp.write, trace.tools.items[2].file_op.?);

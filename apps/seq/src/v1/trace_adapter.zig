@@ -1888,7 +1888,12 @@ const CollectContext = struct {
             },
             .turns => for (self.trace.turns.items) |turn| {
                 if (!turnPassesSelection(turn, self.selection)) continue;
-                try fillTurn(self.values, self.indices, turn, adapterIdForSource(self.trace.source));
+                try fillTurn(
+                    self.values,
+                    self.indices,
+                    turn,
+                    adapterIdForSource(self.trace.source),
+                );
                 try self.collect();
             },
             .messages => for (self.trace.occurrences.items) |*occurrence| {
@@ -2069,7 +2074,12 @@ const WriteContext = struct {
             .source_events => try self.writeSourceEvents(),
             .turns => for (self.trace.turns.items) |turn| {
                 if (!turnPassesSelection(turn, self.selection)) continue;
-                try fillTurn(self.values, self.indices, turn, adapterIdForSource(self.trace.source));
+                try fillTurn(
+                    self.values,
+                    self.indices,
+                    turn,
+                    adapterIdForSource(self.trace.source),
+                );
                 if (!try self.write()) break;
             },
             .messages => for (self.trace.occurrences.items) |*occurrence| {

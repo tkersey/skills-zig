@@ -405,7 +405,10 @@ fn populateEntrySidecars(
         const app_dir = std.fs.path.dirname(base) orelse ".";
         const ann_name = try std.fmt.allocPrint(allocator, "{s}.pbtxt", .{conv});
         defer allocator.free(ann_name);
-        entry.annotation_path = try std.fs.path.join(allocator, &.{ app_dir, "annotations", ann_name });
+        entry.annotation_path = try std.fs.path.join(
+            allocator,
+            &.{ app_dir, "annotations", ann_name },
+        );
         entry.annotation_mtime_ns = statMtimeOpt(io, dir, entry.annotation_path.?);
     }
     if (trace.antigravity_discovery) |facts| {

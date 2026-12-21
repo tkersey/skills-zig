@@ -46,76 +46,88 @@ pub const Command = enum {
     }
 };
 
+const help_sessions =
+    \\usage: seq sessions [--source codex|claude-code|antigravity|pi|all ... | --root <dir>]
+    \\  [--repo <dir>] [--roots-only] [--exclude-current]
+    \\  [--contains <text>] [--since <time>] [--until <time>]
+    \\  [--last <duration>] [--limit <rows>] [--format json]
+    \\
+;
+const help_turns =
+    \\usage: seq turns [--source codex|claude-code|antigravity|pi|all ... | --root <dir>]
+    \\  [--session-id <id> | --path <file>] [--exclude-current]
+    \\  [--contains <text>] [--status <status>]
+    \\  [--since <time>] [--until <time>] [--last <duration>] [--limit <rows>]
+    \\  [--format json]
+    \\
+;
+const help_session_detail =
+    \\usage: seq session-detail [--source codex|claude-code|antigravity|pi|all ... | --root <dir>]
+    \\  [--session-id <id> | --path <file>] [--format json]
+    \\
+;
+const help_tool_lifecycle =
+    \\usage: seq tool-lifecycle [--source codex|claude-code|antigravity|pi|all ... | --root <dir>]
+    \\  [--session-id <id> | --path <file>] [--exclude-current]
+    \\  [--limit <rows>] [--format json]
+    \\
+;
+const help_session_graph =
+    \\usage: seq session-graph [--source codex|claude-code|antigravity|pi | --root <dir>]
+    \\  [--session-id <id> | --path <file>] [--limit <rows>]
+    \\  [--format json|dot]
+    \\
+;
+const help_tail =
+    \\usage: seq tail --once [--source codex|claude-code|antigravity|pi | --root <dir>]
+    \\  [--current | --session-id <id> | --path <file>]
+    \\  [--limit <rows>] [--format json]
+    \\
+;
+const help_find_session =
+    \\usage: seq find-session (--prompt <text> | --session-id <id>)
+    \\  [--source codex|claude-code|antigravity|pi|all ... | --root <dir>]
+    \\  [--repo <dir>] [--roots-only] [--exclude-current]
+    \\  [--since <time>] [--until <time>] [--last <duration>]
+    \\  [--limit <rows>] [--format json]
+    \\
+;
+const help_datasets =
+    \\usage: seq datasets [--format json|text]
+    \\
+;
+const help_dataset_schema =
+    \\usage: seq dataset-schema --dataset <name> [--format json|text]
+    \\
+;
+const help_query =
+    \\usage: seq query --spec <json|@file>
+    \\  [--source codex|claude-code|antigravity|pi | --root <dir>]
+    \\  [--session-id <id> | --path <file>] [--repo <dir>]
+    \\  [--since <time>] [--until <time>] [--last <duration>]
+    \\  [--format json]
+    \\
+;
+const help_index =
+    \\usage: seq index [build|refresh|status]
+    \\  [--source codex|claude-code|antigravity|pi|all ... | --root <dir>]
+    \\  [--format json]
+    \\
+;
+
 pub fn help(command: Command) []const u8 {
     return switch (command) {
-        .sessions =>
-        \\usage: seq sessions [--source codex|claude-code|antigravity|pi|all ... | --root <dir>]
-        \\  [--repo <dir>] [--roots-only] [--exclude-current]
-        \\  [--contains <text>] [--since <time>] [--until <time>]
-        \\  [--last <duration>] [--limit <rows>] [--format json]
-        \\
-        ,
-        .turns =>
-        \\usage: seq turns [--source codex|claude-code|antigravity|pi|all ... | --root <dir>]
-        \\  [--session-id <id> | --path <file>] [--exclude-current]
-        \\  [--contains <text>] [--status <status>]
-        \\  [--since <time>] [--until <time>] [--last <duration>] [--limit <rows>]
-        \\  [--format json]
-        \\
-        ,
-        .session_detail =>
-        \\usage: seq session-detail [--source codex|claude-code|antigravity|pi|all ... | --root <dir>]
-        \\  [--session-id <id> | --path <file>] [--format json]
-        \\
-        ,
-        .tool_lifecycle =>
-        \\usage: seq tool-lifecycle [--source codex|claude-code|antigravity|pi|all ... | --root <dir>]
-        \\  [--session-id <id> | --path <file>] [--exclude-current]
-        \\  [--limit <rows>] [--format json]
-        \\
-        ,
-        .session_graph =>
-        \\usage: seq session-graph [--source codex|claude-code|antigravity|pi | --root <dir>]
-        \\  [--session-id <id> | --path <file>] [--limit <rows>]
-        \\  [--format json|dot]
-        \\
-        ,
-        .tail =>
-        \\usage: seq tail --once [--source codex|claude-code|antigravity|pi | --root <dir>]
-        \\  [--current | --session-id <id> | --path <file>]
-        \\  [--limit <rows>] [--format json]
-        \\
-        ,
-        .find_session =>
-        \\usage: seq find-session (--prompt <text> | --session-id <id>)
-        \\  [--source codex|claude-code|antigravity|pi|all ... | --root <dir>]
-        \\  [--repo <dir>] [--roots-only] [--exclude-current]
-        \\  [--since <time>] [--until <time>] [--last <duration>]
-        \\  [--limit <rows>] [--format json]
-        \\
-        ,
-        .datasets =>
-        \\usage: seq datasets [--format json|text]
-        \\
-        ,
-        .dataset_schema =>
-        \\usage: seq dataset-schema --dataset <name> [--format json|text]
-        \\
-        ,
-        .query =>
-        \\usage: seq query --spec <json|@file>
-        \\  [--source codex|claude-code|antigravity|pi | --root <dir>]
-        \\  [--session-id <id> | --path <file>] [--repo <dir>]
-        \\  [--since <time>] [--until <time>] [--last <duration>]
-        \\  [--format json]
-        \\
-        ,
-        .index =>
-        \\usage: seq index [build|refresh|status]
-        \\  [--source codex|claude-code|antigravity|pi|all ... | --root <dir>]
-        \\  [--format json]
-        \\
-        ,
+        .sessions => help_sessions,
+        .turns => help_turns,
+        .session_detail => help_session_detail,
+        .tool_lifecycle => help_tool_lifecycle,
+        .session_graph => help_session_graph,
+        .tail => help_tail,
+        .find_session => help_find_session,
+        .datasets => help_datasets,
+        .dataset_schema => help_dataset_schema,
+        .query => help_query,
+        .index => help_index,
     };
 }
 
@@ -819,44 +831,73 @@ fn runRelation(
     const trace_options = traceOptions(relation, &admitted, target_options);
     for (paths.items) |path| {
         if (selection.remaining != null and remaining == 0) break;
-        if (opencode_adapter.recognizes(path)) {
-            try writeOpenCodeRelationRows(
-                io,
-                dir,
-                allocator,
-                writer,
-                relation,
-                options,
-                path,
-                &first,
-                &remaining,
-            );
-            continue;
-        }
-        var trace = try loadRelationTrace(
+        try emitRelationPath(
             io,
             dir,
             allocator,
-            relation,
-            path,
-            trace_options,
-            options,
-            if (idx_ctx) |*ctx| ctx else null,
-        );
-        defer trace.deinit(allocator);
-        try rejectTraceWarnings(&trace, options);
-        if (relation == .sessions and !sessionPasses(trace.session, options)) continue;
-        if (relation != .sessions and options.exclude_current and
-            matchesCurrentEnvSession(trace.session, options.environment)) continue;
-        _ = try trace_adapter.writeRelationRowsJsonSelected(
             writer,
-            &trace,
             relation,
+            options,
+            trace_options,
+            path,
+            if (idx_ctx) |*ctx| ctx else null,
             &first,
+            &remaining,
             selection,
         );
     }
     try writer.writeAll("]\n");
+}
+
+fn emitRelationPath(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    relation: physical.Relation,
+    options: Options,
+    trace_options: trace_core.TraceParseOptions,
+    path: []const u8,
+    idx_ctx: ?*SessionIndexContext,
+    first: *bool,
+    remaining: *usize,
+    selection: trace_adapter.RowSelection,
+) !void {
+    if (opencode_adapter.recognizes(path)) {
+        return writeOpenCodeRelationRows(
+            io,
+            dir,
+            allocator,
+            writer,
+            relation,
+            options,
+            path,
+            first,
+            remaining,
+        );
+    }
+    var trace = try loadRelationTrace(
+        io,
+        dir,
+        allocator,
+        relation,
+        path,
+        trace_options,
+        options,
+        idx_ctx,
+    );
+    defer trace.deinit(allocator);
+    try rejectTraceWarnings(&trace, options);
+    if (relation == .sessions and !sessionPasses(trace.session, options)) return;
+    if (relation != .sessions and options.exclude_current and
+        matchesCurrentEnvSession(trace.session, options.environment)) return;
+    _ = try trace_adapter.writeRelationRowsJsonSelected(
+        writer,
+        &trace,
+        relation,
+        first,
+        selection,
+    );
 }
 
 fn relationTargets(options: Options, relation: physical.Relation) Options {
@@ -1210,42 +1251,69 @@ fn runFindSession(
     };
     for (paths.items) |path| {
         if (selection.remaining != null and remaining == 0) break;
-        if (opencode_adapter.recognizes(path)) {
-            var opencode_options = options;
-            opencode_options.contains = options.prompt;
-            try writeOpenCodeRelationRows(
-                io,
-                dir,
-                allocator,
-                writer,
-                .sessions,
-                opencode_options,
-                path,
-                &first,
-                &remaining,
-            );
-            continue;
-        }
-        if (try idx_ctx.canSkipFindPath(io, dir, allocator, path, options)) continue;
-        var trace = trace_core.parseSessionTrace(
+        try emitFindSessionPath(
             io,
             dir,
             allocator,
-            path,
-            traceOptions(.messages, &admitted, options),
-        ) catch |err| return sourceFailure(options, path, err);
-        defer trace.deinit(allocator);
-        try rejectTraceWarnings(&trace, options);
-        if (!findSessionMatches(&trace, options)) continue;
-        _ = try trace_adapter.writeRelationRowsJsonSelected(
             writer,
-            &trace,
-            .sessions,
+            options,
+            &admitted,
+            &idx_ctx,
+            path,
             &first,
+            &remaining,
             selection,
         );
     }
     try writer.writeAll("]\n");
+}
+
+fn emitFindSessionPath(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    options: Options,
+    admitted: *const trace_core.Admission,
+    idx_ctx: *const SessionIndexContext,
+    path: []const u8,
+    first: *bool,
+    remaining: *usize,
+    selection: trace_adapter.RowSelection,
+) !void {
+    if (opencode_adapter.recognizes(path)) {
+        var opencode_options = options;
+        opencode_options.contains = options.prompt;
+        return writeOpenCodeRelationRows(
+            io,
+            dir,
+            allocator,
+            writer,
+            .sessions,
+            opencode_options,
+            path,
+            first,
+            remaining,
+        );
+    }
+    if (try idx_ctx.canSkipFindPath(io, dir, allocator, path, options)) return;
+    var trace = trace_core.parseSessionTrace(
+        io,
+        dir,
+        allocator,
+        path,
+        traceOptions(.messages, admitted, options),
+    ) catch |err| return sourceFailure(options, path, err);
+    defer trace.deinit(allocator);
+    try rejectTraceWarnings(&trace, options);
+    if (!findSessionMatches(&trace, options)) return;
+    _ = try trace_adapter.writeRelationRowsJsonSelected(
+        writer,
+        &trace,
+        .sessions,
+        first,
+        selection,
+    );
 }
 
 fn findSessionMatches(trace: *const trace_core.CanonicalSessionTrace, options: Options) bool {
@@ -1494,6 +1562,16 @@ fn feedQueryPath(
     } else if (!sessionMetadataPasses(trace.session, options)) {
         return .continue_scanning;
     }
+    return feedParsedQueryTrace(allocator, options, compilation, runner, &trace);
+}
+
+fn feedParsedQueryTrace(
+    allocator: std.mem.Allocator,
+    options: Options,
+    compilation: *const QueryCompilation,
+    runner: *execution.Runner,
+    trace: *const trace_core.CanonicalSessionTrace,
+) !execution.Feed {
     const selection = trace_adapter.RowSelection{
         .since_ms = options.since_ms,
         .until_ms = options.until_ms,
@@ -1502,7 +1580,7 @@ fn feedQueryPath(
         .structured_documents, .structured_values => result: {
             var index = try structured.build(
                 allocator,
-                &trace,
+                trace,
                 compilation.relation == .structured_values,
                 .{},
             );
@@ -1518,7 +1596,7 @@ fn feedQueryPath(
         else => try trace_adapter.feedTraceSelected(
             runner,
             &compilation.program,
-            &trace,
+            trace,
             selection,
         ),
     };
@@ -2344,10 +2422,11 @@ fn executeIndexAction(
     var out = IndexStats{ .root = root_buf.root, .archive_root = root_buf.archive_root };
     const summary_opts = traceOptions(.sessions, &admitted, target_options);
     for (paths.items) |path| {
-        const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => return err,
-        };
+        const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err|
+            switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
         if (stat.kind != .file) continue;
         out.total_bytes = std.math.add(u64, out.total_bytes, stat.size) catch
             return error.SessionCorpusByteCountOverflow;
@@ -2417,7 +2496,12 @@ fn resolveIndexDisplayRoot(
         if (agy_roots) |roots| {
             return .{ .root = try allocator.dupe(u8, roots.display_root) };
         }
-        var roots = try antigravity_native.resolveRootsAlloc(allocator, options.environment, io, dir);
+        var roots = try antigravity_native.resolveRootsAlloc(
+            allocator,
+            options.environment,
+            io,
+            dir,
+        );
         defer roots.deinit(allocator);
         return .{ .root = try allocator.dupe(u8, roots.display_root) };
     }
@@ -2774,16 +2858,43 @@ fn resolveTargets(
     else
         null;
     defer if (archive) |archive_root| allocator.free(archive_root);
-    if (archive != null) try appendArchivedPaths(allocator, io, dir, archive.?, &paths);
+    try finalizeResolvedTargets(
+        allocator,
+        io,
+        dir,
+        &paths,
+        options,
+        facts,
+        archive,
+        exact_session_id,
+        require_single,
+        admitted,
+    );
+    return paths;
+}
+
+fn finalizeResolvedTargets(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    paths: *std.ArrayList([]u8),
+    options: Options,
+    facts: RootFacts,
+    archive: ?[]const u8,
+    exact_session_id: ?[]const u8,
+    require_single: bool,
+    admitted: ?*trace_core.Admission,
+) !void {
+    if (archive != null) try appendArchivedPaths(allocator, io, dir, archive.?, paths);
     if (exact_session_id == null) {
-        try retainCanonicalRolloutWindow(allocator, io, dir, &paths, options, facts, archive);
+        try retainCanonicalRolloutWindow(allocator, io, dir, paths, options, facts, archive);
     }
     if (admitted) |set| set.* = try trace_core.Admission.initAlloc(allocator, paths.items);
     if (exact_session_id == null) {
-        try retainAntigravityRolloutWindow(allocator, io, dir, &paths, options, facts);
+        try retainAntigravityRolloutWindow(allocator, io, dir, paths, options, facts);
     }
     if (exact_session_id) |wanted| {
-        try retainSessionId(io, dir, allocator, &paths, wanted, facts.live_codex_root, options);
+        try retainSessionId(io, dir, allocator, paths, wanted, facts.live_codex_root, options);
         if (options.root != null) {
             if (admitted) |set| set.required_id = .{ .any_source = try allocator.dupe(u8, wanted) };
         }
@@ -2792,7 +2903,6 @@ fn resolveTargets(
         if (paths.items.len == 0) return error.SessionNotFound;
         if (paths.items.len != 1) return error.AmbiguousSessionTarget;
     }
-    return paths;
 }
 
 fn appendArchivedPaths(
@@ -4937,17 +5047,18 @@ fn resolveMultiSourceTargets(
         sub.source = src;
         sub.sources = .{};
         sub.antigravity_brains = if (src == .antigravity) options.antigravity_brains else null;
-        var sub_paths = resolveTargets(allocator, io, dir, sub, false, null) catch |err| switch (err) {
-            error.SessionRootUnavailable, error.FileNotFound, error.NotDir => {
-                if (options.sources.explicit_all) continue;
-                return err;
-            },
-            error.SessionNotFound => {
-                any_root_found = true;
-                continue;
-            },
-            else => return err,
-        };
+        var sub_paths = resolveTargets(allocator, io, dir, sub, false, null) catch |err|
+            switch (err) {
+                error.SessionRootUnavailable, error.FileNotFound, error.NotDir => {
+                    if (options.sources.explicit_all) continue;
+                    return err;
+                },
+                error.SessionNotFound => {
+                    any_root_found = true;
+                    continue;
+                },
+                else => return err,
+            };
         defer freePaths(allocator, &sub_paths);
         any_root_found = true;
         if (sub_paths.items.len > session_candidate_max -| combined.items.len) {
@@ -5125,7 +5236,10 @@ const SessionIndexContext = struct {
     ) void {
         if (self.cache_dir) |d| {
             for (self.buckets.items) |*b| {
-                if (b.index.dirty) b.index.save(io, dir, allocator, d, b.cache_key) catch {};
+                if (!b.index.dirty) continue;
+                b.index.save(io, dir, allocator, d, b.cache_key) catch |err| switch (err) {
+                    else => {},
+                };
             }
         }
         self.deinit(allocator);
@@ -5324,7 +5438,7 @@ fn loadRelationTrace(
     errdefer trace.deinit(allocator);
     if (idx_ctx) |ctx| {
         if (stat_opt) |stat| {
-            ctx.recordTrace(io, dir, allocator, path, stat, &trace) catch {};
+            try ctx.recordTrace(io, dir, allocator, path, stat, &trace);
         }
     }
     return trace;
@@ -5773,35 +5887,51 @@ test "SourceSet supports all, repeatable distinct sources, and rejects duplicate
     );
 }
 
-test "multi-source index, roots-only, exclude-current, and worktree repo matching" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(base);
-    try tmp.dir.createDirPath(io, "repo/.git/worktrees/wt1");
-    try tmp.dir.createDirPath(io, "wt1");
-    const wt_gitdir = try std.fs.path.join(allocator, &.{ base, "repo", ".git", "worktrees", "wt1" });
+fn writeWorktreeMultiSourceFixture(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    base: []const u8,
+    repo_abs: []const u8,
+    cl_id: []const u8,
+) !void {
+    try dir.createDirPath(io, "repo/.git/worktrees/wt1");
+    try dir.createDirPath(io, "wt1");
+    const wt_gitdir = try std.fs.path.join(
+        allocator,
+        &.{ base, "repo", ".git", "worktrees", "wt1" },
+    );
     defer allocator.free(wt_gitdir);
     const wt_git = try std.fmt.allocPrint(allocator, "gitdir: {s}\n", .{wt_gitdir});
     defer allocator.free(wt_git);
-    try tmp.dir.writeFile(io, .{ .sub_path = "wt1/.git", .data = wt_git });
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/worktrees/wt1/commondir", .data = "../..\n" });
+    try dir.writeFile(io, .{ .sub_path = "wt1/.git", .data = wt_git });
+    try dir.writeFile(io, .{
+        .sub_path = "repo/.git/worktrees/wt1/commondir",
+        .data = "../..\n",
+    });
     const wt_abs = try std.fs.path.join(allocator, &.{ base, "wt1" });
     defer allocator.free(wt_abs);
     const wt_git_file = try std.fs.path.join(allocator, &.{ wt_abs, ".git" });
     defer allocator.free(wt_git_file);
     const wt_gitdir_data = try std.fmt.allocPrint(allocator, "{s}\n", .{wt_git_file});
     defer allocator.free(wt_gitdir_data);
-    try tmp.dir.writeFile(io, .{
+    try dir.writeFile(io, .{
         .sub_path = "repo/.git/worktrees/wt1/gitdir",
         .data = wt_gitdir_data,
     });
-    const repo_abs = try std.fs.path.join(allocator, &.{ base, "repo" });
-    defer allocator.free(repo_abs);
-    try tmp.dir.createDirPath(io, "codex/sessions/2026/12/19");
-    try tmp.dir.createDirPath(io, "claude/projects/-wt");
+    try writeMultiSourceTranscriptFixtures(allocator, io, dir, repo_abs, wt_abs, cl_id);
+}
+
+fn writeMultiSourceTranscriptFixtures(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    repo_abs: []const u8,
+    wt_abs: []const u8,
+    cl_id: []const u8,
+) !void {
+    try dir.createDirPath(io, "codex/sessions/2026/12/19");
+    try dir.createDirPath(io, "claude/projects/-wt");
     const cx_root = try std.fmt.allocPrint(
         allocator,
         "{{\"type\":\"session_meta\",\"timestamp\":\"2026-12-19T10:00:00Z\"," ++
@@ -5820,7 +5950,6 @@ test "multi-source index, roots-only, exclude-current, and worktree repo matchin
         .{repo_abs},
     );
     defer allocator.free(cx_worker);
-    const cl_id = "f1000000-0000-4000-8000-000000000001";
     const cl_rec = try std.fmt.allocPrint(
         allocator,
         "{{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null," ++
@@ -5835,9 +5964,24 @@ test "multi-source index, roots-only, exclude-current, and worktree repo matchin
         .{ cl_id, wt_abs, cl_id, wt_abs },
     );
     defer allocator.free(cl_rec);
-    try tmp.dir.writeFile(io, .{ .sub_path = "codex/sessions/2026/12/19/root.jsonl", .data = cx_root });
-    try tmp.dir.writeFile(io, .{ .sub_path = "codex/sessions/2026/12/19/w.jsonl", .data = cx_worker });
-    try tmp.dir.writeFile(io, .{ .sub_path = "claude/projects/-wt/" ++ cl_id ++ ".jsonl", .data = cl_rec });
+    try dir.writeFile(io, .{ .sub_path = "codex/sessions/2026/12/19/root.jsonl", .data = cx_root });
+    try dir.writeFile(io, .{ .sub_path = "codex/sessions/2026/12/19/w.jsonl", .data = cx_worker });
+    const cl_sub = try std.fmt.allocPrint(allocator, "claude/projects/-wt/{s}.jsonl", .{cl_id});
+    defer allocator.free(cl_sub);
+    try dir.writeFile(io, .{ .sub_path = cl_sub, .data = cl_rec });
+}
+
+test "multi-source index, roots-only, exclude-current, and worktree repo matching" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const repo_abs = try std.fs.path.join(allocator, &.{ base, "repo" });
+    defer allocator.free(repo_abs);
+    const cl_id = "f1000000-0000-4000-8000-000000000001";
+    try writeWorktreeMultiSourceFixture(allocator, io, tmp.dir, base, repo_abs, cl_id);
     const cache_dir = try std.fs.path.join(allocator, &.{ base, "cache" });
     defer allocator.free(cache_dir);
     const codex_home = try std.fs.path.join(allocator, &.{ base, "codex" });
@@ -5864,10 +6008,28 @@ fn verifyMultiSourceIndexAndQueries(
 ) !void {
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    _ = try run(allocator, env, .index, &.{ "build", "--source", "all" }, &out.writer, io, dir, null);
+    _ = try run(
+        allocator,
+        env,
+        .index,
+        &.{ "build", "--source", "all" },
+        &out.writer,
+        io,
+        dir,
+        null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"parsed\":3") != null);
     out.clearRetainingCapacity();
-    _ = try run(allocator, env, .index, &.{ "status", "--source", "claude-code" }, &out.writer, io, dir, null);
+    _ = try run(
+        allocator,
+        env,
+        .index,
+        &.{ "status", "--source", "claude-code" },
+        &out.writer,
+        io,
+        dir,
+        null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"reused\":1") != null);
     out.clearRetainingCapacity();
     _ = try run(

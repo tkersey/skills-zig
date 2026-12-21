@@ -3603,12 +3603,16 @@ test "antigravity summary DB populates cwd, workspaces, title, preview, artifact
     const cid = "c1000000-0000-4000-8000-000000000001";
     const log_dir = "app/brain/" ++ cid ++ "/.system_generated/logs";
     try tmp.dir.createDirPath(io, log_dir);
-    try tmp.dir.writeFile(io, .{ .sub_path = "app/brain/" ++ cid ++ "/plan.md", .data = "# Plan\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "app/brain/" ++ cid ++ "/plan.md",
+        .data = "# Plan\n",
+    });
     const transcript =
-        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\"," ++
-        "\"created_at\":\"2026-12-19T10:00:00Z\",\"content\":\"<USER_REQUEST>Build Option A</USER_REQUEST>\"}\n" ++
-        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\"," ++
-        "\"created_at\":\"2026-12-19T10:00:01Z\",\"tool_calls\":[" ++
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"created_at\":\"2026-12-19T10:00:00Z\"," ++
+        "\"content\":\"<USER_REQUEST>Build Option A</USER_REQUEST>\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"created_at\":\"2026-12-19T10:00:01Z\",\"tool_calls\":[" ++
         "{\"name\":\"read_file\",\"args\":{\"Path\":\"/repo/a.zig\"}}," ++
         "{\"name\":\"edit_file\",\"args\":{\"Path\":\"/repo/b.zig\"}}]}\n";
     try tmp.dir.writeFile(io, .{
@@ -3638,12 +3642,20 @@ test "antigravity summary DB populates cwd, workspaces, title, preview, artifact
     try std.testing.expectEqualStrings("/repo", full.session.cwd.?);
     try std.testing.expectEqualStrings("DB Title", full.session.thread_name.?);
     try std.testing.expectEqualStrings("Build Option A", full.session.first_user_prompt.?);
-    try std.testing.expectEqualStrings("[\"/repo\",\"/repo2\"]", full.session.workspace_paths_json.?);
+    try std.testing.expectEqualStrings(
+        "[\"/repo\",\"/repo2\"]",
+        full.session.workspace_paths_json.?,
+    );
     try std.testing.expect(full.session.artifact_paths_json != null);
-    try std.testing.expect(std.mem.indexOf(u8, full.session.artifact_paths_json.?, "plan.md") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, full.session.artifact_paths_json.?, "plan.md") != null,
+    );
     try std.testing.expectEqual(@as(usize, 2), full.tools.items.len);
     try std.testing.expectEqual(core.FileOp.read, full.tools.items[0].file_op.?);
-    try std.testing.expectEqualStrings("[\"/repo/a.zig\"]", full.tools.items[0].touched_paths_json.?);
+    try std.testing.expectEqualStrings(
+        "[\"/repo/a.zig\"]",
+        full.tools.items[0].touched_paths_json.?,
+    );
     try std.testing.expectEqual(core.FileOp.edit, full.tools.items[1].file_op.?);
 }
 
@@ -3655,7 +3667,10 @@ test "corrupt antigravity summary DB degrades softly with limitation" {
     const cid = "c2000000-0000-4000-8000-000000000002";
     const log_dir = "app/brain/" ++ cid ++ "/.system_generated/logs";
     try tmp.dir.createDirPath(io, log_dir);
-    try tmp.dir.writeFile(io, .{ .sub_path = "app/conversation_summaries.db", .data = "not-sqlite" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "app/conversation_summaries.db",
+        .data = "not-sqlite",
+    });
     try tmp.dir.writeFile(io, .{
         .sub_path = log_dir ++ "/transcript_full.jsonl",
         .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++

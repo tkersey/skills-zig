@@ -8298,7 +8298,14 @@ test "codex response_item user prompts and apply_patch file_ops match full and s
     var full = try parseSessionTraceReader(std.testing.io, allocator, "cx.jsonl", &r_full, 0, .{});
     defer full.deinit(allocator);
     var r_sum: std.Io.Reader = .fixed(raw);
-    var sum = try parseSessionSummaryTraceReader(std.testing.io, allocator, "cx.jsonl", &r_sum, 0, .{});
+    var sum = try parseSessionSummaryTraceReader(
+        std.testing.io,
+        allocator,
+        "cx.jsonl",
+        &r_sum,
+        0,
+        .{},
+    );
     defer sum.deinit(allocator);
     try std.testing.expectEqualStrings("First real prompt", full.session.first_user_prompt.?);
     try std.testing.expectEqualStrings("Final follow-up", full.session.last_user_prompt.?);
@@ -8307,7 +8314,10 @@ test "codex response_item user prompts and apply_patch file_ops match full and s
     try std.testing.expectEqualStrings("[\"/repo\"]", full.session.workspace_paths_json.?);
     try std.testing.expectEqual(@as(usize, 1), full.tools.items.len);
     try std.testing.expectEqual(FileOp.edit, full.tools.items[0].file_op.?);
-    try std.testing.expectEqualStrings("[\"src/a.zig\",\"src/b.zig\"]", full.tools.items[0].touched_paths_json.?);
+    try std.testing.expectEqualStrings(
+        "[\"src/a.zig\",\"src/b.zig\"]",
+        full.tools.items[0].touched_paths_json.?,
+    );
 }
 
 test "pi file tools populate file_op and touched_paths_json" {
@@ -8324,7 +8334,10 @@ test "pi file tools populate file_op and touched_paths_json" {
     try std.testing.expectEqualStrings("Check a.zig", trace.session.first_user_prompt.?);
     try std.testing.expectEqual(@as(usize, 2), trace.tools.items.len);
     try std.testing.expectEqual(FileOp.read, trace.tools.items[0].file_op.?);
-    try std.testing.expectEqualStrings("[\"src/a.zig\"]", trace.tools.items[0].touched_paths_json.?);
+    try std.testing.expectEqualStrings(
+        "[\"src/a.zig\"]",
+        trace.tools.items[0].touched_paths_json.?,
+    );
     try std.testing.expectEqual(FileOp.edit, trace.tools.items[1].file_op.?);
 }
 

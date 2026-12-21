@@ -2365,7 +2365,15 @@ pub fn discoverAntigravityIdentityCached(
     reads: ?*native.DiscoveryReads,
     summary_cache: ?*trace_core.antigravity_discovery.SummaryDbCache,
 ) !?trace_adapter.SessionIdentity {
-    return probeAntigravityIdentity(allocator, io, dir, path, reads, null, summary_cache) catch |err|
+    return probeAntigravityIdentity(
+        allocator,
+        io,
+        dir,
+        path,
+        reads,
+        null,
+        summary_cache,
+    ) catch |err|
         switch (err) {
             error.OutOfMemory, error.ObservationMetricOverflow, error.Canceled => return err,
             else => return null,

@@ -1062,15 +1062,20 @@ test "planner field queries agree with the compiler and the dynamic evaluator" {
 }
 
 test "text-suffix returns UTF-8-safe bounded suffixes and rejects invalid bounds or UTF-8" {
-    try std.testing.expectEqualStrings("def", (try textSuffix(.{ .string = "abcdef" }, .{ .integer = 3 })).string);
-    try std.testing.expectEqualStrings("abcdef", (try textSuffix(.{ .string = "abcdef" }, .{ .integer = 20 })).string);
-    try std.testing.expectEqualStrings("", (try textSuffix(.{ .string = "abcdef" }, .{ .integer = 0 })).string);
+    const s1 = try textSuffix(.{ .string = "abcdef" }, .{ .integer = 3 });
+    try std.testing.expectEqualStrings("def", s1.string);
+    const s2 = try textSuffix(.{ .string = "abcdef" }, .{ .integer = 20 });
+    try std.testing.expectEqualStrings("abcdef", s2.string);
+    const s3 = try textSuffix(.{ .string = "abcdef" }, .{ .integer = 0 });
+    try std.testing.expectEqualStrings("", s3.string);
     try std.testing.expectEqual(Value.null, try textSuffix(.null, .{ .integer = 4 }));
-    // "a\u{20ac}b" is 5 bytes: 'a' (1), '€' (3: e2 82 ac), 'b' (1).
     const utf8 = "a\xe2\x82\xacb";
-    try std.testing.expectEqualStrings("b", (try textSuffix(.{ .string = utf8 }, .{ .integer = 2 })).string);
-    try std.testing.expectEqualStrings("b", (try textSuffix(.{ .string = utf8 }, .{ .integer = 3 })).string);
-    try std.testing.expectEqualStrings("\xe2\x82\xacb", (try textSuffix(.{ .string = utf8 }, .{ .integer = 4 })).string);
+    const r1 = try textSuffix(.{ .string = utf8 }, .{ .integer = 2 });
+    try std.testing.expectEqualStrings("b", r1.string);
+    const r2 = try textSuffix(.{ .string = utf8 }, .{ .integer = 3 });
+    try std.testing.expectEqualStrings("b", r2.string);
+    const r3 = try textSuffix(.{ .string = utf8 }, .{ .integer = 4 });
+    try std.testing.expectEqualStrings("\xe2\x82\xacb", r3.string);
     try std.testing.expectError(
         error.InvalidObservationTextBound,
         textSuffix(.{ .string = "abc" }, .{ .integer = -1 }),
@@ -1094,6 +1099,13 @@ test "text-suffix returns UTF-8-safe bounded suffixes and rejects invalid bounds
     };
     const compiled = try compileExpr(arena.allocator(), parsed.value, &schema, null, 0);
     const row = [_]Value{.{ .string = "hello" }};
-    const res = try queryTestEvaluate(arena.allocator(), .{ .compiled = compiled }, &schema, &row, &bindings, 64);
+    const res = try queryTestEvaluate(
+        arena.allocator(),
+        .{ .compiled = compiled },
+        &schema,
+        &row,
+        &bindings,
+        64,
+    );
     try std.testing.expectEqualStrings("llo", res.string);
 }
