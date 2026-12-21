@@ -33,9 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       seq: ${{ steps.classify.outputs.seq }}
-      lift: ${{ steps.classify.outputs.lift }}
       ledger: ${{ steps.classify.outputs.ledger }}
-      memory_note: ${{ steps.classify.outputs.memory_note }}
       siwc: ${{ steps.classify.outputs.siwc }}
       assay: ${{ steps.classify.outputs.assay }}
       perf: ${{ steps.classify.outputs.perf }}
@@ -58,12 +56,10 @@ jobs:
           changed_paths="$(git diff --name-only "$base" "$head")"
           if grep -Fxq ".github/scripts/linux_fuzz_gate.sh" <<<"$changed_paths"; then
             selected[seq]=true
-            selected[lift]=true
           fi
 
-          for app in seq lift ledger memory-note siwc assay; do
-            output_name="${app//-/_}"
-            echo "${output_name}=${selected[$app]:-false}" >> "$GITHUB_OUTPUT"
+          for app in seq ledger siwc assay; do
+            echo "${app}=${selected[$app]:-false}" >> "$GITHUB_OUTPUT"
           done
 
           perf=${selected[seq]:-false}
@@ -101,8 +97,6 @@ jobs:
         run: .github/scripts/test_seq_ci_job.sh
       - name: Test Seq qualify-before-tag release transaction
         run: .github/scripts/test_seq_release_transaction.sh
-      - name: Test Lift archive verifier
-        run: .github/scripts/test_verify_lift_archive.sh
       - name: Test hosted-runner retry supervisor
         run: .github/scripts/test_runner_retry.sh
       - name: Require VERSION bumps for release-relevant CLI changes
@@ -183,35 +177,6 @@ jobs:
           .github/scripts/linux_fuzz_gate.sh -- zig build test-definition-core
           -Doptimize=safe --fuzz=100K --summary all
 
-  lift:
-    needs: changes
-    if: needs.changes.outputs.lift == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-      - name: Build lift binaries
-        run: zig build build-lift -Doptimize=fast
-      - name: Test lift
-        run: zig build test-lift
-
-  lift-fuzz-linux:
-    needs: changes
-    if: needs.changes.outputs.lift == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-      - name: Fuzz lift bench_stats (Linux)
-        run: >-
-          .github/scripts/linux_fuzz_gate.sh -- zig build test-lift-bench-stats
-          -Doptimize=safe --fuzz=100K --summary all
-
   full-suite-linux:
     needs: changes
     if: contains(needs.changes.outputs.*, 'true')
@@ -240,7 +205,7 @@ jobs:
       - name: Build and verify the surviving executable inventory
         run: |
           zig build -Doptimize=fast -j2 --summary all
-          printf '%s\n' assay bench_stats ledger memory-note perf_hub seq siwc > expected-binaries.txt
+          printf '%s\n' assay ledger perf_hub seq siwc > expected-binaries.txt
           find zig-out/bin -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort > actual-binaries.txt
           diff -u expected-binaries.txt actual-binaries.txt
 
@@ -271,26 +236,6 @@ jobs:
         run: zig build test-ledger test-ledger-core test-ledger-cli-smoke -Doptimize=fast --summary all
       - name: Verify Ledger native command surface
         run: apps/ledger/scripts/release/command_surface_gate.sh zig-out/bin/ledger
-
-  memory-note:
-    needs: changes
-    if: needs.changes.outputs.memory_note == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-      - name: Build memory-note
-        run: zig build build-memory-note -Doptimize=fast
-      - name: Test memory-note
-        run: zig build test-memory-note
-      - name: Verify memory-note selected layout and immutable migration
-        run: bash apps/memory-note/scripts/test-cli.sh zig-out/bin/memory-note
 
   siwc:
     needs: changes

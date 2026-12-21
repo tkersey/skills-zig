@@ -1,10 +1,8 @@
 # Split-repo to monorepo migration notes
 
-Historical record: CAS has since been retired. CAS-specific commands and source
-paths below apply to the recorded pre-retirement revisions, not the current
-build. The last source baseline before this removal is
-`d92e5e3cf10c203c4515af534aa489195ff7c5db`; retain the original measured revisions
-and hashes when reproducing a reported comparison.
+These notes describe the original migration. CAS and Lift have since been
+retired. Their paths and commands apply only to historical checkouts.
+The pre-retirement CAS baseline was `d92e5e3cf10c203c4515af534aa489195ff7c5db`.
 
 ## Goal
 

@@ -29,7 +29,7 @@ test('admits only the exact verified formula PR under both platform requirements
 test('a product cannot merge another product\'s formula or branch', () => {
   for (const change of [
     f => { f.app = 'seq'; },
-    f => { f.app = 'lift'; },
+    f => { f.app = 'siwc'; },
     f => { f.files[0].filename = 'Formula/seq.rb'; f.pr.head.ref = 'automation/seq-1.8.1'; },
   ]) {
     const f = fixture(); change(f); assert.throws(() => validateAutoMerge(f));
@@ -89,7 +89,7 @@ test('CLI merges only the revalidated head and requires terminal merged readback
   const { spawnSync } = require('node:child_process');
   for (const [app, scenario] of [['ledger', 'success'], ['seq', 'success'], ['ledger', 'head-drift'],
     ['seq', 'unmerged'], ['ledger', 'no-checks'], ['seq', 'no-required-checks'], ['assay', 'success'],
-    ['memory-note', 'success'], ['cas', 'unsupported']]) {
+    ['siwc', 'success'], ['cas', 'unsupported'], ['lift', 'unsupported'], ['memory-note', 'unsupported']]) {
     const dir = mkdtempSync(join(tmpdir(), 'tap-merge-test-'));
     try {
       writeFileSync(join(dir, 'fixture.json'), JSON.stringify(fixture(app)));

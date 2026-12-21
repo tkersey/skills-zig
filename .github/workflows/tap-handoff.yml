@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       app:
-        description: Released CLI (seq, lift, ledger, memory-note, siwc, assay)
+        description: Released CLI (seq, ledger, siwc, assay)
         required: true
         type: string
       tag_name:

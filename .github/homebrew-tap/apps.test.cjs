@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { existsSync, readFileSync } = require('node:fs');
+const { readdirSync, readFileSync } = require('node:fs');
 const { resolve } = require('node:path');
 const { test } = require('node:test');
 const { tapApps } = require('./apps.cjs');
@@ -12,7 +12,7 @@ test('every released CLI has a tap handoff and vice versa', () => {
   assert.ok(match, 'release_apps.sh must declare apps=(...)');
   const released = match[1].trim().split(/\s+/);
   assert.deepEqual([...tapApps].sort(), [...released].sort());
-  for (const app of tapApps) {
-    assert.ok(existsSync(resolve(root, `.github/workflows/release-${app}.yml`)), `release-${app}.yml`);
-  }
+  const workflows = readdirSync(resolve(root, '.github/workflows'))
+    .filter(name => /^release-.*\.ya?ml$/.test(name));
+  assert.deepEqual(workflows.sort(), tapApps.map(app => `release-${app}.yml`).sort());
 });

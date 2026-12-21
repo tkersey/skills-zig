@@ -1,3 +1,3 @@
-const tapApps = Object.freeze(['seq', 'lift', 'ledger', 'memory-note', 'siwc', 'assay']);
+const tapApps = Object.freeze(['seq', 'ledger', 'siwc', 'assay']);
 
 module.exports = { tapApps };

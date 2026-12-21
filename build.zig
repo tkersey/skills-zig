@@ -26,9 +26,7 @@ pub fn build(b: *std.Build) void {
     const assay = @import("build/apps/assay.zig").build(ctx, shared);
     const surfaces = [_]AppSurface{
         seq.surface,
-        @import("build/apps/lift.zig").build(ctx, shared),
         ledger.surface,
-        @import("build/apps/memory-note.zig").build(ctx, shared),
         @import("build/apps/siwc.zig").build(ctx, shared),
         assay.surface,
     };

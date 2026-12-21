@@ -3,22 +3,17 @@
 This monorepo uses independent GitHub Actions release workflows per CLI:
 
 - `seq`: `.github/workflows/release-seq.yml` on tag `seq-v*`
-- `lift`: `.github/workflows/release-lift.yml` on tag `lift-v*`
 - `ledger`: `.github/workflows/release-ledger.yml` on tag `ledger-v*`
-- `memory-note`: `.github/workflows/release-memory-note.yml` on tag `memory-note-v*`
 - `siwc`: `.github/workflows/release-siwc.yml` on tag `siwc-v*`
 - `assay`: `.github/workflows/release-assay.yml` on tag `assay-v*`
 
-CAS is retired; it has no current build, VERSION, tag dispatcher, or release
-workflow. Existing releases and local automation data are not deleted. See
-[retirement migration](#cli-retirement-migration) for existing installations.
+See [retirement migration](#cli-retirement-migration) for existing installations
+of Lift, `memory-note`, CAS, and TypeSafe.
 
 Per-app VERSION files:
 
 - `apps/seq/VERSION`
-- `apps/lift/VERSION`
 - `apps/ledger/VERSION`
-- `apps/memory-note/VERSION`
 - `apps/siwc/VERSION`
 - `apps/assay/VERSION`
 
@@ -33,7 +28,7 @@ Release contract:
    - shared install admission (`apps/seq/build_support.zig` and `tools/install_guard.zig`) counts for every shipped CLI, regardless of its source directory.
    - `libs/definition_core/**` counts for its shipped consumers: `seq`, `ledger`, and `assay` (Assay imports only its exact-number module).
    - `libs/definition_compat/**` counts for its shipped consumers: `seq` and `ledger`.
-   - `libs/durable_store/**` and `libs/jsonl_core/**` count for their shipped consumers: `seq`, `ledger`, `memory-note`, and `siwc`.
+   - `libs/durable_store/**` and `libs/jsonl_core/**` count for their shipped consumers: `seq`, `ledger`, and `siwc`.
    - `libs/trace_core/**` counts for its shipped consumers: `seq`.
    - `libs/siwc/**` counts for SIWC, its sole shipped consumer.
    - `.github/workflows/release-<cli>.yml` counts for that CLI's packaged artifact contract.
@@ -43,7 +38,7 @@ Release contract:
 5. Generic release builds must declare their target architecture and use Zig's baseline CPU. Build-time dependencies carried by a release binary must be content-addressed rather than inherited from the build runner. Direct Zig downloads must match the pinned archive checksum; setup-zig verifies the upstream signature. Clean runners prepare the package-cache directory before fetching dependencies. macOS artifacts require macOS 15 and use the explicit `aarch64-macos.15.0` target; tap formulas must declare the same minimum.
 
 Root build assembly creates the shared modules once through `build/support.zig` and
-passes them to the six `build/apps/<cli>.zig` owners. The root package includes the
+passes them to each `build/apps/<cli>.zig` owner. The root package includes the
 whole `build/` directory; PR CI, Auto Release, cache inputs, and lint cover it.
 The install guard remains in `apps/seq/build_support.zig` so both root and standalone
 Seq builds share the same make-time admission. Releases build the repository checkout
@@ -58,9 +53,7 @@ even when their text mentions only one product or a retired application.
 Release tags must match file versions:
 
 - `seq-v<version>` where `<version>` equals `apps/seq/VERSION`
-- `lift-v<version>` where `<version>` equals `apps/lift/VERSION`
 - `ledger-v<version>` where `<version>` equals `apps/ledger/VERSION`
-- `memory-note-v<version>` where `<version>` equals `apps/memory-note/VERSION`
 - `siwc-v<version>` where `<version>` equals `apps/siwc/VERSION`
 - `assay-v<version>` where `<version>` equals `apps/assay/VERSION`
 
@@ -73,12 +66,8 @@ Examples:
 
 - `seq-v1.2.3-linux-x86_64.tar.gz`
 - `seq-v1.2.3-darwin-arm64.tar.gz`
-- `lift-v1.2.3-linux-x86_64.tar.gz`
-- `lift-v1.2.3-darwin-arm64.tar.gz`
 - `ledger-v1.2.3-linux-x86_64.tar.gz`
 - `ledger-v1.2.3-darwin-arm64.tar.gz`
-- `memory-note-v1.2.3-linux-x86_64.tar.gz`
-- `memory-note-v1.2.3-darwin-arm64.tar.gz`
 - `siwc-v1.2.3-linux-x86_64.tar.gz`
 - `siwc-v1.2.3-darwin-arm64.tar.gz`
 - `assay-v1.2.3-linux-x86_64.tar.gz`
@@ -131,8 +120,8 @@ This repo does not support installing its CLIs into user-global paths from sourc
 Build artifacts are only allowed under repo-local `zig-out/bin`; shipped installs must flow through a tagged release plus the tap formula update.
 
 Every shipped CLI has an automated tap handoff through one reusable workflow,
-`.github/workflows/tap-handoff.yml` ("Update tap"). It covers `seq`, `lift`,
-`ledger`, `memory-note`, `siwc`, and `assay`. `.github/homebrew-tap/apps.cjs` lists
+`.github/workflows/tap-handoff.yml` ("Update tap"). It covers `seq`, `ledger`,
+`siwc`, and `assay`. `.github/homebrew-tap/apps.cjs` lists
 those products, and a test keeps that list equal to the release classifier's
 apps.
 
@@ -241,6 +230,20 @@ propagation is not blocked:
 
 ## CLI retirement migration
 
+### Lift and memory-note
+
+Lift (`bench_stats`) and `memory-note` are retired. Their build steps, performance
+cases, and release workflows have been removed. The root build change requires
+patch releases for Seq, Ledger, SIWC, and Assay. Removing the two formulas from
+`tkersey/homebrew-tap` is a separate change. Existing installations and historical
+releases remain available to their owners.
+
+Check scripts and scheduled jobs for calls to `bench_stats` or `memory-note`
+before uninstalling. Preserve existing notes under both `memories/extensions/`
+and `memories_v2/extensions/` in the selected Codex home. Retirement neither
+moves nor rewrites them. Read historical performance capsules with the source
+revision and toolchain recorded for the measurement.
+
 ### CAS
 
 CAS is retired after the native-Codex skill migration in
@@ -278,20 +281,16 @@ cases are not active performance workloads; use the recorded original revision
 and toolchain for historical readback/reproduction. Compare-and-swap operations
 in the surviving generic storage libraries are unrelated to the retired CLI.
 
-### Earlier TypeSafe and Lift retirements
+### Earlier retirements and package cleanup
 
-TypeSafe is retired. Lift ships only `bench_stats`; `perf_report` is removed.
-The Lift parser benchmark remains `zig build bench-lift-bench-stats`, with no
-installed or packaged benchmark executable. Existing data and historical
-release evidence remain unchanged. Lift archives contain only
-`lift-bench-stats`, renamed to `bench_stats` by the formula; use the Lift archive
-verifier before publication.
+TypeSafe and Lift's earlier `perf_report` command are also retired. Check
+`brew list --versions` and `brew list --pinned` before making changes.
 
 Upgrade only installed surviving formulas, without automatically unpinning any:
 
 ```bash
 brew update
-brew upgrade --formula tkersey/tap/seq tkersey/tap/lift tkersey/tap/ledger tkersey/tap/memory-note tkersey/tap/siwc
+brew upgrade --formula tkersey/tap/seq tkersey/tap/ledger tkersey/tap/siwc tkersey/tap/assay
 # Only if the owned TypeSafe package is installed:
 brew uninstall --formula tkersey/tap/typesafe
 ```

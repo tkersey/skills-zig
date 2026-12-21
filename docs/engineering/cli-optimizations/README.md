@@ -1,10 +1,9 @@
 # CLI optimization measurements
 
-Historical record: CAS has since been retired. CAS-specific commands and source
-paths below apply to the recorded pre-retirement revisions, not the current
-build. The last source baseline before this removal is
-`d92e5e3cf10c203c4515af534aa489195ff7c5db`; retain the original measured revisions
-and hashes when reproducing a reported comparison.
+This report predates the retirement of CAS, Lift, and `memory-note`. Their
+commands and paths refer to the measured revisions. Use the original
+revisions and hashes below to reproduce a comparison. For historical context,
+the pre-retirement CAS baseline was `d92e5e3cf10c203c4515af534aa489195ff7c5db`.
 
 Baseline: `8e470a24b533dba479f39f7ae3cc7f07b5fc5aeb`. Candidate: the implementation
 and source hashes published with this report. Zig 0.17.0, ReleaseFast, native
@@ -130,8 +129,8 @@ effectively flat in this workload; the demonstrated improvement is allocation co
 
 ## Lift bootstrap
 
-[Reproduction helper](../../../apps/lift/perf/compare_bootstrap.py)
-· [raw results](../../../apps/lift/perf/bootstrap/artifacts/optimization.json).
+[Reproduction helper](https://github.com/tkersey/skills-zig/blob/3d2fb7d06cec352386c62bef0bd4df6018ec3ac3/apps/lift/perf/compare_bootstrap.py)
+· [raw results](https://github.com/tkersey/skills-zig/blob/3d2fb7d06cec352386c62bef0bd4df6018ec3ac3/apps/lift/perf/bootstrap/artifacts/optimization.json).
 Nine paired whole-process samples per case after one warmup, with a fixed seed.
 All 16 cases had identical stdout, stderr and status. Normal cases use 1,000
 bootstrap samples; special cases use 73. Scratch allocation tests separately prove
