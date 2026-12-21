@@ -292,6 +292,13 @@ fn hasCodexImages(payload: std.json.ObjectMap) bool {
     return false;
 }
 
+fn codexUserEventText(payload: std.json.ObjectMap) ?[]const u8 {
+    const text = stringField(payload, "message") orelse stringField(payload, "text") orelse "";
+    if (isCodexInjectedUserText(text)) return null;
+    if (!isBlankText(text)) return text;
+    return if (hasCodexImages(payload)) "" else null;
+}
+
 fn isCodexInjectedUserText(text: []const u8) bool {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     for (codex_injected_user_prefixes) |prefix| {
@@ -2502,6 +2509,26 @@ fn addPiUsage(target: anytype, usage: PiUsage) bool {
     return valid;
 }
 
+const LegacyKind = enum { user, assistant, call, output };
+
+fn legacyKind(root: std.json.ObjectMap) ?LegacyKind {
+    if (root.contains("id") and root.contains("timestamp")) return null;
+    if (root.contains("role") and root.contains("content")) {
+        const role = stringField(root, "role") orelse return null;
+        if (std.mem.eql(u8, role, "user")) return .user;
+        if (std.mem.eql(u8, role, "assistant")) return .assistant;
+        return null;
+    }
+    if (!root.contains("call_id")) return null;
+    if (root.contains("arguments") and root.contains("name")) return .call;
+    return if (root.contains("output")) .output else null;
+}
+
+fn isToolEvent(event_type: []const u8) bool {
+    return std.mem.endsWith(u8, event_type, "_end") or
+        std.mem.eql(u8, event_type, "patch_apply_begin");
+}
+
 const TraceParser = struct {
     allocator: std.mem.Allocator,
     trace: *CanonicalSessionTrace,
@@ -2625,36 +2652,18 @@ const TraceParser = struct {
         occurrence_index: ?usize,
     ) !void {
         const event_type = stringField(payload, "type") orelse "";
-        const Kind = enum {
-            task_started,
-            user_message,
-            agent_message,
-            task_complete,
-            turn_aborted,
-            @"error",
-            token_count,
-            thread_settings_applied,
-            thread_name_updated,
-        };
-        const kind = std.meta.stringToEnum(Kind, event_type) orelse {
-            if (std.mem.endsWith(u8, event_type, "_end") or
-                std.mem.eql(u8, event_type, "patch_apply_begin"))
-            {
-                try applyToolEvent(self, record, payload, event_type);
-            }
+        const kind = std.meta.stringToEnum(CodexEvent, event_type) orelse {
+            if (isToolEvent(event_type)) try applyToolEvent(self, record, payload, event_type);
             return;
         };
         switch (kind) {
             .task_started => try self.start(record, payload),
             .user_message, .agent_message => {
-                var msg = stringField(payload, "message") orelse
-                    stringField(payload, "text") orelse "";
+                const msg = if (kind == .user_message)
+                    codexUserEventText(payload) orelse return
+                else
+                    stringField(payload, "message") orelse stringField(payload, "text") orelse "";
                 if (kind == .user_message) {
-                    if (isCodexInjectedUserText(msg)) return;
-                    if (isBlankText(msg)) {
-                        if (!hasCodexImages(payload)) return;
-                        msg = "";
-                    }
                     try recordPromptExcerpt(self.allocator, &self.trace.session, msg);
                 }
                 const idx = try self.ensure(record, stringField(payload, "turn_id"));
@@ -2781,13 +2790,12 @@ const TraceParser = struct {
 
     fn applyLegacy(self: *TraceParser, record: ParsedRecord) !void {
         const root = record.root;
-        if (root.get("id") != null and root.get("timestamp") != null) return;
-        if (root.get("role") != null and root.get("content") != null) {
-            try self.applyLegacyMessage(record);
-        } else if (root.get("call_id") != null and
-            root.get("arguments") != null and root.get("name") != null)
-        {
-            const idx = try self.ensure(record, null);
+        const kind = legacyKind(root) orelse return;
+        if (kind == .user or kind == .assistant) {
+            return self.applyLegacyMessage(record, kind == .user);
+        }
+        const idx = try self.ensure(record, null);
+        if (kind == .call) {
             try declareTool(
                 self.allocator,
                 self.trace,
@@ -2798,8 +2806,7 @@ const TraceParser = struct {
                 record.line_number,
                 self.options.max_tools,
             );
-        } else if (root.get("call_id") != null and root.get("output") != null) {
-            const idx = try self.ensure(record, null);
+        } else {
             try finalizeToolOutput(
                 self.allocator,
                 self.trace,
@@ -2814,10 +2821,7 @@ const TraceParser = struct {
         }
     }
 
-    fn applyLegacyMessage(self: *TraceParser, record: ParsedRecord) !void {
-        const role = stringField(record.root, "role") orelse "";
-        const is_user = std.mem.eql(u8, role, "user");
-        if (!is_user and !std.mem.eql(u8, role, "assistant")) return;
+    fn applyLegacyMessage(self: *TraceParser, record: ParsedRecord, is_user: bool) !void {
         if (is_user and
             !try recordCodexUserMessage(self.allocator, &self.trace.session, record.root)) return;
         const idx = if (is_user)
@@ -2997,7 +3001,6 @@ pub fn parseSessionSummaryTraceReaderWithVisitorMetrics(
     var parser = SummaryParser{
         .allocator = allocator,
         .trace = &trace,
-        .seen_turn_ids = std.StringHashMap(void).init(allocator),
     };
     defer parser.deinit();
     var pi_parser = PiParser.init(allocator, &trace, options, true);
@@ -3035,9 +3038,10 @@ pub fn parseSessionSummaryTraceReaderWithVisitorMetrics(
     return trace;
 }
 
-const SummaryEvent = enum {
+const CodexEvent = enum {
     task_started,
     user_message,
+    agent_message,
     task_complete,
     turn_aborted,
     @"error",
@@ -3047,16 +3051,48 @@ const SummaryEvent = enum {
 };
 
 const SummaryParser = struct {
+    const Completion = enum { task_complete, turn_aborted, @"error", synthetic_message_boundary };
+
     allocator: std.mem.Allocator,
     trace: *CanonicalSessionTrace,
-    seen_turn_ids: std.StringHashMap(void),
+    turn_ids: std.StringHashMapUnmanaged(usize) = .empty,
+    completions: std.ArrayList(?Completion) = .empty,
+    current: ?usize = null,
+    synthetic_turns: i64 = 0,
     saw_task_started: bool = false,
-    last_turn_open: bool = false,
 
     fn deinit(self: *SummaryParser) void {
-        var it = self.seen_turn_ids.keyIterator();
+        var it = self.turn_ids.keyIterator();
         while (it.next()) |key| self.allocator.free(key.*);
-        self.seen_turn_ids.deinit();
+        self.turn_ids.deinit(self.allocator);
+        self.completions.deinit(self.allocator);
+    }
+
+    fn start(self: *SummaryParser, task: ?std.json.ObjectMap) !void {
+        const index = self.completions.items.len;
+        try self.completions.append(self.allocator, null);
+        self.current = index;
+        if (task == null) self.synthetic_turns += 1 else self.saw_task_started = true;
+        const id = if (task) |payload| stringField(payload, "turn_id") else null;
+        const ordinal = if (task == null) self.synthetic_turns else @as(i64, @intCast(index + 1));
+        const key = if (id) |name|
+            try self.allocator.dupe(u8, name)
+        else
+            try self.allocator.print("turn-{d}", .{ordinal});
+        errdefer self.allocator.free(key);
+        const entry = try self.turn_ids.getOrPut(self.allocator, key);
+        if (entry.found_existing) self.allocator.free(key) else entry.value_ptr.* = index;
+    }
+
+    fn ensure(self: *SummaryParser, turn_id: ?[]const u8) !void {
+        if (turn_id) |id| {
+            if (self.turn_ids.get(id)) |index| self.current = index;
+        }
+        if (self.current == null) try self.start(null);
+    }
+
+    fn complete(self: *SummaryParser, reason: Completion) void {
+        self.completions.items[self.current orelse return] = reason;
     }
 
     fn turnIndex(_: *const SummaryParser) ?usize {
@@ -3072,29 +3108,28 @@ const SummaryParser = struct {
         if (mayContainStepIndex(line)) return false;
         var scanner = std.json.Scanner.initCompleteInput(scratch, line);
         defer scanner.deinit();
-        const need_item = self.trace.session.turn_count == 0 or workers.pending.count() > 0;
+        const need_item = workers.pending.count() > 0;
         const decision = scanSummaryLine(&scanner, scratch, need_item) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return false,
         };
         const skipped = decision orelse return false;
         try applySessionTimestamp(self.allocator, &self.trace.session, skipped.timestamp);
+        if (skipped.ensure_turn) try self.ensure(skipped.turn_id);
         return true;
     }
 
     fn apply(self: *SummaryParser, record: ParsedRecord) !void {
         if (record.isState()) return;
         try applySessionTimestamp(self.allocator, &self.trace.session, record.timestamp);
-        const session = &self.trace.session;
         const entry_type = record.root_type orelse {
-            if (std.mem.eql(u8, stringField(record.root, "role") orelse "", "user")) {
-                _ = try recordCodexUserMessage(self.allocator, session, record.root);
-            }
-            return;
+            if (record.payload != null) return;
+            return self.applyLegacy(record.root);
         };
         const kind = modeledCodexKind(record.root, entry_type) orelse return;
         const item = switch (kind) {
-            .event_msg => return self.applyEvent(record.payload.?, record.timestamp),
+            .turn_context, .compacted => return self.ensure(null),
+            .event_msg => return self.applyEvent(record.payload.?),
             .response_item => record.payload.?,
             .message,
             .function_call,
@@ -3107,52 +3142,49 @@ const SummaryParser = struct {
         const item_type = stringField(item, "type") orelse return;
         const is_user = std.mem.eql(u8, item_type, "message") and
             std.mem.eql(u8, stringField(item, "role") orelse "", "user");
-        if (is_user and !try recordCodexUserMessage(self.allocator, session, item)) return;
-        if (session.turn_count == 0 or (is_user and !self.saw_task_started)) {
-            session.turn_count += 1;
-            self.last_turn_open = true;
+        if (is_user) {
+            if (!try recordCodexUserMessage(self.allocator, &self.trace.session, item)) return;
+            if (!self.saw_task_started) return self.start(null);
         }
+        try self.ensure(stringField(item, "turn_id"));
     }
 
-    fn applyEvent(
-        self: *SummaryParser,
-        payload: std.json.ObjectMap,
-        _: ?[]const u8,
-    ) !void {
+    fn applyLegacy(self: *SummaryParser, root: std.json.ObjectMap) !void {
+        const kind = legacyKind(root) orelse return;
+        if (kind == .user) {
+            if (!try recordCodexUserMessage(self.allocator, &self.trace.session, root)) return;
+            return self.start(null);
+        }
+        try self.ensure(null);
+        if (kind == .assistant) self.complete(.synthetic_message_boundary);
+    }
+
+    fn applyEvent(self: *SummaryParser, payload: std.json.ObjectMap) !void {
         const event_type = stringField(payload, "type") orelse "";
-        const kind = std.meta.stringToEnum(SummaryEvent, event_type) orelse return;
+        const id = stringField(payload, "turn_id");
+        const kind = std.meta.stringToEnum(CodexEvent, event_type) orelse {
+            if (isToolEvent(event_type)) try self.ensure(id);
+            return;
+        };
         const session = &self.trace.session;
         switch (kind) {
             .user_message => {
-                const msg = stringField(payload, "message") orelse
-                    stringField(payload, "text") orelse "";
-                if (!isCodexInjectedUserText(msg)) {
-                    try recordPromptExcerpt(self.allocator, session, msg);
-                }
+                const msg = codexUserEventText(payload) orelse return;
+                try recordPromptExcerpt(self.allocator, session, msg);
+                try self.ensure(id);
             },
-            .task_started, .@"error" => {
-                self.last_turn_open = kind == .task_started;
-                if (self.last_turn_open) self.saw_task_started = true;
-                if (self.last_turn_open or session.turn_count == 0) {
-                    try noteSummaryTurn(
-                        self.allocator,
-                        session,
-                        &self.seen_turn_ids,
-                        stringField(payload, "turn_id"),
-                    );
-                }
-                const error_message = stringField(payload, "message") orelse
-                    stringField(payload, "error") orelse "error";
-                const reason = if (self.last_turn_open) "task_started" else error_message;
-                try replaceOpt(self.allocator, &session.status_reason, reason);
+            .agent_message => try self.ensure(id),
+            .task_started => try self.start(payload),
+            .@"error" => {
+                try self.ensure(id);
+                self.complete(.@"error");
             },
-            .task_complete, .turn_aborted => {
-                self.last_turn_open = false;
-                const aborted_reason = stringField(payload, "reason") orelse "turn_aborted";
-                const reason = if (kind == .task_complete) "task_complete" else aborted_reason;
-                try replaceOpt(self.allocator, &session.status_reason, reason);
+            .task_complete => self.complete(.task_complete),
+            .turn_aborted => self.complete(.turn_aborted),
+            .token_count => {
+                try self.ensure(id);
+                applyTokenCountToSession(session, payload);
             },
-            .token_count => applyTokenCountToSession(session, payload),
             .thread_settings_applied => try applyThreadSettings(self.allocator, session, payload),
             .thread_name_updated => {
                 const name = stringField(payload, "thread_name") orelse
@@ -3169,18 +3201,20 @@ const SummaryParser = struct {
         options: TraceParseOptions,
     ) !void {
         const session = &self.trace.session;
-        const as_of_ns = options.as_of_ns orelse nowRealtimeNs(io);
-        const age_secs = @divTrunc(as_of_ns - source_mtime_ns, std.time.ns_per_s);
-        if (self.last_turn_open) {
-            const fresh = age_secs <= options.ongoing_threshold_secs;
-            const reason = if (fresh) "fresh_ongoing_turn" else "stale_ongoing_file";
-            session.is_ongoing = fresh;
-            try replaceOpt(self.allocator, &session.status_reason, reason);
+        session.turn_count = @intCast(self.completions.items.len);
+        var reason: []const u8 = "no_turns";
+        for (self.completions.items) |completion| {
+            if (completion) |value| {
+                reason = @tagName(value);
+                continue;
+            }
+            const as_of_ns = options.as_of_ns orelse nowRealtimeNs(io);
+            const age_secs = @divTrunc(as_of_ns - source_mtime_ns, std.time.ns_per_s);
+            session.is_ongoing = age_secs <= options.ongoing_threshold_secs;
+            reason = if (session.is_ongoing) "fresh_ongoing_turn" else "stale_ongoing_file";
+            break;
         }
-        if (!session.is_ongoing and session.status_reason == null) {
-            const reason = if (session.turn_count == 0) "no_turns" else "task_complete";
-            try replaceOpt(self.allocator, &session.status_reason, reason);
-        }
+        try replaceOpt(self.allocator, &session.status_reason, reason);
     }
 };
 
@@ -3495,15 +3529,18 @@ fn mayContainStepIndex(line: []const u8) bool {
 }
 
 const LinePayload = struct {
-    object: bool = false,
     kind: ?[]const u8 = null,
     name: ?[]const u8 = null,
     role: ?[]const u8 = null,
     timestamp: ?[]const u8 = null,
-    complete: bool = false,
+    turn_id: ?[]const u8 = null,
 };
 
-const SkippedLine = struct { timestamp: ?[]const u8 };
+const SkippedLine = struct {
+    timestamp: ?[]const u8,
+    ensure_turn: bool,
+    turn_id: ?[]const u8,
+};
 
 fn scanSummaryLine(
     scanner: *std.json.Scanner,
@@ -3513,87 +3550,64 @@ fn scanSummaryLine(
     if (try scanner.next() != .object_begin) return null;
     var root_type: ?[]const u8 = null;
     var timestamp: ?[]const u8 = null;
-    var payload: ?LinePayload = null;
+    var payload: LinePayload = .{};
+    var has_record_type = false;
     while (try nextObjectKey(scanner, allocator)) |key| {
         if (std.mem.eql(u8, key, "type")) {
-            root_type = try nextStringValue(scanner, allocator) orelse return null;
+            root_type = try nextStringValue(scanner, allocator);
         } else if (std.mem.eql(u8, key, "timestamp")) {
             timestamp = try nextStringValue(scanner, allocator);
         } else if (std.mem.eql(u8, key, "payload")) {
-            payload = try scanLinePayload(
-                scanner,
-                allocator,
-                root_type,
-                need_item,
-                timestamp != null,
-            );
-        } else if (std.mem.eql(u8, key, "record_type")) {
-            return null;
+            payload = try scanLinePayload(scanner, allocator);
         } else {
+            if (std.mem.eql(u8, key, "record_type")) has_record_type = true;
             try scanner.skipValue();
         }
-        if (summaryLineDecision(root_type, payload, need_item)) |matters| {
-            if (matters) return null;
-            if (timestamp != null) return .{ .timestamp = timestamp };
-        }
     }
-    const content = payload orelse LinePayload{ .complete = true };
-    if (summaryLineDecision(root_type, content, need_item) orelse true) return null;
-    return .{ .timestamp = timestamp orelse content.timestamp };
-}
-
-fn scanLinePayload(
-    scanner: *std.json.Scanner,
-    allocator: std.mem.Allocator,
-    root_type: ?[]const u8,
-    need_item: bool,
-    root_timestamp_known: bool,
-) !LinePayload {
-    if (try scanner.peekNextTokenType() != .object_begin) {
-        try scanner.skipValue();
-        return .{ .complete = true };
-    }
-    _ = try scanner.next();
-    var payload = LinePayload{ .object = true };
-    while (try nextObjectKey(scanner, allocator)) |key| {
-        if (std.mem.eql(u8, key, "type")) {
-            payload.kind = try nextStringValue(scanner, allocator) orelse "";
-        } else if (std.mem.eql(u8, key, "name")) {
-            payload.name = try nextStringValue(scanner, allocator) orelse "";
-        } else if (std.mem.eql(u8, key, "role")) {
-            payload.role = try nextStringValue(scanner, allocator) orelse "";
-        } else if (!root_timestamp_known and std.mem.eql(u8, key, "timestamp")) {
-            payload.timestamp = try nextStringValue(scanner, allocator);
-        } else {
-            try scanner.skipValue();
-        }
-        if (summaryLineDecision(root_type, payload, need_item)) |matters| {
-            if (matters or root_timestamp_known) return payload;
-        }
-    }
-    payload.complete = true;
-    return payload;
-}
-
-fn summaryLineDecision(root_type: ?[]const u8, line_payload: ?LinePayload, need_item: bool) ?bool {
+    if (try scanner.next() != .end_of_document or has_record_type) return null;
     const entry_type = root_type orelse return null;
     const response = std.mem.eql(u8, entry_type, "response_item");
-    if (!response and !std.mem.eql(u8, entry_type, "event_msg")) return true;
-    if (response and need_item) return true;
-    const payload = line_payload orelse return null;
-    if (!payload.object) return false;
-    const kind = payload.kind orelse return if (payload.complete) false else null;
-    if (!response) {
-        return std.meta.stringToEnum(SummaryEvent, kind) != null or
-            std.meta.stringToEnum(WorkerEvent, kind) != null;
+    if (!response and !std.mem.eql(u8, entry_type, "event_msg")) return null;
+    if (response and need_item) return null;
+    const kind = payload.kind orelse return null;
+    const agent = std.mem.eql(u8, kind, "agent_message");
+    if (response) {
+        if (std.mem.eql(u8, kind, "message") and
+            std.mem.eql(u8, payload.role orelse "", "user")) return null;
+        if (oneOfString(kind, &spawn_declaration_kinds) and
+            kindFromName(payload.name orelse "") == .spawn_agent) return null;
+    } else if (!agent and (std.meta.stringToEnum(CodexEvent, kind) != null or
+        std.meta.stringToEnum(WorkerEvent, kind) != null)) return null;
+    return .{
+        .timestamp = timestamp orelse payload.timestamp,
+        .ensure_turn = response or agent or isToolEvent(kind),
+        .turn_id = payload.turn_id,
+    };
+}
+
+fn scanLinePayload(scanner: *std.json.Scanner, allocator: std.mem.Allocator) !LinePayload {
+    if (try scanner.peekNextTokenType() != .object_begin) {
+        try scanner.skipValue();
+        return .{};
     }
-    if (std.mem.eql(u8, kind, "message")) {
-        const role = payload.role orelse return if (payload.complete) false else null;
-        return std.mem.eql(u8, role, "user");
+    _ = try scanner.next();
+    var payload: LinePayload = .{};
+    while (try nextObjectKey(scanner, allocator)) |key| {
+        if (std.mem.eql(u8, key, "type")) {
+            payload.kind = try nextStringValue(scanner, allocator);
+        } else if (std.mem.eql(u8, key, "name")) {
+            payload.name = try nextStringValue(scanner, allocator);
+        } else if (std.mem.eql(u8, key, "role")) {
+            payload.role = try nextStringValue(scanner, allocator);
+        } else if (std.mem.eql(u8, key, "timestamp")) {
+            payload.timestamp = try nextStringValue(scanner, allocator);
+        } else if (std.mem.eql(u8, key, "turn_id")) {
+            payload.turn_id = try nextStringValue(scanner, allocator);
+        } else {
+            try scanner.skipValue();
+        }
     }
-    if (!oneOfString(kind, &spawn_declaration_kinds)) return false;
-    const name = payload.name orelse return if (payload.complete) false else null;
-    return kindFromName(name) == .spawn_agent;
+    return payload;
 }
 
 fn nextObjectKey(scanner: *std.json.Scanner, allocator: std.mem.Allocator) !?[]const u8 {
@@ -3628,21 +3642,6 @@ fn applySessionContextFields(
     if (session.cwd == null) {
         if (stringField(ctx, "cwd")) |v| try replaceOpt(allocator, &session.cwd, v);
     }
-}
-
-fn noteSummaryTurn(
-    allocator: std.mem.Allocator,
-    session: *SessionRecord,
-    seen_turn_ids: *std.StringHashMap(void),
-    turn_id_opt: ?[]const u8,
-) !void {
-    if (turn_id_opt) |turn_id| {
-        if (seen_turn_ids.contains(turn_id)) return;
-        const owned_id = try allocator.dupe(u8, turn_id);
-        errdefer allocator.free(owned_id);
-        try seen_turn_ids.put(owned_id, {});
-    }
-    session.turn_count += 1;
 }
 
 fn applyTokenCountToSession(session: *SessionRecord, payload: std.json.ObjectMap) void {
@@ -7397,6 +7396,19 @@ test "parseSessionTrace reconstructs old synthetic turns" {
     try std.testing.expectEqual(@as(usize, 2), trace.turns.items.len);
     try std.testing.expectEqualStrings("turn-1", trace.turns.items[0].turn_id);
     try std.testing.expectEqualStrings("turn-2", trace.turns.items[1].turn_id);
+    var summary = try parseSessionSummaryTrace(
+        std.testing.io,
+        std.Io.Dir.cwd(),
+        std.testing.allocator,
+        path,
+        .{ .ongoing_threshold_secs = 0 },
+    );
+    defer summary.deinit(std.testing.allocator);
+    try expectSameSessionFacts(trace.session, summary.session);
+    try std.testing.expectEqual(2, summary.session.turn_count);
+    const reason = summary.session.status_reason.?;
+    try std.testing.expectEqualStrings("synthetic_message_boundary", reason);
+    try std.testing.expect(!summary.session.is_ongoing);
 }
 
 test "parseSessionTrace reports lifecycle and graph edges" {
@@ -8057,6 +8069,7 @@ fn expectSameSessionFacts(full: SessionRecord, summary: SessionRecord) !void {
         "subagent_history_start_ordinal", "token_usage_observation_count", "lineage_conflict",
         "service_tier",                   "source_format",                 "start_time",
         "end_time",                       "first_user_prompt",             "last_user_prompt",
+        "turn_count",                     "status_reason",                 "is_ongoing",
     };
     inline for (fields) |name| {
         std.testing.expectEqualDeep(@field(full, name), @field(summary, name)) catch |err| {
@@ -8474,6 +8487,50 @@ fn extractApplyPatchPaths(
     }
 }
 
+test "Codex summaries ignore late state markers and discard malformed skipped lines" {
+    const raw = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"cx\"}}\n" ++
+        "{\"type\":\"event_msg\",\"timestamp\":\"2025-01-01T10:00:00Z\"," ++
+        "\"payload\":{\"type\":\"agent_message\"},\"record_type\":\"state\"}\n" ++
+        "{\"type\":\"event_msg\",\"timestamp\":\"2026-01-01T10:00:01Z\"," ++
+        "\"payload\":{\"type\":\"user_message\",\"message\":\"needle\"}}\n" ++
+        "{\"type\":\"event_msg\",\"timestamp\":\"2026-01-01T10:00:02Z\"," ++
+        "\"payload\":{\"type\":\"agent_message\",\"message\":\"answer\"}} trailing\n" ++
+        "{\"type\":\"event_msg\",\"timestamp\":\"2026-01-01T10:00:03Z\"," ++
+        "\"payload\":{\"type\":\"agent_message\",\"message\":}}\n";
+    var traces = try workerGraphTestTraces(raw, false);
+    defer for (&traces) |*trace| trace.deinit(std.testing.allocator);
+    for (&traces) |*trace| {
+        const expected = "2026-01-01T10:00:01Z";
+        try std.testing.expectEqualStrings(expected, trace.session.start_time.?);
+        try std.testing.expectEqualStrings(expected, trace.session.end_time.?);
+        try std.testing.expectEqual(2, trace.warnings.items.len);
+        for (trace.warnings.items) |warning| {
+            try std.testing.expect(std.mem.endsWith(u8, warning, "malformed JSONL skipped"));
+        }
+    }
+    try std.testing.expectEqualDeep(traces[0].warnings.items, traces[1].warnings.items);
+}
+
+test "Codex summary tracks earlier open turns and named events after synthetic starts" {
+    const raw =
+        \\{"type":"session_meta","payload":{"id":"cx"}}
+        \\{"role":"user","content":"first"}
+        \\{"role":"user","content":"second"}
+        \\{"role":"assistant","content":"done"}
+    ;
+    const close_first =
+        \\{"type":"event_msg","payload":{"type":"agent_message","turn_id":"turn-1"}}
+        \\{"type":"event_msg","payload":{"type":"task_complete"}}
+    ;
+    inline for (.{ raw, raw ++ "\n" ++ close_first }, 0..) |body, index| {
+        var traces = try workerGraphTestTraces(body, false);
+        defer for (&traces) |*trace| trace.deinit(std.testing.allocator);
+        try expectSameSessionFacts(traces[0].session, traces[1].session);
+        const reason = if (index == 0) "stale_ongoing_file" else "synthetic_message_boundary";
+        try std.testing.expectEqualStrings(reason, traces[1].session.status_reason.?);
+    }
+}
+
 test "Codex timestamps prefer the root on parsed and skipped lines and fall back to payload" {
     const header = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"cx\"}}\n";
     const cases = [_]struct { record: []const u8, expected: []const u8 }{
@@ -8701,9 +8758,18 @@ test "Codex image-only user events open turns but empty or injected events do no
     }) |case| {
         const body = try std.mem.concat(allocator, u8, &.{ event, case.payload, "}}" });
         defer allocator.free(body);
-        const parse = parseSessionTraceBytes;
-        var trace = try parse(std.testing.io, allocator, "cx.jsonl", body, 0, .{});
+        const options: TraceParseOptions = .{ .as_of_ns = 0 };
+        const io = std.testing.io;
+        var trace = try parseSessionTraceBytes(io, allocator, "cx.jsonl", body, 0, options);
         defer trace.deinit(allocator);
+        var reader = std.Io.Reader.fixed(body);
+        const parse = parseSessionSummaryTraceReader;
+        var summary = try parse(io, allocator, "cx.jsonl", &reader, 0, options);
+        defer summary.deinit(allocator);
+        try expectSameSessionFacts(trace.session, summary.session);
+        try std.testing.expectEqual(case.opens, summary.session.is_ongoing);
+        const expected = if (case.opens) "fresh_ongoing_turn" else "no_turns";
+        try std.testing.expectEqualStrings(expected, summary.session.status_reason.?);
         try std.testing.expectEqual(@intFromBool(case.opens), trace.turns.items.len);
         try std.testing.expect(trace.session.first_user_prompt == null);
         if (case.opens) try std.testing.expectEqualStrings("", trace.turns.items[0].user_message.?);

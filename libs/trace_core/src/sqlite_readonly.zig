@@ -891,7 +891,7 @@ pub fn parseSummaryColumns(sql: []const u8) Error!ColumnLayout {
         start = i + 1;
         const ident = parseFirstSqlIdent(part) orelse return error.SqliteSchemaUnsupported;
         if (!ident.quoted and isTableConstraintKeyword(ident.name)) continue;
-        if (columnIsGenerated(part[ident.end..])) return error.SqliteSchemaUnsupported;
+        if (columnStorageUnsupported(part[ident.end..])) return error.SqliteSchemaUnsupported;
         if (std.ascii.eqlIgnoreCase(ident.name, "conversation_id")) conv_id = col_idx;
         if (std.ascii.eqlIgnoreCase(ident.name, "workspace_uris")) workspace_uris = col_idx;
         if (std.ascii.eqlIgnoreCase(ident.name, "title")) title = col_idx;
@@ -919,7 +919,7 @@ fn tableWithoutRowid(options: []const u8) bool {
     return false;
 }
 
-fn columnIsGenerated(definition: []const u8) bool {
+fn columnStorageUnsupported(definition: []const u8) bool {
     var depth: usize = 0;
     var i: usize = 0;
     while (i < definition.len) : (i += 1) {
@@ -931,6 +931,15 @@ fn columnIsGenerated(definition: []const u8) bool {
         const word = sqlWord(definition, &i);
         if (std.ascii.eqlIgnoreCase(word, "GENERATED")) return true;
         if (std.ascii.eqlIgnoreCase(word, "AS")) return true;
+        if (std.ascii.eqlIgnoreCase(word, "SET")) {
+            const action = parseFirstSqlIdent(definition[i + 1 ..]) orelse continue;
+            if (!action.quoted and std.ascii.eqlIgnoreCase(action.name, "DEFAULT")) i += action.end;
+            continue;
+        }
+        if (std.ascii.eqlIgnoreCase(word, "DEFAULT")) {
+            const value = parseFirstSqlIdent(definition[i + 1 ..]) orelse return true;
+            if (value.quoted or !std.ascii.eqlIgnoreCase(value.name, "NULL")) return true;
+        }
     }
     return false;
 }
@@ -1248,7 +1257,7 @@ test "parseSummaryColumns rejects an unparseable column instead of shifting fiel
 test "parseSummaryColumns handles quoted identifiers and table constraints" {
     const sql =
         "CREATE TABLE `conversation_summaries` (" ++
-        "`conversation_id` text, `title` text NOT NULL DEFAULT \"\", " ++
+        "`conversation_id` text, `title` text NOT NULL, " ++
         "`preview` text, `workspace_uris` text NOT NULL, " ++
         "PRIMARY KEY (`conversation_id`))";
     const cols = try parseSummaryColumns(sql);
@@ -1258,9 +1267,56 @@ test "parseSummaryColumns handles quoted identifiers and table constraints" {
     try std.testing.expectEqual(@as(usize, 3), cols.workspace_uris);
 }
 
+test "parseSummaryColumns accepts only unquoted NULL column defaults" {
+    const prefix = "CREATE TABLE t (conversation_id TEXT, workspace_uris TEXT ";
+    _ = try parseSummaryColumns(prefix ++ "DEFAULT NULL)");
+    _ = try parseSummaryColumns(prefix ++ "dEfAuLt /* 'x' */ -- skip\n nUlL UNIQUE)");
+    _ = try parseSummaryColumns(prefix ++ "CHECK (title != 'DEFAULT 1'), title \"DEFAULT\")");
+    _ = try parseSummaryColumns(prefix ++ "/* DEFAULT 1 */ -- DEFAULT 2\n)");
+    const foreign_key = prefix ++ "REFERENCES dirs(name) ON DELETE SET /* action */ DEFAULT";
+    _ = try parseSummaryColumns(foreign_key ++ ")");
+    try std.testing.expectError(
+        error.SqliteSchemaUnsupported,
+        parseSummaryColumns(foreign_key ++ " DEFAULT 0)"),
+    );
+    inline for (.{
+        "'[\"file:///repo\"]'", "''",                "\"\"",            "0",
+        "(1)",                  "(CAST(1 AS TEXT))", "'WITHOUT ROWID'", "'NULL'",
+        "\"NULL\"",             "NULLIFY",           "NULL DEFAULT 0",  "",
+    }) |value| {
+        try std.testing.expectError(
+            error.SqliteSchemaUnsupported,
+            parseSummaryColumns(prefix ++ "DEFAULT " ++ value ++ ")"),
+        );
+    }
+}
+
+test "SummaryDb rejects a non-null default on a column missing from the stored row" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const row = try buildRecord(allocator, &.{.{ .text = boundary_row_id }});
+    defer allocator.free(row);
+    const size = page_size_bytes_min;
+    var bytes: [size * 2]u8 = @splat(0);
+    try writeLeafPage(allocator, bytes[size..], 0, &.{row});
+    const sql = "CREATE TABLE conversation_summaries (" ++
+        "conversation_id TEXT, workspace_uris TEXT DEFAULT ";
+    inline for (.{ "NULL", "'[\"file:///repo\"]'", "''", "(1)" }, 0..) |value, i| {
+        try writeSchemaPage(allocator, bytes[0..size], 2, sql ++ value ++ ")");
+        try tmp.dir.writeFile(io, .{ .sub_path = "conversation_summaries.db", .data = &bytes });
+        var db = try discovery.SummaryDb.load(io, tmp.dir, allocator, ".", null);
+        defer db.deinit(allocator);
+        const expected: discovery.SummaryDbState = if (i == 0) .parsed else .schema_unsupported;
+        try std.testing.expectEqual(expected, db.state);
+        try std.testing.expectEqual(i == 0, db.entries.contains(boundary_row_id));
+    }
+}
+
 test "parseSummaryColumns distinguishes WITHOUT ROWID table options from comments" {
     const sql = "CREATE TABLE conversation_summaries (" ++
-        "conversation_id TEXT PRIMARY KEY, workspace_uris TEXT DEFAULT 'WITHOUT ROWID')";
+        "conversation_id TEXT PRIMARY KEY, workspace_uris TEXT CHECK ('WITHOUT ROWID' != ''))";
     const unsupported = [_][]const u8{
         sql ++ " WITHOUT ROWID",
         sql ++ "\nWiThOuT/* option */-- gap\nrOwId, STRICT",
@@ -1650,7 +1706,7 @@ test "parseSummaryColumns rejects generated columns and ignores nested or quoted
         try std.testing.expectError(error.SqliteSchemaUnsupported, parseSummaryColumns(sql));
     }
     const plain =
-        "CREATE TABLE t (conversation_id TEXT, note TEXT DEFAULT (CAST(1 AS TEXT)), " ++
+        "CREATE TABLE t (conversation_id TEXT, note TEXT CHECK (CAST(1 AS TEXT)), " ++
         "\"as\" TEXT, kind \"generated\" /* AS */, workspace_uris TEXT -- GENERATED\n)";
     const cols = try parseSummaryColumns(plain);
     try std.testing.expectEqual(0, cols.conversation_id);
@@ -1937,6 +1993,75 @@ fn buildCommitFramesAlloc(allocator: std.mem.Allocator, page: []const u8, frames
     return wal.toOwnedSlice(allocator);
 }
 
+test "SummaryDb.load charges retries up to exactly 16 MiB including the final WAL read" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const limit = discovery.summary_db.summary_db_bytes_max;
+    try std.testing.expectEqual(16 * 1024 * 1024, limit);
+    const row = try buildRecord(allocator, &.{ .{ .text = boundary_row_id }, .{ .text = "[]" } });
+    defer allocator.free(row);
+    const page_size: u32 = 2048;
+    const db = try buildSingleRowDbAlloc(allocator, page_size, row);
+    defer allocator.free(db);
+    const header_bytes: u32 = 2 * (100 + 32);
+    const frames = (limit - 2 * page_size - header_bytes) / (page_size + 24);
+    const wal = try buildCommitFramesAlloc(allocator, db[page_size..], frames);
+    defer allocator.free(wal);
+    const name = "conversation_summaries.db";
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = db });
+    try tmp.dir.writeFile(io, .{ .sub_path = name ++ "-wal", .data = wal });
+    const snapshot_bytes = db.len + wal.len + 2 * 100 + 32;
+    try std.testing.expectEqual(limit - 16, snapshot_bytes);
+    const ShortHeader = struct {
+        var remaining: ?usize = null;
+
+        fn read(
+            ud: ?*anyopaque,
+            file: std.Io.File,
+            buffers: []const []u8,
+            offset: u64,
+        ) std.Io.File.ReadPositionalError!usize {
+            const read_file = std.testing.io.vtable.fileReadPositional;
+            const left = remaining orelse return read_file(ud, file, buffers, offset);
+            if (left == 0) {
+                remaining = null;
+                return 0;
+            }
+            const count = try read_file(ud, file, &.{buffers[0][0..left]}, offset);
+            remaining = left - count;
+            return count;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.fileReadPositional = ShortHeader.read;
+    const race = std.Io{ .userdata = io.userdata, .vtable = &vtable };
+    for ([_]u32{ limit - 1, limit, limit + 1 }) |total| {
+        ShortHeader.remaining = total - snapshot_bytes;
+        var result = try discovery.SummaryDb.load(race, tmp.dir, allocator, ".", null);
+        defer result.deinit(allocator);
+        if (total <= limit) {
+            try std.testing.expectEqual(.parsed, result.state);
+            try std.testing.expectEqual(total, result.bytes_read);
+            try std.testing.expect(result.entries.contains(boundary_row_id));
+        } else {
+            try std.testing.expectEqual(.unreadable, result.state);
+            try std.testing.expectEqual(total - 32, result.bytes_read);
+            try std.testing.expectEqual(0, result.entries.count());
+        }
+    }
+    const db_file = try tmp.dir.openFile(io, name, .{});
+    defer db_file.close(io);
+    const wal_file = try tmp.dir.openFile(io, name ++ "-wal", .{});
+    defer wal_file.close(io);
+    ShortHeader.remaining = limit + 1 - snapshot_bytes;
+    try std.testing.expectError(
+        error.SqliteBoundsExceeded,
+        readConversationSummaries(race, allocator, db_file, wal_file, limit),
+    );
+}
+
 test "WAL replay accepts wal_frames_max valid frames and rejects one more" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -2158,6 +2283,19 @@ test "database header checks the minimum page size and usable bytes" {
     try std.testing.expectEqual(480, (try parseDbHeader(&header, 1024)).usable_size);
     header[20] = 33;
     try std.testing.expectError(error.InvalidSqliteHeader, parseDbHeader(&header, 1024));
+}
+
+test "database header accepts only raw page size 1 for a 65536-byte page" {
+    var header: [100]u8 = @splat(0);
+    for ([_]u16{ 0, 1, 2, 65535 }) |raw| {
+        initTestDbHeader(&header, raw, 1);
+        const parsed = parseDbHeader(&header, 65536);
+        if (raw == 1) {
+            try std.testing.expectEqual(65536, (try parsed).page_size);
+        } else {
+            try std.testing.expectError(error.InvalidSqliteHeader, parsed);
+        }
+    }
 }
 
 test "database header accepts read versions 1 and 2 and rejects 0 and 3" {

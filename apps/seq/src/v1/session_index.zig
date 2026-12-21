@@ -4,7 +4,7 @@ const definition_core = @import("definition_core");
 const durable_store = @import("durable_store");
 const trace_core = @import("trace_core");
 
-pub const index_format_version: u16 = 5;
+pub const index_format_version: u16 = 6;
 pub const index_bytes_max: u32 = 64 * 1024 * 1024;
 pub const index_entries_max: u32 = 250_000;
 pub const field_bytes_max: u32 = 64 * 1024;
@@ -915,6 +915,7 @@ test "session index rejects truncation, trailing bytes and single header or fiel
     );
     const Mutation = struct { offset: usize, value: u8, expected: anyerror };
     for ([_]Mutation{
+        .{ .offset = 1, .value = 5, .expected = error.CacheFormatMismatch },
         .{ .offset = 1, .value = 4, .expected = error.CacheFormatMismatch },
         .{ .offset = 1, .value = 0, .expected = error.CacheFormatMismatch },
         .{ .offset = 2, .value = 1, .expected = error.CacheCountTooLarge },
@@ -942,18 +943,27 @@ test "session index round-trips verified entries and rejects stale mtimes" {
     const raw =
         "{\"type\":\"session_meta\",\"payload\":{\"id\":\"idx-1\",\"cwd\":\"/repo\"}}\n" ++
         "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"hello\"}}\n";
-    try tmp.dir.writeFile(io, .{ .sub_path = "s1.jsonl", .data = raw });
     var base_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const base_len = try tmp.dir.realPath(io, &base_buf);
     const cache_dir = try std.fs.path.join(allocator, &.{ base_buf[0..base_len], "idx_cache" });
     defer allocator.free(cache_dir);
     const s1_path = try std.fs.path.join(allocator, &.{ base_buf[0..base_len], "s1.jsonl" });
     defer allocator.free(s1_path);
-    const st = try tmp.dir.statFile(io, "s1.jsonl", .{});
-    var trace = try trace_core.parseSessionSummaryTrace(io, tmp.dir, allocator, s1_path, .{});
-    defer trace.deinit(allocator);
     var idx = Index{};
     defer idx.deinit(allocator);
+    try tmp.dir.writeFile(io, .{ .sub_path = "s1.jsonl", .data = raw });
+    const active = try tmp.dir.statFile(io, "s1.jsonl", .{});
+    const parse = trace_core.parseSessionSummaryTrace;
+    const opts = trace_core.TraceParseOptions{ .as_of_ns = active.mtime.nanoseconds };
+    var open = try parse(io, tmp.dir, allocator, s1_path, opts);
+    defer open.deinit(allocator);
+    try std.testing.expect(open.session.is_ongoing);
+    try std.testing.expect(!try idx.putFromTrace(allocator, s1_path, active, &open, true));
+    const done = raw ++ "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "s1.jsonl", .data = done });
+    const st = try tmp.dir.statFile(io, "s1.jsonl", .{});
+    var trace = try parse(io, tmp.dir, allocator, s1_path, .{});
+    defer trace.deinit(allocator);
     try std.testing.expect(try idx.putFromTrace(allocator, s1_path, st, &trace, true));
     const k = indexCacheKey("1.10.0", base_buf[0..base_len], null);
     try idx.save(io, tmp.dir, allocator, cache_dir, k);
@@ -964,7 +974,12 @@ test "session index round-trips verified entries and rejects stale mtimes" {
     try std.testing.expect(hit.full_warnings_clean);
     try std.testing.expectEqualStrings("idx-1", hit.session_id.?);
     try std.testing.expectEqualStrings("hello", hit.first_user_prompt.?);
+    try std.testing.expectEqual(1, hit.turn_count);
     var stale_stat = st;
+    stale_stat.mtime.nanoseconds -= 1;
+    const stale = try reloaded.isFresh(io, tmp.dir, allocator, s1_path, stale_stat, null);
+    try std.testing.expect(stale == null);
+    stale_stat = st;
     stale_stat.size += 1;
     try std.testing.expect((try reloaded.isFresh(
         io,

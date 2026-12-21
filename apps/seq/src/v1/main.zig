@@ -881,12 +881,7 @@ fn runObserve(
     };
     defer summary_cache.deinit(allocator);
     args.selectors.antigravity_summary_cache = &summary_cache;
-    var matcher_opt: ?seq.trace_core.git_repo.RepoMatcher = if (args.selectors.repo) |repo|
-        try seq.trace_core.git_repo.RepoMatcher.init(io, dir, allocator, repo, false)
-    else
-        null;
-    defer if (matcher_opt) |*m| m.deinit(allocator);
-    if (matcher_opt) |*m| args.selectors.repo_matcher = m;
+    if (normalized_paths.matcher) |*m| args.selectors.repo_matcher = m;
     if (args.format != .json) return error.UnsupportedObservationRenderer;
     const projection_names = [_][]const u8{args.projection};
     var context = try loadDefinition(
@@ -980,8 +975,9 @@ fn emitLinearObservation(
 }
 
 const ObservationPaths = struct {
-    const fields = .{ "path", "root", "repo" };
+    const fields = .{ "path", "root" };
     values: [fields.len]?[]u8 = @splat(null),
+    matcher: ?seq.trace_core.git_repo.RepoMatcher = null,
 
     fn init(
         allocator: std.mem.Allocator,
@@ -1002,13 +998,13 @@ const ObservationPaths = struct {
                 );
             }
         }
-        inline for (fields, 0..) |field, index| {
-            @field(selectors, field) = paths.values[index];
-        }
+        paths.matcher = try selectors.initRepoMatcher(allocator, io, dir);
+        inline for (fields, 0..) |field, index| @field(selectors, field) = paths.values[index];
         return paths;
     }
 
     fn deinit(self: *ObservationPaths, allocator: std.mem.Allocator) void {
+        if (self.matcher) |*matcher| matcher.deinit(allocator);
         for (self.values) |value| if (value) |path| allocator.free(path);
         self.* = undefined;
     }
@@ -1496,6 +1492,7 @@ fn resolveGraphPaths(
     graph: ?*GraphObservationContext,
 ) !std.ArrayList([]u8) {
     discovery.summary_cache = args.selectors.antigravity_summary_cache;
+    discovery.excluded_pi_path = args.selectors.excluded_pi_path;
     if (physical_selection) {
         return resolvePhysicalPaths(allocator, io, dir, args, discovery);
     }
@@ -1505,8 +1502,9 @@ fn resolveGraphPaths(
     if (args.selectors.path) |path| {
         std.debug.assert(std.fs.path.isAbsolute(path));
         try args.selection().validateText();
-        if (try seq.native.excludesCurrentOpenCode(args.selectors, path)) return .empty;
-        if (allow_agy and selection.acceptsPath(path)) {
+        if (!try selection.acceptsPath(io, dir, path)) return .empty;
+        if (try seq.native.excludesCurrentOpenCode(io, dir, args.selectors, path)) return .empty;
+        if (allow_agy) {
             if (try resolveAntigravitySelectedFamily(
                 allocator,
                 io,
@@ -1535,7 +1533,6 @@ fn resolveGraphPaths(
     if (args.selectors.root == null) {
         seq.native.freePaths(allocator, &paths);
         paths = .empty;
-        if (!selection.acceptsPath(selected_path)) return paths;
         const family = try seq.native.claudeFamilyPathsAlloc(
             allocator,
             io,
@@ -1661,7 +1658,9 @@ fn readMaterializedGraphPaths(
     const session_selection = graphSessionSelection(selectors, selection, sessions_only);
     for (paths) |path| {
         if (seq.opencode_adapter.recognizes(path)) {
-            if (try seq.native.excludesCurrentOpenCode(selectors, path)) continue;
+            if (try seq.native.excludesCurrentOpenCode(graph.io, graph.dir, selectors, path)) {
+                continue;
+            }
             return error.GraphObservationOpenCodeUnsupported;
         }
         const input_bound = graph.plans.definition_plan.bounds.max_input_bytes;
@@ -2013,8 +2012,8 @@ const DiscoveredSessions = struct {
             const selection = graphSessionSelection(args.selectors, .corpus, false);
             var retained: usize = 0;
             for (paths.items, 0..) |path, index| {
-                if (!selection.acceptsPath(path)) continue;
-                if (try seq.native.excludesCurrentOpenCode(args.selectors, path)) continue;
+                if (!try selection.acceptsPath(io, dir, path)) continue;
+                if (try seq.native.excludesCurrentOpenCode(io, dir, args.selectors, path)) continue;
                 if (retained != index) {
                     std.mem.swap([]u8, &paths.items[retained], &paths.items[index]);
                 }
@@ -3050,7 +3049,9 @@ fn feedPhysicalFile(
     admission: *const seq.trace_adapter.Admission,
 ) !seq.execution.Feed {
     if (seq.opencode_adapter.recognizes(path)) {
-        if (try seq.native.excludesCurrentOpenCode(args.selectors, path)) return .continue_scanning;
+        if (try seq.native.excludesCurrentOpenCode(io, dir, args.selectors, path)) {
+            return .continue_scanning;
+        }
         return feedOpenCodeFile(
             io,
             dir,
@@ -5326,6 +5327,62 @@ test "filtered-out Pi sessions count toward input bytes without casting an adapt
     try std.testing.expectEqualStrings("codex-rollout-jsonl/v1", exec.corpus_adapter);
 }
 
+test "native and observation repo selectors traverse a symlink before its parent" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "outside/.git", "repo/.git", "repo/src", "repo/tests", "logs" }) |path| {
+        try tmp.dir.createDirPath(io, path);
+    }
+    try tmp.dir.symLink(io, "../repo/src", "outside/shortcut", .{ .is_directory = true });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const ids = [_][]const u8{ "wanted", "unrelated" };
+    for ([_][]const u8{ "repo/tests", "outside" }, ids) |cwd, id| {
+        const data = try std.mem.concat(allocator, u8, &.{
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"", id,
+            "\",\"cwd\":\"",                                     base,
+            "/",                                                 cwd,
+            "\"}}\n",
+        });
+        defer allocator.free(data);
+        const file = try std.fmt.allocPrint(allocator, "logs/{s}.jsonl", .{id});
+        defer allocator.free(file);
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = data });
+    }
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", base);
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    const selector = "outside/shortcut/..";
+    const argv = [_][]const u8{ "--root", "logs", "--repo", "~/" ++ selector };
+    _ = try seq.native.run(allocator, &env, .sessions, &argv, &output.writer, io, tmp.dir, null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "wanted") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "unrelated") == null);
+    var args = testObservation(.{ .root = "logs", .repo = selector, .environment = &env });
+    var normalized = try ObservationPaths.init(allocator, io, tmp.dir, &args.selectors);
+    defer normalized.deinit(allocator);
+    args.selectors.repo_matcher = &normalized.matcher.?;
+    try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = phase0_sessions_def });
+    var plans = try loadDefinition(io, tmp.dir, allocator, &env, "def.json", .{});
+    defer plans.deinit(allocator);
+    var program = try seq.execution.compile(
+        allocator,
+        &plans.definition_plan,
+        &plans.native_plan,
+        &empty_test_bindings,
+        "rows",
+    );
+    defer program.deinit(allocator);
+    var out: [10]seq.execution.Value = undefined;
+    var exec = try executeObservation(io, tmp.dir, allocator, &args, &plans, &program, &out);
+    defer exec.deinit(allocator);
+    try std.testing.expectEqual(1, exec.result.row_count);
+    try std.testing.expectEqualStrings("wanted", exec.result.rows().row(0)[0].string);
+}
+
 test "an excluded PI_SESSION_FILE is skipped before any of its bytes are read" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -5391,6 +5448,66 @@ test "an excluded PI_SESSION_FILE is skipped before any of its bytes are read" {
     try std.testing.expectEqual(@as(usize, 1), exec.corpus_sessions);
 }
 
+test "observation skips aliased Pi files before opening explicit paths or scanning a root" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pi");
+    try tmp.dir.symLink(io, "pi", "linked", .{ .is_directory = true });
+    const file = "pi/active.jsonl";
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "invalid transcript" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = phase0_sessions_def });
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var plans = try loadDefinition(io, tmp.dir, allocator, &env, "def.json", .{});
+    defer plans.deinit(allocator);
+    var program = try seq.execution.compile(
+        allocator,
+        &plans.definition_plan,
+        &plans.native_plan,
+        &empty_test_bindings,
+        "rows",
+    );
+    defer program.deinit(allocator);
+    var out: [10]seq.execution.Value = undefined;
+    for ([_][]const u8{ "linked/active.jsonl", "PI/ACTIVE.jsonl" }, 0..) |alias, index| {
+        _ = tmp.dir.statFile(io, alias, .{}) catch |err| switch (err) {
+            error.FileNotFound => if (index == 1) continue else return err,
+            else => return err,
+        };
+        const cases = [_]seq.native.Options{
+            .{ .root = "pi" },
+            .{ .path = file },
+            .{ .path = alias },
+        };
+        for (cases, 0..) |options, i| {
+            try env.put("PI_SESSION_FILE", if (i == 2) file else alias);
+            var args = testObservation(options);
+            const selectors = &args.selectors;
+            selectors.environment = &env;
+            selectors.exclude_current = true;
+            var paths = try ObservationPaths.init(allocator, io, tmp.dir, selectors);
+            defer paths.deinit(allocator);
+            const exclude = seq.native.excludedPiPathAlloc;
+            const excluded = try exclude(allocator, selectors.*, io, tmp.dir);
+            defer allocator.free(excluded.?);
+            selectors.excluded_pi_path = excluded;
+            try args.resolveRoots(allocator, io, tmp.dir);
+            defer args.deinit(allocator);
+            const execute = executeObservation;
+            var exec = try execute(io, tmp.dir, allocator, &args, &plans, &program, &out);
+            defer exec.deinit(allocator);
+            try std.testing.expectEqual(0, exec.files_opened);
+            try std.testing.expectEqual(0, exec.bytes_read);
+            try std.testing.expectEqual(0, exec.result.row_count);
+            var graph = try testGraphPaths(allocator, io, tmp.dir, &args, false);
+            defer seq.native.freePaths(allocator, &graph);
+            try std.testing.expectEqual(0, graph.items.len);
+        }
+    }
+}
+
 test "an excluded explicit OpenCode prompt history is never opened" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -5417,12 +5534,17 @@ test "an excluded explicit OpenCode prompt history is never opened" {
     defer program.deinit(allocator);
     const out = try allocator.alloc(seq.execution.Value, 10);
     defer allocator.free(out);
+    try tmp.dir.symLink(io, ".", "linked", .{ .is_directory = true });
     const keys = [_][]const u8{
-        "PI_SESSION_FILE",        "PI_SESSION_ID",               "CODEX_THREAD_ID",
+        "PI_SESSION_FILE",        "PI_SESSION_FILE",             "PI_SESSION_ID", "CODEX_THREAD_ID",
         "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID",
     };
     for (keys, 0..) |key, index| {
-        try env.put(key, if (index == 0) path else id);
+        try env.put(key, switch (index) {
+            0 => path,
+            1 => "linked/prompt-history.jsonl",
+            else => id,
+        });
         defer env.clearRetainingCapacity();
         for ([_]bool{ false, true }) |exclude_current| {
             var selectors = seq.native.Options{
@@ -5438,7 +5560,7 @@ test "an excluded explicit OpenCode prompt history is never opened" {
             );
             defer if (selectors.excluded_pi_path) |excluded| allocator.free(excluded);
             const has_path = selectors.excluded_pi_path != null;
-            try std.testing.expectEqual(exclude_current and index == 0, has_path);
+            try std.testing.expectEqual(exclude_current and index < 2, has_path);
             const args = testObservation(selectors);
             var exec = try executeObservation(io, tmp.dir, allocator, &args, &plans, &program, out);
             defer exec.deinit(allocator);
@@ -5481,7 +5603,8 @@ test "streaming lineage never opens current Pi paths or canonical rollouts for d
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
     try env.put("CODEX_THREAD_ID", current);
-    try env.put("PI_SESSION_FILE", pi);
+    try tmp.dir.symLink(io, workflow, "linked", .{ .is_directory = true });
+    try env.put("PI_SESSION_FILE", "linked/journal.jsonl");
     const history = "corpus/prompt-history.jsonl";
     try tmp.dir.writeFile(io, .{ .sub_path = history, .data = "invalid transcript" });
     const history_path = try tmp.dir.realPathFileAlloc(io, history, allocator);

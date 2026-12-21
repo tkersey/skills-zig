@@ -269,7 +269,13 @@ pub const Options = struct {
     session_index: ?*const SessionIndexContext = null,
     seq_version: []const u8 = std.mem.trim(u8, @embedFile("VERSION"), " \t\r\n"),
 
-    fn initRepoMatcher(
+    pub fn excludesPath(self: Options, io: std.Io, dir: std.Io.Dir, path: []const u8) !bool {
+        if (!self.exclude_current) return false;
+        var exclusion = trace_adapter.PathExclusion{ .path = self.excluded_pi_path };
+        return exclusion.matches(io, dir, path);
+    }
+
+    pub fn initRepoMatcher(
         self: *Options,
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -277,7 +283,7 @@ pub const Options = struct {
     ) !?trace_core.git_repo.RepoMatcher {
         if (self.repo_matcher != null) return null;
         const repo = self.repo orelse return null;
-        const absolute = try absolutePathAlloc(allocator, self.environment, repo, io, dir);
+        const absolute = try expandPathAlloc(allocator, self.environment, repo, io, dir, .join);
         defer allocator.free(absolute);
         const matcher = try trace_core.git_repo.RepoMatcher.init(
             io,
@@ -1181,7 +1187,7 @@ fn writeOpenCodeTailRows(
     first: *bool,
     remaining: *usize,
 ) !void {
-    if (!try openCodePathPasses(options, path)) return;
+    if (!try openCodePathPasses(io, dir, options, path)) return;
     var compilation = try compileTailAllFieldsQuery(allocator, remaining.*);
     defer compilation.deinit(allocator);
     const output_cells = try std.math.mul(
@@ -2139,7 +2145,7 @@ fn writeOpenCodeRelationRows(
     first: *bool,
     remaining: *usize,
 ) !void {
-    if (!try openCodePathPasses(options, path)) return;
+    if (!try openCodePathPasses(io, dir, options, path)) return;
     const limit = remaining.*;
     var compilation = try compileAllFieldsQuery(
         allocator,
@@ -2197,15 +2203,21 @@ fn writeOpenCodeRelationRows(
     remaining.* -|= count;
 }
 
-pub fn excludesCurrentOpenCode(options: Options, path: []const u8) !bool {
+pub fn excludesCurrentOpenCode(
+    io: std.Io,
+    dir: std.Io.Dir,
+    options: Options,
+    path: []const u8,
+) !bool {
     if (!options.exclude_current or !opencode_adapter.recognizes(path)) return false;
+    if (try options.excludesPath(io, dir, path)) return true;
     var buffer: [64]u8 = undefined;
     const id = try opencode_adapter.sessionId(&buffer, path);
     return matchesCurrentSession(path, id, options);
 }
 
-fn openCodePathPasses(options: Options, path: []const u8) !bool {
-    if (try excludesCurrentOpenCode(options, path)) return false;
+fn openCodePathPasses(io: std.Io, dir: std.Io.Dir, options: Options, path: []const u8) !bool {
+    if (try excludesCurrentOpenCode(io, dir, options, path)) return false;
     if (options.repo != null or
         options.since_ms != null or
         options.until_ms != null)
@@ -2734,7 +2746,9 @@ fn resolveAntigravityId(
         wanted,
     );
     defer freePaths(allocator, &candidates);
+    const excluded = try excludeCurrentPath(allocator, io, dir, &candidates, options);
     const hit = try verifiedAntigravityPath(allocator, io, dir, candidates.items, wanted, options);
+    if (hit == null and excluded) return .empty;
     return singleAntigravityTarget(
         allocator,
         hit orelse return error.SessionNotFound,
@@ -2834,6 +2848,10 @@ fn resolveExplicitPathTarget(
     errdefer paths.deinit(allocator);
     const abs = try absolutePathAlloc(allocator, options.environment, path, io, dir);
     errdefer allocator.free(abs);
+    if (try options.excludesPath(io, dir, abs)) {
+        allocator.free(abs);
+        return .empty;
+    }
     antigravity_native.verifyCanonicalSelectedPathIfCanonical(
         allocator,
         io,
@@ -2871,7 +2889,16 @@ fn resolveTargets(
     var selected = options;
     selected.source = current.family orelse options.source;
     selected.session_id = options.session_id orelse current.id;
-    return resolveSingleSourceTargets(allocator, io, dir, selected, require_single, admitted);
+    var excluded = false;
+    return resolveSingleSourceTargets(
+        allocator,
+        io,
+        dir,
+        selected,
+        require_single,
+        admitted,
+        &excluded,
+    );
 }
 
 fn requireCurrentRoots(
@@ -2907,6 +2934,27 @@ fn requiresExistingRoot(options: Options) bool {
     return options.root != null or (options.sources.isMulti() and !options.sources.explicit_all);
 }
 
+fn excludeCurrentPath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    paths: *std.ArrayList([]u8),
+    options: Options,
+) !bool {
+    if (!options.exclude_current or options.excluded_pi_path == null) return false;
+    var exclusion = trace_adapter.PathExclusion{ .path = options.excluded_pi_path };
+    var kept: usize = 0;
+    for (paths.items, 0..) |path, index| {
+        if (try exclusion.matches(io, dir, path)) continue;
+        if (kept != index) std.mem.swap([]u8, &paths.items[kept], &paths.items[index]);
+        kept += 1;
+    }
+    if (kept == paths.items.len) return false;
+    for (paths.items[kept..]) |path| allocator.free(path);
+    paths.items.len = kept;
+    return true;
+}
+
 fn resolveSingleSourceTargets(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2914,6 +2962,7 @@ fn resolveSingleSourceTargets(
     options: Options,
     require_single: bool,
     admitted: ?*trace_core.Admission,
+    excluded: *bool,
 ) !std.ArrayList([]u8) {
     const source = options.source orelse .codex;
     const exact_session_id = options.session_id;
@@ -2942,18 +2991,6 @@ fn resolveSingleSourceTargets(
     else
         try collectTargetJsonlPaths(allocator, io, dir, root.?, options, source, live_codex);
     errdefer freePaths(allocator, &paths);
-    if (options.exclude_current and exact_session_id == null) {
-        if (options.excluded_pi_path) |excluded| {
-            for (paths.items, 0..) |path, i| {
-                if (!std.mem.eql(u8, path, excluded)) continue;
-                allocator.free(paths.orderedRemove(i));
-                break;
-            }
-        }
-    }
-    if (facts.claude_candidates) {
-        try excludeClaudeWorkflowJournals(allocator, io, dir, &paths, options.discovery_reads);
-    }
     const archive = if (options.root == null and source == .codex)
         try archiveRootAlloc(allocator, root.?)
     else
@@ -2967,7 +3004,7 @@ fn resolveSingleSourceTargets(
         options,
         facts,
         archive,
-        exact_session_id,
+        excluded,
         require_single,
         admitted,
     );
@@ -2982,11 +3019,16 @@ fn finalizeResolvedTargets(
     options: Options,
     facts: RootFacts,
     archive: ?[]const u8,
-    exact_session_id: ?[]const u8,
+    excluded: *bool,
     require_single: bool,
     admitted: ?*trace_core.Admission,
 ) !void {
     if (archive != null) try appendArchivedPaths(allocator, io, dir, archive.?, paths);
+    if (try excludeCurrentPath(allocator, io, dir, paths, options)) excluded.* = true;
+    if (facts.claude_candidates) {
+        try excludeClaudeWorkflowJournals(allocator, io, dir, paths, options.discovery_reads);
+    }
+    const exact_session_id = options.session_id;
     if (exact_session_id == null) {
         try retainCanonicalRolloutWindow(allocator, io, dir, paths, options, facts, archive);
     }
@@ -2999,6 +3041,7 @@ fn finalizeResolvedTargets(
         if (paths.items.len != 0) try bindRequiredSessionId(allocator, admitted, wanted);
     }
     if (require_single or exact_session_id != null) {
+        if (paths.items.len == 0 and excluded.* and !require_single) return;
         if (paths.items.len == 0) return error.SessionNotFound;
         if (paths.items.len != 1) return error.AmbiguousSessionTarget;
     }
@@ -3190,8 +3233,24 @@ fn modifiedBeforeStat(stat_opt: ?std.Io.File.Stat, since_ms: ?i64) bool {
     const since = since_ms orelse return false;
     const st = stat_opt orelse return false;
     const lower = std.math.sub(i64, since, claude_window_margin_ms) catch return false;
-    const modified: i64 = @intCast(@divFloor(st.mtime.nanoseconds, 1_000_000));
+    const modified = std.math.cast(
+        i64,
+        @divFloor(st.mtime.nanoseconds, std.time.ns_per_ms),
+    ) orelse return false;
     return modified < lower;
+}
+
+test "window pruning keeps files with modification times outside i64 milliseconds" {
+    var stat = try std.Io.Dir.cwd().statFile(std.testing.io, ".", .{});
+    const scale: i96 = std.time.ns_per_ms;
+    const low: i96 = std.math.minInt(i64);
+    const high: i96 = std.math.maxInt(i64);
+    stat.mtime.nanoseconds = low * scale;
+    try std.testing.expect(modifiedBeforeStat(stat, 0));
+    stat.mtime.nanoseconds -= 1;
+    try std.testing.expect(!modifiedBeforeStat(stat, 0));
+    stat.mtime.nanoseconds = (high + 1) * scale;
+    try std.testing.expect(!modifiedBeforeStat(stat, 0));
 }
 
 pub fn isClaudeLayoutPath(path: []const u8) bool {
@@ -3754,21 +3813,27 @@ pub fn absolutePathAlloc(
     io: std.Io,
     dir: std.Io.Dir,
 ) ![]u8 {
+    return expandPathAlloc(allocator, environment, path, io, dir, .resolve);
+}
+
+fn expandPathAlloc(
+    allocator: std.mem.Allocator,
+    environment: ?*const std.process.Environ.Map,
+    path: []const u8,
+    io: std.Io,
+    dir: std.Io.Dir,
+    comptime mode: enum { join, resolve },
+) ![]u8 {
+    const combine = if (mode == .join) std.fs.path.join else std.fs.path.resolve;
     if (std.mem.startsWith(u8, path, "~/")) {
         const home = environmentValue(environment, "HOME") orelse
             return error.EnvironmentVariableNotFound;
-        return std.fs.path.resolve(allocator, &.{ home, path[2..] });
+        return combine(allocator, &.{ home, path[2..] });
     }
-    if (std.fs.path.isAbsolute(path)) {
-        return std.fs.path.resolve(allocator, &.{path});
-    }
-    const cwd = try dir.realPathFileAlloc(
-        io,
-        ".",
-        allocator,
-    );
+    if (std.fs.path.isAbsolute(path)) return combine(allocator, &.{path});
+    const cwd = try dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(cwd);
-    return std.fs.path.resolve(allocator, &.{ cwd, path });
+    return combine(allocator, &.{ cwd, path });
 }
 
 pub fn sessionPasses(
@@ -3842,6 +3907,14 @@ pub fn excludedPiPathAlloc(
 ) !?[]u8 {
     if (!options.exclude_current) return null;
     const path = environmentValue(options.environment, "PI_SESSION_FILE") orelse return null;
+    if (std.mem.indexOf(u8, path, "..") != null) {
+        const joined = try expandPathAlloc(allocator, options.environment, path, io, dir, .join);
+        defer allocator.free(joined);
+        if (!std.unicode.utf8ValidateSlice(joined)) return try allocator.dupe(u8, joined);
+        var exclusion = trace_adapter.PathExclusion{ .path = joined };
+        if (try exclusion.canonical(io, dir)) |real| return try allocator.dupe(u8, real);
+        return try std.fs.path.resolve(allocator, &.{joined});
+    }
     return try absolutePathAlloc(allocator, options.environment, path, io, dir);
 }
 
@@ -5027,6 +5100,7 @@ test "default Codex discovery includes archives while explicit roots retain thei
 pub const DiscoveryReads = struct {
     const AncestryHashers = trace_core.antigravity_discovery.AncestryHashers;
 
+    excluded_pi_path: ?[]const u8 = null,
     summary_cache: ?*trace_core.antigravity_discovery.SummaryDbCache = null,
     bytes: usize = 0,
     opened: usize = 0,
@@ -5186,6 +5260,11 @@ fn appendClaudeWorkers(
         if (paths.items.len == session_candidate_max) return error.SessionCandidateBoundExceeded;
         const path = try std.fs.path.join(allocator, &.{ directory, entry.name });
         errdefer allocator.free(path);
+        var exclusion = trace_adapter.PathExclusion{ .path = discovery.excluded_pi_path };
+        if (try exclusion.matches(io, dir, path)) {
+            allocator.free(path);
+            continue;
+        }
         if (recorded_root) |root| {
             if (!try flatWorkerBelongs(allocator, io, dir, path, root, discovery)) {
                 allocator.free(path);
@@ -5263,15 +5342,23 @@ fn resolveMultiSourceTargets(
     errdefer combined.deinit(allocator);
     var any_root_found = false;
     var candidate_count: usize = 0;
+    var excluded = false;
     for (all_sources, &corpora) |src, *corpus| {
         if (!options.sources.contains(src)) continue;
         var sub = options;
         sub.source = src;
         sub.session_id = null;
-        if (options.session_id != null) sub.excluded_pi_path = null;
         sub.since_ms = null;
         sub.until_ms = null;
-        corpus.* = resolveSingleSourceTargets(allocator, io, dir, sub, false, null) catch |err|
+        corpus.* = resolveSingleSourceTargets(
+            allocator,
+            io,
+            dir,
+            sub,
+            false,
+            null,
+            &excluded,
+        ) catch |err|
             switch (err) {
                 error.SessionRootUnavailable, error.EnvironmentVariableNotFound => {
                     if (options.sources.explicit_all) continue;
@@ -5302,6 +5389,7 @@ fn resolveMultiSourceTargets(
     std.mem.sort([]u8, combined.items, {}, lessThanPath);
     dedupSortedPaths(allocator, &combined);
     if (require_single or options.session_id != null) {
+        if (combined.items.len == 0 and excluded and !require_single) return combined;
         if (combined.items.len == 0) return error.SessionNotFound;
         if (combined.items.len != 1) return error.AmbiguousSessionTarget;
     }
@@ -6599,6 +6687,64 @@ test "exact-ID find-session drops the current Pi file alike for one source and s
     }
 }
 
+test "native selectors exclude Pi path aliases before identity probes or transcript reads" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pi");
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.symLink(io, "pi", "linked", .{ .is_directory = true });
+    try tmp.dir.createDirPath(io, "pi/sub");
+    try tmp.dir.symLink(io, "pi/sub", "nested", .{ .is_directory = true });
+    const file = "pi/active.jsonl";
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "invalid transcript" });
+    try tmp.dir.setFilePermissions(io, file, .fromMode(0), .{});
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_SESSION_DIR", "pi");
+    try env.put("CODEX_HOME", ".");
+    try env.put("SEQ_CACHE_DIR", "cache");
+    const root = [_][]const u8{ "--exclude-current", "--root", "pi" };
+    const pi = [_][]const u8{ "--exclude-current", "--source", "pi" };
+    const exact = [_][]const u8{ "--session-id", "pi-fixture" };
+    const direct = [_][]const u8{ "--exclude-current", "--path", file };
+    const cases = [_]struct { Command, []const []const u8 }{
+        .{ .sessions, &root },
+        .{ .sessions, &pi },
+        .{ .find_session, &(root ++ .{ "--prompt", "question" }) },
+        .{ .find_session, &(pi ++ exact) },
+        .{ .find_session, &(pi ++ .{ "--source", "codex" } ++ exact) },
+        .{ .turns, &direct },
+        .{ .tool_lifecycle, &direct },
+        .{ .turns, &(root ++ exact) },
+    };
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const aliases = [_][]const u8{
+        "linked/active.jsonl",
+        "nested/../active.jsonl",
+        "PI/ACTIVE.jsonl",
+    };
+    for (aliases, 0..) |alias, index| {
+        _ = tmp.dir.statFile(io, alias, .{}) catch |err| switch (err) {
+            error.FileNotFound => if (index == aliases.len - 1) continue else return err,
+            else => return err,
+        };
+        try env.put("PI_SESSION_FILE", alias);
+        for (cases) |case| {
+            out.clearRetainingCapacity();
+            _ = try run(allocator, &env, case[0], case[1], &out.writer, io, tmp.dir, null);
+            try std.testing.expectEqualStrings("[]\n", out.written());
+        }
+    }
+    try env.put("PI_SESSION_FILE", file);
+    const reverse = [_][]const u8{ "--exclude-current", "--path", "linked/active.jsonl" };
+    out.clearRetainingCapacity();
+    _ = try run(allocator, &env, .turns, &reverse, &out.writer, io, tmp.dir, null);
+    try std.testing.expectEqualStrings("[]\n", out.written());
+}
+
 test "SourceSet supports all, repeatable distinct sources, and rejects duplicates" {
     var all: SourceSet = .{};
     try all.add("all", error.DuplicateSourceOption);
@@ -6953,7 +7099,7 @@ test "find-session warming leaves sessions output identical to a cold summary pa
     try expectFindSessionWarmingKeepsSessions(aborted_rollout_transcript, "aborted-session");
 }
 
-test "find-session --since and session detail agree with summaries on root timestamp" {
+test "find-session --since and session detail use the root timestamp after a late state marker" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -6961,6 +7107,8 @@ test "find-session --since and session detail agree with summaries on root times
     const path = "sessions/trace.jsonl";
     const stamp = "2026-02-01T00:00:00Z";
     const transcript = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"cx-time\"}}\n" ++
+        "{\"type\":\"event_msg\",\"timestamp\":\"2025-01-01T00:00:00Z\"," ++
+        "\"payload\":{\"type\":\"agent_message\"},\"record_type\":\"state\"}\n" ++
         "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\"," ++
         "\"timestamp\":\"2025-02-01T00:00:00Z\",\"message\":\"needle\"}," ++
         "\"timestamp\":\"" ++ stamp ++ "\"}\n";
@@ -6998,7 +7146,7 @@ test "find-session --since and session detail agree with summaries on root times
     }
 }
 
-test "find-session rejects full-parse warnings after the summary cache was warmed" {
+test "sessions and find-session reject malformed tails and the index never reuses them" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -7010,6 +7158,11 @@ test "find-session rejects full-parse warnings after the summary cache was warme
         .data = malformed_tail_transcript,
     });
     try setModifiedSeconds(io, tmp.dir, "sessions/trace.jsonl", 1_600_000_000);
+    const parse = trace_core.parseSessionSummaryTrace;
+    var summary = try parse(io, tmp.dir, allocator, "sessions/trace.jsonl", .{});
+    defer summary.deinit(allocator);
+    try std.testing.expectEqual(1, summary.warnings.items.len);
+    try std.testing.expectEqualStrings("2026-07-26T10:00:01Z", summary.session.end_time.?);
     const repo = try tmp.dir.realPathFileAlloc(io, "other-repo", allocator);
     defer allocator.free(repo);
     var env = std.process.Environ.Map.init(allocator);
@@ -7023,8 +7176,7 @@ test "find-session rejects full-parse warnings after the summary cache was warme
         &(common ++ .{ "--until", "2025-01-01T00:00:00Z" }),
     };
     const status = [_][]const u8{ "status", "--root", "sessions" };
-    const Warmer = struct { command: Command, args: []const []const u8 };
-    const warmers = [_]Warmer{
+    const warmers = [_]struct { command: Command, args: []const []const u8 }{
         .{ .command = .index, .args = &.{ "build", "--root", "sessions" } },
         .{ .command = .sessions, .args = &.{ "--root", "sessions" } },
     };
@@ -7036,10 +7188,17 @@ test "find-session rejects full-parse warnings after the summary cache was warme
     }
     for (warmers) |warmer| {
         out.clearRetainingCapacity();
-        _ = try run(allocator, &env, warmer.command, warmer.args, &out.writer, io, tmp.dir, null);
+        const cmd = warmer.command;
+        const result = run(allocator, &env, cmd, warmer.args, &out.writer, io, tmp.dir, null);
+        if (warmer.command == .sessions) {
+            try std.testing.expectError(error.PhysicalSourceWarningsPresent, result);
+        } else {
+            _ = try result;
+            try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"indexed\":0") != null);
+        }
         out.clearRetainingCapacity();
         _ = try run(allocator, &env, .index, &status, &out.writer, io, tmp.dir, null);
-        try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"reused\":1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"reused\":0") != null);
         out.clearRetainingCapacity();
         for (searches) |find| {
             try std.testing.expectError(
@@ -7047,6 +7206,67 @@ test "find-session rejects full-parse warnings after the summary cache was warme
                 run(allocator, &env, .find_session, find, &out.writer, io, tmp.dir, null),
             );
         }
+    }
+}
+
+test "find-session pruning requires full_warnings_clean even on a fresh summary hit" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = "legacy.jsonl";
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = legacy_rollout_transcript });
+    var ctx = SessionIndexContext{
+        .cache_dir = try allocator.dupe(u8, "cache"),
+        .require_full_warnings_clean = true,
+    };
+    defer ctx.deinit(allocator);
+    try ctx.buckets.append(allocator, .{ .cache_key = @splat(0) });
+    var summary = try trace_core.parseSessionSummaryTrace(io, tmp.dir, allocator, path, .{});
+    defer summary.deinit(allocator);
+    try std.testing.expect(try ctx.recordTrace(allocator, path, &summary));
+    const entry = ctx.buckets.items[0].index.entries.getPtr(path).?;
+    try std.testing.expect(!entry.full_warnings_clean);
+    const opts = Options{ .since_ms = seq_time.parseIsoTimestampMillis("2026-01-01T00:00:00Z") };
+    try std.testing.expect(!try ctx.canSkipFindPath(io, tmp.dir, allocator, path, opts));
+    var full = try trace_core.parseSessionTrace(io, tmp.dir, allocator, path, .{});
+    defer full.deinit(allocator);
+    try ctx.recordCleanFullParse(io, tmp.dir, allocator, path, &full, .{}, opts);
+    try std.testing.expect(entry.full_warnings_clean);
+    try std.testing.expect(try ctx.canSkipFindPath(io, tmp.dir, allocator, path, opts));
+}
+
+test "image-only open turns and closed legacy turns have full-parse cache eligibility" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image =
+        \\{"type":"session_meta","payload":{"id":"img"}}
+        \\{"type":"event_msg","payload":{"type":"user_message","images":["image"]}}
+    ;
+    var ctx = SessionIndexContext{};
+    defer ctx.deinit(allocator);
+    try ctx.buckets.append(allocator, .{ .cache_key = @splat(0) });
+    const path = "trace.jsonl";
+    for ([_][]const u8{ legacy_rollout_transcript, image }, 0..) |body, index| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = body });
+        const stat = try tmp.dir.statFile(io, path, .{});
+        const opts = trace_core.TraceParseOptions{ .as_of_ns = stat.mtime.nanoseconds };
+        const parse = trace_core.parseSessionSummaryTrace;
+        var summary = try parse(io, tmp.dir, allocator, path, opts);
+        defer summary.deinit(allocator);
+        var full = try trace_core.parseSessionTrace(io, tmp.dir, allocator, path, opts);
+        defer full.deinit(allocator);
+        const open = index == 1;
+        const reason = if (open) "fresh_ongoing_turn" else "synthetic_message_boundary";
+        for ([_]trace_core.SessionRecord{ summary.session, full.session }) |session| {
+            try std.testing.expectEqual(@as(i64, if (open) 1 else 2), session.turn_count);
+            try std.testing.expectEqualStrings(reason, session.status_reason.?);
+            try std.testing.expectEqual(open, session.is_ongoing);
+        }
+        try std.testing.expectEqual(!open, try ctx.recordTrace(allocator, path, &summary));
+        try std.testing.expectEqual(!open, ctx.buckets.items[0].index.entries.contains(path));
     }
 }
 

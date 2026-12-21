@@ -861,9 +861,9 @@ a database whose header read version is neither 1 nor 2, a WAL whose magic
 matches but whose format version is not 3007000, and a summary table holding
 more rows than the reader's bound, counting duplicate and non-UUID rows. An
 empty journal or a PERSIST journal with a fully zeroed 28-byte header is idle. A
-`conversation_summaries` table that declares generated columns is an
-unsupported schema, because stored records need not carry those columns. A summary
-row naming more than 32 distinct workspaces keeps the first 32, sets
+`conversation_summaries` table that declares generated columns or non-NULL column defaults
+is an unsupported schema, because stored records need not carry those columns.
+A summary row naming more than 32 distinct workspaces keeps the first 32, sets
 `workspaces_incomplete`, and reports `antigravity_workspaces_incomplete`.
 When `workspace_uris` exceeds 64 KiB, Seq reports the same limitation and keeps
 the title, preview and up to 32 complete workspaces from the first 64 KiB.

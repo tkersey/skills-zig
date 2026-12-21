@@ -37,6 +37,61 @@ pub const Options = struct {
     bind_antigravity_seed: bool = false,
 };
 
+pub const PathExclusion = struct {
+    path: ?[]const u8,
+    buffer: [std.Io.Dir.max_path_bytes]u8 = undefined,
+    resolved_len: ?usize = null,
+
+    fn resolve(io: std.Io, dir: std.Io.Dir, path: []const u8, buffer: []u8) !usize {
+        const base = if (std.fs.path.isAbsolute(path)) std.Io.Dir.cwd() else dir;
+        return base.realPathFile(io, path, buffer) catch |err| switch (err) {
+            error.FileNotFound, error.AccessDenied, error.NotDir => 0,
+            else => return err,
+        };
+    }
+
+    pub fn canonical(self: *PathExclusion, io: std.Io, dir: std.Io.Dir) !?[]const u8 {
+        const excluded = self.path orelse return null;
+        if (self.resolved_len == null) {
+            self.resolved_len = try resolve(io, dir, excluded, &self.buffer);
+        }
+        const len = self.resolved_len.?;
+        return if (len == 0) null else self.buffer[0..len];
+    }
+
+    pub fn matches(self: *PathExclusion, io: std.Io, dir: std.Io.Dir, path: []const u8) !bool {
+        if (std.mem.eql(u8, self.path orelse return false, path)) return true;
+        const real = try self.canonical(io, dir) orelse return false;
+        if (std.mem.eql(u8, real, path)) return true;
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path_len = try resolve(io, dir, path, &buffer);
+        return std.mem.eql(u8, real, buffer[0..path_len]);
+    }
+};
+
+test "current path equality skips filesystem lookup and propagates canceled alias lookups" {
+    const Cancel = struct {
+        fn resolve(
+            _: ?*anyopaque,
+            _: std.Io.Dir,
+            _: []const u8,
+            _: []u8,
+        ) std.Io.Dir.RealPathFileError!usize {
+            return error.Canceled;
+        }
+    };
+    var io = std.testing.io;
+    var vtable = io.vtable.*;
+    vtable.dirRealPathFile = Cancel.resolve;
+    io.vtable = &vtable;
+    var exclusion = PathExclusion{ .path = "current.jsonl" };
+    try std.testing.expect(try exclusion.matches(io, .cwd(), "current.jsonl"));
+    try std.testing.expectError(error.Canceled, exclusion.matches(io, .cwd(), "other.jsonl"));
+    exclusion = .{ .path = "." };
+    _ = try exclusion.canonical(std.testing.io, .cwd());
+    try std.testing.expectError(error.Canceled, exclusion.matches(io, .cwd(), "other.jsonl"));
+}
+
 pub const SessionSelection = struct {
     session_id: ?[]const u8 = null,
     exclude_session_id: ?[]const u8 = null,
@@ -51,13 +106,20 @@ pub const SessionSelection = struct {
     current_path: ?[]const u8 = null,
     current_ids: [4]?[]const u8 = @splat(null),
 
-    pub fn acceptsPath(self: SessionSelection, path: []const u8) bool {
-        return !self.excludesPath(path) and canonicalPathPassesSessionSelection(path, self);
+    pub fn acceptsPath(
+        self: SessionSelection,
+        io: std.Io,
+        dir: std.Io.Dir,
+        path: []const u8,
+    ) !bool {
+        return !try self.excludesPath(io, dir, path) and
+            canonicalPathPassesSessionSelection(path, self);
     }
 
-    fn excludesPath(self: SessionSelection, path: []const u8) bool {
+    fn excludesPath(self: SessionSelection, io: std.Io, dir: std.Io.Dir, path: []const u8) !bool {
         if (!self.exclude_current) return false;
-        return std.mem.eql(u8, path, self.current_path orelse return false);
+        var exclusion = PathExclusion{ .path = self.current_path };
+        return exclusion.matches(io, dir, path);
     }
 
     fn excludesSessionId(self: SessionSelection, session_id: ?[]const u8) bool {
@@ -494,7 +556,7 @@ fn parseAdmittedFile(
     var admitted_options = options;
     if (admitted_options.sidecar_dir == null) admitted_options.sidecar_dir = dir;
     if (selection) |selected| {
-        if (!selected.acceptsPath(path)) return skippedSelection(false, 0);
+        if (!try selected.acceptsPath(io, dir, path)) return skippedSelection(false, 0);
     }
     const file = try openTraceFile(io, dir, path);
     defer file.close(io);
@@ -1259,14 +1321,15 @@ test "current-session exclusion rejects the current path, rollout name, and sess
     };
     var selection = SessionSelection{ .current_path = "/pi/current.jsonl" };
     selection.current_ids[1] = current;
-    try std.testing.expect(!selection.excludesPath("/pi/current.jsonl"));
+    const io = std.testing.io;
+    try std.testing.expect(!try selection.excludesPath(io, .cwd(), "/pi/current.jsonl"));
     try std.testing.expect(canonicalPathPassesSessionSelection(rollout, selection));
     try std.testing.expect(summaryPasses(summary, selection));
     try std.testing.expect(!requiresSummaryPreselection(selection));
 
     selection.exclude_current = true;
-    try std.testing.expect(selection.excludesPath("/pi/current.jsonl"));
-    try std.testing.expect(!selection.excludesPath("/pi/other.jsonl"));
+    try std.testing.expect(try selection.excludesPath(io, .cwd(), "/pi/current.jsonl"));
+    try std.testing.expect(!try selection.excludesPath(io, .cwd(), "/pi/other.jsonl"));
     try std.testing.expect(!canonicalPathPassesSessionSelection(rollout, selection));
     try std.testing.expect(canonicalPathPassesSessionSelection("renamed.jsonl", selection));
     try std.testing.expect(!summaryPasses(summary, selection));
