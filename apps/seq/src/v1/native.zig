@@ -1324,8 +1324,9 @@ fn emitFindSessionPath(
         traceOptions(.messages, admitted, options),
     ) catch |err| return sourceFailure(options, path, err);
     defer trace.deinit(allocator);
-    _ = try idx_ctx.recordTrace(allocator, path, &trace);
     try rejectTraceWarnings(&trace, options);
+    const summary_options = traceOptions(.sessions, admitted, options);
+    try idx_ctx.recordCleanFullParse(io, dir, allocator, path, &trace, summary_options, options);
     if (!findSessionMatches(&trace, options)) return;
     _ = try trace_adapter.writeRelationRowsJsonSelected(
         writer,
@@ -3028,7 +3029,7 @@ fn retainCanonicalRolloutWindow(
     for (paths.items, keep) |path, *kept| {
         const modified_ms: ?i64 = if (facts.live_codex_root and
             options.since_ms != null)
-            modifiedMillis(io, dir, path)
+            try modifiedMillis(io, dir, path)
         else
             null;
         const archived = archive != null and
@@ -3316,12 +3317,8 @@ fn probeClaudeIdentity(
     return null;
 }
 
-fn modifiedMillis(io: std.Io, dir: std.Io.Dir, path: []const u8) ?i64 {
-    const stat = dir.statFile(
-        io,
-        path,
-        .{ .follow_symlinks = false },
-    ) catch return null;
+fn modifiedMillis(io: std.Io, dir: std.Io.Dir, path: []const u8) !?i64 {
+    const stat = try optionalFileStat(io, dir, path) orelse return null;
     if (stat.kind != .file) return null;
     return std.math.cast(
         i64,
@@ -5217,6 +5214,7 @@ fn resolveMultiSourceTargets(
         var sub = options;
         sub.source = src;
         sub.session_id = null;
+        if (options.session_id != null) sub.excluded_pi_path = null;
         sub.since_ms = null;
         sub.until_ms = null;
         corpus.* = resolveSingleSourceTargets(allocator, io, dir, sub, false, null) catch |err|
@@ -5290,7 +5288,9 @@ fn narrowSourceTargets(
         return retainAntigravityRolloutWindow(allocator, io, dir, paths, options, facts);
     };
     if (src != .antigravity) {
-        return retainSessionId(io, dir, allocator, paths, wanted, src == .codex, options);
+        try retainSessionId(io, dir, allocator, paths, wanted, src == .codex, options);
+        if (paths.items.len != 0) try bindRequiredSessionId(allocator, admitted, wanted);
+        return;
     }
     const hit = if (trace_core.claude_parser.isUuid(wanted))
         try verifiedAntigravityPath(allocator, io, dir, paths.items, wanted, options)
@@ -5307,9 +5307,19 @@ fn narrowSourceTargets(
     if (hit != null) {
         if (admitted) |set| {
             set.antigravity_ancestry = .discovered;
-            set.required_id = .{ .antigravity = wanted[0..36].* };
+            if (set.required_id == null) set.required_id = .{ .antigravity = wanted[0..36].* };
         }
     }
+}
+
+fn bindRequiredSessionId(
+    allocator: std.mem.Allocator,
+    admitted: ?*trace_core.Admission,
+    wanted: []const u8,
+) !void {
+    const set = admitted orelse return;
+    if (set.required_id != null) return;
+    set.required_id = .{ .any_source = try allocator.dupe(u8, wanted) };
 }
 
 fn dedupSortedPaths(allocator: std.mem.Allocator, paths: *std.ArrayList([]u8)) void {
@@ -5526,7 +5536,45 @@ const SessionIndexContext = struct {
     ) !bool {
         const parsed_stat = trace.parsed_file_stat orelse return false;
         const b = self.bucketForPath(path) orelse return false;
-        return b.index.putFromTrace(allocator, path, parsed_stat, trace);
+        return b.index.putFromTrace(allocator, path, parsed_stat, trace, false);
+    }
+
+    fn recordCleanFullParse(
+        self: *SessionIndexContext,
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        full: *const trace_core.CanonicalSessionTrace,
+        summary_options: trace_core.TraceParseOptions,
+        options: Options,
+    ) !void {
+        std.debug.assert(full.warnings.items.len == 0);
+        const full_stat = full.parsed_file_stat orelse return;
+        const b = self.bucketForPath(path) orelse return;
+        if (try b.index.confirmFullParseIfFresh(
+            io,
+            dir,
+            allocator,
+            path,
+            full_stat,
+            options.antigravity_summary_cache,
+        )) return;
+        var summary = trace_core.parseSessionSummaryTrace(
+            io,
+            dir,
+            allocator,
+            path,
+            summary_options,
+        ) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => return,
+        };
+        defer summary.deinit(allocator);
+        const summary_stat = summary.parsed_file_stat orelse return;
+        if (summary_stat.size != full_stat.size) return;
+        if (summary_stat.mtime.nanoseconds != full_stat.mtime.nanoseconds) return;
+        _ = try b.index.putFromTrace(allocator, path, summary_stat, &summary, true);
     }
 
     fn canSkipFindPath(
@@ -5545,6 +5593,7 @@ const SessionIndexContext = struct {
             };
         const entry = (try self.freshEntry(io, dir, allocator, path, stat, options)) orelse
             return false;
+        if (!entry.full_warnings_clean) return false;
         var trace = try entry.toTrace(allocator);
         defer trace.deinit(allocator);
         if (options.session_id) |wanted| {
@@ -6372,6 +6421,82 @@ test "a reopened explicit ID target must still match but may change adapter" {
     }
 }
 
+const pi_session_fixture = @embedFile("fixtures/pi/session.jsonl");
+const pi_replaced_header =
+    \\{"type":"session","version":3,"id":"pi-replaced","timestamp":"2026-10-01T10:00:00Z","cwd":"/repo"}
+    \\
+;
+
+test "multi-source exact ID binds the admitted Pi session against a replaced header" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.createDirPath(io, "pi");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pi/active.jsonl", .data = pi_session_fixture });
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("CODEX_HOME", ".");
+    try env.put("PI_CODING_AGENT_SESSION_DIR", "pi");
+    const selection = Options{
+        .environment = &env,
+        .sources = .{ .codex = true, .pi = true },
+        .session_id = "pi-fixture",
+    };
+    var admission = trace_core.Admission{};
+    defer admission.deinit(allocator);
+    var paths = try resolveAdmittedTargets(allocator, io, tmp.dir, selection, true, &admission);
+    defer freePaths(allocator, &paths);
+    try std.testing.expectEqual(1, paths.items.len);
+    try std.testing.expectEqualStrings("pi-fixture", admission.required_id.?.any_source);
+    const readers = .{ trace_core.parseSessionTrace, trace_core.parseSessionSummaryTrace };
+    inline for (readers) |parse| {
+        var kept = try parse(io, tmp.dir, allocator, paths.items[0], .{ .admission = &admission });
+        defer kept.deinit(allocator);
+        try std.testing.expectEqualStrings("pi-fixture", kept.session.session_id.?);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "pi/active.jsonl", .data = pi_replaced_header });
+    inline for (readers) |parse| {
+        try std.testing.expectError(
+            error.SessionNotFound,
+            parse(io, tmp.dir, allocator, paths.items[0], .{ .admission = &admission }),
+        );
+    }
+}
+
+test "exact-ID find-session drops the current Pi file alike for one source and several" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.createDirPath(io, "pi");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pi/active.jsonl", .data = pi_session_fixture });
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("CODEX_HOME", ".");
+    try env.put("PI_CODING_AGENT_SESSION_DIR", "pi");
+    try env.put("PI_SESSION_FILE", "pi/active.jsonl");
+    const id = "pi-fixture";
+    const one = [_][]const u8{ "--source", "pi", "--session-id", id };
+    const several = [_][]const u8{ "--source", "codex", "--source", "pi", "--session-id", id };
+    const flag = [_][]const u8{"--exclude-current"};
+    const cases = [_][2][]const []const u8{
+        .{ &one, &(one ++ flag) },
+        .{ &several, &(several ++ flag) },
+    };
+    for (cases) |case| {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        _ = try run(allocator, &env, .find_session, case[0], &out.writer, io, tmp.dir, null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), id) != null);
+        out.clearRetainingCapacity();
+        _ = try run(allocator, &env, .find_session, case[1], &out.writer, io, tmp.dir, null);
+        try std.testing.expectEqualStrings("[]\n", out.written());
+    }
+}
+
 test "SourceSet supports all, repeatable distinct sources, and rejects duplicates" {
     var all: SourceSet = .{};
     try all.add("all", error.DuplicateSourceOption);
@@ -6538,6 +6663,37 @@ test "Claude and Antigravity window probes propagate stat cancellation" {
     );
 }
 
+test "Codex window probes propagate stat cancellation" {
+    var table = std.testing.io.vtable.*;
+    table.dirStatFile = struct {
+        fn cancel(
+            _: ?*anyopaque,
+            _: std.Io.Dir,
+            _: []const u8,
+            _: std.Io.Dir.StatFileOptions,
+        ) std.Io.Dir.StatFileError!std.Io.File.Stat {
+            return error.Canceled;
+        }
+    }.cancel;
+    const io = std.Io{ .userdata = std.testing.io.userdata, .vtable = &table };
+    const allocator = std.testing.allocator;
+    const dir = std.Io.Dir.cwd();
+    const rollout = "sessions/rollout-2026-01-01T00-00-00-probe.jsonl";
+    try std.testing.expectError(error.Canceled, modifiedMillis(io, dir, rollout));
+    try std.testing.expect(try modifiedMillis(std.testing.io, dir, rollout) == null);
+    const opts = Options{ .since_ms = 1 };
+    const facts = buildRootFacts(.codex, opts, true);
+    var paths: std.ArrayList([]u8) = .empty;
+    defer freePaths(allocator, &paths);
+    try paths.ensureTotalCapacity(allocator, 1);
+    paths.appendAssumeCapacity(try allocator.dupe(u8, rollout));
+    try std.testing.expectError(
+        error.Canceled,
+        retainCanonicalRolloutWindow(allocator, io, dir, &paths, opts, facts, null),
+    );
+    try std.testing.expectEqual(1, paths.items.len);
+}
+
 test "index result file counters have fixed unsigned 64-bit width" {
     inline for (.{ "files", "indexed", "reused", "parsed", "failed_files" }) |field| {
         try std.testing.expectEqual(u64, @FieldType(IndexStats, field));
@@ -6567,6 +6723,120 @@ test "cold find-session persists parsed transcripts for index status" {
     _ = try run(allocator, &env, .index, &status, &out.writer, io, tmp.dir, null);
     const counts = "\"files\":1,\"indexed\":1,\"reused\":1,\"parsed\":0,\"failed_files\":0";
     try std.testing.expect(std.mem.indexOf(u8, out.written(), counts) != null);
+}
+
+const legacy_rollout_transcript =
+    \\{"id":"old-session","timestamp":"2025-08-01T10:00:00Z","cwd":"/old","model":"gpt-4.1"}
+    \\{"timestamp":"2025-08-01T10:00:01Z","role":"user","content":[{"type":"input_text","text":"first"}]}
+    \\{"timestamp":"2025-08-01T10:00:02Z","role":"assistant","content":[{"type":"output_text","text":"first answer"}]}
+    \\{"timestamp":"2025-08-01T10:01:01Z","role":"user","content":[{"type":"input_text","text":"second"}]}
+    \\{"timestamp":"2025-08-01T10:01:02Z","call_id":"old-call","name":"exec_command","arguments":"{\"cmd\":\"pwd\"}"}
+    \\{"timestamp":"2025-08-01T10:01:03Z","call_id":"old-call","output":"Process exited with code 0\nOutput:\n/old"}
+    \\{"timestamp":"2025-08-01T10:01:04Z","role":"assistant","content":[{"type":"output_text","text":"second answer"}]}
+    \\
+;
+
+const aborted_rollout_transcript =
+    "{\"timestamp\":\"2026-07-26T10:00:00Z\",\"type\":\"session_meta\"," ++
+    "\"payload\":{\"id\":\"aborted-session\",\"cwd\":\"/different-repo\"}}\n" ++
+    "{\"timestamp\":\"2026-07-26T10:00:01Z\",\"type\":\"event_msg\"," ++
+    "\"payload\":{\"type\":\"task_started\",\"turn_id\":\"turn-1\"}}\n" ++
+    "{\"timestamp\":\"2026-07-26T10:00:02Z\",\"type\":\"event_msg\"," ++
+    "\"payload\":{\"type\":\"user_message\",\"message\":\"first\"}}\n" ++
+    "{\"timestamp\":\"2026-07-26T10:00:03Z\",\"type\":\"event_msg\"," ++
+    "\"payload\":{\"type\":\"turn_aborted\",\"turn_id\":\"turn-1\"," ++
+    "\"reason\":\"interrupted\"}}\n";
+
+const malformed_tail_transcript =
+    "{\"timestamp\":\"2026-07-26T10:00:00Z\",\"type\":\"session_meta\"," ++
+    "\"payload\":{\"id\":\"malformed-tail\",\"cwd\":\"/different-repo\"}}\n" ++
+    "{\"timestamp\":\"2026-07-26T10:00:01Z\",\"type\":\"event_msg\"," ++
+    "\"payload\":{\"type\":\"user_message\",\"message\":\"needle\"}}\n" ++
+    "{\"timestamp\":\"2026-07-26T10:00:02Z\",\"type\":\"event_msg\"," ++
+    "\"payload\":{\"type\":\"agent_message\",\"message\":\"answer\"}} trailing\n";
+
+fn expectFindSessionWarmingKeepsSessions(
+    transcript: []const u8,
+    session_id: []const u8,
+) !void {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sessions/trace.jsonl", .data = transcript });
+    try setModifiedSeconds(io, tmp.dir, "sessions/trace.jsonl", 1_600_000_000);
+    var cold: std.Io.Writer.Allocating = .init(allocator);
+    defer cold.deinit();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    const sessions = [_][]const u8{ "--root", "sessions" };
+    try env.put("SEQ_CACHE_DIR", "cold-cache");
+    _ = try run(allocator, &env, .sessions, &sessions, &cold.writer, io, tmp.dir, null);
+    try std.testing.expect(std.mem.indexOf(u8, cold.written(), session_id) != null);
+    try env.put("SEQ_CACHE_DIR", "cache");
+    const find = [_][]const u8{ "--root", "sessions", "--prompt", "first" };
+    _ = try run(allocator, &env, .find_session, &find, &out.writer, io, tmp.dir, null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), session_id) != null);
+    out.clearRetainingCapacity();
+    const status = [_][]const u8{ "status", "--root", "sessions" };
+    _ = try run(allocator, &env, .index, &status, &out.writer, io, tmp.dir, null);
+    const counts = "\"files\":1,\"indexed\":1,\"reused\":1,\"parsed\":0,\"failed_files\":0";
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), counts) != null);
+    out.clearRetainingCapacity();
+    _ = try run(allocator, &env, .sessions, &sessions, &out.writer, io, tmp.dir, null);
+    try std.testing.expectEqualStrings(cold.written(), out.written());
+}
+
+test "find-session warming leaves sessions output identical to a cold summary parse" {
+    try expectFindSessionWarmingKeepsSessions(legacy_rollout_transcript, "old-session");
+    try expectFindSessionWarmingKeepsSessions(aborted_rollout_transcript, "aborted-session");
+}
+
+test "find-session rejects full-parse warnings after the summary cache was warmed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.createDirPath(io, "other-repo");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sessions/trace.jsonl",
+        .data = malformed_tail_transcript,
+    });
+    try setModifiedSeconds(io, tmp.dir, "sessions/trace.jsonl", 1_600_000_000);
+    const repo = try tmp.dir.realPathFileAlloc(io, "other-repo", allocator);
+    defer allocator.free(repo);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SEQ_CACHE_DIR", "cache");
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const find = [_][]const u8{ "--root", "sessions", "--repo", repo, "--prompt", "needle" };
+    const status = [_][]const u8{ "status", "--root", "sessions" };
+    const Warmer = struct { command: Command, args: []const []const u8 };
+    const warmers = [_]Warmer{
+        .{ .command = .index, .args = &.{ "build", "--root", "sessions" } },
+        .{ .command = .sessions, .args = &.{ "--root", "sessions" } },
+    };
+    try std.testing.expectError(
+        error.PhysicalSourceWarningsPresent,
+        run(allocator, &env, .find_session, &find, &out.writer, io, tmp.dir, null),
+    );
+    for (warmers) |warmer| {
+        out.clearRetainingCapacity();
+        _ = try run(allocator, &env, warmer.command, warmer.args, &out.writer, io, tmp.dir, null);
+        out.clearRetainingCapacity();
+        _ = try run(allocator, &env, .index, &status, &out.writer, io, tmp.dir, null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"reused\":1") != null);
+        out.clearRetainingCapacity();
+        try std.testing.expectError(
+            error.PhysicalSourceWarningsPresent,
+            run(allocator, &env, .find_session, &find, &out.writer, io, tmp.dir, null),
+        );
+    }
 }
 
 test "query spec repo selects a sibling worktree like the CLI flag" {

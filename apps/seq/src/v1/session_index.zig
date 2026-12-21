@@ -4,7 +4,7 @@ const definition_core = @import("definition_core");
 const durable_store = @import("durable_store");
 const trace_core = @import("trace_core");
 
-pub const index_format_version: u16 = 3;
+pub const index_format_version: u16 = 4;
 pub const index_bytes_max: u32 = 64 * 1024 * 1024;
 pub const index_entries_max: u32 = 250_000;
 pub const field_bytes_max: u32 = 64 * 1024;
@@ -26,6 +26,7 @@ pub const Entry = struct {
     conv_dir_mtime_ns: ?i128 = null,
     summary_row_digest: [71]u8 = trace_core.antigravity_discovery.empty_digest,
     has_warnings: bool = false,
+    full_warnings_clean: bool = false,
     source: trace_core.TraceSource = .none,
     source_format: trace_core.TraceFormat = .unknown,
     session_id: ?[]u8 = null,
@@ -81,6 +82,22 @@ pub const Entry = struct {
         return true;
     }
 
+    fn isCacheable(self: *const Entry) bool {
+        if (self.has_warnings or self.was_ongoing_open) return false;
+        const needs_admission = self.source == .claude or self.source == .antigravity;
+        const admission_bound = self.is_external_worker or self.parent_session_id != null;
+        return !(needs_admission and admission_bound);
+    }
+
+    fn sameRecord(self: *const Entry, other: *const Entry) bool {
+        inline for (@typeInfo(Entry).@"struct".field_names) |field| {
+            if (comptime std.mem.eql(u8, field, "full_warnings_clean")) continue;
+            const T = @TypeOf(@field(self, field));
+            if (!fieldEql(T, @field(self, field), @field(other, field))) return false;
+        }
+        return true;
+    }
+
     pub fn deinit(self: *Entry, allocator: std.mem.Allocator) void {
         allocator.free(self.path);
         freeOpt(allocator, self.sidecar_path);
@@ -127,6 +144,27 @@ pub const Entry = struct {
         return trace;
     }
 };
+
+fn fieldEql(comptime T: type, a: T, b: T) bool {
+    if (T == []u8) return std.mem.eql(u8, a, b);
+    if (T == ?[]u8) return optionalBytesEql(a, b);
+    if (T == [][]u8) return pathListEql(a, b);
+    return std.meta.eql(a, b);
+}
+
+fn optionalBytesEql(a: ?[]const u8, b: ?[]const u8) bool {
+    const left = a orelse return b == null;
+    const right = b orelse return false;
+    return std.mem.eql(u8, left, right);
+}
+
+fn pathListEql(a: []const []u8, b: []const []u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (!std.mem.eql(u8, left, right)) return false;
+    }
+    return true;
+}
 
 fn copyEntryToSession(
     allocator: std.mem.Allocator,
@@ -251,16 +289,10 @@ pub const Index = struct {
         summary_cache: ?*trace_core.antigravity_discovery.SummaryDbCache,
     ) !?*const Entry {
         const entry = self.entries.getPtr(path) orelse return null;
-        if (entry.has_warnings or entry.was_ongoing_open) return null;
-        const needs_admission = entry.source == .claude or entry.source == .antigravity;
-        if (needs_admission and (entry.is_external_worker or entry.parent_session_id != null)) {
-            return null;
-        }
+        if (!entry.isCacheable()) return null;
         if (entry.file_size != stat.size or entry.mtime_ns != stat.mtime.nanoseconds) return null;
         if (!try mtimeMatches(io, dir, entry.sidecar_path, entry.sidecar_mtime_ns)) return null;
-        if (!try mtimeMatches(io, dir, entry.annotation_path, entry.annotation_mtime_ns)) {
-            return null;
-        }
+        if (!try annotationMatches(io, dir, entry)) return null;
         if (!try mtimeMatches(io, dir, entry.conv_dir_path, entry.conv_dir_mtime_ns)) return null;
         const agy = trace_core.antigravity_discovery.PathIdentity.read(path);
         if (agy.canonical_layout) {
@@ -282,16 +314,25 @@ pub const Index = struct {
         path: []const u8,
         stat: std.Io.File.Stat,
         trace: *const trace_core.CanonicalSessionTrace,
+        full_warnings_clean: bool,
     ) !bool {
         if (self.entries.count() >= index_entries_max and !self.entries.contains(path)) {
             return false;
         }
         var entry = try buildEntryFromTrace(allocator, path, stat, trace);
         errdefer entry.deinit(allocator);
-        if (!entry.fitsLimits()) {
+        entry.full_warnings_clean = full_warnings_clean;
+        if (!entry.fitsLimits() or !entry.isCacheable()) {
             entry.deinit(allocator);
             self.remove(allocator, path);
             return false;
+        }
+        if (self.entries.getPtr(path)) |stored| {
+            if (stored.sameRecord(&entry)) {
+                entry.deinit(allocator);
+                self.confirmFullParse(stored, full_warnings_clean);
+                return true;
+            }
         }
         const gop = try self.entries.getOrPut(allocator, entry.path);
         if (gop.found_existing) {
@@ -300,6 +341,27 @@ pub const Index = struct {
         }
         gop.value_ptr.* = entry;
         self.dirty = true;
+        return true;
+    }
+
+    fn confirmFullParse(self: *Index, stored: *Entry, full_warnings_clean: bool) void {
+        if (!full_warnings_clean or stored.full_warnings_clean) return;
+        stored.full_warnings_clean = true;
+        self.dirty = true;
+    }
+
+    pub fn confirmFullParseIfFresh(
+        self: *Index,
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        stat: std.Io.File.Stat,
+        summary_cache: ?*trace_core.antigravity_discovery.SummaryDbCache,
+    ) !bool {
+        if (try self.isFresh(io, dir, allocator, path, stat, summary_cache) == null) return false;
+        const stored = self.entries.getPtr(path) orelse return false;
+        self.confirmFullParse(stored, true);
         return true;
     }
 
@@ -484,6 +546,19 @@ fn currentSummaryRowDigest(
     return row.row_digest;
 }
 
+fn annotationMatches(io: std.Io, dir: std.Io.Dir, entry: *const Entry) !bool {
+    const path = entry.annotation_path orelse return true;
+    const parent = std.fs.path.dirname(path) orelse return false;
+    const base = if (std.fs.path.isAbsolute(parent)) std.Io.Dir.cwd() else dir;
+    const st = base.statFile(io, parent, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.Canceled => return err,
+        error.FileNotFound => return entry.annotation_mtime_ns == null,
+        else => return false,
+    };
+    if (st.kind != .directory) return entry.annotation_mtime_ns == null;
+    return mtimeMatches(io, dir, path, entry.annotation_mtime_ns);
+}
+
 fn mtimeMatches(io: std.Io, dir: std.Io.Dir, path_opt: ?[]const u8, cached: ?i128) !bool {
     const path = path_opt orelse return true;
     const base = if (std.fs.path.isAbsolute(path)) std.Io.Dir.cwd() else dir;
@@ -557,6 +632,7 @@ fn encodeEntry(enc: *definition_core.cache.Encoder, e: *const Entry) !void {
     try writeOptI128(enc, e.conv_dir_mtime_ns);
     try enc.writeFixed(&e.summary_row_digest);
     try enc.writeBool(e.has_warnings);
+    try enc.writeBool(e.full_warnings_clean);
     try enc.writeEnum(e.source);
     try enc.writeEnum(e.source_format);
     try enc.writeOptionalBytes(e.session_id);
@@ -642,6 +718,7 @@ fn decodeEntry(allocator: std.mem.Allocator, dec: *definition_core.cache.Decoder
     e.conv_dir_mtime_ns = try readOptI128(dec);
     @memcpy(&e.summary_row_digest, try dec.readFixed(71));
     e.has_warnings = try dec.readBool();
+    e.full_warnings_clean = try dec.readBool();
     e.source = try dec.readEnum(trace_core.TraceSource);
     e.source_format = try dec.readEnum(trace_core.TraceFormat);
     try decodeEntryFields(allocator, dec, &e);
@@ -866,13 +943,14 @@ test "session index round-trips verified entries and rejects stale mtimes" {
     defer trace.deinit(allocator);
     var idx = Index{};
     defer idx.deinit(allocator);
-    try std.testing.expect(try idx.putFromTrace(allocator, s1_path, st, &trace));
+    try std.testing.expect(try idx.putFromTrace(allocator, s1_path, st, &trace, true));
     const k = indexCacheKey("1.10.0", base_buf[0..base_len], null);
     try idx.save(io, tmp.dir, allocator, cache_dir, k);
 
     var reloaded = try Index.load(io, tmp.dir, allocator, cache_dir, k);
     defer reloaded.deinit(allocator);
     const hit = (try reloaded.isFresh(io, tmp.dir, allocator, s1_path, st, null)).?;
+    try std.testing.expect(hit.full_warnings_clean);
     try std.testing.expectEqualStrings("idx-1", hit.session_id.?);
     try std.testing.expectEqualStrings("hello", hit.first_user_prompt.?);
     var stale_stat = st;
@@ -903,30 +981,126 @@ test "session index bypasses admission-dependent workers, limitations and open t
     defer idx.deinit(allocator);
     for ([_]trace_core.TraceSource{ .claude, .antigravity }) |source| {
         trace.source = source;
-        try std.testing.expect(try idx.putFromTrace(allocator, path, stat, &trace));
+        try std.testing.expect(try idx.putFromTrace(allocator, path, stat, &trace, false));
         try std.testing.expect(try idx.isFresh(io, tmp.dir, allocator, path, stat, null) != null);
         trace.session.is_external_worker = true;
-        try std.testing.expect(try idx.putFromTrace(allocator, path, stat, &trace));
+        try std.testing.expect(!try idx.putFromTrace(allocator, path, stat, &trace, false));
         try std.testing.expect(try idx.isFresh(io, tmp.dir, allocator, path, stat, null) == null);
         trace.session.is_external_worker = false;
+        try std.testing.expect(try idx.putFromTrace(allocator, path, stat, &trace, false));
         trace.session.parent_session_id = try allocator.dupe(u8, "parent");
-        try std.testing.expect(try idx.putFromTrace(allocator, path, stat, &trace));
+        try std.testing.expect(!try idx.putFromTrace(allocator, path, stat, &trace, false));
         try std.testing.expect(try idx.isFresh(io, tmp.dir, allocator, path, stat, null) == null);
         allocator.free(trace.session.parent_session_id.?);
         trace.session.parent_session_id = null;
     }
     trace.antigravity_limitations.artifacts_incomplete = true;
-    try std.testing.expect(try idx.putFromTrace(allocator, path, stat, &trace));
+    try std.testing.expect(!try idx.putFromTrace(allocator, path, stat, &trace, false));
     try std.testing.expect(try idx.isFresh(io, tmp.dir, allocator, path, stat, null) == null);
     trace.antigravity_limitations = .{};
     trace.source = .claude;
     trace.claude_limitations.inline_sidechain_records = 1;
-    try std.testing.expect(try idx.putFromTrace(allocator, path, stat, &trace));
+    try std.testing.expect(!try idx.putFromTrace(allocator, path, stat, &trace, false));
     try std.testing.expect(try idx.isFresh(io, tmp.dir, allocator, path, stat, null) == null);
     trace.claude_limitations = .{};
     trace.session.is_ongoing = true;
-    try std.testing.expect(try idx.putFromTrace(allocator, path, stat, &trace));
+    try std.testing.expect(!try idx.putFromTrace(allocator, path, stat, &trace, false));
     try std.testing.expect(try idx.isFresh(io, tmp.dir, allocator, path, stat, null) == null);
+    try std.testing.expect(!idx.entries.contains(path));
+}
+
+test "session index leaves uncacheable and identical entries without marking it dirty" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const stat = try tmp.dir.statFile(std.testing.io, ".", .{});
+    var trace = trace_core.CanonicalSessionTrace{
+        .source = .claude,
+        .session = try trace_core.SessionRecord.init(allocator, "s"),
+    };
+    defer trace.deinit(allocator);
+    var idx = Index{};
+    defer idx.deinit(allocator);
+    trace.session.is_ongoing = true;
+    try std.testing.expect(!try idx.putFromTrace(allocator, "s", stat, &trace, false));
+    trace.session.is_ongoing = false;
+    trace.session.is_external_worker = true;
+    try std.testing.expect(!try idx.putFromTrace(allocator, "s", stat, &trace, true));
+    trace.session.is_external_worker = false;
+    trace.session.lineage_conflict = true;
+    try std.testing.expect(!try idx.putFromTrace(allocator, "s", stat, &trace, false));
+    trace.session.lineage_conflict = false;
+    try std.testing.expect(!idx.dirty);
+    try std.testing.expectEqual(0, idx.entries.count());
+
+    try std.testing.expect(try idx.putFromTrace(allocator, "s", stat, &trace, false));
+    try std.testing.expect(idx.dirty);
+    idx.dirty = false;
+    try std.testing.expect(try idx.putFromTrace(allocator, "s", stat, &trace, false));
+    try std.testing.expect(!idx.dirty);
+    try std.testing.expect(try idx.putFromTrace(allocator, "s", stat, &trace, true));
+    try std.testing.expect(idx.dirty);
+    try std.testing.expect(idx.entries.getPtr("s").?.full_warnings_clean);
+    idx.dirty = false;
+    try std.testing.expect(try idx.putFromTrace(allocator, "s", stat, &trace, false));
+    try std.testing.expect(!idx.dirty);
+    try std.testing.expect(idx.entries.getPtr("s").?.full_warnings_clean);
+
+    trace.session.turn_count = 1;
+    try std.testing.expect(try idx.putFromTrace(allocator, "s", stat, &trace, false));
+    try std.testing.expect(idx.dirty);
+    try std.testing.expect(!idx.entries.getPtr("s").?.full_warnings_clean);
+    idx.dirty = false;
+    trace.session.is_ongoing = true;
+    try std.testing.expect(!try idx.putFromTrace(allocator, "s", stat, &trace, false));
+    try std.testing.expect(idx.dirty);
+    try std.testing.expect(!idx.entries.contains("s"));
+}
+
+test "session index distrusts an annotation behind a symlinked annotations directory" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const conv = "a3333333-3333-3333-3333-333333333333";
+    const path = "app/brain/" ++ conv ++ "/.system_generated/logs/transcript.jsonl";
+    const annotation = "app/annotations/" ++ conv ++ ".pbtxt";
+    try tmp.dir.createDirPath(io, std.fs.path.dirname(path).?);
+    try tmp.dir.createDirPath(io, "app/annotations");
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = annotation, .data = "title: \"kept\"\n" });
+    const stat = try tmp.dir.statFile(io, path, .{});
+    const conv_stat = try tmp.dir.statFile(io, "app/brain/" ++ conv, .{});
+    const annotation_stat = try tmp.dir.statFile(io, annotation, .{});
+    var trace = trace_core.CanonicalSessionTrace{
+        .source = .antigravity,
+        .session = try trace_core.SessionRecord.init(allocator, path),
+        .antigravity_discovery = .{
+            .conv_dir_mtime_ns = conv_stat.mtime.nanoseconds,
+            .annotation_mtime_ns = annotation_stat.mtime.nanoseconds,
+            .queried_first_line_is_user_input = true,
+        },
+    };
+    defer trace.deinit(allocator);
+    var cache = trace_core.antigravity_discovery.SummaryDbCache{ .allocator = allocator };
+    defer cache.deinit(allocator);
+    var idx = Index{};
+    defer idx.deinit(allocator);
+    try std.testing.expect(try idx.putFromTrace(allocator, path, stat, &trace, false));
+    try std.testing.expect(try idx.isFresh(io, tmp.dir, allocator, path, stat, &cache) != null);
+
+    try tmp.dir.rename("app/annotations", tmp.dir, "app/moved", io);
+    try tmp.dir.symLink(io, "moved", "app/annotations", .{ .is_directory = true });
+    const moved_stat = try tmp.dir.statFile(io, annotation, .{});
+    try std.testing.expectEqual(annotation_stat.mtime.nanoseconds, moved_stat.mtime.nanoseconds);
+    try std.testing.expect(try idx.isFresh(io, tmp.dir, allocator, path, stat, &cache) == null);
+
+    trace.antigravity_discovery.?.annotation_mtime_ns = null;
+    try std.testing.expect(try idx.putFromTrace(allocator, path, stat, &trace, false));
+    try std.testing.expect(try idx.isFresh(io, tmp.dir, allocator, path, stat, &cache) != null);
+    try tmp.dir.deleteFile(io, "app/annotations");
+    try tmp.dir.rename("app/moved", tmp.dir, "app/annotations", io);
+    try std.testing.expect(try idx.isFresh(io, tmp.dir, allocator, path, stat, &cache) == null);
 }
 
 test "session index records parsed timestamps before sidecars change" {
@@ -947,7 +1121,7 @@ test "session index records parsed timestamps before sidecars change" {
             .claude_discovery = .{ .sidecar = .parsed, .sidecar_mtime_ns = parsed_mtime },
         };
         defer trace.deinit(allocator);
-        try std.testing.expect(try idx.putFromTrace(allocator, path, stat, &trace));
+        try std.testing.expect(try idx.putFromTrace(allocator, path, stat, &trace, false));
         const entry = idx.entries.getPtr(path).?;
         try std.testing.expectEqualStrings(meta, entry.sidecar_path.?);
         try std.testing.expectEqual(parsed_mtime, entry.sidecar_mtime_ns.?);
@@ -966,7 +1140,7 @@ test "session index records parsed timestamps before sidecars change" {
     };
     defer trace.deinit(allocator);
     trace.antigravity_discovery.?.parent_id = try allocator.dupe(u8, "parent");
-    try std.testing.expect(try idx.putFromTrace(allocator, path, stat, &trace));
+    try std.testing.expect(try idx.putFromTrace(allocator, path, stat, &trace, false));
     const entry = idx.entries.getPtr(path).?;
     try std.testing.expectEqual(@as(i128, 11), entry.conv_dir_mtime_ns.?);
     try std.testing.expectEqual(@as(i128, 22), entry.annotation_mtime_ns.?);
@@ -992,20 +1166,20 @@ test "session index skips oversized strings and workspace lists without corrupti
     trace.session.has_non_linear_branches = true;
     trace.session.artifact_paths_json = try allocator.alloc(u8, field_bytes_max - 1);
     @memset(trace.session.artifact_paths_json.?, 'a');
-    try std.testing.expect(try idx.putFromTrace(allocator, "keep", stat, &trace));
+    try std.testing.expect(try idx.putFromTrace(allocator, "keep", stat, &trace, false));
     trace.session.artifact_paths_json = try allocator.realloc(
         trace.session.artifact_paths_json.?,
         field_bytes_max,
     );
     trace.session.artifact_paths_json.?[field_bytes_max - 1] = 'a';
-    try std.testing.expect(try idx.putFromTrace(allocator, "keep", stat, &trace));
-    try std.testing.expect(try idx.putFromTrace(allocator, "replace", stat, &trace));
+    try std.testing.expect(try idx.putFromTrace(allocator, "keep", stat, &trace, false));
+    try std.testing.expect(try idx.putFromTrace(allocator, "replace", stat, &trace, false));
     trace.session.artifact_paths_json = try allocator.realloc(
         trace.session.artifact_paths_json.?,
         field_bytes_max + 1,
     );
     trace.session.artifact_paths_json.?[field_bytes_max] = 'b';
-    try std.testing.expect(!try idx.putFromTrace(allocator, "replace", stat, &trace));
+    try std.testing.expect(!try idx.putFromTrace(allocator, "replace", stat, &trace, false));
     try std.testing.expect(!idx.entries.contains("replace"));
     allocator.free(trace.session.artifact_paths_json.?);
     trace.session.artifact_paths_json = null;
@@ -1013,11 +1187,11 @@ test "session index skips oversized strings and workspace lists without corrupti
     for (0..workspace_paths_max - 1) |_| {
         trace.session.workspace_paths.appendAssumeCapacity(try allocator.dupe(u8, "repo"));
     }
-    try std.testing.expect(try idx.putFromTrace(allocator, "workspaces", stat, &trace));
+    try std.testing.expect(try idx.putFromTrace(allocator, "workspaces", stat, &trace, false));
     trace.session.workspace_paths.appendAssumeCapacity(try allocator.dupe(u8, "last"));
-    try std.testing.expect(try idx.putFromTrace(allocator, "workspaces", stat, &trace));
+    try std.testing.expect(try idx.putFromTrace(allocator, "workspaces", stat, &trace, false));
     trace.session.workspace_paths.appendAssumeCapacity(try allocator.dupe(u8, "extra"));
-    try std.testing.expect(!try idx.putFromTrace(allocator, "excess", stat, &trace));
+    try std.testing.expect(!try idx.putFromTrace(allocator, "excess", stat, &trace, false));
     const bytes = try encodePayload(allocator, &idx);
     defer allocator.free(bytes);
     var decoded = try decodePayload(allocator, bytes);
@@ -1079,19 +1253,20 @@ const SiblingScanFixture = struct {
         dir: std.Io.Dir,
         idx: *Index,
         summary_cache: *trace_core.antigravity_discovery.SummaryDbCache,
-    ) !*const Entry {
+    ) !bool {
         const allocator = std.testing.allocator;
         const stat = try dir.statFile(io, transcript, .{});
         if (try idx.isFresh(io, dir, allocator, transcript, stat, summary_cache)) |cached| {
-            return cached;
+            return cached.is_external_worker;
         }
         var trace = try trace_core.parseSessionSummaryTrace(io, dir, allocator, transcript, .{
             .antigravity_summary_cache = summary_cache,
         });
         defer trace.deinit(allocator);
         const parsed_stat = trace.parsed_file_stat.?;
-        try std.testing.expect(try idx.putFromTrace(allocator, transcript, parsed_stat, &trace));
-        return idx.entries.getPtr(transcript).?;
+        const stored = try idx.putFromTrace(allocator, transcript, parsed_stat, &trace, false);
+        try std.testing.expectEqual(stored, idx.entries.contains(transcript));
+        return trace.session.is_external_worker;
     }
 };
 
@@ -1140,7 +1315,8 @@ test "session index bypasses incomplete Antigravity workspaces even with the sam
         try std.testing.expectEqual(length > limit, incomplete);
         var idx = Index{};
         defer idx.deinit(allocator);
-        try std.testing.expect(try idx.putFromTrace(allocator, path, stat, &trace));
+        const stored = try idx.putFromTrace(allocator, path, stat, &trace, false);
+        try std.testing.expectEqual(length <= limit, stored);
         const hit = try idx.isFresh(io, tmp.dir, allocator, path, stat, &cache);
         try std.testing.expectEqual(length <= limit, hit != null);
     }
@@ -1157,13 +1333,12 @@ test "a sibling parent sidecar added after indexing flips the entry to an extern
     defer idx.deinit(allocator);
     try SiblingScanFixture.writeTranscript(io, tmp.dir);
 
-    const unparented = try SiblingScanFixture.reindex(io, tmp.dir, &idx, &summary_cache);
-    try std.testing.expect(!unparented.is_external_worker);
-    try std.testing.expect(unparented.has_warnings);
+    try std.testing.expect(!try SiblingScanFixture.reindex(io, tmp.dir, &idx, &summary_cache));
+    try std.testing.expect(!idx.entries.contains(SiblingScanFixture.transcript));
+    try std.testing.expect(!idx.dirty);
 
     try SiblingScanFixture.writeParentSidecar(io, tmp.dir);
-    const parented = try SiblingScanFixture.reindex(io, tmp.dir, &idx, &summary_cache);
-    try std.testing.expect(parented.is_external_worker);
+    try std.testing.expect(try SiblingScanFixture.reindex(io, tmp.dir, &idx, &summary_cache));
 }
 
 test "index cache directory expands ~ and canonicalizes symlinked ancestors" {

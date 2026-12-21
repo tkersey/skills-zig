@@ -839,3 +839,27 @@ test "Antigravity summary DB is unavailable while its rollback journal is hot" {
         try std.testing.expectEqual(journal.state, db.state);
     }
 }
+
+test "Antigravity summary DB is unreadable under an unsupported SQLite read version" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "30000000-0000-4000-8000-000000000004";
+    const bytes = try sqlite.buildTestSummaryDbAlloc(allocator, id, "[]", null, "preview");
+    defer allocator.free(bytes);
+    const versions = [_]struct { read: u8, state: SummaryDbState }{
+        .{ .read = 0, .state = .unreadable },
+        .{ .read = 1, .state = .parsed },
+        .{ .read = 2, .state = .parsed },
+        .{ .read = 3, .state = .unreadable },
+    };
+    for (versions) |version| {
+        bytes[19] = version.read;
+        try tmp.dir.writeFile(io, .{ .sub_path = "conversation_summaries.db", .data = bytes });
+        var db = try SummaryDb.load(io, tmp.dir, allocator, ".", null);
+        defer db.deinit(allocator);
+        try std.testing.expectEqual(version.state, db.state);
+        try std.testing.expectEqual(version.state == .parsed, db.entries.contains(id));
+    }
+}

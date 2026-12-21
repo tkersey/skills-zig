@@ -447,8 +447,14 @@ Explicit URL ports remain part of the normalized origin; URL credentials
 resolves against its own checkout and compares by canonical filesystem path, so
 equal relative strings in unrelated checkouts do not match; a session whose
 recorded remote is such a path is matched through its checkout instead.
+A `file:///path` or `file://localhost/path` origin is such a local path (without
+percent-decoding), so a bare `repo.git` and its non-bare sibling `repo` stay
+distinct. A checkout also matches when its canonical path lies in the requested
+family or it shares the family's Git common directory, which covers
+`--separate-git-dir` layouts and symlinked aliases of a worktree.
 `config` values follow Git's quoting, backslash escapes, and inline `#`/`;`
-comments. Git metadata is read only from bounded regular files: FIFOs,
+comments, and the origin section may be spelled `[remote "origin"]` or
+`[remote.origin]`. Git metadata is read only from bounded regular files: FIFOs,
 symlinks, and oversized files count as absent.
 
 `sessions` exposes `first_user_prompt`, `last_user_prompt`,
@@ -483,7 +489,16 @@ bypass the cache. So does a canonical Antigravity transcript that names no
 parent and does not open with user input, because its root status rests on
 finding no sibling `subagents/<child>.json` sidecar, which no recorded mtime can
 revalidate. Claude and Antigravity workers recheck live parent admission
-and lineage on each read. Single-source and `--source all` commands share the same
+and lineage on each read. A file that bypasses the cache is not stored: `build`
+and `refresh` count it in `parsed` but not in `indexed`, and storing an
+unchanged entry does not rewrite the cache. An Antigravity annotation is trusted
+only while `annotations` is a real directory, not a symlink. Every command stores
+the summary parse, so `sessions` output is identical whichever command warmed the
+cache. `find-session` additionally marks an entry once a full parse of that exact
+file reported no warnings, and skips a cached non-matching session only when the
+entry carries that mark; a transcript whose full parse warns keeps failing with
+`PhysicalSourceWarningsPresent` however the cache was warmed.
+Single-source and `--source all` commands share the same
 per-source index buckets. Build and refresh require a cache directory and
 report parse failures in `failed_files`. A cache write that fails for an
 expected filesystem reason (permissions, read-only or full storage, a symlinked
@@ -841,7 +856,10 @@ Unreadable annotations or summary databases degrade cleanly and emit
 `antigravity_annotation_unreadable`, `antigravity_summary_db_unavailable`, or
 `antigravity_summary_db_schema_unsupported`. A rollback-mode database beside a
 hot `-journal`, or a WAL holding more valid frames than the reader's bound, is
-unavailable rather than read in a possibly uncommitted or truncated state. An
+unavailable rather than read in a possibly uncommitted or truncated state. So is
+a database whose header read version is neither 1 nor 2, a WAL whose magic
+matches but whose format version is not 3007000, and a summary table holding
+more rows than the reader's bound, counting duplicate and non-UUID rows. An
 empty journal or a PERSIST journal with a fully zeroed 28-byte header is idle. A
 `conversation_summaries` table that declares generated columns is an
 unsupported schema, because stored records need not carry those columns. A summary

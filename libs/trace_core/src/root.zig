@@ -251,7 +251,7 @@ pub const SessionRecord = struct {
     }
 };
 
-pub const prompt_excerpt_max_bytes: usize = 512;
+pub const prompt_excerpt_bytes_max: u32 = 512;
 
 pub fn recordPromptExcerpt(
     allocator: std.mem.Allocator,
@@ -260,7 +260,7 @@ pub fn recordPromptExcerpt(
 ) !void {
     const trimmed = std.mem.trim(u8, raw_text, " \t\r\n");
     if (trimmed.len == 0) return;
-    const bounded = utf8PrefixBounded(trimmed, prompt_excerpt_max_bytes);
+    const bounded = utf8PrefixBounded(trimmed, prompt_excerpt_bytes_max);
     if (bounded.len == 0) return;
     if (session.first_user_prompt == null) {
         session.first_user_prompt = try allocator.dupe(u8, bounded);
@@ -317,6 +317,42 @@ pub fn utf8PrefixBounded(text: []const u8, max_bytes: usize) []const u8 {
     var end = max_bytes;
     while (end > 0 and (text[end] & 0xc0) == 0x80) : (end -= 1) {}
     return text[0..end];
+}
+
+test "prompt excerpts keep 511 and 512 ASCII bytes and cut 513 bytes to the limit" {
+    const allocator = std.testing.allocator;
+    const limit: usize = prompt_excerpt_bytes_max;
+    const text: [limit + 1]u8 = @splat('p');
+    for ([_]usize{ limit - 1, limit, limit + 1 }) |size| {
+        var session = try SessionRecord.init(allocator, "prompt.jsonl");
+        defer session.deinit(allocator);
+        try recordPromptExcerpt(allocator, &session, text[0..size]);
+        const kept = text[0..@min(size, limit)];
+        try std.testing.expectEqualStrings(kept, session.first_user_prompt.?);
+        try std.testing.expectEqualStrings(kept, session.last_user_prompt.?);
+        try std.testing.expectEqualStrings(kept, utf8PrefixBounded(text[0..size], limit));
+    }
+}
+
+test "prompt excerpts cut a multibyte sequence straddling byte 512 at its lead byte" {
+    const allocator = std.testing.allocator;
+    const limit: usize = prompt_excerpt_bytes_max;
+    for ([_][]const u8{ "\u{e9}", "\u{20ac}", "\u{1f600}" }) |sequence| {
+        for (0..sequence.len + 1) |before| {
+            var text: [limit + 8]u8 = @splat('p');
+            const start = limit - before;
+            @memcpy(text[start..][0..sequence.len], sequence);
+            const straddles = before != 0 and before != sequence.len;
+            const kept = text[0..if (straddles) start else limit];
+            var session = try SessionRecord.init(allocator, "prompt.jsonl");
+            defer session.deinit(allocator);
+            try recordPromptExcerpt(allocator, &session, &text);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(session.last_user_prompt.?));
+            try std.testing.expectEqualStrings(kept, session.first_user_prompt.?);
+            try std.testing.expectEqualStrings(kept, session.last_user_prompt.?);
+            try std.testing.expectEqualStrings(kept, utf8PrefixBounded(&text, limit));
+        }
+    }
 }
 
 pub fn appendUniquePath(

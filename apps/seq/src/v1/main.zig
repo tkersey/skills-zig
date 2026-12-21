@@ -3047,6 +3047,7 @@ fn feedPhysicalFile(
     admission: *const seq.trace_adapter.Admission,
 ) !seq.execution.Feed {
     if (seq.opencode_adapter.recognizes(path)) {
+        if (excludesCurrentPath(args.selectors, path)) return .continue_scanning;
         return feedOpenCodeFile(
             io,
             dir,
@@ -3074,6 +3075,11 @@ fn feedPhysicalFile(
         metrics,
         admission,
     );
+}
+
+fn excludesCurrentPath(selectors: seq.native.Options, path: []const u8) bool {
+    if (!selectors.exclude_current) return false;
+    return std.mem.eql(u8, path, selectors.excluded_pi_path orelse return false);
 }
 
 fn feedOpenCodeFile(
@@ -5385,6 +5391,57 @@ test "an excluded PI_SESSION_FILE is skipped before any of its bytes are read" {
     try std.testing.expectEqual(@as(usize, 0), exec.discovery_bytes_read);
     try std.testing.expectEqual(@as(usize, 1), exec.files_opened);
     try std.testing.expectEqual(@as(usize, 1), exec.corpus_sessions);
+}
+
+test "an excluded explicit OpenCode prompt history is never opened" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const history = @embedFile("fixtures/opencode/prompt-history.jsonl");
+    try tmp.dir.writeFile(io, .{ .sub_path = "prompt-history.jsonl", .data = history });
+    try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = phase0_sessions_def });
+    const path = try tmp.dir.realPathFileAlloc(io, "prompt-history.jsonl", allocator);
+    defer allocator.free(path);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PI_SESSION_FILE", path);
+    var plans = try loadDefinition(io, tmp.dir, allocator, &env, "def.json", .{});
+    defer plans.deinit(allocator);
+    var program = try seq.execution.compile(
+        allocator,
+        &plans.definition_plan,
+        &plans.native_plan,
+        &empty_test_bindings,
+        "rows",
+    );
+    defer program.deinit(allocator);
+    const out = try allocator.alloc(seq.execution.Value, 10);
+    defer allocator.free(out);
+    for ([_]bool{ false, true }) |exclude_current| {
+        var selectors = seq.native.Options{
+            .path = path,
+            .environment = &env,
+            .exclude_current = exclude_current,
+        };
+        selectors.excluded_pi_path = try seq.native.excludedPiPathAlloc(
+            allocator,
+            selectors,
+            io,
+            tmp.dir,
+        );
+        defer if (selectors.excluded_pi_path) |excluded| allocator.free(excluded);
+        try std.testing.expectEqual(exclude_current, selectors.excluded_pi_path != null);
+        const args = testObservation(selectors);
+        var exec = try executeObservation(io, tmp.dir, allocator, &args, &plans, &program, out);
+        defer exec.deinit(allocator);
+        const expected: usize = if (exclude_current) 0 else 1;
+        try std.testing.expectEqual(expected, exec.files_opened);
+        try std.testing.expectEqual(expected, exec.corpus_sessions);
+        try std.testing.expectEqual(exclude_current, exec.bytes_read == 0);
+        try std.testing.expectEqual(exclude_current, exec.result.row_count == 0);
+        try std.testing.expectEqual(@as(usize, 0), exec.discovery_bytes_read);
+    }
 }
 
 test "streaming lineage never opens current Pi paths or canonical rollouts for discovery" {
