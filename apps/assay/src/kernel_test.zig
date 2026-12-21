@@ -153,7 +153,7 @@ const Derived = struct { loaded: assess.Loaded, derivation: assess.Derivation };
 
 fn derive(arena: Allocator, input: assess.Sources) !Derived {
     var d: diag.Diagnostic = .{};
-    const loaded = assess.load(arena, testing.allocator, &d, input) catch |err| {
+    const loaded = assess.load(arena, testing.allocator, &d, input, null) catch |err| {
         std.debug.print("unexpected rejection {s}: {s} at {?s}\n", .{
             @tagName(d.code), d.message(), d.location(),
         });
@@ -172,7 +172,7 @@ fn expectRejected(
     at: ?[]const u8,
 ) !void {
     var d: diag.Diagnostic = .{};
-    try testing.expectError(error.Rejected, assess.load(arena, testing.allocator, &d, input));
+    try testing.expectError(error.Rejected, assess.load(arena, testing.allocator, &d, input, null));
     testing.expectEqual(code, d.code) catch |err| {
         std.debug.print("got {s}: {s} at {?s}\n", .{
             @tagName(d.code), d.message(), d.location(),
@@ -996,7 +996,7 @@ test "allocation exhaustion is a clean out-of-memory error" {
     var d: diag.Diagnostic = .{};
     try testing.expectError(
         error.OutOfMemory,
-        assess.load(limited.allocator(), limited.allocator(), &d, input),
+        assess.load(limited.allocator(), limited.allocator(), &d, input, null),
     );
 }
 

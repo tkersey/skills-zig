@@ -11,21 +11,7 @@ const Gate = documents.Gate;
 const finite = @import("finite/types.zig");
 const report = @import("finite/report.zig");
 
-pub const Kernel = enum {
-    v1,
-    v2,
-
-    pub fn name(self: Kernel) []const u8 {
-        return switch (self) {
-            .v1 => "assay-kernel/v1",
-            .v2 => "assay-kernel/v2",
-        };
-    }
-
-    pub fn of(contract: documents.Contract) Kernel {
-        return if (contract.hoare != null) .v2 else .v1;
-    }
-};
+pub const Kernel = documents.Kernel;
 pub const Hex = [64]u8;
 
 pub fn sha256Hex(bytes: []const u8) Hex {
@@ -71,12 +57,13 @@ pub fn load(
     scratch: Allocator,
     d: *Diagnostic,
     sources: Sources,
+    expected: ?Kernel,
 ) diag.Error!Loaded {
     const contract_sha256 = sha256Hex(sources.contract);
     const subject_sha256 = sha256Hex(sources.subject);
     const evidence_sha256 = sha256Hex(sources.evidence);
     const contract_value = try json.parse(arena, sources.contract, d, "contract");
-    const contract = try documents.decodeContract(arena, d, &contract_value);
+    const contract = try documents.decodeContract(arena, d, &contract_value, expected);
     const subject_value = try json.parse(arena, sources.subject, d, "subject");
     const subject = try documents.decodeSubject(arena, d, &subject_value);
     const evidence_value = try json.parse(arena, sources.evidence, d, "evidence");

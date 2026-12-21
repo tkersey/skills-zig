@@ -45,16 +45,13 @@ pub fn check(
     });
     const sources = try recoverSources(arena, fields);
     const claimed_id = try fields.digest("assessment_id");
-    const loaded = assess.load(arena, scratch, d, sources) catch |err| switch (err) {
+    const loaded = assess.load(arena, scratch, d, sources, kernel) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Rejected => {
             const loc = Loc.root.key("inputs");
             return d.rewrap(.receipt_mismatch, &loc, role, "embedded documents are invalid");
         },
     };
-    if (assess.Kernel.of(loaded.contract) != kernel) {
-        return fields.reject(.unsupported_schema, "schema", "input kernel differs", .{});
-    }
     if (!std.mem.eql(u8, claimed_id, &loaded.assessment_id)) {
         return fields.reject(
             .receipt_mismatch,

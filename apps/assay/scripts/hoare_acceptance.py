@@ -623,6 +623,25 @@ def check_replay(routes_by_name, reservations):
     assert replay(EXE, equal)["assessment_id"] == bb["assessment_id"]
 
 
+def check_embedded_versions(receipt, other):
+    inputs, foreign = receipt["inputs"], other["inputs"]
+    for key in ("contract_utf8", "evidence_utf8"):
+        field = json.loads(inputs[key])
+        field["schema"] = json.loads(foreign[key])["schema"]
+        changed = pack(field).decode()
+        variants = [dict(inputs, **{key: changed}), dict(inputs, **{key: foreign[key]})]
+        if key == "contract_utf8":
+            variants.extend([foreign, dict(foreign, evidence_utf8="{")])
+        for variant in variants:
+            bad = dict(receipt, inputs=variant)
+            for error in (replay(EXE, bad, expected=2),
+                          compare(EXE, bad, receipt, expected=2),
+                          compare(EXE, receipt, bad, expected=2)):
+                assert (error["code"], error["location"]) == ("receipt_mismatch", "/inputs"), error
+                role = key.removesuffix("_utf8")
+                assert f'unsupported_schema at "/schema": {role}:' in error["message"], error
+
+
 def check_compatibility():
     base = command("capabilities")
     assert command("capabilities", "--kernel", "assay-kernel/v1") == base
@@ -660,6 +679,8 @@ def check_compatibility():
     assert replay(EXE, legacy)["schema"] == "assay-explanation/v2"
     check_incompatible(legacy, current, "kernel_changed", "contract_changed")
     check_incompatible(current, legacy, "kernel_changed", "contract_changed")
+    check_embedded_versions(current, legacy)
+    check_embedded_versions(legacy, current)
     e["records"][0].update(observation={"kind": "finite_wp"})
     assert invoke(EXE, c, s, e, expected=2)["code"] == "invalid_document"
     e.update(schema="assay-evidence/v2")

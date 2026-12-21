@@ -12,6 +12,22 @@ const Diagnostic = diag.Diagnostic;
 const Fields = json.Fields;
 pub const Scalar = json.Scalar;
 
+pub const Kernel = enum {
+    v1,
+    v2,
+
+    pub fn name(self: Kernel) []const u8 {
+        return switch (self) {
+            .v1 => "assay-kernel/v1",
+            .v2 => "assay-kernel/v2",
+        };
+    }
+
+    pub fn of(contract: Contract) Kernel {
+        return if (contract.hoare != null) .v2 else .v1;
+    }
+};
+
 pub const ClaimKind = enum { artifact, repair, procedure };
 pub const Basis = enum { empirical, structural, qualified_judgment };
 pub const Gate = enum { observation, complete_run };
@@ -136,11 +152,20 @@ fn claim(
     entry.value_ptr.* = @intCast(index);
 }
 
-pub fn decodeContract(arena: Allocator, d: *Diagnostic, root: *const Value) diag.Error!Contract {
+pub fn decodeContract(
+    arena: Allocator,
+    d: *Diagnostic,
+    root: *const Value,
+    expected: ?Kernel,
+) diag.Error!Contract {
     const fields = try Fields.of(d, "contract", &Loc.root, root);
     const schema = try fields.field("schema");
-    const v2 = schema.* == .string and std.mem.eql(u8, schema.string, "assay-contract/v2");
-    if (!v2) try fields.schema("assay-contract/v1");
+    const finite_schema = "assay-contract/v2";
+    const v2 = if (expected) |kernel|
+        kernel == .v2
+    else
+        schema.* == .string and std.mem.eql(u8, schema.string, finite_schema);
+    try fields.schema(if (v2) finite_schema else "assay-contract/v1");
     const keys = [_][]const u8{
         "schema", "id", "claim_kind", "scope", "context_sha256", "evaluators", "obligations",
     };

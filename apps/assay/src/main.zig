@@ -158,7 +158,7 @@ fn assessCommand(
         .subject = try readInput(io, arena, d, options.required(.subject), "subject", bound),
         .evidence = try readInput(io, arena, d, options.required(.evidence), "evidence", bound),
     };
-    const loaded = try assay.assess.load(arena, scratch, d, sources);
+    const loaded = try assay.assess.load(arena, scratch, d, sources, null);
     var checked: assay.verify.Verification = .{};
     if (options.get(.@"subject-root")) |root| {
         const buffer = try arena.create([limits.hash_buffer_bytes]u8);
