@@ -11,8 +11,8 @@ git init -q
 git config user.email test@example.invalid
 git config user.name release-apps-test
 
-apps=(seq ledger siwc assay)
-all_apps=seq,ledger,siwc,assay
+apps=(seq ledger siwc)
+all_apps=seq,ledger,siwc
 shared_build_paths=(apps/seq/build_support.zig tools/install_guard.zig)
 for path in "${shared_build_paths[@]}"; do
   mkdir -p "$(dirname "$path")"
@@ -145,7 +145,7 @@ write_multiple_owners() {
   write_path build/apps/ledger.zig
   write_path build/apps/seq.zig
   write_path apps/ledger/src/release-owner.zig
-  write_path build/apps/assay.zig
+  write_path build/apps/siwc.zig
 }
 
 write_seq() {
@@ -167,8 +167,8 @@ write_retired_build() {
   printf 'const siwc_meta = "apps/siwc/VERSION";\npub fn build() void {}\nfn buildRetired() void {\n  _ = "apps/retired/src/main.zig";\n}\n' >build.zig
 }
 
-write_mixed_assay_retired_build() {
-  printf 'const siwc_meta = "apps/siwc/VERSION";\npub fn build() void {}\nconst assay_tests = .{ .path = "apps/assay", .test_deps = &.{} };\nfn buildRetired() void {\n  _ = "apps/retired/src/main.zig";\n}\n' >build.zig
+write_mixed_ledger_retired_build() {
+  printf 'const siwc_meta = "apps/siwc/VERSION";\npub fn build() void {}\nconst ledger_tests = .{ .path = "apps/ledger", .test_deps = &.{} };\nfn buildRetired() void {\n  _ = "apps/retired/src/main.zig";\n}\n' >build.zig
 }
 
 write_definition_core() {
@@ -356,7 +356,7 @@ for helper_path in "${shared_build_paths[@]}"; do
 done
 assert_affected ledger write_ledger
 assert_affected "$all_apps" write_frozen_cas_automation_fixture
-assert_affected seq,ledger,assay write_definition_core
+assert_affected seq,ledger write_definition_core
 assert_affected seq,ledger write_definition_compat
 assert_affected seq write_trace_core
 assert_affected "$all_apps" write_cas_runtime
@@ -364,7 +364,7 @@ assert_affected "$all_apps" write_cas_hook_policy_source
 assert_affected "$all_apps" write_cas_launch_source
 assert_affected seq,ledger,siwc write_store_core
 assert_affected "$all_apps" write_retired_build
-assert_affected "$all_apps" write_mixed_assay_retired_build
+assert_affected "$all_apps" write_mixed_ledger_retired_build
 assert_affected seq,ledger,siwc write_jsonl_core
 assert_affected "$all_apps" change_shared_perf_contract
 assert_affected "" move_perf_contract_to_tools
@@ -392,7 +392,7 @@ assert_affected "$all_apps" write_build_only
 assert_affected "$all_apps" write_unknown_app
 assert_affected "" write_readme
 assert_affected seq write_durable_store_perf
-assert_ci_affected seq,ledger,assay write_definition_guard
+assert_ci_affected seq,ledger write_definition_guard
 assert_ci_affected "$all_apps" write_cas_runtime
 assert_ci_affected seq write_seq_smoke
 assert_ci_affected seq write_seq_observation_contract
@@ -411,7 +411,7 @@ for app in "${apps[@]}"; do
   assert_classification "$app" write_path "apps/$app/src/release-owner.zig"
   assert_classification "$app" rm "apps/$app/src/release-owner.zig"
 done
-assert_classification seq,ledger,assay write_multiple_owners
+assert_classification seq,ledger,siwc write_multiple_owners
 for path in "${shared_build_paths[@]}"; do
   assert_classification "$all_apps" rm "$path"
   assert_classification "$all_apps" move_path "$path" tools/moved-helper.zig
@@ -420,8 +420,7 @@ done
 # Every shared group keeps its established conservative consumer set.
 for owner in "${shared_owners[@]}"; do
   case "$owner" in
-    definition_core) expected=seq,ledger,assay ;;
-    definition_compat) expected=seq,ledger ;;
+    definition_core|definition_compat) expected=seq,ledger ;;
     trace_core) expected=seq ;;
     cas_runtime) expected=$all_apps ;;
     siwc) expected=siwc ;;
@@ -456,9 +455,6 @@ assert_classification "$all_apps" move_path libs/cas_runtime/release-owner.zig l
 assert_classification "" write_path tools/new-test-tool.zig
 assert_classification "" write_readme
 assert_classification "" write_path README.md
-assert_classification assay write_path apps/assay/scripts/acceptance-gate.py
-assert_classification assay write_path .github/workflows/release-assay.yml
-assert_classification "" write_path apps/assay/README.md
 
 # Keep the former hunk-inference corpus: all root build edits now select every
 # product, regardless of imported names, adjacent functions, or line movement.

@@ -39,7 +39,7 @@ check_root() {
 }
 
 cd "$repo_root"
-check_root root zig build build-assay -Doptimize=fast --cache-dir "$temp_root/root-cache"
+check_root root zig build build-siwc -Doptimize=fast --cache-dir "$temp_root/root-cache"
 cd "$repo_root/apps/seq"
 check_root seq zig build -Doptimize=fast --cache-dir "$temp_root/seq-cache"
 echo "cold/warm install destination admission: pass"

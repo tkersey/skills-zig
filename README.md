@@ -7,10 +7,9 @@ Monorepo for Zig CLIs with shared internal libraries and independent release str
 - `seq` (passive observation definitions over execution/session evidence)
 - `ledger` (passive artifact definitions, validation, transactions, replay, and projections)
 - `siwc` (Sign in with ChatGPT credentials and application launching)
-- `assay` (passive assessment kernel deriving supported, refuted, and unresolved obligations from a contract, subject manifest, and evidence; no execution, network, or authority)
 
 Each Homebrew formula installs a command with the same name. A clean root
-`zig build` puts the four commands and the local performance tool `perf_hub`
+`zig build` puts the three commands and the local performance tool `perf_hub`
 in `zig-out/bin`.
 
 Lift (`bench_stats`), `memory-note`, CAS, TypeSafe, and `perf_report` are retired.
@@ -24,7 +23,6 @@ schedules use it.
 - `apps/seq`
 - `apps/ledger`
 - `apps/siwc`
-- `apps/assay`
 - `libs/core`
 - `libs/definition_core`
 - `libs/durable_store`
@@ -66,7 +64,6 @@ Targeted build steps:
 zig build build-seq -Doptimize=fast
 zig build build-ledger -Doptimize=fast
 zig build build-siwc -Doptimize=fast
-zig build build-assay -Doptimize=fast
 ```
 
 Run helpers:
@@ -76,16 +73,11 @@ zig build -Doptimize=fast
 ./zig-out/bin/seq --help
 ./zig-out/bin/ledger --help
 ./zig-out/bin/siwc --help
-./zig-out/bin/assay --help
 ```
 
 SIWC's offline authentication and command tests run with `zig build test-siwc`.
 Its PR and release qualification run both Debug and ReleaseSafe on Linux and
 macOS; qualification uses synthetic credentials and does not sign in to an account.
-
-Assay's process smoke lane (part of routine `zig build test`) needs `python3`;
-its codec acceptance lane (`zig build test-assay-acceptance`, included in
-`test-full`) also needs `node`.
 
 ## Local Perf
 
@@ -127,7 +119,6 @@ Per-app VERSION files are the source of truth:
 - `apps/seq/VERSION`
 - `apps/ledger/VERSION`
 - `apps/siwc/VERSION`
-- `apps/assay/VERSION`
 
 PRs that touch release-relevant CLI surfaces must bump the corresponding
 `VERSION` file. The check is conservative: app-local changes count for that
@@ -136,7 +127,7 @@ that app. Root `build.zig`, `build.zig.zon`, shared build support, and unknown
 `build/**` or `libs/**` paths count for every shipped CLI. Broad shared shipped
 surfaces such as
 `libs/core/**` count for every shipped CLI;
-`libs/definition_core/**` counts for `seq`, `ledger`, and `assay`;
+`libs/definition_core/**` counts for `seq` and `ledger`;
 `libs/definition_compat/**` counts for `seq` and `ledger`;
 `libs/durable_store/**` and `libs/jsonl_core/**` count for `seq`,
 `ledger`, and `siwc`;
@@ -150,7 +141,6 @@ Independent tags trigger independent workflows, and each tag must match its app 
 - `seq-v*` -> `.github/workflows/release-seq.yml`
 - `ledger-v*` -> `.github/workflows/release-ledger.yml`
 - `siwc-v*` -> `.github/workflows/release-siwc.yml`
-- `assay-v*` -> `.github/workflows/release-assay.yml`
 
 Pushes to `main` auto-create any missing release tags for changed `VERSION` files and dispatch the matching release workflow.
 Manual tag pushes still work, but they are no longer the only path.
@@ -160,7 +150,6 @@ Required tag forms:
 - `seq-v<version>` where `<version>` equals `apps/seq/VERSION`
 - `ledger-v<version>` where `<version>` equals `apps/ledger/VERSION`
 - `siwc-v<version>` where `<version>` equals `apps/siwc/VERSION`
-- `assay-v<version>` where `<version>` equals `apps/assay/VERSION`
 
 Artifacts are published as:
 
