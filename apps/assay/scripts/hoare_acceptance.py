@@ -550,7 +550,15 @@ def reject_documents():
     s["artifacts"][2].update(sha256=digest(body.encode()), size_bytes=len(body.encode()))
     e["hoare"]["raw_utf8"] = body
     e["subject_sha256"] = digest(pack(s))
-    assert invoke(EXE, c, s, e, expected=2)["code"] == "duplicate_key"
+    error = invoke(EXE, c, s, e, expected=2)
+    assert (error["code"], error["location"]) == ("duplicate_key", "/hoare/raw_utf8")
+    for side in ("raw", "deployed"):
+        table = publication_plan("A", "B")
+        table["entries"][0]["action"] = "unknown"
+        error = assess(EXE, routes(), [CAPABILITY], expected=2, **{side: table})
+        assert error["code"] == "unknown_reference"
+        assert error["location"] == f"/hoare/{side}_utf8", error
+        assert '"/entries/0/action"' in error["message"], error
 
 
 def check_replay(routes_by_name, reservations):

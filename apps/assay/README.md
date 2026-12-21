@@ -151,6 +151,9 @@ For example, the decoded body could be
 Each path lists prior pairs of executed action and returned view. A reachable
 missing entry leaves that branch unresolved. An independent failure refutes
 the policy. Each table follows its own histories, independent of the episode.
+An invalid embedded policy points to the evidence field `/hoare/raw_utf8`
+or `/hoare/deployed_utf8`. The message includes the inner location when
+available.
 
 The solver groups all possible successors by public view, including those
 behind losing actions. A goal wins immediately. An active state at the

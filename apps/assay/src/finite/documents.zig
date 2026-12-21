@@ -330,13 +330,25 @@ fn policy(
     var temporary = std.heap.ArenaAllocator.init(scratch);
     defer temporary.deinit();
     const loc = parent.loc.key(key);
-    const value = json.parse(temporary.allocator(), body, parent.d, key) catch |err| switch (err) {
+    const work = temporary.allocator();
+    return decodePolicy(arena, work, parent.d, model, key, body) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.Rejected => {
             return parent.d.rewrap(parent.d.code, &loc, parent.role, "invalid policy");
         },
     };
-    const fields = try Fields.of(parent.d, parent.role, &loc, &value);
+}
+
+fn decodePolicy(
+    arena: Allocator,
+    scratch: Allocator,
+    d: *diag.Diagnostic,
+    model: wp.Model,
+    key: Id,
+    body: Id,
+) diag.Error!wp.Policy {
+    const value = try json.parse(scratch, body, d, key);
+    const fields = try Fields.of(d, key, &Loc.root, &value);
     try fields.schema("assay-policy/v1");
     try fields.closed(&.{ "schema", "entries" });
     const entries = try fields.array("entries", limits.wp_entries_max);
@@ -344,10 +356,10 @@ fn policy(
     @memset(decisions, null);
     var children: std.AutoHashMapUnmanaged(wp.Branch, u32) = .empty;
     var next: u32 = @intCast(model.views.len);
-    const list = loc.key("entries");
+    const list = Loc.root.key("entries");
     for (entries, 0..) |*item, index| {
         const here = list.index(index);
-        const entry = try Fields.of(parent.d, parent.role, &here, item);
+        const entry = try Fields.of(d, key, &here, item);
         try entry.closed(&.{ "start", "path", "action" });
         var node: u32 = try decodeStart(entry, model);
         const path = try entry.array("path", limits.wp_horizon_max);
@@ -526,6 +538,6 @@ test "strict nested policy decoder rejects bad identities, paths, and structure"
             loadPolicy(arena.allocator(), &d, case.body, case.body),
         );
         try std.testing.expectEqual(case.code, d.code);
-        try std.testing.expect(std.mem.startsWith(u8, d.location().?, "/hoare/raw_utf8"));
+        try std.testing.expectEqualStrings("/hoare/raw_utf8", d.location().?);
     }
 }
