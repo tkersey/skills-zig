@@ -22,8 +22,9 @@ const Help =
     \\
     \\observation commands:
     \\  seq observe --definition <file> --projection <name>
-    \\    [--source codex|claude-code|antigravity|pi | --root <dir>]
+    \\    [--source codex|claude-code|antigravity|pi|all ... | --root <dir>]
     \\    [--session-id <id> | --path <file>] [--repo <dir>]
+    \\    [--roots-only] [--exclude-current]
     \\    [--since <time>] [--until <time>] [--last <duration>]
     \\    [--input <name>=<file|->]... [--param <name>=<value>]...
     \\    [--format json]
@@ -81,10 +82,18 @@ const ObserveArgs = struct {
     resolved_root: ?[]const u8 = null,
     antigravity_roots: ?seq.antigravity_native.Roots = null,
     resolved_archive_root: ?[]const u8 = null,
+    multi_roots: [4]?[]const u8 = @splat(null),
     as_of_ms: i64 = 0,
+    repo_matcher_owned: ?seq.trace_core.git_repo.RepoMatcher = null,
 
     fn selection(self: *const ObserveArgs) seq.result.Selection {
-        return .{
+        var result = seq.result.Selection{
+            .all_sources = self.selectors.sources.explicit_all,
+            .roots_only = self.selectors.roots_only,
+            .exclude_current = self.selectors.exclude_current,
+            .excluded_ids = seq.native.currentSessionIds(self.selectors.environment),
+            .excluded_pi_path = self.selectors.excluded_pi_path,
+            .brain_roots = self.selectors.antigravity_brains orelse &.{},
             .path = self.selectors.path,
             .root = self.resolved_root orelse self.selectors.root,
             .archive_root = self.resolved_archive_root,
@@ -94,12 +103,26 @@ const ObserveArgs = struct {
             .since_ms = self.selectors.since_ms,
             .until_ms = self.selectors.until_ms,
         };
+        if (self.selectors.root != null or self.selectors.path != null) return result;
+        for (std.enums.values(seq.native.Source), 0..) |source, index| {
+            const root = if (self.selectors.sources.isMulti())
+                self.multi_roots[index]
+            else if (source == (self.selectors.source orelse .codex))
+                self.resolved_root
+            else
+                null;
+            const resolved = root orelse continue;
+            result.sources[index] = .{ .name = source.label(), .root = resolved };
+        }
+        return result;
     }
 
     fn freshnessOptions(self: *const ObserveArgs) seq.trace_adapter.Options {
         return .{
             .ongoing_threshold_secs = ongoing_threshold_secs,
             .as_of_ns = @as(i128, self.as_of_ms) * std.time.ns_per_ms,
+            .antigravity_summary_cache = self.selectors.antigravity_summary_cache,
+            .repo_matcher = self.selectors.repo_matcher,
         };
     }
 
@@ -107,6 +130,18 @@ const ObserveArgs = struct {
         var options = self.freshnessOptions();
         options.max_input_bytes = max_input_bytes;
         return options;
+    }
+
+    fn bindRepoMatcher(
+        self: *ObserveArgs,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        dir: std.Io.Dir,
+    ) !void {
+        try self.selection().validateText();
+        if (self.selectors.repo_matcher != null) return;
+        self.repo_matcher_owned = try self.selectors.initRepoMatcher(allocator, io, dir);
+        if (self.repo_matcher_owned) |*matcher| self.selectors.repo_matcher = matcher;
     }
 
     fn resolveRoots(
@@ -118,7 +153,9 @@ const ObserveArgs = struct {
         try self.selection().validateText();
         if (self.selectors.path != null) return;
         try validateDefaultObservationRootUtf8(allocator, self, io, dir);
-        if (self.selectors.root == null and self.selectors.source == .antigravity) {
+        if (self.selectors.root == null and self.selectors.sources.isMulti()) {
+            try self.resolveMultiRoots(allocator, io, dir);
+        } else if (self.selectors.root == null and self.selectors.source == .antigravity) {
             self.antigravity_roots = try seq.antigravity_native.resolveRootsAlloc(
                 allocator,
                 self.selectors.environment,
@@ -139,11 +176,61 @@ const ObserveArgs = struct {
         try self.selection().validateText();
     }
 
+    fn resolveMultiRoots(
+        self: *ObserveArgs,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        dir: std.Io.Dir,
+    ) !void {
+        for (std.enums.values(seq.native.Source), 0..) |source, index| {
+            if (!self.selectors.sources.contains(source)) continue;
+            if (source == .antigravity) {
+                self.antigravity_roots = seq.antigravity_native.resolveRootsAlloc(
+                    allocator,
+                    self.selectors.environment,
+                    io,
+                    dir,
+                ) catch |err| {
+                    if (err != error.EnvironmentVariableNotFound) return err;
+                    if (self.selectors.sources.explicit_all) continue;
+                    return error.SessionRootUnavailable;
+                };
+                const roots = self.antigravity_roots.?;
+                self.selectors.antigravity_brains = roots.brain_roots;
+                self.multi_roots[index] = roots.display_root;
+                continue;
+            }
+            const root = seq.native.resolveSourceRootAlloc(
+                allocator,
+                self.selectors,
+                source,
+                io,
+                dir,
+            ) catch |err| {
+                if (err != error.EnvironmentVariableNotFound) return err;
+                if (self.selectors.sources.explicit_all) continue;
+                return error.SessionRootUnavailable;
+            };
+            self.multi_roots[index] = root;
+            if (source == .codex) {
+                self.resolved_archive_root = try seq.native.archiveRootAlloc(allocator, root);
+            }
+        }
+        self.resolved_root = "multi-source";
+    }
+
     fn deinit(self: *ObserveArgs, allocator: std.mem.Allocator) void {
+        for (std.enums.values(seq.native.Source), self.multi_roots) |source, root| {
+            if (source == .antigravity) continue;
+            if (root) |owned| allocator.free(owned);
+        }
         if (self.antigravity_roots) |*roots| {
             roots.deinit(allocator);
-        } else if (self.resolved_root) |root| allocator.free(root);
+        } else if (!self.selectors.sources.isMulti()) {
+            if (self.resolved_root) |root| allocator.free(root);
+        }
         if (self.resolved_archive_root) |root| allocator.free(root);
+        if (self.repo_matcher_owned) |*matcher| matcher.deinit(allocator);
         allocator.free(self.input_specs);
         allocator.free(self.parameter_specs);
         self.* = undefined;
@@ -242,7 +329,7 @@ fn runSubcommand(
         var stdout_writer = std.Io.File.stdout().writer(io, &.{});
         var diagnostic: seq.native.SourceDiagnostic = .{ .allocator = allocator };
         defer diagnostic.deinit();
-        return seq.native.run(
+        return seq.native.runWithVersion(
             allocator,
             environment,
             command,
@@ -251,6 +338,7 @@ fn runSubcommand(
             io,
             dir,
             &diagnostic,
+            Version,
         ) catch |err| {
             if (diagnostic.path == null) return err;
             try emitSourceError(io, allocator, err, &diagnostic);
@@ -796,6 +884,18 @@ fn runObserve(
     args.selectors.environment = environment;
     var normalized_paths = try ObservationPaths.init(allocator, io, dir, &args.selectors);
     defer normalized_paths.deinit(allocator);
+    args.selectors.excluded_pi_path = try seq.native.excludedPiPathAlloc(
+        allocator,
+        args.selectors,
+        io,
+        dir,
+    );
+    defer if (args.selectors.excluded_pi_path) |path| allocator.free(path);
+    var summary_cache = seq.trace_core.antigravity_discovery.SummaryDbCache{
+        .allocator = allocator,
+    };
+    defer summary_cache.deinit(allocator);
+    args.selectors.antigravity_summary_cache = &summary_cache;
     if (args.format != .json) return error.UnsupportedObservationRenderer;
     const projection_names = [_][]const u8{args.projection};
     var context = try loadDefinition(
@@ -848,6 +948,7 @@ fn emitValidatedGraphObservation(
         bindings,
         args.projection,
     );
+    try args.bindRepoMatcher(allocator, io, dir);
     try args.resolveRoots(allocator, io, dir);
     return emitGraphObservation(io, dir, allocator, args, context, bindings);
 }
@@ -873,8 +974,7 @@ fn emitLinearObservation(
             return error.ExternalInputNotAcceptedForPhysicalObservation;
         }
         try validateSelectedSelectors(&context.definition_plan, args.selectors);
-    }
-    if (program.source == .physical) {
+        try args.bindRepoMatcher(allocator, io, dir);
         try args.resolveRoots(allocator, io, dir);
     } else try args.selection().validateText();
     return emitObservation(
@@ -889,7 +989,7 @@ fn emitLinearObservation(
 }
 
 const ObservationPaths = struct {
-    const fields = .{ "path", "root", "repo" };
+    const fields = .{ "path", "root" };
     values: [fields.len]?[]u8 = @splat(null),
 
     fn init(
@@ -902,18 +1002,25 @@ const ObservationPaths = struct {
         errdefer paths.deinit(allocator);
         inline for (fields, 0..) |field, index| {
             if (@field(selectors, field)) |raw| {
-                paths.values[index] = try seq.native.absolutePathAlloc(
-                    allocator,
-                    selectors.environment,
-                    raw,
-                    io,
-                    dir,
-                );
+                paths.values[index] = if (std.mem.eql(u8, field, "path"))
+                    try seq.native.explicitPathAlloc(
+                        allocator,
+                        selectors.environment,
+                        raw,
+                        io,
+                        dir,
+                    )
+                else
+                    try seq.native.absolutePathAlloc(
+                        allocator,
+                        selectors.environment,
+                        raw,
+                        io,
+                        dir,
+                    );
             }
         }
-        inline for (fields, 0..) |field, index| {
-            @field(selectors, field) = paths.values[index];
-        }
+        inline for (fields, 0..) |field, index| @field(selectors, field) = paths.values[index];
         return paths;
     }
 
@@ -1404,14 +1511,19 @@ fn resolveGraphPaths(
     discovery: *seq.native.DiscoveryReads,
     graph: ?*GraphObservationContext,
 ) !std.ArrayList([]u8) {
+    discovery.summary_cache = args.selectors.antigravity_summary_cache;
+    discovery.excluded_pi_path = args.selectors.excluded_pi_path;
     if (physical_selection) {
         return resolvePhysicalPaths(allocator, io, dir, args, discovery);
     }
     const allow_agy = args.selectors.root == null and
         (args.selectors.source == null or args.selectors.source == .antigravity);
+    const selection = graphSessionSelection(args.selectors, .corpus, false);
     if (args.selectors.path) |path| {
         std.debug.assert(std.fs.path.isAbsolute(path));
         try args.selection().validateText();
+        if (!try selection.acceptsPath(io, dir, path)) return .empty;
+        if (try seq.native.excludesCurrentOpenCode(io, dir, args.selectors, path)) return .empty;
         if (allow_agy) {
             if (try resolveAntigravitySelectedFamily(
                 allocator,
@@ -1468,17 +1580,34 @@ fn graphSessionSelection(
     selection: GraphSelection,
     sessions_only: bool,
 ) seq.trace_adapter.SessionSelection {
-    return switch (selection) {
-        .corpus => .{ .repo = selectors.repo },
+    var scoped: seq.trace_adapter.SessionSelection = switch (selection) {
+        .corpus => .{
+            .repo = selectors.repo,
+            .repo_matcher = selectors.repo_matcher,
+            .roots_only = selectors.roots_only,
+        },
         .physical => .{
             .session_id = selectors.session_id,
             .repo = selectors.repo,
+            .repo_matcher = selectors.repo_matcher,
+            .roots_only = selectors.roots_only,
             .since_ms = selectors.since_ms,
             .until_ms = selectors.until_ms,
             .filter_time = sessions_only,
             .antigravity_only = observesAntigravityDefaultRoot(selectors),
         },
     };
+    excludeCurrentSession(&scoped, selectors);
+    return scoped;
+}
+
+fn excludeCurrentSession(
+    selection: *seq.trace_adapter.SessionSelection,
+    selectors: seq.native.Options,
+) void {
+    selection.exclude_current = selectors.exclude_current;
+    selection.current_path = selectors.excluded_pi_path;
+    selection.current_ids = seq.native.currentSessionIds(selectors.environment);
 }
 
 fn materializedSessionRejected(
@@ -1498,33 +1627,31 @@ fn materializedSessionRejected(
         else
             seq.native.sessionMetadataPasses(trace.session, selectors));
     }
-    if (trace.session.source_format == .antigravity_transcript_jsonl) {
-        if (selectors.repo) |repo| {
-            return !seq.trace_adapter.pathMatchesRepo(trace.session.cwd, repo);
-        }
-    }
-    return false;
+    var scope = selectors;
+    if (trace.source != .antigravity) scope.repo = null;
+    return !seq.native.sessionMetadataPasses(trace.session, scope);
 }
 
 fn isDeferredAntigravityRepoReject(
     selected: seq.trace_adapter.SelectedParse,
-    repo: ?[]const u8,
+    selectors: seq.native.Options,
     session: seq.trace_adapter.SessionRecord,
 ) bool {
-    const wanted = repo orelse return false;
+    const wanted = selectors.repo orelse return false;
     return selected.deferred_antigravity_repo and
-        !seq.trace_adapter.pathMatchesRepo(session.cwd, wanted);
+        !seq.trace_adapter.sessionMatchesRepo(session, wanted, selectors.repo_matcher);
 }
 
 fn recordRejectedTrace(
     metrics: *PhysicalMetrics,
     selected: seq.trace_adapter.SelectedParse,
-    repo: ?[]const u8,
+    selectors: seq.native.Options,
     parsed: *const seq.trace_adapter.ParsedTrace,
     input_bound: usize,
 ) !void {
-    if (isDeferredAntigravityRepoReject(selected, repo, parsed.trace.session)) {
-        noteAntigravityRootCwdUnavailable(&metrics.antigravity, repo, &parsed.trace);
+    try metrics.antigravity.addDiscovery(parsed.trace.antigravity_limitations);
+    if (isDeferredAntigravityRepoReject(selected, selectors, parsed.trace.session)) {
+        noteAntigravityRootCwdUnavailable(&metrics.antigravity, selectors.repo, &parsed.trace);
         try recordDiscoveryBytes(metrics, parsed.metrics.bytes_read);
         metrics.discovery_opened += 1;
     } else {
@@ -1551,6 +1678,9 @@ fn readMaterializedGraphPaths(
     const session_selection = graphSessionSelection(selectors, selection, sessions_only);
     for (paths) |path| {
         if (seq.opencode_adapter.recognizes(path)) {
+            if (try seq.native.excludesCurrentOpenCode(graph.io, graph.dir, selectors, path)) {
+                continue;
+            }
             return error.GraphObservationOpenCodeUnsupported;
         }
         const input_bound = graph.plans.definition_plan.bounds.max_input_bytes;
@@ -1574,7 +1704,7 @@ fn readMaterializedGraphPaths(
             selectors,
             &parsed.trace,
         )) {
-            try recordRejectedTrace(metrics, selected, selectors.repo, parsed, input_bound);
+            try recordRejectedTrace(metrics, selected, selectors, parsed, input_bound);
             continue;
         }
         try metrics.admitTrace(&parsed.trace);
@@ -1691,7 +1821,9 @@ fn executeMaterializedGraphObservation(
     );
     defer seq.native.freePaths(allocator, &paths);
     try rows.reserve(&graph, paths.items.len);
-    var metrics = PhysicalMetrics{};
+    var metrics = PhysicalMetrics{
+        .allow_mixed_adapters = args.selectors.sources.isMulti(),
+    };
     var digest_set = CorpusSetHasher{};
     try recordFamilyDiscovery(&metrics, &digest_set, family);
     const selection: GraphSelection = if (physical_selection) .physical else .corpus;
@@ -1701,8 +1833,10 @@ fn executeMaterializedGraphObservation(
         physical_selection and args.selectors.path != null,
     );
     defer admission.deinit(allocator);
+    try seq.native.applyAdmissionExclusions(allocator, io, dir, &admission, args.selectors);
     graph.admission = &admission;
     try readMaterializedGraphPaths(&graph, &rows, paths.items, &metrics, &digest_set, selection);
+    try metrics.recordSummaryReads(args);
     if (physical_selection and args.selectors.session_id != null) {
         if (metrics.sessions == 0) return error.SessionNotFound;
         if (metrics.sessions != 1) return error.AmbiguousSessionTarget;
@@ -1794,6 +1928,23 @@ fn retainPrefixRows(
 const DiscoveredSession = struct {
     path_index: usize,
     identity: seq.trace_adapter.SessionIdentity,
+    excluded: bool = false,
+
+    fn excludedByScope(
+        self: *const DiscoveredSession,
+        path: []const u8,
+        selectors: seq.native.Options,
+    ) bool {
+        const id = self.identity;
+        if (selectors.roots_only and (id.is_external_worker or
+            id.parent_session_id != null or id.control_parent_session_id != null)) return true;
+        return selectors.exclude_current and
+            seq.native.matchesCurrentSession(path, id.session_id, selectors);
+    }
+
+    fn included(self: *const DiscoveredSession) bool {
+        return !self.excluded and self.identity.repo_matches;
+    }
 };
 
 const StreamingParseTask = struct {
@@ -1810,6 +1961,7 @@ const StreamingParseTask = struct {
     session: ?[]const u8 = null,
     rank: usize = 0,
     repo: ?[]const u8,
+    roots_only: bool = false,
     selected: ?seq.trace_adapter.SelectedParse = null,
     failure: ?anyerror = null,
 
@@ -1821,7 +1973,7 @@ const StreamingParseTask = struct {
             &.{self.relation},
             self.path,
             self.options,
-            .{ .repo = self.repo },
+            .{ .repo = self.repo, .repo_matcher = self.options.repo_matcher },
         ) catch |err| {
             self.failure = err;
             return;
@@ -1835,9 +1987,16 @@ const StreamingParseTask = struct {
     ) !*seq.trace_adapter.ParsedTrace {
         const parsed = if (result.parsed) |*value| value else return error.ObservationSourceChanged;
         try identity.validateReopened(&parsed.trace);
+        if (self.roots_only and parsed.trace.session.is_external_worker) {
+            return error.ObservationSourceChanged;
+        }
         if (parsed.trace.source != .antigravity) return parsed;
         if (self.repo) |repo| {
-            if (!seq.trace_adapter.pathMatchesRepo(parsed.trace.session.cwd, repo)) {
+            if (!seq.trace_adapter.sessionMatchesRepo(
+                parsed.trace.session,
+                repo,
+                self.options.repo_matcher,
+            )) {
                 return error.ObservationSourceChanged;
             }
         }
@@ -1856,6 +2015,7 @@ const streaming_retained_byte_bound: usize = 1536 * 1024 * 1024;
 
 const DiscoveredSessions = struct {
     items: []DiscoveredSession,
+    admission: seq.trace_adapter.Admission = .{},
     initialized_count: usize = 0,
     indices: std.StringHashMap(usize),
     identity_bytes: usize = 0,
@@ -1866,21 +2026,35 @@ const DiscoveredSessions = struct {
         io: std.Io,
         dir: std.Io.Dir,
         allocator: std.mem.Allocator,
-        paths: []const []const u8,
+        paths: *std.ArrayList([]u8),
         args: *const ObserveArgs,
-        admission: *const seq.trace_adapter.Admission,
     ) !DiscoveredSessions {
+        if (args.selectors.exclude_current) {
+            const selection = graphSessionSelection(args.selectors, .corpus, false);
+            var retained: usize = 0;
+            for (paths.items, 0..) |path, index| {
+                if (!try selection.acceptsPath(io, dir, path)) continue;
+                if (try seq.native.excludesCurrentOpenCode(io, dir, args.selectors, path)) continue;
+                if (retained != index) {
+                    std.mem.swap([]u8, &paths.items[retained], &paths.items[index]);
+                }
+                retained += 1;
+            }
+            for (paths.items[retained..]) |path| allocator.free(path);
+            paths.items.len = retained;
+        }
         var options = args.freshnessOptions();
-        options.admission = admission;
         options.bind_antigravity_seed = args.selectors.path != null or
             args.selectors.session_id != null;
         var result: DiscoveredSessions = .{
-            .items = try allocator.alloc(DiscoveredSession, paths.len),
+            .items = try allocator.alloc(DiscoveredSession, paths.items.len),
             .indices = .init(allocator),
         };
         errdefer result.deinit(allocator);
+        result.admission = try seq.trace_adapter.Admission.initAlloc(allocator, paths.items);
+        options.admission = &result.admission;
         options.antigravity_ancestor_opened = &result.extra_opened;
-        for (paths, result.items, 0..) |path, *item, index| {
+        for (paths.items, result.items, 0..) |path, *item, index| {
             item.* = .{
                 .path_index = index,
                 .identity = try seq.trace_adapter.discoverSessionIdentity(
@@ -1898,7 +2072,8 @@ const DiscoveredSessions = struct {
                 result.identity_bytes,
                 item.identity.bytes_read,
             );
-            try indexDiscoveredSession(&result.indices, item.*, index);
+            item.excluded = item.excludedByScope(path, args.selectors);
+            if (!item.excluded) try indexDiscoveredSession(&result.indices, item.*, index);
         }
         return result;
     }
@@ -1907,16 +2082,14 @@ const DiscoveredSessions = struct {
         self: *DiscoveredSessions,
         graph: *const GraphObservationContext,
         paths: []const []const u8,
-        admission: *const seq.trace_adapter.Admission,
     ) !void {
         const repo = graph.args.selectors.repo orelse return;
         const bound = graph.plans.definition_plan.bounds.max_input_bytes;
         for (self.items) |*item| {
             if (item.identity.source != .antigravity) continue;
-            if (!item.identity.repo_matches or item.identity.cwd_known) continue;
-            var options = graph.args.traceOptions(bound);
+            if (!item.included() or item.identity.cwd_known) continue;
+            var options = graph.traceOptions(bound);
             options.antigravity_ancestor_opened = &self.extra_opened;
-            options.admission = admission;
             if (item.identity.claude_discovery) |*facts| options.claude_discovery = facts;
             if (item.identity.antigravity_discovery) |*facts| options.antigravity_discovery = facts;
             const resolved = try seq.trace_adapter.resolveSessionRepoMatch(
@@ -1947,6 +2120,7 @@ const DiscoveredSessions = struct {
     }
 
     fn deinit(self: *DiscoveredSessions, allocator: std.mem.Allocator) void {
+        self.admission.deinit(allocator);
         self.indices.deinit();
         for (self.items[0..self.initialized_count]) |*item| item.identity.deinit(allocator);
         allocator.free(self.items);
@@ -1969,7 +2143,7 @@ fn buildSessionSeed(
         try std.math.mul(usize, discovered.items.len, scan.field_indices.len),
     );
     for (discovered.items) |item| {
-        if (!item.identity.repo_matches) continue;
+        if (!item.included()) continue;
         try appendDiscoveredSession(
             graph.table_allocator,
             graph.arena.allocator(),
@@ -2019,7 +2193,7 @@ fn createStreamingParseTasks(
     var reserved_bytes: usize = 0;
     var seed_row: usize = 0;
     for (discovered.items, 0..) |item, index| {
-        if (!item.identity.repo_matches) continue;
+        if (!item.included()) continue;
         const row = seed_row;
         seed_row += 1;
         if (!selected[index]) continue;
@@ -2049,6 +2223,7 @@ fn createStreamingParseTasks(
             .session = item.identity.session_id,
             .rank = ranks[item.path_index],
             .repo = graph.args.selectors.repo,
+            .roots_only = graph.args.selectors.roots_only,
         });
         const discovery = &discovered.items[index].identity.claude_discovery;
         if (discovery.*) |*facts| tasks.items[tasks.items.len - 1].options.claude_discovery = facts;
@@ -2177,6 +2352,10 @@ const StreamingGraphState = struct {
             discovered.antigravity_root_cwd_unavailable,
         ) catch return error.ObservationMetricOverflow;
         try recordDiscoveryBytes(&self.metrics, discovered.identity_bytes);
+        for (discovered.items) |item| {
+            if (item.included()) continue;
+            try self.metrics.antigravity.addDiscovery(item.identity.antigravity_limitations);
+        }
         self.discovered = discovered.items;
         self.paths = paths;
     }
@@ -2185,7 +2364,7 @@ const StreamingGraphState = struct {
         const parsed = self.corpus_entries.items;
         var index: usize = 0;
         for (self.discovered) |*item| {
-            if (!item.identity.repo_matches) continue;
+            if (!item.included()) continue;
             const path = self.paths[item.path_index];
             if (index < parsed.len and parsed[index].path_index == item.path_index) {
                 const entry = &parsed[index];
@@ -2222,6 +2401,7 @@ const StreamingGraphState = struct {
             sidecars.agy_annotation_state = @backingInt(facts.annotation_state);
             sidecars.agy_annotation = facts.annotation_mtime_ns;
             sidecars.agy_ancestry_mtime = facts.ancestry_mtime_digest;
+            sidecars.agy_artifacts = identity.antigravity_artifacts_digest;
         }
         self.metrics.source_metadata.add(path, identity.source_mtime_ns, sidecars);
     }
@@ -2257,6 +2437,7 @@ const StreamingGraphState = struct {
                 .agy_annotation = parsed.antigravity_annotation_mtime_ns,
                 .agy_child_sidecars_mtime = parsed.antigravity_child_sidecars_mtime_digest,
                 .agy_ancestry_mtime = parsed.antigravity_ancestry_mtime_digest,
+                .agy_artifacts = parsed.antigravity_artifacts_digest,
             },
         });
         try self.appendPartition(parsed, task, reducer);
@@ -2305,6 +2486,7 @@ const StreamingGraphState = struct {
         const graph = self.graph;
         std.mem.sort(CorpusEntry, self.corpus_entries.items, {}, corpusEntryLessThan);
         try self.bindSessions();
+        try self.metrics.recordSummaryReads(graph.args);
         const owned = try reducer.finish();
         var scans = [_]seq.relation_graph.ScanInput{
             session_seed.*,
@@ -2416,12 +2598,10 @@ fn executeStreamingGraphObservation(
     var family = seq.native.DiscoveryReads{};
     var paths = try resolveGraphPaths(allocator, io, dir, args, false, &family, &graph);
     defer seq.native.freePaths(allocator, &paths);
-    var admission = try seq.trace_adapter.Admission.initAlloc(allocator, paths.items);
-    defer admission.deinit(allocator);
-    graph.admission = &admission;
-    var discovered = try DiscoveredSessions.init(io, dir, allocator, paths.items, args, &admission);
+    var discovered = try DiscoveredSessions.init(io, dir, allocator, &paths, args);
     defer discovered.deinit(allocator);
-    try discovered.resolveUnknownRepoMatches(&graph, paths.items, &admission);
+    graph.admission = &discovered.admission;
+    try discovered.resolveUnknownRepoMatches(&graph, paths.items);
     var session_seed = [_]seq.relation_graph.ScanInput{
         try buildSessionSeed(&graph, schedule, &discovered, paths.items),
     };
@@ -2444,6 +2624,7 @@ fn executeStreamingGraphObservation(
     var state: StreamingGraphState = .{
         .graph = &graph,
         .schedule = schedule,
+        .metrics = .{ .allow_mixed_adapters = args.selectors.sources.isMulti() },
         .materialized_rows = lineage_graph.materialized_rows,
         .session_seed = &session_seed[0],
         .seed_columns = .init(context, session_seed[0].stage_index),
@@ -2494,7 +2675,7 @@ fn requireDiscoveredSession(
     const wanted = selectors.session_id orelse return;
     const antigravity_only = observesAntigravityDefaultRoot(selectors);
     for (discovered.items) |item| {
-        if (!item.identity.repo_matches) continue;
+        if (!item.included()) continue;
         if (item.identity.matchesSessionId(wanted, antigravity_only)) return;
     }
     return error.SessionNotFound;
@@ -2516,6 +2697,10 @@ fn sessionSelectionClosure(
     const scope = try allocator.alloc(SelectionScope, sessions.len);
     defer allocator.free(scope);
     for (sessions, scope) |session, *state| {
+        if (session.excluded) {
+            state.* = .outside;
+            continue;
+        }
         const id_matches = if (selected_session_id) |wanted|
             session.identity.matchesSessionId(wanted, antigravity_only)
         else
@@ -2586,6 +2771,8 @@ fn includeHistoryAncestors(
 
 fn graphRuntimeSelectors(args: *const ObserveArgs) seq.relation_graph.RuntimeSelectors {
     return .{
+        .roots_only = args.selectors.roots_only,
+        .exclude_current = args.selectors.exclude_current,
         .path = args.selectors.path,
         .root = args.selectors.root,
         .session_id = args.selectors.session_id,
@@ -2711,7 +2898,9 @@ fn executePhysicalObservation(
         context.definition_plan.bounds.max_output_bytes,
     );
     errdefer runner.deinit();
-    var metrics = PhysicalMetrics{};
+    var metrics = PhysicalMetrics{
+        .allow_mixed_adapters = args.selectors.sources.isMulti(),
+    };
     var digest_set = CorpusSetHasher{};
     try recordFamilyDiscovery(&metrics, &digest_set, resolution_reads);
     var admission = try seq.native.physicalAdmission(
@@ -2720,6 +2909,7 @@ fn executePhysicalObservation(
         args.selectors.path != null,
     );
     defer admission.deinit(allocator);
+    try seq.native.applyAdmissionExclusions(allocator, io, dir, &admission, args.selectors);
     for (paths.items) |path| {
         const feed = try feedPhysicalFile(
             io,
@@ -2741,6 +2931,7 @@ fn executePhysicalObservation(
         if (metrics.sessions == 0) return error.SessionNotFound;
         if (metrics.sessions != 1) return error.AmbiguousSessionTarget;
     }
+    try metrics.recordSummaryReads(args);
     return physicalExecution(&runner, &metrics, digest_set);
 }
 
@@ -2781,8 +2972,16 @@ const PhysicalMetrics = struct {
     weak_codex: bool = false,
     weak_antigravity: bool = false,
     weak_other: ?[]const u8 = null,
+    allow_mixed_adapters: bool = false,
+    multi_adapter_seen: bool = false,
     claude: ClaudeLimitationCounts = .{},
     antigravity: AntigravityLimitationCounts = .{},
+
+    fn recordSummaryReads(self: *PhysicalMetrics, args: *const ObserveArgs) !void {
+        const cache = args.selectors.antigravity_summary_cache orelse return;
+        try recordDiscoveryOpens(self, cache.total_opened);
+        try recordDiscoveryBytes(self, cache.total_bytes_read);
+    }
 
     fn admitTrace(self: *PhysicalMetrics, trace: *const seq.trace_adapter.Trace) !void {
         const vote = seq.trace_adapter.adapterId(trace) orelse return;
@@ -2790,6 +2989,7 @@ const PhysicalMetrics = struct {
     }
 
     fn reportedAdapter(self: PhysicalMetrics) ?[]const u8 {
+        if (self.multi_adapter_seen) return "seq-multi-source/v1";
         if (self.adapter) |strong| return strong;
         if (self.weak_antigravity) return seq.trace_adapter.antigravity_adapter_id;
         if (self.weak_other) |other| return other;
@@ -2798,25 +2998,35 @@ const PhysicalMetrics = struct {
     }
 
     fn admitVote(self: *PhysicalMetrics, vote: []const u8, fallback: bool) !void {
+        if (self.allow_mixed_adapters) {
+            if (self.reportedAdapter()) |prior| {
+                if (!std.mem.eql(u8, prior, vote)) self.multi_adapter_seen = true;
+            } else self.adapter = vote;
+            return;
+        }
         if (fallback) {
             if (std.mem.eql(u8, vote, seq.trace_adapter.codex_adapter_id)) {
                 self.weak_codex = true;
             } else if (std.mem.eql(u8, vote, seq.trace_adapter.antigravity_adapter_id)) {
                 self.weak_antigravity = true;
             } else if (self.weak_other) |current| {
-                if (!std.mem.eql(u8, current, vote)) return error.MixedPhysicalSourceAdapters;
+                if (!std.mem.eql(u8, current, vote)) {
+                    return error.MixedPhysicalSourceAdapters;
+                }
             } else {
                 self.weak_other = vote;
             }
         } else if (self.adapter) |current| {
-            if (!std.mem.eql(u8, current, vote)) return error.MixedPhysicalSourceAdapters;
+            if (!std.mem.eql(u8, current, vote)) {
+                return error.MixedPhysicalSourceAdapters;
+            }
         } else {
             self.adapter = vote;
         }
         return self.validateAdapters();
     }
 
-    fn validateAdapters(self: PhysicalMetrics) !void {
+    fn validateAdapters(self: *PhysicalMetrics) !void {
         if (self.weak_antigravity and self.weak_other != null) {
             return error.MixedPhysicalSourceAdapters;
         }
@@ -2861,6 +3071,9 @@ fn feedPhysicalFile(
     admission: *const seq.trace_adapter.Admission,
 ) !seq.execution.Feed {
     if (seq.opencode_adapter.recognizes(path)) {
+        if (try seq.native.excludesCurrentOpenCode(io, dir, args.selectors, path)) {
+            return .continue_scanning;
+        }
         return feedOpenCodeFile(
             io,
             dir,
@@ -2974,15 +3187,19 @@ fn physicalSessionSelection(
     program: *const seq.execution.Program,
     relation: seq.physical.Relation,
 ) seq.trace_adapter.SessionSelection {
-    return .{
+    var scoped = seq.trace_adapter.SessionSelection{
         .session_id = args.selectors.session_id,
         .exclude_session_id = prunableExcludedSessionId(args, program),
         .repo = args.selectors.repo,
+        .repo_matcher = args.selectors.repo_matcher,
+        .roots_only = args.selectors.roots_only,
         .since_ms = args.selectors.since_ms,
         .until_ms = args.selectors.until_ms,
         .filter_time = relation == .sessions,
         .antigravity_only = observesAntigravityDefaultRoot(args.selectors),
     };
+    excludeCurrentSession(&scoped, args.selectors);
+    return scoped;
 }
 
 fn feedTraceFile(
@@ -3026,7 +3243,7 @@ fn feedTraceFile(
         try recordRejectedTrace(
             metrics,
             selected,
-            args.selectors.repo,
+            args.selectors,
             &parsed,
             bounds.max_input_bytes,
         );
@@ -3048,6 +3265,7 @@ fn feedTraceFile(
 }
 
 fn recordTraceRead(metrics: *PhysicalMetrics, selected: seq.trace_adapter.SelectedParse) !void {
+    try metrics.antigravity.addDiscovery(selected.rejected_limitations);
     if (selected.file_opened) {
         metrics.opened += 1;
         if (selected.parsed == null) metrics.discovery_opened += 1;
@@ -3128,6 +3346,7 @@ fn admitTraceSession(
             .agy_annotation = parsed.antigravity_annotation_mtime_ns,
             .agy_child_sidecars_mtime = parsed.antigravity_child_sidecars_mtime_digest,
             .agy_ancestry_mtime = parsed.antigravity_ancestry_mtime_digest,
+            .agy_artifacts = parsed.antigravity_artifacts_digest,
         },
     );
 }
@@ -3340,6 +3559,8 @@ const ObserveOption = enum {
     source,
     session_id,
     repo,
+    roots_only,
+    exclude_current,
     since,
     until,
     last,
@@ -3355,6 +3576,8 @@ const ObserveOption = enum {
         if (std.mem.eql(u8, token, "--source")) return .source;
         if (std.mem.eql(u8, token, "--session-id")) return .session_id;
         if (std.mem.eql(u8, token, "--repo")) return .repo;
+        if (std.mem.eql(u8, token, "--roots-only")) return .roots_only;
+        if (std.mem.eql(u8, token, "--exclude-current")) return .exclude_current;
         if (std.mem.eql(u8, token, "--since")) return .since;
         if (std.mem.eql(u8, token, "--until")) return .until;
         if (std.mem.eql(u8, token, "--last")) return .last;
@@ -3362,6 +3585,10 @@ const ObserveOption = enum {
         if (std.mem.eql(u8, token, "--param")) return .parameter;
         if (std.mem.eql(u8, token, "--format")) return .format;
         return error.UnknownOption;
+    }
+
+    fn requiresValue(self: ObserveOption) bool {
+        return self != .roots_only and self != .exclude_current;
     }
 };
 
@@ -3408,9 +3635,11 @@ const ObserveParseState = struct {
                 error.DuplicateRootOption,
             ),
             .source => {
-                if (self.selectors.source != null) return error.DuplicateSourceOption;
-                self.selectors.source = try seq.native.Source.parse(value);
+                try self.selectors.sources.add(value, error.DuplicateSourceOption);
+                self.selectors.source = self.selectors.sources.singleSource();
             },
+            .roots_only => self.selectors.roots_only = true,
+            .exclude_current => self.selectors.exclude_current = true,
             .session_id => try setOnce(
                 &self.selectors.session_id,
                 value,
@@ -3498,6 +3727,10 @@ fn parseObserveArgs(
     while (index < argv.len) {
         const option = try ObserveOption.parse(argv[index]);
         index += 1;
+        if (!option.requiresValue()) {
+            try state.apply(allocator, option, "");
+            continue;
+        }
         if (index >= argv.len) return error.MissingOptionValue;
         try state.apply(allocator, option, argv[index]);
         index += 1;
@@ -3508,9 +3741,12 @@ fn parseObserveArgs(
 fn hasPhysicalSelector(options: seq.native.Options) bool {
     return options.root != null or
         options.source != null or
+        options.sources.hasAny() or
         options.path != null or
         options.session_id != null or
         options.repo != null or
+        options.roots_only or
+        options.exclude_current or
         options.since != null or
         options.until != null or
         options.last != null;
@@ -3524,7 +3760,10 @@ fn validateSelectedSelectors(
         active: bool,
         selector: seq.definition.Selector,
     }{
-        .{ .active = options.root != null or options.source != null, .selector = .root },
+        .{
+            .active = options.root != null or options.source != null or options.sources.hasAny(),
+            .selector = .root,
+        },
         .{ .active = options.session_id != null, .selector = .session_id },
         .{ .active = options.path != null, .selector = .path },
         .{ .active = options.repo != null, .selector = .repo },
@@ -3554,6 +3793,7 @@ const SidecarMtimes = struct {
     agy_annotation: ?i128 = null,
     agy_child_sidecars_mtime: ?[71]u8 = null,
     agy_ancestry_mtime: ?[71]u8 = null,
+    agy_artifacts: ?[71]u8 = null,
 };
 
 const SourceMetadataHasher = struct {
@@ -3605,6 +3845,10 @@ const SourceMetadataHasher = struct {
         }
         if (sidecars.agy_child_sidecars_mtime) |digest_bytes| {
             self.hasher.update("\x00agy-child-sidecars\x00");
+            self.hasher.update(&digest_bytes);
+        }
+        if (sidecars.agy_artifacts) |digest_bytes| {
+            self.hasher.update("\x00agy-artifacts\x00");
             self.hasher.update(&digest_bytes);
         }
         if (sidecars.agy_ancestry_mtime) |digest_bytes| {
@@ -3660,7 +3904,7 @@ fn loadDefinition(
     path: []const u8,
     request: seq.compiled_plan.Request,
 ) !seq.compiled_plan.PlanSet {
-    const expanded = try expandHomePathAlloc(allocator, environment, path);
+    const expanded = try seq.cache_path.expandHomePathAlloc(allocator, environment, path);
     defer allocator.free(expanded);
     const cwd_for_rel = if (!std.fs.path.isAbsolute(expanded))
         try dir.realPathFileAlloc(io, ".", allocator)
@@ -3713,109 +3957,13 @@ fn loadDefinition(
     );
 }
 
-fn expandHomePathAlloc(
-    allocator: std.mem.Allocator,
-    environment: *const std.process.Environ.Map,
-    path: []const u8,
-) ![]u8 {
-    if (std.mem.eql(u8, path, "~")) {
-        const home = environmentValue(environment, "HOME") orelse
-            return error.EnvironmentVariableNotFound;
-        return allocator.dupe(u8, home);
-    }
-    if (std.mem.startsWith(u8, path, "~/")) {
-        const home = environmentValue(environment, "HOME") orelse
-            return error.EnvironmentVariableNotFound;
-        return std.fs.path.join(allocator, &.{ home, path[2..] });
-    }
-    return allocator.dupe(u8, path);
-}
-
-fn canonicalizeExistingAncestorAlloc(
-    io: std.Io,
-    dir: std.Io.Dir,
-    allocator: std.mem.Allocator,
-    path: []const u8,
-) ![]u8 {
-    var suffix: std.ArrayList([]const u8) = .empty;
-    defer suffix.deinit(allocator);
-    var current = path;
-    for (0..path.len + 1) |_| {
-        if (dir.realPathFileAlloc(io, current, allocator)) |real| {
-            defer allocator.free(real);
-            if (suffix.items.len == 0) return allocator.dupe(u8, real);
-            var parts: std.ArrayList([]const u8) = .empty;
-            defer parts.deinit(allocator);
-            try parts.ensureTotalCapacity(allocator, suffix.items.len + 1);
-            parts.appendAssumeCapacity(real);
-            var idx = suffix.items.len;
-            while (idx > 0) {
-                idx -= 1;
-                parts.appendAssumeCapacity(suffix.items[idx]);
-            }
-            return std.fs.path.join(allocator, parts.items);
-        } else |err| switch (err) {
-            error.OutOfMemory, error.Canceled => return err,
-            error.FileNotFound, error.NotDir => {
-                if (dir.statFile(io, current, .{ .follow_symlinks = false })) |_| {
-                    return allocator.dupe(u8, path);
-                } else |stat_err| switch (stat_err) {
-                    error.Canceled => return stat_err,
-                    error.FileNotFound, error.NotDir => {},
-                    else => return allocator.dupe(u8, path),
-                }
-                const parent = std.fs.path.dirname(current) orelse
-                    return allocator.dupe(u8, path);
-                if (std.mem.eql(u8, parent, current)) return allocator.dupe(u8, path);
-                try suffix.append(allocator, std.fs.path.basename(current));
-                current = parent;
-            },
-            else => return allocator.dupe(u8, path),
-        }
-    }
-    return allocator.dupe(u8, path);
-}
-
 fn seqCacheDirAlloc(
     io: std.Io,
     dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     environment: *const std.process.Environ.Map,
 ) !?[]u8 {
-    var base: []const u8 = undefined;
-    var suffix: []const u8 = undefined;
-    if (environmentValue(environment, "SEQ_CACHE_DIR")) |value| {
-        base = value;
-        suffix = "definitions";
-    } else if (environmentValue(environment, "XDG_CACHE_HOME")) |value| {
-        base = value;
-        suffix = "seq/definitions";
-    } else if (environmentValue(environment, "HOME")) |value| {
-        base = value;
-        suffix = ".cache/seq/definitions";
-    } else {
-        return null;
-    }
-    const expanded_base = expandHomePathAlloc(allocator, environment, base) catch |err|
-        switch (err) {
-            error.OutOfMemory => return err,
-            error.EnvironmentVariableNotFound => return null,
-        };
-    defer allocator.free(expanded_base);
-    const joined = try std.fs.path.join(allocator, &.{ expanded_base, suffix });
-    defer allocator.free(joined);
-    const resolved = if (std.fs.path.isAbsolute(joined))
-        try std.fs.path.resolve(allocator, &.{joined})
-    else blk: {
-        const cwd = dir.realPathFileAlloc(io, ".", allocator) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => return err,
-            else => return null,
-        };
-        defer allocator.free(cwd);
-        break :blk try std.fs.path.resolve(allocator, &.{ cwd, joined });
-    };
-    defer allocator.free(resolved);
-    return try canonicalizeExistingAncestorAlloc(io, dir, allocator, resolved);
+    return seq.cache_path.seqSubdirAlloc(io, dir, allocator, environment, "definitions");
 }
 
 fn loadExternalInput(
@@ -3937,7 +4085,8 @@ fn emitCapabilities(io: std.Io, argv: []const []const u8) !u8 {
         );
     }
     try stdout_writer.interface.print(
-        "],\"renderers\":[\"json\"],\"cache_format\":{d}," ++
+        "],\"expression_operators\":[\"text-prefix\",\"text-suffix\",\"text-len\"]," ++
+            "\"renderers\":[\"json\"],\"cache_format\":{d}," ++
             "\"limits\":{{\"max_output_cells\":{d}}}," ++
             "\"result_schemas\":[\"seq-capabilities/v1\"," ++
             "\"seq-command-error/v1\"," ++
@@ -3945,7 +4094,7 @@ fn emitCapabilities(io: std.Io, argv: []const []const u8) !u8 {
             "\"seq-definition-description/v1\"," ++
             "\"seq-index-result/v1\"," ++
             "\"seq-observation-plan/v1\"," ++
-            "\"seq-observation-result/v2\"]}}\n",
+            "\"seq-observation-result/v2\"],\"authority_granted\":false}}\n",
         .{ definition_core.cache.format_version, max_output_cells },
     );
     return 0;
@@ -4044,14 +4193,6 @@ fn writeString(writer: *std.Io.Writer, value: []const u8) !void {
     try definition_core.canonical_json.writeCanonicalString(writer, value);
 }
 
-fn environmentValue(
-    environment: *const std.process.Environ.Map,
-    key: []const u8,
-) ?[]const u8 {
-    const value = environment.get(key) orelse return null;
-    return if (value.len == 0) null else value;
-}
-
 fn monotonicNanoseconds(io: std.Io) i128 {
     return std.Io.Clock.awake.now(io).nanoseconds;
 }
@@ -4108,6 +4249,10 @@ fn isHostSequenceOperand(raw: []const u8) bool {
     const offset: usize = if (raw[0] == '+' or raw[0] == '-') 1 else 0;
     if (offset == raw.len) return false;
     return std.ascii.isDigit(raw[offset]) or raw[offset] == '.';
+}
+
+test "native cache version matches the shipped seq version" {
+    try std.testing.expectEqualStrings(Version, (seq.native.Options{}).seq_version);
 }
 
 test "final command surface contains no skill or artifact commands" {
@@ -4279,6 +4424,11 @@ test "graph discovery normalizes selectors and unions an explicit file with line
     defer allocator.free(session_root);
     try std.testing.expectEqualStrings(selected, args.selectors.path.?);
     try std.testing.expectEqualStrings(session_root, args.selectors.root.?);
+    try std.testing.expectEqualStrings(".", args.selectors.repo.?);
+    try std.testing.expect(args.selectors.repo_matcher == null);
+    try args.bindRepoMatcher(allocator, io, tmp.dir);
+    defer args.deinit(allocator);
+    try std.testing.expect(args.selectors.repo_matcher != null);
     try std.testing.expectEqualStrings(root, args.selectors.repo.?);
     var paths = try testGraphPaths(allocator, io, tmp.dir, &args, false);
     defer seq.native.freePaths(allocator, &paths);
@@ -4751,6 +4901,10 @@ const AntigravityLimitationCounts = struct {
     worker_parent_unread: usize = 0,
     root_cwd_unavailable: usize = 0,
     annotation_unreadable: usize = 0,
+    summary_db_unavailable: usize = 0,
+    summary_db_schema_unsupported: usize = 0,
+    artifacts_incomplete: usize = 0,
+    workspaces_incomplete: usize = 0,
 
     fn add(
         self: *AntigravityLimitationCounts,
@@ -4768,6 +4922,32 @@ const AntigravityLimitationCounts = struct {
             self.annotation_unreadable = std.math.add(usize, self.annotation_unreadable, 1) catch
                 return error.ObservationMetricOverflow;
         }
+        try self.addDiscovery(file);
+    }
+
+    fn addDiscovery(
+        self: *AntigravityLimitationCounts,
+        file: seq.trace_adapter.AntigravityLimitations,
+    ) !void {
+        if (file.artifacts_incomplete) {
+            self.artifacts_incomplete = std.math.add(usize, self.artifacts_incomplete, 1) catch
+                return error.ObservationMetricOverflow;
+        }
+        if (file.workspaces_incomplete) {
+            self.workspaces_incomplete = std.math.add(usize, self.workspaces_incomplete, 1) catch
+                return error.ObservationMetricOverflow;
+        }
+        if (file.summary_db_unavailable) {
+            self.summary_db_unavailable = std.math.add(usize, self.summary_db_unavailable, 1) catch
+                return error.ObservationMetricOverflow;
+        }
+        if (file.summary_db_schema_unsupported) {
+            self.summary_db_schema_unsupported = std.math.add(
+                usize,
+                self.summary_db_schema_unsupported,
+                1,
+            ) catch return error.ObservationMetricOverflow;
+        }
     }
 
     fn appendLimitations(
@@ -4780,6 +4960,13 @@ const AntigravityLimitationCounts = struct {
             .{ .name = "antigravity_worker_parent_unread", .count = self.worker_parent_unread },
             .{ .name = "antigravity_root_cwd_unavailable", .count = self.root_cwd_unavailable },
             .{ .name = "antigravity_annotation_unreadable", .count = self.annotation_unreadable },
+            .{ .name = "antigravity_artifacts_incomplete", .count = self.artifacts_incomplete },
+            .{ .name = "antigravity_workspaces_incomplete", .count = self.workspaces_incomplete },
+            .{ .name = "antigravity_summary_db_unavailable", .count = self.summary_db_unavailable },
+            .{
+                .name = "antigravity_summary_db_schema_unsupported",
+                .count = self.summary_db_schema_unsupported,
+            },
         };
         for (entries) |entry| {
             if (entry.count == 0) continue;
@@ -4826,13 +5013,20 @@ fn validateDefaultObservationRootUtf8(
     dir: std.Io.Dir,
 ) !void {
     if (args.selectors.root != null) return;
-    if ((args.selectors.source orelse .codex) == .antigravity) {
-        try seq.native.validateAntigravityDefaultRootUtf8(
+    if ((args.selectors.source orelse .codex) == .antigravity or
+        args.selectors.sources.antigravity)
+    {
+        seq.native.validateAntigravityDefaultRootUtf8(
             allocator,
             args.selectors.environment,
             io,
             dir,
-        );
+        ) catch |err| {
+            if (err != error.EnvironmentVariableNotFound or !args.selectors.sources.isMulti()) {
+                return err;
+            }
+            if (!args.selectors.sources.explicit_all) return error.SessionRootUnavailable;
+        };
     }
 }
 
@@ -4859,9 +5053,31 @@ fn resolvePhysicalPaths(
 ) !std.ArrayList([]u8) {
     var selectors = args.selectors;
     selectors.session_id = null;
+    reads.summary_cache = selectors.antigravity_summary_cache;
     selectors.discovery_reads = reads;
     selectors.row_time_filter = true;
     return seq.native.resolveTargetPaths(allocator, io, dir, selectors, false);
+}
+
+test "explicit multi-source votes count distinct weak and strong adapters in either order" {
+    const adapters = [_][]const u8{
+        seq.trace_adapter.codex_adapter_id,
+        seq.trace_adapter.claude_adapter_id,
+        seq.trace_adapter.antigravity_adapter_id,
+        "pi-session-jsonl/v1",
+    };
+    for (adapters) |first| {
+        for (adapters) |second| {
+            for ([_]bool{ false, true }) |weak| {
+                var metrics = PhysicalMetrics{ .allow_mixed_adapters = true };
+                try metrics.admitVote(first, weak);
+                try metrics.admitVote(second, !weak);
+                const same = std.mem.eql(u8, first, second);
+                const expected = if (same) first else "seq-multi-source/v1";
+                try std.testing.expectEqualStrings(expected, metrics.reportedAdapter().?);
+            }
+        }
+    }
 }
 
 test "adapter votes: a fallback Codex vote yields only to Claude, in either order" {
@@ -5136,6 +5352,396 @@ test "filtered-out Pi sessions count toward input bytes without casting an adapt
     try std.testing.expectEqual(codex.size + pi.size, exec.bytes_read - exec.discovery_bytes_read);
     try std.testing.expectEqual(@as(usize, 1), exec.corpus_sessions);
     try std.testing.expectEqualStrings("codex-rollout-jsonl/v1", exec.corpus_adapter);
+}
+
+test "native and observation repo selectors traverse a symlink before its parent" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "outside/.git", "repo/.git", "repo/src", "repo/tests", "logs" }) |path| {
+        try tmp.dir.createDirPath(io, path);
+    }
+    try tmp.dir.symLink(io, "../repo/src", "outside/shortcut", .{ .is_directory = true });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const ids = [_][]const u8{ "wanted", "unrelated" };
+    for ([_][]const u8{ "repo/tests", "outside" }, ids) |cwd, id| {
+        const data = try std.mem.concat(allocator, u8, &.{
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"", id,
+            "\",\"cwd\":\"",                                     base,
+            "/",                                                 cwd,
+            "\"}}\n",
+        });
+        defer allocator.free(data);
+        const file = try std.fmt.allocPrint(allocator, "logs/{s}.jsonl", .{id});
+        defer allocator.free(file);
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = data });
+    }
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", base);
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    const selector = "outside/shortcut/..";
+    const argv = [_][]const u8{ "--root", "logs", "--repo", "~/" ++ selector };
+    _ = try seq.native.run(allocator, &env, .sessions, &argv, &output.writer, io, tmp.dir, null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "wanted") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "unrelated") == null);
+    var args = testObservation(.{ .root = "logs", .repo = selector, .environment = &env });
+    var normalized = try ObservationPaths.init(allocator, io, tmp.dir, &args.selectors);
+    defer normalized.deinit(allocator);
+    try args.bindRepoMatcher(allocator, io, tmp.dir);
+    defer args.deinit(allocator);
+    try std.testing.expect(args.selectors.repo_matcher != null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = phase0_sessions_def });
+    var plans = try loadDefinition(io, tmp.dir, allocator, &env, "def.json", .{});
+    defer plans.deinit(allocator);
+    var program = try seq.execution.compile(
+        allocator,
+        &plans.definition_plan,
+        &plans.native_plan,
+        &empty_test_bindings,
+        "rows",
+    );
+    defer program.deinit(allocator);
+    var out: [10]seq.execution.Value = undefined;
+    var exec = try executeObservation(io, tmp.dir, allocator, &args, &plans, &program, &out);
+    defer exec.deinit(allocator);
+    try std.testing.expectEqual(1, exec.result.row_count);
+    try std.testing.expectEqualStrings("wanted", exec.result.rows().row(0)[0].string);
+}
+
+test "an excluded PI_SESSION_FILE is skipped before any of its bytes are read" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "corpus");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "corpus/codex.jsonl",
+        .data = "{\"type\":\"session_meta\",\"timestamp\":\"2026-11-01T10:00:00Z\"," ++
+            "\"payload\":{\"id\":\"c1\",\"cwd\":\"/repo-a\"}}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "corpus/pi.jsonl",
+        .data = "{\"type\":\"session\",\"id\":\"p1\",\"timestamp\":\"2026-11-01T10:00:00Z\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = phase0_sessions_def });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const corpus_root = try std.fs.path.join(allocator, &.{ root, "corpus" });
+    defer allocator.free(corpus_root);
+    const pi_path = try std.fs.path.join(allocator, &.{ corpus_root, "pi.jsonl" });
+    defer allocator.free(pi_path);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("PI_SESSION_FILE", pi_path);
+    var plans = try loadDefinition(io, tmp.dir, allocator, &env, "def.json", .{});
+    defer plans.deinit(allocator);
+    var selectors = seq.native.Options{
+        .root = corpus_root,
+        .environment = &env,
+        .exclude_current = true,
+    };
+    selectors.excluded_pi_path = try seq.native.excludedPiPathAlloc(
+        allocator,
+        selectors,
+        io,
+        tmp.dir,
+    );
+    defer allocator.free(selectors.excluded_pi_path.?);
+    var args = testObservation(selectors);
+    args.projection = "rows";
+    const bindings = definition_core.parameters.Bindings{
+        .items = &.{},
+        .values_digest = @splat('0'),
+    };
+    var program = try seq.execution.compile(
+        allocator,
+        &plans.definition_plan,
+        &plans.native_plan,
+        &bindings,
+        "rows",
+    );
+    defer program.deinit(allocator);
+    const out = try allocator.alloc(seq.execution.Value, 10);
+    defer allocator.free(out);
+    var exec = try executeObservation(io, tmp.dir, allocator, &args, &plans, &program, out);
+    defer exec.deinit(allocator);
+    const codex = try tmp.dir.statFile(io, "corpus/codex.jsonl", .{});
+    try std.testing.expectEqual(codex.size, exec.bytes_read - exec.discovery_bytes_read);
+    try std.testing.expectEqual(@as(usize, 0), exec.discovery_bytes_read);
+    try std.testing.expectEqual(@as(usize, 1), exec.files_opened);
+    try std.testing.expectEqual(@as(usize, 1), exec.corpus_sessions);
+}
+
+test "every spelling of one PI_SESSION_FILE yields identical exclusion bytes and digests" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real_dir/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real_dir/active.jsonl", .data = "{}\n" });
+    try tmp.dir.symLink(io, "real_dir", "link", .{ .is_directory = true });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const canonical = try std.fs.path.join(allocator, &.{ base, "real_dir/active.jsonl" });
+    defer allocator.free(canonical);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var expected = testObservation(.{ .environment = &env, .exclude_current = true });
+    expected.selectors.excluded_pi_path = canonical;
+    const spellings = [_][]const u8{
+        "link/active.jsonl",
+        "link/./active.jsonl",
+        "link/sub/../active.jsonl",
+        "real_dir/active.jsonl",
+    };
+    for (spellings) |spelling| {
+        const absolute = try std.fs.path.join(allocator, &.{ base, spelling });
+        defer allocator.free(absolute);
+        for ([_][]const u8{ spelling, absolute }) |value| {
+            try env.put("PI_SESSION_FILE", value);
+            var args = testObservation(.{ .environment = &env, .exclude_current = true });
+            const exclude = seq.native.excludedPiPathAlloc;
+            const excluded = (try exclude(allocator, args.selectors, io, tmp.dir)).?;
+            defer allocator.free(excluded);
+            args.selectors.excluded_pi_path = excluded;
+            try std.testing.expectEqualStrings(canonical, excluded);
+            const want = expected.selection();
+            const have = args.selection();
+            try std.testing.expectEqualStrings(&want.exclusionDigest(), &have.exclusionDigest());
+            try std.testing.expectEqualStrings(&want.digest(), &have.digest());
+        }
+    }
+}
+
+test "observation skips aliased Pi files before opening explicit paths or scanning a root" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pi");
+    try tmp.dir.symLink(io, "pi", "linked", .{ .is_directory = true });
+    const file = "pi/active.jsonl";
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "invalid transcript" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = phase0_sessions_def });
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var plans = try loadDefinition(io, tmp.dir, allocator, &env, "def.json", .{});
+    defer plans.deinit(allocator);
+    var program = try seq.execution.compile(
+        allocator,
+        &plans.definition_plan,
+        &plans.native_plan,
+        &empty_test_bindings,
+        "rows",
+    );
+    defer program.deinit(allocator);
+    var out: [10]seq.execution.Value = undefined;
+    for ([_][]const u8{ "linked/active.jsonl", "PI/ACTIVE.jsonl" }, 0..) |alias, index| {
+        _ = tmp.dir.statFile(io, alias, .{}) catch |err| switch (err) {
+            error.FileNotFound => if (index == 1) continue else return err,
+            else => return err,
+        };
+        const cases = [_]seq.native.Options{
+            .{ .root = "pi" },
+            .{ .path = file },
+            .{ .path = alias },
+        };
+        for (cases, 0..) |options, i| {
+            try env.put("PI_SESSION_FILE", if (i == 2) file else alias);
+            var args = testObservation(options);
+            const selectors = &args.selectors;
+            selectors.environment = &env;
+            selectors.exclude_current = true;
+            var paths = try ObservationPaths.init(allocator, io, tmp.dir, selectors);
+            defer paths.deinit(allocator);
+            const exclude = seq.native.excludedPiPathAlloc;
+            const excluded = try exclude(allocator, selectors.*, io, tmp.dir);
+            defer allocator.free(excluded.?);
+            selectors.excluded_pi_path = excluded;
+            try args.resolveRoots(allocator, io, tmp.dir);
+            defer args.deinit(allocator);
+            const execute = executeObservation;
+            var exec = try execute(io, tmp.dir, allocator, &args, &plans, &program, &out);
+            defer exec.deinit(allocator);
+            try std.testing.expectEqual(0, exec.files_opened);
+            try std.testing.expectEqual(0, exec.bytes_read);
+            try std.testing.expectEqual(0, exec.result.row_count);
+            var graph = try testGraphPaths(allocator, io, tmp.dir, &args, false);
+            defer seq.native.freePaths(allocator, &graph);
+            try std.testing.expectEqual(0, graph.items.len);
+        }
+    }
+}
+
+test "an excluded explicit OpenCode prompt history is never opened" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const history = @embedFile("fixtures/opencode/prompt-history.jsonl");
+    try tmp.dir.writeFile(io, .{ .sub_path = "prompt-history.jsonl", .data = history });
+    try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = phase0_sessions_def });
+    const path = try tmp.dir.realPathFileAlloc(io, "prompt-history.jsonl", allocator);
+    defer allocator.free(path);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var buffer: [64]u8 = undefined;
+    const id = try seq.opencode_adapter.sessionId(&buffer, path);
+    var plans = try loadDefinition(io, tmp.dir, allocator, &env, "def.json", .{});
+    defer plans.deinit(allocator);
+    var program = try seq.execution.compile(
+        allocator,
+        &plans.definition_plan,
+        &plans.native_plan,
+        &empty_test_bindings,
+        "rows",
+    );
+    defer program.deinit(allocator);
+    const out = try allocator.alloc(seq.execution.Value, 10);
+    defer allocator.free(out);
+    try tmp.dir.symLink(io, ".", "linked", .{ .is_directory = true });
+    const keys = [_][]const u8{
+        "PI_SESSION_FILE",        "PI_SESSION_FILE",             "PI_SESSION_ID", "CODEX_THREAD_ID",
+        "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID",
+    };
+    for (keys, 0..) |key, index| {
+        try env.put(key, switch (index) {
+            0 => path,
+            1 => "linked/prompt-history.jsonl",
+            else => id,
+        });
+        defer env.clearRetainingCapacity();
+        for ([_]bool{ false, true }) |exclude_current| {
+            var selectors = seq.native.Options{
+                .path = path,
+                .environment = &env,
+                .exclude_current = exclude_current,
+            };
+            selectors.excluded_pi_path = try seq.native.excludedPiPathAlloc(
+                allocator,
+                selectors,
+                io,
+                tmp.dir,
+            );
+            defer if (selectors.excluded_pi_path) |excluded| allocator.free(excluded);
+            const has_path = selectors.excluded_pi_path != null;
+            try std.testing.expectEqual(exclude_current and index < 2, has_path);
+            const args = testObservation(selectors);
+            var exec = try executeObservation(io, tmp.dir, allocator, &args, &plans, &program, out);
+            defer exec.deinit(allocator);
+            const expected: usize = if (exclude_current) 0 else 1;
+            try std.testing.expectEqual(expected, exec.files_opened);
+            try std.testing.expectEqual(expected, exec.corpus_sessions);
+            try std.testing.expectEqual(exclude_current, exec.bytes_read == 0);
+            try std.testing.expectEqual(exclude_current, exec.result.row_count == 0);
+            try std.testing.expectEqual(@as(usize, 0), exec.discovery_bytes_read);
+            if (!exclude_current) continue;
+            var paths = try testGraphPaths(allocator, io, tmp.dir, &args, false);
+            defer seq.native.freePaths(allocator, &paths);
+            try std.testing.expectEqual(0, paths.items.len);
+        }
+    }
+}
+
+test "streaming lineage never opens current Pi paths or canonical rollouts for discovery" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const current = "019f9cf9-37b3-7692-9bd6-f479dc16e385";
+    const rollout = "corpus/rollout-2026-07-25T22-50-06-" ++ current ++ ".jsonl";
+    const workflow = "corpus/" ++ current ++ "/subagents/workflows/wf_1";
+    const pi = workflow ++ "/journal.jsonl";
+    try tmp.dir.createDirPath(io, workflow);
+    try tmp.dir.writeFile(io, .{ .sub_path = pi, .data = "{\"type\":\"launched\"}\n" });
+    for ([_][]const u8{ rollout, rollout ++ ".zst" }) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "invalid transcript" });
+        try tmp.dir.setFilePermissions(io, path, .fromMode(0), .{});
+    }
+    const renamed = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"" ++ current ++ "\"}}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "corpus/renamed.jsonl", .data = renamed });
+    const retained = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"retained\"}}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "corpus/z.jsonl", .data = retained });
+    try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = phase0_lineage_repo_def });
+    const root = try tmp.dir.realPathFileAlloc(io, "corpus", allocator);
+    defer allocator.free(root);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("CODEX_THREAD_ID", current);
+    try tmp.dir.symLink(io, workflow, "linked", .{ .is_directory = true });
+    try env.put("PI_SESSION_FILE", "linked/journal.jsonl");
+    const history = "corpus/prompt-history.jsonl";
+    try tmp.dir.writeFile(io, .{ .sub_path = history, .data = "invalid transcript" });
+    const history_path = try tmp.dir.realPathFileAlloc(io, history, allocator);
+    defer allocator.free(history_path);
+    var buffer: [64]u8 = undefined;
+    try env.put("PI_SESSION_ID", try seq.opencode_adapter.sessionId(&buffer, history_path));
+    try tmp.dir.setFilePermissions(io, history, .fromMode(0), .{});
+    var plans = try loadDefinition(io, tmp.dir, allocator, &env, "def.json", .{});
+    defer plans.deinit(allocator);
+    const schedule = (try seq.relation_graph.streamingLineagePlan(
+        allocator,
+        &plans.definition_plan,
+        &plans.native_plan,
+        "rows",
+    )).?;
+    var args = testObservation(.{ .root = root, .environment = &env, .exclude_current = true });
+    const excluded = (try seq.native.excludedPiPathAlloc(allocator, args.selectors, io, tmp.dir)).?;
+    defer allocator.free(excluded);
+    args.selectors.excluded_pi_path = excluded;
+    var run = try executeStreamingGraphObservation(
+        io,
+        tmp.dir,
+        allocator,
+        &args,
+        &plans,
+        &empty_test_bindings,
+        schedule,
+    );
+    defer run.deinit(allocator);
+    try std.testing.expectEqual(1, run.corpus_sessions);
+    try std.testing.expectEqual(3, run.files_opened);
+    try std.testing.expectEqual(2, run.discovery_files_opened);
+    try std.testing.expectEqual(renamed.len + retained.len, run.discovery_bytes_read);
+    try std.testing.expectEqual(renamed.len + 2 * retained.len, run.bytes_read);
+    try std.testing.expectEqual(0, run.claude_limitations.workflow_journals_excluded);
+}
+
+test "excluded explicit paths never trigger lineage family probes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", root);
+    const id = "019f9cf9-37b3-7692-9bd6-f479dc16e385";
+    const logs = "brain/" ++ id ++ "/.system_generated/logs";
+    try tmp.dir.createDirPath(io, logs);
+    for ([_][]const u8{ id ++ ".jsonl", logs ++ "/transcript_full.jsonl" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{}\n" });
+        const path = try std.fs.path.join(allocator, &.{ root, name });
+        defer allocator.free(path);
+        const args = testObservation(.{
+            .path = path,
+            .environment = &env,
+            .exclude_current = true,
+            .excluded_pi_path = path,
+        });
+        var reads = seq.native.DiscoveryReads{};
+        var paths = try resolveGraphPaths(allocator, io, tmp.dir, &args, false, &reads, null);
+        defer seq.native.freePaths(allocator, &paths);
+        try std.testing.expectEqual(0, reads.opened);
+        try std.testing.expectEqual(0, reads.bytes);
+        try std.testing.expectEqual(0, paths.items.len);
+    }
 }
 
 fn writeAntigravityRepoLineageFixture(
@@ -5803,6 +6409,164 @@ test "runObserve validates selectors, parameters, and UTF-8 before antigravity r
             "--definition", def_path, "--projection", "rows", "--source", "antigravity",
         }),
     );
+}
+
+const path_only_sessions_def =
+    \\{"schema":"seq-observation-definition/v1","id":"test/path-only-sessions",
+    \\ "requires":{"abi":"seq-observation-abi/v1","operators":["scan"]},
+    \\ "parameters":{},"selectors":["path"],"inputs":[],
+    \\ "relations":[{"name":"sessions","fields":["session_id"]}],
+    \\ "pipeline":[{"op":"scan","relation":"sessions","as":"s"}],
+    \\ "projections":{"rows":{"relation":"s","schema":"test-rows/v1",
+    \\   "fields":["session_id"],"renderers":["json"]}},
+    \\ "bounds":{"max_rows":10,"max_output_bytes":4096,"max_fold_states":4,"max_input_bytes":200}}
+;
+
+const external_only_def =
+    \\{"schema":"seq-observation-definition/v1","id":"test/external-only",
+    \\ "requires":{"abi":"seq-observation-abi/v1","operators":["limit","filter","project"]},
+    \\ "parameters":{},"selectors":[],"relations":[],
+    \\ "inputs":[{"name":"facts","schema":"example-facts/v1",
+    \\   "fields":[{"name":"id","type":"string","nullable":false},
+    \\     {"name":"score","type":"integer","nullable":false}],
+    \\   "max_rows":3,"max_bytes":4096}],
+    \\ "pipeline":[{"op":"limit","input":"facts","as":"first","limit":2},
+    \\   {"op":"filter","input":"first","as":"matched",
+    \\    "where":[{"field":"score","op":"exact","value":1}]},
+    \\   {"op":"project","input":"matched","as":"rows","fields":["id"]}],
+    \\ "projections":{"rows":{"relation":"rows","schema":"example-rows/v1",
+    \\   "fields":["id"],"renderers":["json"]}},
+    \\ "bounds":{"max_rows":3,"max_output_bytes":4096,"max_fold_states":2}}
+;
+
+const RepoProbe = struct {
+    var hits: u32 = 0;
+
+    fn resolve(
+        userdata: ?*anyopaque,
+        dir: std.Io.Dir,
+        path: []const u8,
+        buffer: []u8,
+    ) std.Io.Dir.RealPathFileError!usize {
+        const named = std.mem.indexOf(u8, path, "unprobed-") != null;
+        if (named or std.mem.indexOfScalar(u8, path, 0xff) != null) hits += 1;
+        return std.testing.io.vtable.dirRealPathFile(userdata, dir, path, buffer);
+    }
+};
+
+fn expectRepoUnprobed(
+    expected: anyerror,
+    io: std.Io,
+    dir: std.Io.Dir,
+    environment: *const std.process.Environ.Map,
+    definition_path: []const u8,
+    extra: [2][]const u8,
+    repo: []const u8,
+) !void {
+    const argv = [_][]const u8{
+        "--definition",
+        definition_path,
+        "--projection",
+        "rows",
+        extra[0],
+        extra[1],
+        "--repo",
+        repo,
+    };
+    try std.testing.expectError(
+        expected,
+        runObserve(io, dir, std.testing.allocator, environment, &argv),
+    );
+    try std.testing.expectEqual(@as(u32, 0), RepoProbe.hits);
+}
+
+test "runObserve rejects undeclared and external repo selectors without resolving the repo" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var vtable = std.testing.io.vtable.*;
+    vtable.dirRealPathFile = RepoProbe.resolve;
+    const io = std.Io{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    RepoProbe.hits = 0;
+    try tmp.dir.writeFile(io, .{ .sub_path = "path.json", .data = path_only_sessions_def });
+    try tmp.dir.writeFile(io, .{ .sub_path = "graph.json", .data = FamilySidecars.graph });
+    try tmp.dir.writeFile(io, .{ .sub_path = "external.json", .data = external_only_def });
+    try tmp.dir.writeFile(io, .{ .sub_path = "session.jsonl", .data = "{}\n" });
+    try tmp.dir.createDirPath(io, "unprobed-repo");
+    try tmp.dir.symLink(io, "unprobed-loop", "unprobed-loop", .{ .is_directory = true });
+    const abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(abs);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", abs);
+    const session = try std.fs.path.join(a, &.{ abs, "session.jsonl" });
+    defer a.free(session);
+    const repos = [_][]const u8{ "unprobed-loop", "unprobed-repo", "/bad/\xff" };
+    const by_path = [2][]const u8{ "--path", session };
+    const undeclared = error.ObservationSelectorNotDeclared;
+    for ([_][]const u8{ "path.json", "graph.json" }) |name| {
+        const def_path = try std.fs.path.join(a, &.{ abs, name });
+        defer a.free(def_path);
+        for (repos) |repo| {
+            try expectRepoUnprobed(undeclared, io, tmp.dir, &env, def_path, by_path, repo);
+        }
+    }
+    const external = try std.fs.path.join(a, &.{ abs, "external.json" });
+    defer a.free(external);
+    const as_json = [2][]const u8{ "--format", "json" };
+    const rejected = error.PhysicalSelectorNotAcceptedForExternalObservation;
+    for (repos[0..2]) |repo| {
+        try expectRepoUnprobed(rejected, io, tmp.dir, &env, external, as_json, repo);
+    }
+    const not_utf8 = error.ObservationSelectionNotUtf8;
+    try expectRepoUnprobed(not_utf8, io, tmp.dir, &env, external, as_json, repos[2]);
+    var args = testObservation(.{ .repo = repos[1], .environment = &env });
+    try args.bindRepoMatcher(a, io, tmp.dir);
+    defer args.deinit(a);
+    try std.testing.expect(RepoProbe.hits != 0);
+}
+
+test "observe builds no repo matcher until selectors and selection text are validated" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.symLink(io, "loop", "loop", .{ .is_directory = true });
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const undeclared = error.ObservationSelectorNotDeclared;
+    const rejected = error.PhysicalSelectorNotAcceptedForExternalObservation;
+    const not_utf8 = error.ObservationSelectionNotUtf8;
+    const bad = "/bad/\xff";
+    const Case = struct { file: []const u8, def: []const u8, repo: []const u8, err: anyerror };
+    const cases = [_]Case{
+        .{ .file = "a.json", .def = path_only_sessions_def, .repo = "loop", .err = undeclared },
+        .{ .file = "b.json", .def = path_only_sessions_def, .repo = bad, .err = undeclared },
+        .{ .file = "c.json", .def = FamilySidecars.graph, .repo = "loop", .err = undeclared },
+        .{ .file = "d.json", .def = external_only_def, .repo = "loop", .err = rejected },
+        .{ .file = "e.json", .def = external_only_def, .repo = bad, .err = not_utf8 },
+        .{ .file = "f.json", .def = tight_sessions_bound_def, .repo = bad, .err = not_utf8 },
+        .{ .file = "g.json", .def = phase0_lineage_repo_def, .repo = bad, .err = not_utf8 },
+    };
+    for (cases) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = case.file, .data = case.def });
+        var plans = try loadDefinition(io, tmp.dir, a, &env, case.file, .{});
+        defer plans.deinit(a);
+        const by_root = selectorAllowed(&plans.definition_plan, .root);
+        var args = testObservation(.{ .repo = case.repo, .environment = &env });
+        if (by_root) args.selectors.root = "/absent" else args.selectors.path = "/absent.jsonl";
+        const none = &empty_test_bindings;
+        if (usesRelationGraph(&plans.definition_plan)) {
+            const outcome = emitValidatedGraphObservation(io, tmp.dir, a, &args, &plans, none);
+            try std.testing.expectError(case.err, outcome);
+        } else {
+            const outcome = emitLinearObservation(io, tmp.dir, a, &args, &plans, none);
+            try std.testing.expectError(case.err, outcome);
+        }
+        try std.testing.expect(args.repo_matcher_owned == null);
+        try std.testing.expect(args.selectors.repo_matcher == null);
+        try std.testing.expectEqualStrings(case.repo, args.selectors.repo.?);
+    }
 }
 
 const empty_test_bindings: definition_core.parameters.Bindings = .{
@@ -6802,14 +7566,28 @@ test "streaming rechecks deferred workspace membership on reopened transcripts" 
         null,
     );
     defer identity.deinit(allocator);
-    for ([_][]const u8{ "/repo-a", "/repo-b" }) |repo| {
+    var matcher = try seq.trace_core.git_repo.RepoMatcher.init(
+        io,
+        tmp.dir,
+        allocator,
+        "/main",
+        false,
+    );
+    defer matcher.deinit(allocator);
+    try matcher.worktree_roots.ensureUnusedCapacity(allocator, 1);
+    matcher.worktree_roots.appendAssumeCapacity(try allocator.dupe(u8, "/repo-a"));
+    for ([_][]const u8{ "/repo-a", "/repo-b", "/main" }) |repo| {
         var task = StreamingParseTask{
             .io = io,
             .dir = tmp.dir,
             .allocator = allocator,
             .path = path,
             .relation = .sessions,
-            .options = .{ .max_input_bytes = 4096, .as_of_ns = 0 },
+            .options = .{
+                .max_input_bytes = 4096,
+                .as_of_ns = 0,
+                .repo_matcher = if (std.mem.eql(u8, repo, "/main")) &matcher else null,
+            },
             .reserved_bytes = 4096,
             .repo = repo,
         };
@@ -6819,7 +7597,7 @@ test "streaming rechecks deferred workspace membership on reopened transcripts" 
         const result = &task.selected.?;
         try std.testing.expect(result.parsed != null);
         const validation = task.validateReopened(&identity, result);
-        if (std.mem.eql(u8, repo, "/repo-a")) {
+        if (!std.mem.eql(u8, repo, "/repo-b")) {
             _ = try validation;
         } else try std.testing.expectError(error.ObservationSourceChanged, validation);
     }
@@ -7202,5 +7980,91 @@ test "observe --session-id rejects unparsed canonical antigravity and default-ro
         &stream,
         .{ .source = .antigravity, .session_id = valid_id },
         true,
+    );
+}
+
+fn writeMultiSourceObserveFixture(io: std.Io, dir: std.Io.Dir) !void {
+    try dir.createDirPath(io, "codex/sessions/2026/12/19");
+    try dir.createDirPath(io, "claude/projects/-r");
+    try dir.createDirPath(io, "mixed");
+    const cx =
+        "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-19T10:00:00Z\"," ++
+        "\"payload\":{\"id\":\"cx-m\",\"cwd\":\"/repo\"}}\n";
+    const cl_id = "f2000000-0000-4000-8000-000000000002";
+    const cl =
+        "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"" ++ cl_id ++
+        "\",\"cwd\":\"/repo\",\"timestamp\":\"2026-12-19T10:01:00Z\"," ++
+        "\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n";
+    try dir.writeFile(io, .{ .sub_path = "codex/sessions/2026/12/19/cx.jsonl", .data = cx });
+    try dir.writeFile(io, .{ .sub_path = "claude/projects/-r/" ++ cl_id ++ ".jsonl", .data = cl });
+    try dir.writeFile(io, .{ .sub_path = "mixed/cx.jsonl", .data = cx });
+    try dir.writeFile(io, .{ .sub_path = "mixed/" ++ cl_id ++ ".jsonl", .data = cl });
+    const def_json =
+        "{\"schema\":\"seq-observation-definition/v1\",\"id\":\"example/multi-test\"," ++
+        "\"requires\":{\"abi\":\"seq-observation-abi/v1\",\"operators\":[\"scan\",\"project\"]}," ++
+        "\"parameters\":{},\"selectors\":[\"root\"],\"inputs\":[]," ++
+        "\"relations\":[{\"name\":\"sessions\",\"fields\":[\"session_id\",\"source_adapter\"]}]," ++
+        "\"pipeline\":[{\"op\":\"scan\",\"relation\":\"sessions\",\"as\":\"s\"}," ++
+        "{\"op\":\"project\",\"input\":\"s\",\"as\":\"rows\"," ++
+        "\"fields\":[\"session_id\",\"source_adapter\"]}]," ++
+        "\"projections\":{\"rows\":{\"relation\":\"rows\",\"schema\":\"example/multi/v1\"," ++
+        "\"fields\":[\"session_id\",\"source_adapter\"],\"renderers\":[\"json\"]}}," ++
+        "\"bounds\":{\"max_rows\":32,\"max_output_bytes\":65536,\"max_fold_states\":4}}";
+    try dir.writeFile(io, .{ .sub_path = "def.json", .data = def_json });
+}
+
+test "observe --source all emits seq-multi-source/v1 while mixed --root stays strict" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    try writeMultiSourceObserveFixture(io, tmp.dir);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    const codex_home = try std.fs.path.join(allocator, &.{ base, "codex" });
+    defer allocator.free(codex_home);
+    const claude_dir = try std.fs.path.join(allocator, &.{ base, "claude" });
+    defer allocator.free(claude_dir);
+    const cache_dir = try std.fs.path.join(allocator, &.{ base, "cache" });
+    defer allocator.free(cache_dir);
+    try env.put("HOME", base);
+    try env.put("CODEX_HOME", codex_home);
+    try env.put("CLAUDE_CONFIG_DIR", claude_dir);
+    try env.put("SEQ_CACHE_DIR", cache_dir);
+    var loaded = try loadDefinition(io, tmp.dir, allocator, &env, "def.json", .{});
+    defer loaded.deinit(allocator);
+    var prog = try seq.execution.compile(
+        allocator,
+        &loaded.definition_plan,
+        &loaded.native_plan,
+        &empty_test_bindings,
+        "rows",
+    );
+    defer prog.deinit(allocator);
+    const out = try allocator.alloc(seq.execution.Value, 64);
+    defer allocator.free(out);
+    var all_sources: seq.native.SourceSet = .{};
+    try all_sources.add("all", error.DuplicateSourceOption);
+    var multi_args = testObservation(.{ .sources = all_sources, .environment = &env });
+    multi_args.projection = "rows";
+    var multi_res = try executeObservation(
+        io,
+        tmp.dir,
+        allocator,
+        &multi_args,
+        &loaded,
+        &prog,
+        out,
+    );
+    defer multi_res.deinit(allocator);
+    try std.testing.expectEqualStrings("seq-multi-source/v1", multi_res.corpus_adapter);
+    try std.testing.expectEqual(@as(usize, 2), multi_res.corpus_sessions);
+    var mixed_args = testObservation(.{ .root = "mixed", .environment = &env });
+    mixed_args.projection = "rows";
+    try std.testing.expectError(
+        error.MixedPhysicalSourceAdapters,
+        executeObservation(io, tmp.dir, allocator, &mixed_args, &loaded, &prog, out),
     );
 }

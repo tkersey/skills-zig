@@ -1,4 +1,5 @@
 pub const antigravity_native = @import("antigravity_native.zig");
+pub const cache_path = @import("cache_path.zig");
 pub const compiled_plan = @import("compiled_plan.zig");
 pub const definition = @import("definition.zig");
 pub const execution = @import("execution.zig");
@@ -9,11 +10,14 @@ pub const plan = @import("plan.zig");
 pub const physical = @import("physical.zig");
 pub const result = @import("result.zig");
 pub const relation_graph = @import("relation_graph.zig");
+pub const session_index = @import("session_index.zig");
 pub const structured = @import("structured.zig");
 pub const trace_adapter = @import("trace_adapter.zig");
+pub const trace_core = @import("trace_core");
 
 test {
     _ = antigravity_native;
+    _ = cache_path;
     _ = compiled_plan;
     _ = definition;
     _ = execution;
@@ -24,6 +28,7 @@ test {
     _ = physical;
     _ = result;
     _ = relation_graph;
+    _ = session_index;
     _ = structured;
     _ = trace_adapter;
     _ = @import("claude_turn_tests.zig");

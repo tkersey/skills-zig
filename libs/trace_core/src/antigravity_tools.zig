@@ -14,10 +14,21 @@ const replaceOpt = claude_parser.replaceOpt;
 const NoProcessResult = struct {};
 const no_process_results: []const NoProcessResult = &.{};
 
+fn fileOperation(name: []const u8) ?core.FileOp {
+    if (claude_parser.oneOf(name, &.{ "read_file", "view_file" })) return .read;
+    if (claude_parser.oneOf(name, &.{ "write_file", "write_to_file" })) return .write;
+    if (claude_parser.oneOf(name, &.{
+        "edit_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+    })) return .edit;
+    return null;
+}
+
 pub fn toolKind(name: []const u8, args: ?std.json.ObjectMap) core.ToolKind {
     if (std.mem.eql(u8, name, "run_command")) return .exec_command;
-    if (std.mem.eql(u8, name, "write_file") or std.mem.eql(u8, name, "edit_file")) {
-        return .patch_apply;
+    if (fileOperation(name)) |op| {
+        if (op != .read) return .patch_apply;
     }
     if (std.mem.eql(u8, name, "invoke_subagent")) return .spawn_agent;
     if (std.mem.eql(u8, name, "swarm")) {
@@ -616,6 +627,7 @@ pub const Queue = struct {
         errdefer if (owned) tool.deinit(self.allocator);
         tool.tool_name = try self.allocator.dupe(u8, name);
         tool.kind = toolKind(name, args);
+        tool.file_op = fileOperation(name);
         tool.namespace = try core.namespaceFromName(self.allocator, name);
         if (args) |map| {
             tool.arguments_json = try std.json.Stringify.valueAlloc(
@@ -665,6 +677,13 @@ pub const Queue = struct {
         if (std.mem.eql(u8, name, "search_web")) {
             tool.web_query = try dupOpt(self.allocator, stringField(args, "query"));
             return;
+        }
+        if (tool.file_op != null) {
+            if (stringField(args, "Path") orelse stringField(args, "TargetFile") orelse
+                stringField(args, "AbsolutePath") orelse stringField(args, "path")) |path|
+            {
+                try core.appendUniquePath(self.allocator, &tool.touched_paths, path);
+            }
         }
     }
 
@@ -773,6 +792,46 @@ pub const Queue = struct {
         try tool.output_parts.append(self.allocator, part_json);
     }
 };
+
+test "Antigravity file tools retain operations without arguments" {
+    const body = "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"write_to_file\"}," ++
+        "{\"name\":\"view_file\",\"args\":null},{\"name\":\"edit_file\"}]}";
+    const allocator = std.testing.allocator;
+    const parse = core.parseSessionTraceBytes;
+    var trace = try parse(std.testing.io, allocator, "ide.jsonl", body, 0, .{});
+    defer trace.deinit(allocator);
+    const ops = [_]core.FileOp{ .write, .read, .edit };
+    try std.testing.expectEqual(ops.len, trace.tools.items.len);
+    for (ops, trace.tools.items) |op, tool| {
+        try std.testing.expectEqual(op, tool.file_op.?);
+        try std.testing.expectEqual(0, tool.touched_paths.items.len);
+    }
+}
+
+test "IDE file tools retain their operations and target paths" {
+    const body =
+        \\{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"view_file","args":{"AbsolutePath":"/a"}},{"name":"write_to_file","args":{"TargetFile":"/b"}},{"name":"replace_file_content","args":{"TargetFile":"/c"}},{"name":"multi_replace_file_content","args":{"TargetFile":"/d"}}]}
+    ;
+    const allocator = std.testing.allocator;
+    var trace = try core.parseSessionTraceBytes(
+        std.testing.io,
+        allocator,
+        "ide.jsonl",
+        body,
+        0,
+        .{},
+    );
+    defer trace.deinit(allocator);
+    const ops = [_]core.FileOp{ .read, .write, .edit, .edit };
+    const paths = [_][]const u8{ "/a", "/b", "/c", "/d" };
+    try std.testing.expectEqual(ops.len, trace.tools.items.len);
+    for (ops, paths, trace.tools.items) |op, path, tool| {
+        try std.testing.expectEqual(op, tool.file_op.?);
+        try std.testing.expectEqualStrings(path, tool.touched_paths.items[0]);
+        if (op != .read) try std.testing.expectEqual(core.ToolKind.patch_apply, tool.kind);
+    }
+}
 
 test "antigravity tool envelope and command output unwrappers extract timing and stdout" {
     const raw = "Created At: 2026-12-07T10:00:01Z\nCompleted At: 2026-12-07T10:00:03.500Z\n" ++

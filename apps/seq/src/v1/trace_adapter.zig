@@ -28,25 +28,169 @@ pub const Options = struct {
     sidecar_dir: ?std.Io.Dir = null,
     claude_discovery: ?*const trace_core.claude_parser.Discovery = null,
     antigravity_discovery: ?*const trace_core.antigravity_parser.Discovery = null,
+    antigravity_summary_cache: ?*trace_core.antigravity_discovery.SummaryDbCache = null,
     antigravity_ancestor_opened: ?*usize = null,
     antigravity_edge_repo_filter: ?[]const u8 = null,
+    repo_matcher: ?*const trace_core.git_repo.RepoMatcher = null,
     admission: ?*const trace_core.Admission = null,
     discovery_failure_bytes: ?*?usize = null,
     bind_antigravity_seed: bool = false,
 };
 
+pub const PathExclusion = struct {
+    path: ?[]const u8,
+    buffer: [std.Io.Dir.max_path_bytes]u8 = undefined,
+    resolved_len: ?usize = null,
+
+    fn resolve(io: std.Io, dir: std.Io.Dir, path: []const u8, buffer: []u8) !usize {
+        const base = if (std.fs.path.isAbsolute(path)) std.Io.Dir.cwd() else dir;
+        return base.realPathFile(io, path, buffer) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => 0,
+        };
+    }
+
+    pub fn canonical(self: *PathExclusion, io: std.Io, dir: std.Io.Dir) !?[]const u8 {
+        const excluded = self.path orelse return null;
+        if (self.resolved_len == null) {
+            self.resolved_len = try resolve(io, dir, excluded, &self.buffer);
+        }
+        const len = self.resolved_len.?;
+        return if (len == 0) null else self.buffer[0..len];
+    }
+
+    pub fn matches(self: *PathExclusion, io: std.Io, dir: std.Io.Dir, path: []const u8) !bool {
+        if (std.mem.eql(u8, self.path orelse return false, path)) return true;
+        const real = try self.canonical(io, dir) orelse return false;
+        if (std.mem.eql(u8, real, path)) return true;
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path_len = try resolve(io, dir, path, &buffer);
+        return std.mem.eql(u8, real, buffer[0..path_len]);
+    }
+};
+
+test "current path equality skips filesystem lookup and propagates canceled alias lookups" {
+    const Cancel = struct {
+        fn resolve(
+            _: ?*anyopaque,
+            _: std.Io.Dir,
+            _: []const u8,
+            _: []u8,
+        ) std.Io.Dir.RealPathFileError!usize {
+            return error.Canceled;
+        }
+    };
+    var io = std.testing.io;
+    var vtable = io.vtable.*;
+    vtable.dirRealPathFile = Cancel.resolve;
+    io.vtable = &vtable;
+    var exclusion = PathExclusion{ .path = "current.jsonl" };
+    try std.testing.expect(try exclusion.matches(io, .cwd(), "current.jsonl"));
+    try std.testing.expectError(error.Canceled, exclusion.matches(io, .cwd(), "other.jsonl"));
+    exclusion = .{ .path = "." };
+    _ = try exclusion.canonical(std.testing.io, .cwd());
+    try std.testing.expectError(error.Canceled, exclusion.matches(io, .cwd(), "other.jsonl"));
+}
+
+test "path exclusion keeps lexical equality when canonicalization fails uncanceled" {
+    const Probe = struct {
+        var failure: std.Io.Dir.RealPathFileError = error.Canceled;
+
+        fn resolve(
+            _: ?*anyopaque,
+            _: std.Io.Dir,
+            _: []const u8,
+            _: []u8,
+        ) std.Io.Dir.RealPathFileError!usize {
+            return failure;
+        }
+    };
+    var io = std.testing.io;
+    var vtable = io.vtable.*;
+    vtable.dirRealPathFile = Probe.resolve;
+    io.vtable = &vtable;
+    const failures = [_]std.Io.Dir.RealPathFileError{
+        error.PermissionDenied,
+        error.SymLinkLoop,
+        error.NameTooLong,
+    };
+    for (failures) |kind| {
+        Probe.failure = kind;
+        var exclusion = PathExclusion{ .path = "current.jsonl" };
+        try std.testing.expect(try exclusion.canonical(io, .cwd()) == null);
+        try std.testing.expect(try exclusion.matches(io, .cwd(), "current.jsonl"));
+        try std.testing.expect(!try exclusion.matches(io, .cwd(), "other.jsonl"));
+        var resolved = PathExclusion{ .path = "." };
+        const real = (try resolved.canonical(std.testing.io, .cwd())).?;
+        try std.testing.expect(try resolved.matches(io, .cwd(), real));
+        try std.testing.expect(!try resolved.matches(io, .cwd(), "other.jsonl"));
+    }
+    Probe.failure = error.Canceled;
+    var canceled = PathExclusion{ .path = "current.jsonl" };
+    try std.testing.expectError(error.Canceled, canceled.canonical(io, .cwd()));
+    try std.testing.expectError(error.Canceled, canceled.matches(io, .cwd(), "other.jsonl"));
+}
+
 pub const SessionSelection = struct {
     session_id: ?[]const u8 = null,
     exclude_session_id: ?[]const u8 = null,
     repo: ?[]const u8 = null,
+    repo_matcher: ?*const trace_core.git_repo.RepoMatcher = null,
+    roots_only: bool = false,
     since_ms: ?i64 = null,
     until_ms: ?i64 = null,
     filter_time: bool = false,
     antigravity_only: bool = false,
+    exclude_current: bool = false,
+    current_path: ?[]const u8 = null,
+    current_ids: [4]?[]const u8 = @splat(null),
+
+    pub fn acceptsPath(
+        self: SessionSelection,
+        io: std.Io,
+        dir: std.Io.Dir,
+        path: []const u8,
+    ) !bool {
+        return !try self.excludesPath(io, dir, path) and
+            canonicalPathPassesSessionSelection(path, self);
+    }
+
+    fn excludesPath(self: SessionSelection, io: std.Io, dir: std.Io.Dir, path: []const u8) !bool {
+        if (!self.exclude_current) return false;
+        var exclusion = PathExclusion{ .path = self.current_path };
+        return exclusion.matches(io, dir, path);
+    }
+
+    fn excludesSessionId(self: SessionSelection, session_id: ?[]const u8) bool {
+        if (!self.exclude_current) return false;
+        const actual = session_id orelse return false;
+        for (self.current_ids) |current| {
+            if (std.mem.eql(u8, actual, current orelse continue)) return true;
+        }
+        return false;
+    }
+
+    fn excludesCanonicalRollout(self: SessionSelection, basename: []const u8) bool {
+        if (!self.exclude_current) return false;
+        for (self.current_ids) |current| {
+            const suffix = canonicalSessionFilenameSuffix(current orelse continue) orelse continue;
+            if (std.mem.endsWith(u8, basename, &suffix)) return true;
+        }
+        return false;
+    }
+
+    fn excludesSomeSessionId(self: SessionSelection) bool {
+        if (!self.exclude_current) return false;
+        for (self.current_ids) |current| {
+            if (current != null) return true;
+        }
+        return false;
+    }
 };
 
 pub const SelectedParse = struct {
     parsed: ?ParsedTrace,
+    rejected_limitations: AntigravityLimitations = .{},
     discovery_bytes_read: usize,
     cached_discovery_bytes: usize = 0,
     file_opened: bool,
@@ -56,6 +200,7 @@ pub const SelectedParse = struct {
 
 pub const SessionIdentity = struct {
     session_id: ?[]u8,
+    is_external_worker: bool = false,
     parent_session_id: ?[]u8,
     root_session_id: ?[]u8 = null,
     start_time: ?[]u8 = null,
@@ -77,6 +222,7 @@ pub const SessionIdentity = struct {
     cwd_known: bool = false,
     sidecar_mtime_ns: ?i128 = null,
     antigravity_seed_digest: ?[71]u8 = null,
+    antigravity_artifacts_digest: ?[71]u8 = null,
 
     const lineage_fields = .{
         "session_id",             "parent_session_id", "control_parent_session_id",
@@ -130,9 +276,11 @@ fn buildSessionIdentity(
     prefix_len: usize,
     stat: std.Io.File.Stat,
     repo: ?[]const u8,
+    repo_matcher: ?*const trace_core.git_repo.RepoMatcher,
 ) !SessionIdentity {
     var identity: SessionIdentity = .{
         .session_id = null,
+        .is_external_worker = summary.session.is_external_worker,
         .parent_session_id = null,
         .lineage_conflict = summary.session.lineage_conflict,
         .claude_limitations = summary.claude_limitations,
@@ -147,10 +295,13 @@ fn buildSessionIdentity(
             return error.ObservationInputByteBoundExceeded,
         .source_mtime_ns = stat.mtime.nanoseconds,
         .repo_matches = if (repo) |wanted|
-            if (summary.session.cwd) |cwd| pathEqualOrDescendant(cwd, wanted) else true
+            if (summary.session.cwd != null or summary.session.workspace_paths.items.len > 0)
+                sessionMatchesRepo(summary.session, wanted, repo_matcher)
+            else
+                true
         else
             true,
-        .cwd_known = summary.session.cwd != null,
+        .cwd_known = summary.session.cwd != null or summary.session.workspace_paths.items.len > 0,
     };
     errdefer identity.deinit(allocator);
     if (summary.claude_discovery) |facts| identity.claude_discovery = try facts.clone(allocator);
@@ -238,6 +389,7 @@ pub fn discoverSessionIdentityFromPrefix(
         selected.prefix.bytes.len,
         selected.stat,
         repo,
+        options.repo_matcher,
     );
     if (options.bind_antigravity_seed and identity.repo_matches and
         identity.source == .antigravity)
@@ -250,6 +402,7 @@ pub fn discoverSessionIdentityFromPrefix(
         });
         seed.addDiscovery(&summary);
         identity.antigravity_seed_digest = seed.digest();
+        identity.antigravity_artifacts_digest = seed.artifacts_digest;
     }
     return identity;
 }
@@ -293,6 +446,7 @@ pub const ParsedTrace = struct {
     antigravity_annotation_mtime_ns: ?i128 = null,
     antigravity_child_sidecars_mtime_digest: ?[71]u8 = null,
     antigravity_ancestry_mtime_digest: ?[71]u8 = null,
+    antigravity_artifacts_digest: ?[71]u8 = null,
 
     pub fn checkAncestorBudget(self: *const ParsedTrace, limit: usize) !void {
         const facts = self.trace.antigravity_discovery orelse return;
@@ -441,9 +595,7 @@ fn parseAdmittedFile(
     var admitted_options = options;
     if (admitted_options.sidecar_dir == null) admitted_options.sidecar_dir = dir;
     if (selection) |selected| {
-        if (!canonicalPathPassesSessionSelection(path, selected)) {
-            return skippedSelection(false, 0);
-        }
+        if (!try selected.acceptsPath(io, dir, path)) return skippedSelection(false, 0);
     }
     const file = try openTraceFile(io, dir, path);
     defer file.close(io);
@@ -479,7 +631,8 @@ fn parseAdmittedFile(
     if (result.deferred_antigravity_repo) {
         const parsed = &result.parsed.?;
         errdefer parsed.deinit(allocator);
-        if (pathMatchesRepo(parsed.trace.session.cwd, filter.?.repo.?)) {
+        const selected = filter.?;
+        if (sessionMatchesRepo(parsed.trace.session, selected.repo.?, selected.repo_matcher)) {
             try input.restrictEncodedBytes(options.max_input_bytes);
             try parsed.checkAncestorBudget(options.max_input_bytes);
         }
@@ -514,17 +667,13 @@ fn admitSelectedInput(
     else
         Preselection{};
     defer preselection.deinit(allocator);
-    if (!preselection.passes) return skippedSelection(true, preselection.bytes_read);
-    var body_options = options;
-    if (body_options.claude_discovery == null) {
-        if (preselection.discovery) |*facts| body_options.claude_discovery = facts;
-    }
-    if (preselection.antigravity_discovery) |*facts| body_options.antigravity_discovery = facts;
-    if (preselection.deferred_antigravity_repo) {
-        body_options.antigravity_edge_repo_filter = filter.?.repo;
-        body_options.max_input_bytes = options.repo_probe_max_input_bytes orelse
-            options.max_input_bytes;
-    }
+    if (!preselection.passes) return .{
+        .parsed = null,
+        .file_opened = true,
+        .discovery_bytes_read = preselection.bytes_read,
+        .rejected_limitations = preselection.rejected_limitations,
+    };
+    var body_options = preselection.bodyOptions(options, filter);
     const effective_bound = body_options.max_input_bytes;
     if (preselection.discovery_bytes > effective_bound)
         return error.ObservationInputByteBoundExceeded;
@@ -592,19 +741,20 @@ fn parseSelectedRelations(
     if (metrics.bytes_read > options.max_input_bytes) {
         return error.ObservationInputByteBoundExceeded;
     }
-    return buildParsedTrace(trace, metrics, corpus_hasher.digest(), modified_at);
+    return buildParsedTrace(trace, metrics, &corpus_hasher, modified_at);
 }
 
 fn buildParsedTrace(
     trace: trace_core.CanonicalSessionTrace,
     metrics: trace_core.StreamMetrics,
-    corpus_digest: [71]u8,
+    corpus: *const CorpusHasher,
     source_mtime_ns: i128,
 ) ParsedTrace {
     return .{
         .trace = trace,
         .metrics = metrics,
-        .corpus_digest = corpus_digest,
+        .corpus_digest = corpus.digest(),
+        .antigravity_artifacts_digest = corpus.artifacts_digest,
         .source_mtime_ns = source_mtime_ns,
         .sidecar_mtime_ns = discoveryMtime(trace.claude_discovery),
         .antigravity_subagent_state = if (trace.antigravity_discovery) |d|
@@ -948,8 +1098,10 @@ pub fn relationParseOptions(
         .sidecar_dir = options.sidecar_dir,
         .claude_discovery = options.claude_discovery,
         .antigravity_discovery = options.antigravity_discovery,
+        .antigravity_summary_cache = options.antigravity_summary_cache,
         .antigravity_ancestor_opened = options.antigravity_ancestor_opened,
         .antigravity_edge_repo_filter = options.antigravity_edge_repo_filter,
+        .antigravity_edge_repo_matcher = options.repo_matcher,
         .admission = options.admission,
         .max_input_bytes = options.max_input_bytes,
         .include_occurrences = false,
@@ -1064,10 +1216,11 @@ fn parseSelectedReader(
     if (metrics.bytes_read > options.max_input_bytes) {
         return error.ObservationInputByteBoundExceeded;
     }
-    return buildParsedTrace(trace, metrics, corpus_hasher.digest(), source_mtime_ns);
+    return buildParsedTrace(trace, metrics, &corpus_hasher, source_mtime_ns);
 }
 
 const Preselection = struct {
+    rejected_limitations: AntigravityLimitations = .{},
     passes: bool = true,
     bytes_read: usize = 0,
     discovery: ?trace_core.claude_parser.Discovery = null,
@@ -1075,6 +1228,21 @@ const Preselection = struct {
     discovery_bytes: usize = 0,
     cached_discovery_bytes: usize = 0,
     deferred_antigravity_repo: bool = false,
+
+    fn bodyOptions(self: *const Preselection, options: Options, filter: ?SessionSelection) Options {
+        var body = options;
+        if (body.claude_discovery == null) {
+            if (self.discovery) |*facts| body.claude_discovery = facts;
+        }
+        if (self.antigravity_discovery) |*facts| body.antigravity_discovery = facts;
+        if (self.deferred_antigravity_repo) {
+            body.antigravity_edge_repo_filter = filter.?.repo;
+            body.repo_matcher = filter.?.repo_matcher;
+            body.max_input_bytes = options.repo_probe_max_input_bytes orelse
+                options.max_input_bytes;
+        }
+        return body;
+    }
 
     fn deinit(self: *Preselection, allocator: std.mem.Allocator) void {
         if (self.discovery) |*facts| facts.deinit(allocator);
@@ -1096,6 +1264,7 @@ fn canonicalPathPassesSessionSelection(
     {
         return true;
     }
+    if (selection.excludesCanonicalRollout(basename)) return false;
     if (selection.session_id) |wanted| {
         if (canonicalSessionFilenameSuffix(wanted)) |suffix| {
             return std.mem.endsWith(u8, basename, &suffix);
@@ -1156,10 +1325,64 @@ test "canonical rollout paths preselect exact and excluded sessions" {
     ));
 }
 
+test "an exact session id cannot reopen the excluded current rollout" {
+    const current = "019f9cf9-37b3-7692-9bd6-f479dc16e385";
+    const path = "rollout-2026-07-25T22-50-06-" ++ current ++ ".jsonl";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ path, path ++ ".zst" }) |name| {
+        const skipped = try parseRelationsFileSelected(
+            std.testing.io,
+            tmp.dir,
+            std.testing.allocator,
+            &.{.sessions},
+            name,
+            .{},
+            .{
+                .session_id = current,
+                .exclude_current = true,
+                .current_ids = .{ current, null, null, null },
+            },
+        );
+        try std.testing.expect(!skipped.file_opened);
+        try std.testing.expectEqual(0, skipped.discovery_bytes_read);
+        try std.testing.expect(skipped.parsed == null);
+    }
+}
+
+test "current-session exclusion rejects the current path, rollout name, and session id" {
+    const current = "019f9cf9-37b3-7692-9bd6-f479dc16e385";
+    const rollout = "/sessions/rollout-2026-07-25T22-50-06-" ++ current ++ ".jsonl";
+    var empty_path = [_]u8{};
+    var session_id = current.*;
+    const summary: trace_core.CanonicalSessionTrace = .{
+        .session = .{ .path = &empty_path, .session_id = &session_id },
+    };
+    var selection = SessionSelection{ .current_path = "/pi/current.jsonl" };
+    selection.current_ids[1] = current;
+    const io = std.testing.io;
+    try std.testing.expect(!try selection.excludesPath(io, .cwd(), "/pi/current.jsonl"));
+    try std.testing.expect(canonicalPathPassesSessionSelection(rollout, selection));
+    try std.testing.expect(summaryPasses(summary, selection));
+    try std.testing.expect(!requiresSummaryPreselection(selection));
+
+    selection.exclude_current = true;
+    try std.testing.expect(try selection.excludesPath(io, .cwd(), "/pi/current.jsonl"));
+    try std.testing.expect(!try selection.excludesPath(io, .cwd(), "/pi/other.jsonl"));
+    try std.testing.expect(!canonicalPathPassesSessionSelection(rollout, selection));
+    try std.testing.expect(canonicalPathPassesSessionSelection("renamed.jsonl", selection));
+    try std.testing.expect(!summaryPasses(summary, selection));
+    try std.testing.expect(!selection.excludesSessionId("other"));
+    try std.testing.expect(!selection.excludesSessionId(null));
+    try std.testing.expect(requiresSummaryPreselection(selection));
+}
+
 fn requiresSummaryPreselection(selection: SessionSelection) bool {
     return selection.session_id != null or
         selection.exclude_session_id != null or
+        selection.excludesSomeSessionId() or
         selection.repo != null or
+        selection.roots_only or
         selection.filter_time;
 }
 
@@ -1185,6 +1408,7 @@ fn parseDiscoveryLine(
             .admission = options.admission,
             .claude_discovery = options.claude_discovery,
             .antigravity_discovery = options.antigravity_discovery,
+            .antigravity_summary_cache = options.antigravity_summary_cache,
             .antigravity_ancestor_opened = options.antigravity_ancestor_opened,
             .max_input_bytes = options.discovery_prefix_limit,
             .include_session_edges = false,
@@ -1218,7 +1442,11 @@ fn preselectSession(
     defer summary.deinit(allocator);
     const disc_bytes = summary.claude_discovery_bytes +| summary.antigravity_discovery_bytes;
     const read_bytes = discovery.bytes.len +| disc_bytes;
-    if (!summaryPasses(summary, selection)) return .{ .passes = false, .bytes_read = read_bytes };
+    if (!summaryPasses(summary, selection)) return .{
+        .passes = false,
+        .bytes_read = read_bytes,
+        .rejected_limitations = summary.antigravity_limitations,
+    };
     const cached = if (summary.antigravity_discovery) |facts|
         facts.totalBytes() - summary.antigravity_discovery_bytes
     else
@@ -1252,9 +1480,18 @@ fn summaryPasses(summary: trace_core.CanonicalSessionTrace, selection: SessionSe
             }
         }
     }
+    if (selection.excludesSessionId(summary.session.session_id)) return false;
+    if (selection.roots_only) {
+        if (summary.session.is_external_worker or
+            summary.session.parent_session_id != null or
+            summary.session.control_parent_session_id != null)
+        {
+            return false;
+        }
+    }
     if (selection.repo) |repo| {
-        if (summary.session.cwd) |cwd| {
-            if (!pathEqualOrDescendant(cwd, repo)) {
+        if (summary.session.cwd != null or summary.session.workspace_paths.items.len > 0) {
+            if (!sessionMatchesRepo(summary.session, repo, selection.repo_matcher)) {
                 return false;
             }
         }
@@ -1383,7 +1620,7 @@ pub fn resolveSessionRepoMatch(
     defer parsed.deinit(allocator);
     try identity.validateReopened(&parsed.trace);
     const session = parsed.trace.session;
-    const matches = pathMatchesRepo(session.cwd, repo);
+    const matches = sessionMatchesRepo(session, repo, options.repo_matcher);
     var digest: ?[71]u8 = null;
     if (matches) {
         if (identity.antigravity_seed_digest) |*prefix| {
@@ -1406,14 +1643,15 @@ pub fn resolveSessionRepoMatch(
 
 pub fn pathMatchesRepo(cwd: ?[]const u8, repo: []const u8) bool {
     const actual = cwd orelse return false;
-    return pathEqualOrDescendant(actual, repo);
+    return trace_core.git_repo.pathEqualOrDescendant(actual, repo);
 }
 
-fn pathEqualOrDescendant(path: []const u8, root: []const u8) bool {
-    if (std.mem.eql(u8, path, root)) return true;
-    if (!std.mem.startsWith(u8, path, root)) return false;
-    if (root.len == 0 or std.fs.path.isSep(root[root.len - 1])) return true;
-    return path.len > root.len and std.fs.path.isSep(path[root.len]);
+pub fn sessionMatchesRepo(
+    session: trace_core.SessionRecord,
+    repo: []const u8,
+    matcher: ?*const trace_core.git_repo.RepoMatcher,
+) bool {
+    return trace_core.git_repo.sessionMatchesRepo(session, repo, matcher);
 }
 
 pub fn observeFile(
@@ -1551,6 +1789,7 @@ const FeedContext = struct {
                     self.row,
                     fields,
                     self.trace.session,
+                    adapterIdForSource(self.trace.source),
                 );
                 _ = try self.feed();
             },
@@ -1569,7 +1808,7 @@ const FeedContext = struct {
             },
             .turns => for (self.trace.turns.items) |turn| {
                 if (!turnPassesSelection(turn, self.selection)) continue;
-                try fillTurn(self.row, fields, turn);
+                try fillTurn(self.row, fields, turn, adapterIdForSource(self.trace.source));
                 if (try self.feed()) break;
             },
             .messages => for (self.trace.occurrences.items) |*occurrence| {
@@ -1588,6 +1827,7 @@ const FeedContext = struct {
                     fields,
                     self.trace.session,
                     occurrence,
+                    adapterIdForSource(self.trace.source),
                 );
                 if (try self.feed()) break;
             },
@@ -1601,6 +1841,7 @@ const FeedContext = struct {
         relation: physical.Relation,
     ) !execution.Feed {
         const fields = self.program.source_field_indices;
+        const adapter = adapterIdForSource(self.trace.source);
         switch (relation) {
             .tool_invocations => for (self.trace.tools.items) |tool| {
                 if (tool.declared_line == null) continue;
@@ -1631,7 +1872,7 @@ const FeedContext = struct {
                     occurrenceAtLine(self.trace, tool.finalized_line.?)
                 else
                     null;
-                try fillToolResult(self.row, fields, tool, occurrence);
+                try fillToolResult(self.row, fields, tool, occurrence, adapter);
                 if (try self.feed()) break;
             },
             .tool_lifecycle => for (self.trace.tools.items) |tool| {
@@ -1639,7 +1880,7 @@ const FeedContext = struct {
                     tool.started_at orelse tool.completed_at,
                     self.selection,
                 )) continue;
-                try fillToolLifecycle(self.row, fields, tool);
+                try fillToolLifecycle(self.row, fields, tool, adapter);
                 if (try self.feed()) break;
             },
             .session_edges => for (self.trace.graph_edges.items) |edge| {
@@ -1822,7 +2063,12 @@ const CollectContext = struct {
                 const timestamp = self.trace.session.start_time orelse
                     self.trace.session.end_time;
                 if (!timestampPassesSelection(timestamp, self.selection)) return;
-                try fillSession(self.values, self.indices, self.trace.session);
+                try fillSession(
+                    self.values,
+                    self.indices,
+                    self.trace.session,
+                    adapterIdForSource(self.trace.source),
+                );
                 try self.collect();
             },
             .source_events => for (self.trace.occurrences.items) |*occurrence| {
@@ -1837,7 +2083,12 @@ const CollectContext = struct {
             },
             .turns => for (self.trace.turns.items) |turn| {
                 if (!turnPassesSelection(turn, self.selection)) continue;
-                try fillTurn(self.values, self.indices, turn);
+                try fillTurn(
+                    self.values,
+                    self.indices,
+                    turn,
+                    adapterIdForSource(self.trace.source),
+                );
                 try self.collect();
             },
             .messages => for (self.trace.occurrences.items) |*occurrence| {
@@ -1849,6 +2100,7 @@ const CollectContext = struct {
                     self.indices,
                     self.trace.session,
                     occurrence,
+                    adapterIdForSource(self.trace.source),
                 );
                 try self.collect();
             },
@@ -1880,6 +2132,7 @@ const CollectContext = struct {
                     self.indices,
                     tool,
                     occurrenceAtLine(self.trace, tool.finalized_line.?),
+                    adapterIdForSource(self.trace.source),
                 );
                 try self.collect();
             },
@@ -1888,7 +2141,12 @@ const CollectContext = struct {
                     tool.started_at orelse tool.completed_at,
                     self.selection,
                 )) continue;
-                try fillToolLifecycle(self.values, self.indices, tool);
+                try fillToolLifecycle(
+                    self.values,
+                    self.indices,
+                    tool,
+                    adapterIdForSource(self.trace.source),
+                );
                 try self.collect();
             },
             .session_edges => for (self.trace.graph_edges.items) |edge| {
@@ -2001,13 +2259,23 @@ const WriteContext = struct {
                     timestamp,
                     self.selection,
                 )) return;
-                try fillSession(self.values, self.indices, self.trace.session);
+                try fillSession(
+                    self.values,
+                    self.indices,
+                    self.trace.session,
+                    adapterIdForSource(self.trace.source),
+                );
                 _ = try self.write();
             },
             .source_events => try self.writeSourceEvents(),
             .turns => for (self.trace.turns.items) |turn| {
                 if (!turnPassesSelection(turn, self.selection)) continue;
-                try fillTurn(self.values, self.indices, turn);
+                try fillTurn(
+                    self.values,
+                    self.indices,
+                    turn,
+                    adapterIdForSource(self.trace.source),
+                );
                 if (!try self.write()) break;
             },
             .messages => for (self.trace.occurrences.items) |*occurrence| {
@@ -2027,6 +2295,7 @@ const WriteContext = struct {
                     self.indices,
                     self.trace.session,
                     occurrence,
+                    adapterIdForSource(self.trace.source),
                 );
                 _ = try self.write();
             },
@@ -2090,6 +2359,7 @@ const WriteContext = struct {
                     self.indices,
                     tool,
                     occurrenceAtLine(self.trace, tool.finalized_line.?),
+                    adapterIdForSource(self.trace.source),
                 );
                 _ = try self.write();
             },
@@ -2099,7 +2369,12 @@ const WriteContext = struct {
                     tool.started_at orelse tool.completed_at,
                     self.selection,
                 )) continue;
-                try fillToolLifecycle(self.values, self.indices, tool);
+                try fillToolLifecycle(
+                    self.values,
+                    self.indices,
+                    tool,
+                    adapterIdForSource(self.trace.source),
+                );
                 _ = try self.write();
             },
             .session_edges => for (self.trace.graph_edges.items) |edge| {
@@ -2281,8 +2556,8 @@ pub fn traceParseOptions(
     options: Options,
 ) trace_core.TraceParseOptions {
     const include_tool_parts = switch (relation) {
-        .tool_results => containsField(demanded_fields, 12),
-        .tool_lifecycle => containsField(demanded_fields, 20),
+        .tool_results => containsField(demanded_fields, 12) or containsField(demanded_fields, 16),
+        .tool_lifecycle => containsField(demanded_fields, 20) or containsField(demanded_fields, 24),
         else => false,
     };
     return .{
@@ -2291,8 +2566,10 @@ pub fn traceParseOptions(
         .sidecar_dir = options.sidecar_dir,
         .claude_discovery = options.claude_discovery,
         .antigravity_discovery = options.antigravity_discovery,
+        .antigravity_summary_cache = options.antigravity_summary_cache,
         .antigravity_ancestor_opened = options.antigravity_ancestor_opened,
         .antigravity_edge_repo_filter = options.antigravity_edge_repo_filter,
+        .antigravity_edge_repo_matcher = options.repo_matcher,
         .admission = options.admission,
         .max_input_bytes = options.max_input_bytes,
         .include_raw = relation == .source_events and
@@ -2323,6 +2600,29 @@ fn containsField(fields: []const u16, wanted: u16) bool {
     return false;
 }
 
+test "projecting only tool failure retains nested output and patch evidence" {
+    const results = traceParseOptions(.tool_results, &.{16}, .{});
+    const calls = traceParseOptions(.tool_lifecycle, &.{24}, .{});
+    try std.testing.expect(results.include_tool_output_parts and calls.include_tool_output_parts);
+    var path = "tools.jsonl".*;
+    var paths = "[\"changed.zig\"]".*;
+    const tool = trace_core.ToolLifecycleRecord{
+        .path = &path,
+        .file_op = .edit,
+        .touched_paths_json = &paths,
+        .patch_success = false,
+    };
+    var row: [4]execution.Value = undefined;
+    try fillToolResult(&row, &.{ 13, 14, 15, 16 }, tool, null, codex_adapter_id);
+    try std.testing.expectEqualStrings(codex_adapter_id, row[0].string);
+    try std.testing.expectEqualStrings(&paths, row[1].json);
+    try std.testing.expectEqualStrings("edit", row[2].string);
+    try std.testing.expect(row[3].boolean);
+    var lifecycle: [4]execution.Value = undefined;
+    try fillToolLifecycle(&lifecycle, &.{ 21, 22, 23, 24 }, tool, codex_adapter_id);
+    try std.testing.expectEqualDeep(row, lifecycle);
+}
+
 test "demanded trace records retain text without unused serialized payloads" {
     var trace = try trace_core.parseSessionTraceBytes(
         std.testing.io,
@@ -2342,8 +2642,42 @@ test "demanded trace records retain text without unused serialized payloads" {
     try std.testing.expectEqual(@as(?i64, 1), trace.occurrences.items[2].turn_index);
 }
 
+test "Antigravity corpus and metadata bind artifacts and discovery mtimes independently" {
+    var first = "[\"plan.md\"]".*;
+    var other = "[\"task.md\"]".*;
+    var path = "trace.jsonl".*;
+    var trace = Trace{
+        .session = .{ .path = &path, .artifact_paths_json = &first },
+        .antigravity_discovery = .{},
+    };
+    var baseline = CorpusHasher{};
+    baseline.addDiscovery(&trace);
+    for (0..5) |change| {
+        trace.session.artifact_paths_json = &first;
+        trace.antigravity_discovery = .{};
+        const facts = &trace.antigravity_discovery.?;
+        switch (change) {
+            0 => trace.session.artifact_paths_json = &other,
+            1 => facts.conv_dir_mtime_ns = 0,
+            2 => facts.summary_db_mtime_ns = 0,
+            3 => facts.summary_wal_mtime_ns = 0,
+            4 => facts.artifacts_incomplete = true,
+            else => unreachable,
+        }
+        var changed = CorpusHasher{};
+        changed.addDiscovery(&trace);
+        try std.testing.expect(!std.mem.eql(u8, &baseline.digest(), &changed.digest()));
+        try std.testing.expect(!std.mem.eql(
+            u8,
+            &baseline.artifacts_digest.?,
+            &changed.artifacts_digest.?,
+        ));
+    }
+}
+
 const CorpusHasher = struct {
     hasher: std.crypto.hash.sha2.Sha256 = .init(.{}),
+    artifacts_digest: ?[71]u8 = null,
 
     fn visit(self: *CorpusHasher, line: []const u8, _: usize) !void {
         var length: [8]u8 = undefined;
@@ -2362,6 +2696,29 @@ const CorpusHasher = struct {
         }
     }
 
+    fn addArtifacts(
+        self: *CorpusHasher,
+        facts: *const trace_core.antigravity_parser.Discovery,
+        paths: ?[]const u8,
+    ) void {
+        if (paths == null and !facts.artifacts_incomplete and facts.conv_dir_mtime_ns == null and
+            facts.summary_db_mtime_ns == null and facts.summary_wal_mtime_ns == null) return;
+        var metadata = CorpusHasher{};
+        metadata.updateOptSlice("\x00agy-artifact-paths\x00", paths);
+        metadata.hasher.update(&.{@intFromBool(facts.artifacts_incomplete)});
+        const mtimes = .{ "conv_dir_mtime_ns", "summary_db_mtime_ns", "summary_wal_mtime_ns" };
+        inline for (mtimes) |name| {
+            if (@field(facts, name)) |mtime| {
+                var bytes: [16]u8 = undefined;
+                std.mem.writeInt(i128, &bytes, mtime, .big);
+                metadata.updateOptSlice(name, &bytes);
+            }
+        }
+        self.artifacts_digest = metadata.digest();
+        self.hasher.update("\x00agy-artifacts\x00");
+        self.hasher.update(&self.artifacts_digest.?);
+    }
+
     fn addDiscovery(self: *CorpusHasher, trace: *const trace_core.CanonicalSessionTrace) void {
         if (trace.claude_discovery) |facts| {
             self.hasher.update("\x00claude-discovery\x00");
@@ -2370,8 +2727,9 @@ const CorpusHasher = struct {
             self.hasher.update(&.{ state, @intFromBool(missing) });
             self.hasher.update(&facts.sidecar_digest);
         }
-        if (trace.antigravity_discovery) |facts| {
+        if (trace.antigravity_discovery) |*facts| {
             self.hasher.update("\x00antigravity-discovery\x00");
+            self.addArtifacts(facts, trace.session.artifact_paths_json);
             const sub_state: u8 = @backingInt(facts.subagent_state);
             const ann_state: u8 = @backingInt(facts.annotation_state);
             const missing = trace.antigravity_limitations.worker_parent_missing;
@@ -2399,6 +2757,11 @@ const CorpusHasher = struct {
                 self.hasher.update("\x00antigravity-child-sidecars\x00");
                 self.hasher.update(&count_buf);
                 self.hasher.update(&facts.child_sidecars_digest);
+            }
+            if (facts.summary_db_state != .absent) {
+                self.hasher.update("\x00agy-summary-db\x00");
+                self.hasher.update(&.{@backingInt(facts.summary_db_state)});
+                self.hasher.update(&facts.summary_db_row_digest);
             }
         }
     }
@@ -2448,6 +2811,7 @@ fn fillSession(
     row: []execution.Value,
     fields: []const u16,
     session: trace_core.SessionRecord,
+    source_adapter: ?[]const u8,
 ) !void {
     for (fields, 0..) |field, index| {
         row[index] = switch (field) {
@@ -2490,9 +2854,25 @@ fn fillSession(
                 .null
             else
                 .{ .integer = session.token_usage_observation_count },
+            33 => optionalString(source_adapter orelse adapterIdForFormat(session.source_format)),
+            34 => optionalString(session.first_user_prompt),
+            35 => optionalString(session.last_user_prompt),
+            36 => optionalJson(session.workspace_paths_json),
+            37 => optionalJson(session.artifact_paths_json),
+            38 => .{ .boolean = session.has_non_linear_branches },
             else => return error.InvalidTracePhysicalFieldIndex,
         };
     }
+}
+
+pub fn adapterIdForFormat(format: trace_core.TraceFormat) ?[]const u8 {
+    return switch (format) {
+        .new_044_plus, .mid_payload_meta, .old_2025_08_root_meta => codex_adapter_id,
+        .pi_session_jsonl => "pi-session-jsonl/v1",
+        .claude_code_jsonl => claude_adapter_id,
+        .antigravity_transcript_jsonl => antigravity_adapter_id,
+        .unknown => null,
+    };
 }
 
 fn fillMessage(
@@ -2500,6 +2880,7 @@ fn fillMessage(
     fields: []const u16,
     session: trace_core.SessionRecord,
     occurrence: *const trace_core.TraceOccurrence,
+    source_adapter: ?[]const u8,
 ) !void {
     for (fields, 0..) |field, index| {
         row[index] = switch (field) {
@@ -2512,6 +2893,7 @@ fn fillMessage(
             6 => .{ .string = occurrence.sourceEventId() },
             7 => .{ .string = session.path },
             8 => .{ .boolean = occurrence.private },
+            9 => optionalString(source_adapter orelse adapterIdForFormat(session.source_format)),
             else => return error.InvalidTracePhysicalFieldIndex,
         };
     }
@@ -2521,6 +2903,7 @@ fn fillTurn(
     row: []execution.Value,
     fields: []const u16,
     turn: trace_core.TurnRecord,
+    source_adapter: ?[]const u8,
 ) !void {
     for (fields, 0..) |field, index| {
         row[index] = switch (field) {
@@ -2550,6 +2933,8 @@ fn fillTurn(
             23 => optionalString(turn.aborted_reason),
             24 => .{ .integer = turn.spawned_worker_count },
             25 => optionalString(turn.origin),
+            26 => optionalString(source_adapter),
+            27 => optionalBoolean(turn.is_active_branch),
             else => return error.InvalidTracePhysicalFieldIndex,
         };
     }
@@ -2590,6 +2975,7 @@ fn fillToolResult(
     fields: []const u16,
     tool: trace_core.ToolLifecycleRecord,
     occurrence: ?*const trace_core.TraceOccurrence,
+    source_adapter: ?[]const u8,
 ) !void {
     for (fields, 0..) |field, index| {
         row[index] = switch (field) {
@@ -2609,6 +2995,10 @@ fn fillToolResult(
                 .null,
             11 => .{ .string = tool.path },
             12 => optionalJson(tool.output_parts_json),
+            13 => optionalString(source_adapter),
+            14 => optionalJson(tool.touched_paths_json),
+            15 => if (tool.file_op) |op| .{ .string = op.asString() } else .null,
+            16 => .{ .boolean = tool.hasFailedOutputPart() },
             else => return error.InvalidTracePhysicalFieldIndex,
         };
     }
@@ -2618,6 +3008,7 @@ fn fillToolLifecycle(
     row: []execution.Value,
     fields: []const u16,
     tool: trace_core.ToolLifecycleRecord,
+    source_adapter: ?[]const u8,
 ) !void {
     for (fields, 0..) |field, index| {
         row[index] = switch (field) {
@@ -2642,6 +3033,10 @@ fn fillToolLifecycle(
             18 => optionalInteger(tool.finalized_line),
             19 => .{ .string = tool.path },
             20 => optionalJson(tool.output_parts_json),
+            21 => optionalString(source_adapter),
+            22 => optionalJson(tool.touched_paths_json),
+            23 => if (tool.file_op) |op| .{ .string = op.asString() } else .null,
+            24 => .{ .boolean = tool.hasFailedOutputPart() },
             else => return error.InvalidTracePhysicalFieldIndex,
         };
     }
@@ -3199,6 +3594,93 @@ test "trace adapter applies temporal selectors to physical event rows" {
         "observed",
         result.rows().row(0)[2].string,
     );
+}
+
+test "deferred worktree admission preserves spawn edges and the encoded byte cap" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const conv = "brain/a0000000-0000-4000-8000-000000000001";
+    const logs = conv ++ "/.system_generated/logs";
+    const path = logs ++ "/transcript_full.jsonl";
+    const zst = path ++ ".zst";
+    const body = @embedFile("fixtures/antigravity/" ++ path);
+    try tmp.dir.createDirPath(io, logs);
+    try tmp.dir.writeFile(io, .{ .sub_path = conv ++ "/plan.md", .data = "" });
+    const encoded = try allocator.alloc(u8, 2 * body.len + 1024 * 1024);
+    defer allocator.free(encoded);
+    const skip = encoded[0 .. encoded.len - 9 - body.len];
+    @memset(skip, 0);
+    @memcpy(skip[0..4], "\x50\x2a\x4d\x18");
+    std.mem.writeInt(u32, skip[4..8], @intCast(skip.len - 8), .little);
+    const frame = encoded[skip.len..];
+    @memcpy(frame[0..6], "\x28\xb5\x2f\xfd\x00\x40");
+    std.mem.writeInt(u24, frame[6..9], body.len * 8 + 1, .little);
+    @memcpy(frame[9..], body);
+    try tmp.dir.writeFile(io, .{ .sub_path = zst, .data = encoded });
+    var matcher = trace_core.git_repo.RepoMatcher{
+        .requested_root = try allocator.dupe(u8, "/main"),
+    };
+    defer matcher.deinit(allocator);
+    try matcher.worktree_roots.ensureUnusedCapacity(allocator, 1);
+    matcher.worktree_roots.appendAssumeCapacity(try allocator.dupe(u8, "/Users/tk/work dir"));
+    const selection = SessionSelection{ .repo = "/main", .repo_matcher = &matcher };
+    const parse = parseRelationsFileSelected;
+    var opts = Options{
+        .max_input_bytes = body.len,
+        .repo_probe_max_input_bytes = body.len,
+        .bind_antigravity_seed = true,
+    };
+    var selected = try parse(io, tmp.dir, allocator, &.{.session_edges}, zst, opts, selection);
+    defer selected.parsed.?.deinit(allocator);
+    try std.testing.expect(selected.deferred_antigravity_repo);
+    try std.testing.expectEqual(1, selected.parsed.?.trace.graph_edges.items.len);
+    var seed = try discoverSessionIdentity(io, tmp.dir, allocator, zst, opts, null);
+    defer seed.deinit(allocator);
+    try std.testing.expectEqual(
+        selected.parsed.?.antigravity_artifacts_digest.?,
+        seed.antigravity_artifacts_digest.?,
+    );
+    opts.max_input_bytes -= 1;
+    try std.testing.expectError(
+        error.CompressedSessionInputByteBoundExceeded,
+        parse(io, tmp.dir, allocator, &.{.session_edges}, zst, opts, selection),
+    );
+}
+
+test "an Antigravity worker rejected during repo preselection retains DB limitations" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = "a0000000-0000-4000-8000-000000000001";
+    const child = "a0000000-0000-4000-8000-000000000002";
+    const path = "brain/" ++ child ++ "/.system_generated/logs/transcript_full.jsonl";
+    const sidecar = "brain/" ++ parent ++ "/.system_generated/subagents/" ++ child ++ ".json";
+    inline for (.{ path, sidecar }) |file| {
+        try tmp.dir.createDirPath(io, std.fs.path.dirname(file).?);
+        try tmp.dir.writeFile(io, .{
+            .sub_path = file,
+            .data = @embedFile("fixtures/antigravity/" ++ file),
+        });
+    }
+    try tmp.dir.createDirPath(io, "conversation_summaries.db");
+    var identity = try discoverSessionIdentity(io, tmp.dir, allocator, path, .{}, null);
+    defer identity.deinit(allocator);
+    try std.testing.expect(identity.is_external_worker);
+    var selected = try parseRelationsFileSelected(
+        io,
+        tmp.dir,
+        allocator,
+        &.{.sessions},
+        path,
+        .{ .antigravity_discovery = &identity.antigravity_discovery.? },
+        .{ .repo = "/other" },
+    );
+    defer if (selected.parsed) |*parsed| parsed.deinit(allocator);
+    try std.testing.expect(selected.parsed == null);
+    try std.testing.expect(selected.rejected_limitations.summary_db_unavailable);
 }
 
 test "stale antigravity_discovery cache adopts refreshed preselection without double charging" {

@@ -2354,7 +2354,26 @@ pub fn discoverAntigravityIdentity(
     path: []const u8,
     reads: ?*native.DiscoveryReads,
 ) !?trace_adapter.SessionIdentity {
-    return probeAntigravityIdentity(allocator, io, dir, path, reads, null) catch |err|
+    return discoverAntigravityIdentityCached(allocator, io, dir, path, reads, null);
+}
+
+pub fn discoverAntigravityIdentityCached(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+    reads: ?*native.DiscoveryReads,
+    summary_cache: ?*trace_core.antigravity_discovery.SummaryDbCache,
+) !?trace_adapter.SessionIdentity {
+    return probeAntigravityIdentity(
+        allocator,
+        io,
+        dir,
+        path,
+        reads,
+        null,
+        summary_cache,
+    ) catch |err|
         switch (err) {
             error.OutOfMemory, error.ObservationMetricOverflow, error.Canceled => return err,
             else => return null,
@@ -2368,12 +2387,14 @@ fn probeAntigravityIdentity(
     path: []const u8,
     reads: ?*native.DiscoveryReads,
     prefetched: ?*const trace_adapter.SelectedPrefix,
+    summary_cache: ?*trace_core.antigravity_discovery.SummaryDbCache,
 ) !?trace_adapter.SessionIdentity {
     if (!PathIdentity.read(path).canonical_layout) return null;
     var failure_bytes: ?usize = null;
     const options = trace_adapter.Options{
         .discovery_failure_bytes = &failure_bytes,
         .antigravity_ancestor_opened = if (reads) |sink| &sink.ancestor_opened else null,
+        .antigravity_summary_cache = summary_cache,
     };
     const discovered = if (prefetched) |selected|
         trace_adapter.discoverSessionIdentityFromPrefix(
@@ -2666,6 +2687,7 @@ pub fn familyPathsAllocWithPrefix(
         selected,
         discovery,
         prefetched,
+        discovery.summary_cache,
     )) orelse return null;
     defer identity.deinit(allocator);
     bindSelectedAncestry(discovery, selected_id, &identity);

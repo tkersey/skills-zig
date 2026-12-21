@@ -12,6 +12,8 @@ pub const RuntimeSelectors = struct {
     repo: ?[]const u8 = null,
     since_ms: ?i64 = null,
     until_ms: ?i64 = null,
+    roots_only: bool = false,
+    exclude_current: bool = false,
 };
 
 pub const Derivation = struct {
@@ -53,7 +55,7 @@ pub const Derivation = struct {
                 try definition_core.json.field(object, "expr"),
                 input_schema,
                 if (sequential) output_schema else null,
-                index,
+                (if (preserve_input) input_schema.columns.len else 0) + index,
             );
         }
         return .{
@@ -113,6 +115,7 @@ const CompiledOp = enum {
     multiply,
     divide,
     text_prefix,
+    text_suffix,
 };
 
 pub const CompiledExpr = union(enum) {
@@ -125,6 +128,7 @@ pub const CompiledExpr = union(enum) {
     output_field: u16,
     dynamic: std.json.Value,
     is_null: *CompiledExpr,
+    text_len: *CompiledExpr,
     not: *CompiledExpr,
     if_else: struct {
         condition: *CompiledExpr,
@@ -199,9 +203,12 @@ const ExpressionCompiler = struct {
                 .else_value = nodes[2],
             } };
         }
-        if (std.mem.eql(u8, op, "is-null") or std.mem.eql(u8, op, "not")) {
+        if (std.mem.eql(u8, op, "is-null") or std.mem.eql(u8, op, "not") or
+            std.mem.eql(u8, op, "text-len"))
+        {
             if (args.len != 1) return error.InvalidObservationExpressionArity;
             const nodes = try self.children(args);
+            if (std.mem.eql(u8, op, "text-len")) return .{ .text_len = nodes[0] };
             return if (std.mem.eql(u8, op, "is-null"))
                 .{ .is_null = nodes[0] }
             else
@@ -271,6 +278,7 @@ fn parseCompiledOp(op: []const u8) ?CompiledOp {
     if (std.mem.eql(u8, op, "multiply")) return .multiply;
     if (std.mem.eql(u8, op, "divide")) return .divide;
     if (std.mem.eql(u8, op, "text-prefix")) return .text_prefix;
+    if (std.mem.eql(u8, op, "text-suffix")) return .text_suffix;
     return null;
 }
 
@@ -336,6 +344,7 @@ pub const ExpressionNode = union(enum) {
                 .output_field => |index| .{ .value = context.output[index] },
                 .dynamic => |value| inspectDynamicExpression(value, context),
                 .is_null => expressionBranch("is-null", 1),
+                .text_len => expressionBranch("text-len", 1),
                 .not => expressionBranch("not", 1),
                 .if_else => expressionBranch("if", 3),
                 .coalesce => |children| expressionBranch("coalesce", children.len),
@@ -356,7 +365,7 @@ pub const ExpressionNode = union(enum) {
                 .dynamic => |value| .{
                     .dynamic = value.object.get("args").?.array.items[index],
                 },
-                .is_null, .not => |value| .{ .compiled = value },
+                .is_null, .not, .text_len => |value| .{ .compiled = value },
                 .if_else => |value| .{ .compiled = switch (index) {
                     0 => value.condition,
                     1 => value.then_value,
@@ -376,6 +385,7 @@ fn compiledOpName(op: CompiledOp) []const u8 {
         .and_op => "and",
         .or_op => "or",
         .text_prefix => "text-prefix",
+        .text_suffix => "text-suffix",
         else => @tagName(op),
     };
 }
@@ -388,7 +398,7 @@ fn expressionBranch(op: []const u8, count: usize) !ExpressionInspection {
     else if (std.mem.eql(u8, op, "concat"))
         .concat
     else if (std.mem.eql(u8, op, "is-null") or std.mem.eql(u8, op, "not") or
-        std.mem.eql(u8, op, "parse-time"))
+        std.mem.eql(u8, op, "parse-time") or std.mem.eql(u8, op, "text-len"))
         .unary
     else
         .binary;
@@ -532,7 +542,7 @@ const ExpressionFrame = struct {
                 self.next = if (truthy(value.*)) 1 else 2;
                 return false;
             },
-            .unary => value.* = unaryExpression(self.branch.op, value.*),
+            .unary => value.* = try unaryExpression(self.branch.op, value.*),
             .binary => {
                 if (self.next == 0) {
                     self.left = value.*;
@@ -654,7 +664,12 @@ pub const ExpressionWorkspace = struct {
     }
 };
 
-fn unaryExpression(op: []const u8, value: Value) Value {
+fn unaryExpression(op: []const u8, value: Value) !Value {
+    if (std.mem.eql(u8, op, "text-len")) {
+        if (value == .null) return .null;
+        const bytes = valueText(value) orelse return error.ObservationExpressionTypeMismatch;
+        return .{ .integer = @intCast(bytes.len) };
+    }
     if (std.mem.eql(u8, op, "parse-time")) {
         const text = valueText(value) orelse return .null;
         return if (seq_time.parseIsoTimestampMillis(text)) |millis|
@@ -689,6 +704,7 @@ fn compiledBinaryExpression(
         .and_op => .{ .boolean = truthy(left) and truthy(right) },
         .or_op => .{ .boolean = truthy(left) or truthy(right) },
         .text_prefix => textPrefix(left, right),
+        .text_suffix => textSuffix(left, right),
         .add, .subtract, .multiply, .divide => numericOperator(@tagName(op), left, right),
     };
 }
@@ -699,17 +715,25 @@ fn textPrefix(text_value: Value, bound_value: Value) !Value {
         return error.InvalidObservationTextBound;
     if (text_value == .null) return .null;
     const text = valueText(text_value) orelse return error.ObservationExpressionTypeMismatch;
-    const limit = @min(bound, text.len);
-    var end: usize = 0;
-    while (end < limit) {
-        const width = std.unicode.utf8ByteSequenceLength(text[end]) catch
-            return error.InvalidObservationText;
-        if (width > limit - end) break;
-        _ = std.unicode.utf8Decode(text[end..][0..width]) catch
-            return error.InvalidObservationText;
-        end += width;
-    }
+    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidObservationText;
+    if (bound >= text.len) return .{ .string = text };
+    var end = bound;
+    while (end > 0 and (text[end] & 0xc0) == 0x80) : (end -= 1) {}
     return .{ .string = text[0..end] };
+}
+
+fn textSuffix(text_value: Value, bound_value: Value) !Value {
+    if (bound_value != .integer) return error.ObservationExpressionTypeMismatch;
+    const bound = std.math.cast(usize, bound_value.integer) orelse
+        return error.InvalidObservationTextBound;
+    if (text_value == .null) return .null;
+    const text = valueText(text_value) orelse return error.ObservationExpressionTypeMismatch;
+    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidObservationText;
+    if (bound >= text.len) return .{ .string = text };
+    if (bound == 0) return .{ .string = text[text.len..] };
+    var start = text.len - bound;
+    while (start < text.len and (text[start] & 0xc0) == 0x80) : (start += 1) {}
+    return .{ .string = text[start..] };
 }
 
 pub fn evalExpr(
@@ -738,6 +762,8 @@ fn selectorValue(
     selectors: RuntimeSelectors,
     name: []const u8,
 ) !Value {
+    if (std.mem.eql(u8, name, "roots-only")) return .{ .boolean = selectors.roots_only };
+    if (std.mem.eql(u8, name, "exclude-current")) return .{ .boolean = selectors.exclude_current };
     if (std.mem.eql(u8, name, "since")) {
         return if (selectors.since_ms) |value| .{ .integer = value } else .null;
     }
@@ -840,6 +866,39 @@ pub fn parseConfig(
         .duplicate_field_behavior = .@"error",
         .parse_numbers = false,
     });
+}
+
+test "sequential derivation reads earlier fields after preserved input columns" {
+    const allocator = std.testing.allocator;
+    const config =
+        \\{"sequential":true,"preserve_input":true,"fields":[
+        \\  {"name":"suffix","expr":{"op":"text-suffix","args":[{"field":"message"},3]}},
+        \\  {"name":"size","expr":{"op":"text-len","args":[{"field":"suffix"}]}}
+        \\]}
+    ;
+    var columns = [_]plan.Column{
+        .{ .name = @constCast("id"), .kind = .integer, .nullable = false },
+        .{ .name = @constCast("message"), .kind = .string, .nullable = false },
+        .{ .name = @constCast("suffix"), .kind = .string, .nullable = false },
+        .{ .name = @constCast("size"), .kind = .integer, .nullable = false },
+    };
+    const input_schema: plan.Schema = .{ .columns = columns[0..2] };
+    const output_schema: plan.Schema = .{ .columns = &columns };
+    var derivation = try Derivation.init(allocator, &input_schema, &output_schema, config);
+    defer derivation.deinit();
+    var workspace: ExpressionWorkspace = .{ .allocator = allocator, .config_bytes = config.len };
+    defer workspace.deinit();
+    const bindings: definition_core.parameters.Bindings = .{
+        .items = &.{},
+        .values_digest = @splat(0),
+    };
+    const row = [_]Value{ .{ .integer = 7 }, .{ .string = "hello" } };
+    var output: [columns.len]Value = undefined;
+    try derivation.apply(&workspace, allocator, &bindings, .{}, &row, &output);
+    try std.testing.expectEqual(7, output[0].integer);
+    try std.testing.expectEqualStrings("hello", output[1].string);
+    try std.testing.expectEqualStrings("llo", output[2].string);
+    try std.testing.expectEqual(3, output[3].integer);
 }
 
 test "native expression text budget bounds live concat frames before allocation" {
@@ -1041,4 +1100,85 @@ test "planner field queries agree with the compiler and the dynamic evaluator" {
             try std.testing.expectEqualStrings(row[full.find(name).?].string, value.string);
         }
     };
+}
+
+test "text-len counts bytes and distinguishes absent text from invalid types" {
+    const op = "text-len";
+    try std.testing.expectEqual(Value.null, try unaryExpression(op, .null));
+    try std.testing.expectEqual(0, (try unaryExpression(op, .{ .string = "" })).integer);
+    try std.testing.expectEqual(3, (try unaryExpression(op, .{ .string = "€" })).integer);
+    try std.testing.expectEqual(4, (try unaryExpression(op, .{ .json = "true" })).integer);
+    for ([_]Value{ .{ .boolean = true }, .{ .float = 1 }, .{ .integer = 2 } }) |value| {
+        try std.testing.expectError(error.ObservationExpressionTypeMismatch, unaryExpression(
+            op,
+            value,
+        ));
+    }
+    try std.testing.expectError(error.InvalidObservationExpressionArity, expressionBranch(op, 2));
+    try std.testing.expectError(error.InvalidObservationExpressionArity, expressionBranch(op, 0));
+}
+
+test "text-suffix returns UTF-8-safe bounded suffixes and rejects invalid bounds or UTF-8" {
+    const s1 = try textSuffix(.{ .string = "abcdef" }, .{ .integer = 3 });
+    try std.testing.expectEqualStrings("def", s1.string);
+    const s2 = try textSuffix(.{ .string = "abcdef" }, .{ .integer = 20 });
+    try std.testing.expectEqualStrings("abcdef", s2.string);
+    const s3 = try textSuffix(.{ .string = "abcdef" }, .{ .integer = 0 });
+    try std.testing.expectEqualStrings("", s3.string);
+    try std.testing.expectEqual(Value.null, try textSuffix(.null, .{ .integer = 4 }));
+    const utf8 = "a\xe2\x82\xacb";
+    const r1 = try textSuffix(.{ .string = utf8 }, .{ .integer = 2 });
+    try std.testing.expectEqualStrings("b", r1.string);
+    const r2 = try textSuffix(.{ .string = utf8 }, .{ .integer = 3 });
+    try std.testing.expectEqualStrings("b", r2.string);
+    const r3 = try textSuffix(.{ .string = utf8 }, .{ .integer = 4 });
+    try std.testing.expectEqualStrings("\xe2\x82\xacb", r3.string);
+    try std.testing.expectError(
+        error.InvalidObservationTextBound,
+        textSuffix(.{ .string = "abc" }, .{ .integer = -1 }),
+    );
+    try std.testing.expectError(
+        error.InvalidObservationText,
+        textSuffix(.{ .string = "\xffabc" }, .{ .integer = 2 }),
+    );
+    var parsed = try parseConfig(
+        std.testing.allocator,
+        "{\"op\":\"text-suffix\",\"args\":[{\"field\":\"t\"},3]}",
+    );
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cols = [_]plan.Column{.{ .name = @constCast("t"), .kind = .string, .nullable = false }};
+    const schema: plan.Schema = .{ .columns = &cols };
+    const bindings: definition_core.parameters.Bindings = .{
+        .items = &.{},
+        .values_digest = @splat(0),
+    };
+    const compiled = try compileExpr(arena.allocator(), parsed.value, &schema, null, 0);
+    const row = [_]Value{.{ .string = "hello" }};
+    const res = try queryTestEvaluate(
+        arena.allocator(),
+        .{ .compiled = compiled },
+        &schema,
+        &row,
+        &bindings,
+        64,
+    );
+    try std.testing.expectEqualStrings("llo", res.string);
+}
+
+test "text-prefix and text-suffix reject invalid UTF-8 outside the requested bound" {
+    const invalid = [_]u8{ 0x61, 0xff };
+    for ([_]i64{ 0, 1, 2, 3 }) |bound| {
+        try std.testing.expectError(
+            error.InvalidObservationText,
+            textPrefix(.{ .string = &invalid }, .{ .integer = bound }),
+        );
+        try std.testing.expectError(
+            error.InvalidObservationText,
+            textSuffix(.{ .string = &invalid }, .{ .integer = bound }),
+        );
+    }
+    const prefix = try textPrefix(.{ .string = "a\xe2\x82\xacb" }, .{ .integer = 3 });
+    try std.testing.expectEqualStrings("a", prefix.string);
 }

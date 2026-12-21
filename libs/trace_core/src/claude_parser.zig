@@ -41,7 +41,7 @@ const re_query_prefixes = [_][]const u8{
     "[structured-output-enforce]",
 };
 
-const visible_origins = [_][]const u8{ "human", "sdk", "peer" };
+const visible_origins = [_][]const u8{ "human", "user", "sdk", "peer" };
 
 pub fn signature(root: std.json.ObjectMap, line_number: usize) Signature {
     if (line_number == 1 and isPiHeader(root)) return .pi;
@@ -318,7 +318,32 @@ pub const Record = struct {
         const origin = self.origin orelse return true;
         return oneOf(origin, &visible_origins);
     }
+
+    fn humanPrompt(self: Record) ?[]const u8 {
+        if (eql(self.origin, "peer")) return null;
+        return self.visibleMessage();
+    }
+
+    fn visibleMessage(self: Record) ?[]const u8 {
+        if (!self.visibleOrigin()) return null;
+        const text = self.text orelse return null;
+        if (isCommandWrapperText(text)) return null;
+        return text;
+    }
 };
+
+fn isCommandWrapperText(text: []const u8) bool {
+    const body = std.mem.trimStart(u8, text, " \t\r\n");
+    if (std.mem.startsWith(u8, body, "<local-command-stdout>") or
+        std.mem.startsWith(u8, body, "<local-command-caveat>")) return true;
+    if (!std.mem.startsWith(u8, body, "<command-name>") and
+        !std.mem.startsWith(u8, body, "<command-message>")) return false;
+    const tag = "<command-args>";
+    const start = std.mem.indexOf(u8, body, tag) orelse return true;
+    const args = body[start + tag.len ..];
+    const end = std.mem.indexOf(u8, args, "</command-args>") orelse return true;
+    return std.mem.trim(u8, args[0..end], " \t\r\n").len == 0;
+}
 
 pub const Extractor = struct {
     arena: std.mem.Allocator,
@@ -1447,6 +1472,12 @@ pub const ClaudeParser = struct {
             outcomes[turn].status == .ongoing
         else
             false;
+        session.has_non_linear_branches = graph.hasNonLinearBranches();
+        for (graph.turns) |plan| {
+            if (plan.fallback) continue;
+            const text = self.records.items[plan.anchor].humanPrompt() orelse continue;
+            try core.recordPromptExcerpt(self.allocator, session, text);
+        }
     }
 
     fn applyTotals(target: anytype, totals: tokens_mod.Totals) void {
@@ -1480,6 +1511,7 @@ pub const ClaudeParser = struct {
                 .turn_id = &.{},
                 .turn_index = @intCast(turn + 1),
                 .status = outcome.status,
+                .is_active_branch = graph.on_active[plan.anchor],
             };
             errdefer record.deinit(self.allocator);
             record.turn_id = if (anchor.uuid) |uuid|
@@ -1506,8 +1538,8 @@ pub const ClaudeParser = struct {
         record.thread_name = try dupOpt(allocator, self.trace.session.thread_name);
         if (!plan.fallback) {
             record.origin = try dupOpt(allocator, anchor.origin);
-            if (anchor.visibleOrigin() and self.options.include_message_bodies) {
-                if (anchor.text) |text| {
+            if (self.options.include_message_bodies) {
+                if (anchor.visibleMessage()) |text| {
                     record.user_message = try allocator.dupe(u8, text);
                     record.user_preview = try core.previewAlloc(allocator, text);
                 }
@@ -1775,6 +1807,7 @@ pub const ClaudeParser = struct {
         if (std.mem.eql(u8, name, "Bash")) {
             tool.command_text = try dupOpt(self.allocator, block.command);
         }
+        try applyClaudeFileOp(self.allocator, &tool, name, block.input_json);
         tool.started_at = try dupOpt(self.allocator, record.timestamp);
         tool.cwd = try dupOpt(self.allocator, record.cwd);
         tool.lifecycle_status = .declared;
@@ -1815,6 +1848,7 @@ pub const ClaudeParser = struct {
             tool.exit_code = reportedExitCode(result.first_text);
         }
         tool.lifecycle_status = if (result.is_error) .failed else .completed;
+        tool.failed_part_seen = result.is_error and result.parts.len != 0;
         if (!self.options.include_tool_output_parts) return;
         const source_event_id = if (record.occurrence) |occurrence|
             self.trace.occurrences.items[occurrence].sourceEventId()
@@ -1828,6 +1862,7 @@ pub const ClaudeParser = struct {
                 .payload_pointer = part.pointer,
                 .text = part.text,
                 .process_results = no_process_results,
+                .is_error = result.is_error,
             }, .{});
             errdefer self.allocator.free(json);
             try tool.output_parts.append(self.allocator, json);
@@ -1910,11 +1945,40 @@ pub const ClaudeParser = struct {
 
 pub fn toolKind(name: []const u8) core.ToolKind {
     if (std.mem.eql(u8, name, "Bash")) return .exec_command;
-    if (oneOf(name, &.{ "Edit", "Write", "NotebookEdit" })) return .patch_apply;
+    if (oneOf(name, &.{ "Edit", "MultiEdit", "Write", "NotebookEdit" })) return .patch_apply;
     if (oneOf(name, &.{ "Agent", "Task" })) return .spawn_agent;
     if (std.mem.eql(u8, name, "WebSearch")) return .web_search;
     if (std.mem.startsWith(u8, name, "mcp__")) return .mcp_tool;
     return .unknown;
+}
+
+fn applyClaudeFileOp(
+    allocator: std.mem.Allocator,
+    tool: *core.ToolLifecycleRecord,
+    name: []const u8,
+    input_json: ?[]const u8,
+) !void {
+    const op: core.FileOp = if (std.mem.eql(u8, name, "Read"))
+        .read
+    else if (oneOf(name, &.{ "Edit", "MultiEdit", "NotebookEdit" }))
+        .edit
+    else if (std.mem.eql(u8, name, "Write"))
+        .write
+    else
+        return;
+    tool.file_op = op;
+    const raw = input_json orelse return;
+    const decoded = std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    const parsed = decoded catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
+    defer parsed.deinit();
+    const obj = valueObject(parsed.value) orelse return;
+    const path = stringField(obj, "file_path") orelse
+        stringField(obj, "notebook_path") orelse
+        stringField(obj, "path") orelse return;
+    try core.appendUniquePath(allocator, &tool.touched_paths, path);
 }
 
 pub fn reportedExitCode(first_text: ?[]const u8) ?i64 {
@@ -1965,6 +2029,227 @@ test "reported exit codes require the complete leading line" {
     try std.testing.expectEqual(@as(?i64, -1), reportedExitCode("Exit code -1"));
     try std.testing.expectEqual(@as(?i64, null), reportedExitCode("Exit code 2x"));
     try std.testing.expectEqual(@as(?i64, null), reportedExitCode("boom"));
+}
+
+test "claude prompts and file tools populate excerpts, file_op, and touched_paths_json" {
+    const allocator = std.testing.allocator;
+    const raw =
+        \\{"type":"user","uuid":"u1","parentUuid":null,"sessionId":"d1000000-0000-4000-8000-000000000001","cwd":"/repo","timestamp":"2026-12-19T10:00:00Z","message":{"role":"user","content":"Inspect files"}}
+        \\{"type":"assistant","uuid":"a1","parentUuid":"u1","sessionId":"d1000000-0000-4000-8000-000000000001","cwd":"/repo","timestamp":"2026-12-19T10:00:01Z","message":{"id":"m1","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"c1","name":"Read","input":{"file_path":"/repo/a.zig"}},{"type":"tool_use","id":"c2","name":"MultiEdit","input":{"file_path":"/repo/b.zig"}},{"type":"tool_use","id":"c3","name":"Write","input":{"file_path":"/repo/c.zig"}}]}}
+        \\{"type":"user","uuid":"u2","parentUuid":"a1","sessionId":"d1000000-0000-4000-8000-000000000001","cwd":"/repo","timestamp":"2026-12-19T10:00:02Z","turnOrigin":"human","message":{"role":"user","content":"Ship it"}}
+        \\
+    ;
+    var r: std.Io.Reader = .fixed(raw);
+    var trace = try core.parseSessionTraceReader(
+        std.testing.io,
+        allocator,
+        "d1000000-0000-4000-8000-000000000001.jsonl",
+        &r,
+        0,
+        .{},
+    );
+    defer trace.deinit(allocator);
+    try std.testing.expectEqualStrings("Inspect files", trace.session.first_user_prompt.?);
+    try std.testing.expectEqualStrings("Ship it", trace.session.last_user_prompt.?);
+    try std.testing.expectEqual(@as(usize, 3), trace.tools.items.len);
+    try std.testing.expectEqual(core.FileOp.read, trace.tools.items[0].file_op.?);
+    try std.testing.expectEqualStrings(
+        "[\"/repo/a.zig\"]",
+        trace.tools.items[0].touched_paths_json.?,
+    );
+    try std.testing.expectEqual(core.FileOp.edit, trace.tools.items[1].file_op.?);
+    try std.testing.expectEqual(core.ToolKind.patch_apply, trace.tools.items[1].kind);
+    try std.testing.expectEqual(core.FileOp.write, trace.tools.items[2].file_op.?);
+}
+
+test "Claude file path extraction propagates each allocation failure" {
+    try @import("test_support").checkAllAllocationFailures(
+        std.testing.allocator,
+        checkClaudeFileOp,
+        .{},
+    );
+}
+
+test "Claude failure evidence survives projection of nested tool results" {
+    const allocator = std.testing.allocator;
+    const raw =
+        \\{"type":"user","uuid":"r","sessionId":"s","message":{"content":[{"type":"tool_result","tool_use_id":"err","is_error":true,"content":[{"type":"text","text":"denied"}]},{"type":"tool_result","tool_use_id":"ok","content":"done"}]}}
+        \\
+    ;
+    for ([_]bool{ false, true }) |retain| {
+        var reader: std.Io.Reader = .fixed(raw);
+        var trace = try core.parseSessionTraceReader(
+            std.testing.io,
+            allocator,
+            "s.jsonl",
+            &reader,
+            0,
+            .{ .include_tool_output_parts = retain },
+        );
+        defer trace.deinit(allocator);
+        try std.testing.expectEqual(2, trace.tools.items.len);
+        const failed = trace.tools.items[0];
+        try std.testing.expect(failed.hasFailedOutputPart());
+        try std.testing.expect(!trace.tools.items[1].hasFailedOutputPart());
+        if (retain) {
+            const parts = failed.output_parts_json.?;
+            try std.testing.expect(std.mem.indexOf(u8, parts, "\"is_error\":true") != null);
+        }
+    }
+}
+
+fn checkClaudeFileOp(allocator: std.mem.Allocator) !void {
+    var tool = core.ToolLifecycleRecord{ .path = &.{} };
+    defer tool.deinit(allocator);
+    try applyClaudeFileOp(allocator, &tool, "Read", "{");
+    try std.testing.expectEqual(0, tool.touched_paths.items.len);
+    try applyClaudeFileOp(allocator, &tool, "Read", "{\"file_path\":\"file.txt\"}");
+    try std.testing.expectEqualStrings("file.txt", tool.touched_paths.items[0]);
+}
+
+test "Claude prompt excerpts use only modeled human openings in full and summary traces" {
+    const allocator = std.testing.allocator;
+    const raw =
+        \\{"type":"user","uuid":"cmd","sessionId":"s","turnOrigin":"human","message":{"content":" <command-name>/cost</command-name>"}}
+        \\{"type":"user","uuid":"u","parentUuid":"cmd","sessionId":"s","message":{"content":"First"}}
+        \\{"type":"assistant","uuid":"a","parentUuid":"u","sessionId":"s","message":{"id":"m","content":"Done"}}
+        \\{"type":"user","uuid":"v","parentUuid":"a","sessionId":"s","turnOrigin":"human","message":{"content":"Last"}}
+        \\{"type":"user","uuid":"w","parentUuid":"v","sessionId":"s","turnOrigin":"human","message":{"content":"<command-message>cost"}}
+        \\{"type":"user","uuid":"x","parentUuid":"w","sessionId":"s","turnOrigin":"human","message":{"content":"<local-command-stdout>cost"}}
+        \\{"type":"user","uuid":"y","parentUuid":"x","sessionId":"s","turnOrigin":"scheduled","message":{"content":"timer"}}
+        \\{"type":"user","uuid":"z","parentUuid":"y","sessionId":"s","message":{"content":"unanswered"}}
+        \\{"type":"user","uuid":"inline","parentUuid":"x","sessionId":"s","isSidechain":true,"turnOrigin":"human","message":{"content":"inline"}}
+        \\
+    ;
+    inline for (.{ core.parseSessionTraceReader, core.parseSessionSummaryTraceReader }) |parse| {
+        var reader: std.Io.Reader = .fixed(raw);
+        var trace = try parse(std.testing.io, allocator, "s.jsonl", &reader, 0, .{
+            .include_message_bodies = false,
+        });
+        defer trace.deinit(allocator);
+        try std.testing.expectEqualStrings("First", trace.session.first_user_prompt.?);
+        try std.testing.expectEqualStrings("Last", trace.session.last_user_prompt.?);
+        try std.testing.expect(!trace.session.has_non_linear_branches);
+    }
+}
+
+test "Claude user and sdk origins populate visible messages and prompt excerpts" {
+    const allocator = std.testing.allocator;
+    const raw = "{\"type\":\"user\",\"uuid\":\"u\",\"sessionId\":\"s\"," ++
+        "\"turnOrigin\":\"user\",\"message\":{\"content\":\"User request\"}}\n" ++
+        "{\"type\":\"user\",\"uuid\":\"v\",\"parentUuid\":\"u\",\"sessionId\":\"s\"," ++
+        "\"turnOrigin\":\"sdk\",\"message\":{\"content\":\"SDK request\"}}\n" ++
+        "{\"type\":\"user\",\"uuid\":\"w\",\"parentUuid\":\"v\",\"sessionId\":\"s\"," ++
+        "\"turnOrigin\":\"peer\",\"message\":{\"content\":\"Peer request\"}}\n";
+    const parse = core.parseSessionTraceBytes;
+    var trace = try parse(std.testing.io, allocator, "s.jsonl", raw, 0, .{});
+    defer trace.deinit(allocator);
+    try std.testing.expectEqualStrings("User request", trace.session.first_user_prompt.?);
+    try std.testing.expectEqualStrings("SDK request", trace.session.last_user_prompt.?);
+    try std.testing.expectEqual(3, trace.turns.items.len);
+    const texts = [_][]const u8{ "User request", "SDK request", "Peer request" };
+    for (trace.turns.items, texts) |turn, text| {
+        try std.testing.expectEqualStrings(text, turn.user_message.?);
+        try std.testing.expectEqualStrings(text, turn.user_preview.?);
+    }
+}
+
+test "Claude slash command instructions survive while local commands stay hidden" {
+    const allocator = std.testing.allocator;
+    const review = "<command-name>/review</command-name>" ++
+        "<command-args>Check auth handling</command-args>";
+    const raw = "{\"type\":\"user\",\"uuid\":\"u\",\"sessionId\":\"s\"," ++
+        "\"turnOrigin\":\"human\",\"message\":{\"content\":\"" ++ review ++ "\"}}\n" ++
+        "{\"type\":\"user\",\"uuid\":\"v\",\"parentUuid\":\"u\",\"sessionId\":\"s\"," ++
+        "\"turnOrigin\":\"human\",\"message\":{\"content\":\"<command-name>/cost</command-name>" ++
+        "<command-args></command-args>\"}}\n";
+    inline for (.{ core.parseSessionTraceReader, core.parseSessionSummaryTraceReader }) |parse| {
+        var reader = std.Io.Reader.fixed(raw);
+        var trace = try parse(std.testing.io, allocator, "s.jsonl", &reader, 0, .{});
+        defer trace.deinit(allocator);
+        try std.testing.expectEqualStrings(review, trace.session.first_user_prompt.?);
+        try std.testing.expectEqualStrings(review, trace.session.last_user_prompt.?);
+        if (parse == core.parseSessionTraceReader) {
+            try std.testing.expectEqual(2, trace.turns.items.len);
+            try std.testing.expectEqualStrings(review, trace.turns.items[0].user_message.?);
+            try std.testing.expectEqualStrings(review, trace.turns.items[0].user_preview.?);
+            try std.testing.expect(trace.turns.items[1].user_message == null);
+            try std.testing.expect(trace.turns.items[1].user_preview == null);
+        }
+    }
+    const message = "<command-message>review</command-message><command-args>";
+    try std.testing.expect(!isCommandWrapperText(message ++ " x </command-args>"));
+    try std.testing.expect(isCommandWrapperText(message ++ " \t\n </command-args>"));
+    try std.testing.expect(isCommandWrapperText(message ++ "unclosed"));
+    try std.testing.expect(isCommandWrapperText("<local-command-stdout>" ++ review));
+    try std.testing.expect(isCommandWrapperText("<local-command-caveat>" ++ review));
+}
+
+test "Claude command wrappers never populate turn messages or prompt excerpts" {
+    const allocator = std.testing.allocator;
+    const raw =
+        \\{"type":"user","uuid":"cmd","sessionId":"s","turnOrigin":"human","message":{"content":"<command-name>/cost</command-name>"}}
+        \\{"type":"user","uuid":"cav","parentUuid":"cmd","sessionId":"s","turnOrigin":"human","message":{"content":"<local-command-caveat>Caveat</local-command-caveat>"}}
+        \\{"type":"user","uuid":"out","parentUuid":"cav","sessionId":"s","turnOrigin":"sdk","message":{"content":"<local-command-stdout>cost</local-command-stdout>"}}
+        \\{"type":"user","uuid":"u","parentUuid":"out","sessionId":"s","turnOrigin":"human","message":{"content":"Real prompt"}}
+        \\{"type":"assistant","uuid":"a","parentUuid":"u","sessionId":"s","message":{"id":"m","content":"Done"}}
+        \\
+    ;
+    var reader: std.Io.Reader = .fixed(raw);
+    var trace = try core.parseSessionTraceReader(
+        std.testing.io,
+        allocator,
+        "s.jsonl",
+        &reader,
+        0,
+        .{},
+    );
+    defer trace.deinit(allocator);
+    var prompts: usize = 0;
+    for (trace.turns.items) |turn| {
+        const message = turn.user_message orelse continue;
+        try std.testing.expectEqualStrings("Real prompt", message);
+        try std.testing.expectEqualStrings("Real prompt", turn.user_preview.?);
+        prompts += 1;
+    }
+    try std.testing.expectEqual(1, prompts);
+    try std.testing.expectEqualStrings("Real prompt", trace.session.first_user_prompt.?);
+    try std.testing.expectEqualStrings("Real prompt", trace.session.last_user_prompt.?);
+}
+
+test "Claude active ancestry distinguishes divergent turns and sibling responses" {
+    const allocator = std.testing.allocator;
+    const prompt =
+        \\{"type":"user","uuid":"u","sessionId":"s","turnOrigin":"human","message":{"content":"First"}}
+        \\
+    ;
+    const branches = [_][]const u8{
+        prompt ++
+            \\{"type":"user","uuid":"old","parentUuid":"u","sessionId":"s","turnOrigin":"human","message":{"content":"Old"}}
+            \\{"type":"user","uuid":"new","parentUuid":"u","sessionId":"s","turnOrigin":"human","message":{"content":"New"}}
+        ,
+        prompt ++
+            \\{"type":"assistant","uuid":"a","parentUuid":"u","sessionId":"s","message":{"id":"m","content":"Old"}}
+            \\{"type":"assistant","uuid":"b","parentUuid":"u","sessionId":"s","message":{"id":"n","content":"New"}}
+        ,
+    };
+    for (branches, [_]usize{ 3, 1 }) |raw, expected| {
+        var reader: std.Io.Reader = .fixed(raw);
+        var trace = try core.parseSessionTraceReader(
+            std.testing.io,
+            allocator,
+            "s.jsonl",
+            &reader,
+            0,
+            .{},
+        );
+        defer trace.deinit(allocator);
+        try std.testing.expect(trace.session.has_non_linear_branches);
+        try std.testing.expectEqual(expected, trace.turns.items.len);
+        for (trace.turns.items, 0..) |turn, index| {
+            try std.testing.expectEqual(index != 1, turn.is_active_branch.?);
+        }
+    }
 }
 
 pub fn isPrefixSeed(root: std.json.ObjectMap) bool {

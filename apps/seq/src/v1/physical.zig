@@ -123,6 +123,12 @@ const session_fields = [_]Field{
     .{ .name = "forked_from_session_id", .kind = .string },
     .{ .name = "subagent_history_start_ordinal", .kind = .integer },
     .{ .name = "token_usage_observation_count", .kind = .integer },
+    .{ .name = "source_adapter", .kind = .string },
+    .{ .name = "first_user_prompt", .kind = .string },
+    .{ .name = "last_user_prompt", .kind = .string },
+    .{ .name = "workspace_paths_json", .kind = .json },
+    .{ .name = "artifact_paths_json", .kind = .json },
+    .{ .name = "has_non_linear_branches", .kind = .boolean, .nullable = false },
 };
 
 const source_event_fields = [_]Field{
@@ -171,6 +177,8 @@ const turn_fields = [_]Field{
     .{ .name = "aborted_reason", .kind = .string },
     .{ .name = "spawned_worker_count", .kind = .integer, .nullable = false },
     .{ .name = "origin", .kind = .string },
+    .{ .name = "source_adapter", .kind = .string },
+    .{ .name = "is_active_branch", .kind = .boolean },
 };
 
 const message_fields = [_]Field{
@@ -183,6 +191,7 @@ const message_fields = [_]Field{
     .{ .name = "source_event_id", .kind = .string, .nullable = false },
     .{ .name = "path", .kind = .string, .nullable = false },
     .{ .name = "private", .kind = .boolean, .nullable = false },
+    .{ .name = "source_adapter", .kind = .string },
 };
 
 const tool_invocation_fields = [_]Field{
@@ -216,6 +225,10 @@ const tool_result_fields = [_]Field{
     .{ .name = "source_event_id", .kind = .string },
     .{ .name = "path", .kind = .string, .nullable = false },
     .{ .name = "output_parts_json", .kind = .json },
+    .{ .name = "source_adapter", .kind = .string },
+    .{ .name = "touched_paths_json", .kind = .json },
+    .{ .name = "file_op", .kind = .string },
+    .{ .name = "has_failed_output_part", .kind = .boolean, .nullable = false },
 };
 
 const tool_lifecycle_fields = [_]Field{
@@ -240,6 +253,10 @@ const tool_lifecycle_fields = [_]Field{
     .{ .name = "finalized_line", .kind = .integer },
     .{ .name = "path", .kind = .string, .nullable = false },
     .{ .name = "output_parts_json", .kind = .json },
+    .{ .name = "source_adapter", .kind = .string },
+    .{ .name = "touched_paths_json", .kind = .json },
+    .{ .name = "file_op", .kind = .string },
+    .{ .name = "has_failed_output_part", .kind = .boolean, .nullable = false },
 };
 
 const session_edge_fields = [_]Field{
@@ -331,6 +348,20 @@ test "physical relation schema contains only source-structural fields" {
         error.UnknownPhysicalField,
         Relation.messages.fieldIndex("approved"),
     );
+}
+
+test "continuation fields preserve ABI v1 field positions and nullability" {
+    inline for (.{
+        .{ Relation.sessions, 38, "has_non_linear_branches", false },
+        .{ Relation.turns, 27, "is_active_branch", true },
+        .{ Relation.tool_results, 16, "has_failed_output_part", false },
+        .{ Relation.tool_lifecycle, 24, "has_failed_output_part", false },
+    }) |column| {
+        const field = column[0].fields()[column[1]];
+        try std.testing.expectEqualStrings(column[2], field.name);
+        try std.testing.expectEqual(ScalarKind.boolean, field.kind);
+        try std.testing.expectEqual(column[3], field.nullable);
+    }
 }
 
 test "lossless session and token fields are append-only ABI v1 extensions" {

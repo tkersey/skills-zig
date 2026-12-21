@@ -3,6 +3,10 @@ const builtin = @import("builtin");
 const jsonl_core = @import("jsonl_core");
 const claude_parser = @import("claude_parser.zig");
 const core = @import("root.zig");
+pub const summary_db = @import("antigravity_summary_db.zig");
+pub const SummaryDbState = summary_db.SummaryDbState;
+pub const SummaryDb = summary_db.SummaryDb;
+pub const SummaryDbCache = summary_db.SummaryDbCache;
 
 const stringField = claude_parser.stringField;
 const objectField = claude_parser.objectField;
@@ -42,6 +46,10 @@ pub const Limitations = struct {
     worker_parent_missing: bool = false,
     worker_parent_unread: bool = false,
     annotation_unreadable: bool = false,
+    summary_db_unavailable: bool = false,
+    summary_db_schema_unsupported: bool = false,
+    artifacts_incomplete: bool = false,
+    workspaces_incomplete: bool = false,
 };
 
 pub const PathIdentity = struct {
@@ -192,6 +200,17 @@ pub const Discovery = struct {
     annotation_mtime_ns: ?i128 = null,
     annotation_bytes: usize = 0,
     title: ?[]u8 = null,
+    summary_db_state: SummaryDbState = .absent,
+    summary_db_row_digest: [71]u8 = empty_digest,
+    summary_db_mtime_ns: ?i128 = null,
+    summary_wal_mtime_ns: ?i128 = null,
+    workspace_paths: std.ArrayList([]u8) = .empty,
+    workspaces_incomplete: bool = false,
+    summary_title: ?[]u8 = null,
+    summary_preview: ?[]u8 = null,
+    artifact_paths: std.ArrayList([]u8) = .empty,
+    artifacts_incomplete: bool = false,
+    conv_dir_mtime_ns: ?i128 = null,
     child_sidecars_count: usize = 0,
     child_sidecars_digest: [71]u8 = empty_digest,
     child_sidecars_mtime_digest: ?[71]u8 = null,
@@ -219,7 +238,7 @@ pub const Discovery = struct {
         if (!std.mem.eql(u8, &key, &current)) return false;
         const queried = @min(self.ancestor_ids.items.len, ancestry_depth_max);
         for (self.ancestor_ids.items[0..queried], 0..) |id, i| {
-            const variants = try admittedVariants(allocator, layout, id, admission);
+            const variants = try admittedVariants(io, dir, allocator, layout, id, admission);
             if (!self.queried_variants[i].eql(variants)) return false;
         }
         return true;
@@ -256,6 +275,13 @@ pub const Discovery = struct {
             .annotation_digest = self.annotation_digest,
             .annotation_mtime_ns = self.annotation_mtime_ns,
             .annotation_bytes = self.annotation_bytes,
+            .summary_db_state = self.summary_db_state,
+            .summary_db_row_digest = self.summary_db_row_digest,
+            .summary_db_mtime_ns = self.summary_db_mtime_ns,
+            .summary_wal_mtime_ns = self.summary_wal_mtime_ns,
+            .workspaces_incomplete = self.workspaces_incomplete,
+            .artifacts_incomplete = self.artifacts_incomplete,
+            .conv_dir_mtime_ns = self.conv_dir_mtime_ns,
             .ancestry_digest = self.ancestry_digest,
             .ancestry_mtime_digest = self.ancestry_mtime_digest,
             .ancestry_bytes = self.ancestry_bytes,
@@ -272,6 +298,10 @@ pub const Discovery = struct {
         copy.agent_role = try dupOpt(allocator, self.agent_role);
         copy.worker_state = try dupOpt(allocator, self.worker_state);
         copy.title = try dupOpt(allocator, self.title);
+        try copyAncestors(allocator, &copy.workspace_paths, self.workspace_paths.items);
+        copy.summary_title = try dupOpt(allocator, self.summary_title);
+        copy.summary_preview = try dupOpt(allocator, self.summary_preview);
+        try copyAncestors(allocator, &copy.artifact_paths, self.artifact_paths.items);
         return copy;
     }
 
@@ -287,6 +317,12 @@ pub const Discovery = struct {
         freeOpt(allocator, self.agent_role);
         freeOpt(allocator, self.worker_state);
         freeOpt(allocator, self.title);
+        for (self.workspace_paths.items) |p| allocator.free(p);
+        self.workspace_paths.deinit(allocator);
+        freeOpt(allocator, self.summary_title);
+        freeOpt(allocator, self.summary_preview);
+        for (self.artifact_paths.items) |p| allocator.free(p);
+        self.artifact_paths.deinit(allocator);
         self.* = undefined;
     }
 };
@@ -902,7 +938,7 @@ pub fn openTranscriptFileTracked(
     };
 }
 
-fn openPinnedFile(io: std.Io, dir: std.Io.Dir, name: []const u8) !std.Io.File {
+pub fn openPinnedFile(io: std.Io, dir: std.Io.Dir, name: []const u8) !std.Io.File {
     const threaded = comptime std.Io.Threaded.io(undefined).vtable.dirOpenFile;
     if ((builtin.os.tag == .macos or builtin.os.tag == .linux) and
         io.vtable.dirOpenFile == threaded)
@@ -923,7 +959,7 @@ fn openPinnedFile(io: std.Io, dir: std.Io.Dir, name: []const u8) !std.Io.File {
     return dir.openFile(io, name, .{ .allow_directory = false, .follow_symlinks = false });
 }
 
-fn openRegularInPinnedDir(
+pub fn openRegularInPinnedDir(
     io: std.Io,
     dir: std.Io.Dir,
     file_name: []const u8,
@@ -1141,6 +1177,17 @@ pub fn readHeaderUnreadableDiscovery(
     layout: PathIdentity,
     max_bytes: ?usize,
 ) !Discovery {
+    return readHeaderUnreadableDiscoveryWithSummary(io, dir, allocator, layout, max_bytes, null);
+}
+
+pub fn readHeaderUnreadableDiscoveryWithSummary(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    layout: PathIdentity,
+    max_bytes: ?usize,
+    cache: ?*SummaryDbCache,
+) !Discovery {
     var result = Discovery{
         .queried = true,
         .queried_path_digest = try layout.discoveryKey(io, dir),
@@ -1152,6 +1199,8 @@ pub fn readHeaderUnreadableDiscovery(
     const brain_base = layout.brain_base orelse return result;
     var budget = ByteBudget{ .limit = max_bytes };
     try readAnnotationInto(io, dir, allocator, brain_base, conv_id, &budget, &result);
+    try summary_db.applySummaryDbInto(io, dir, allocator, brain_base, conv_id, cache, &result);
+    try summary_db.readBrainArtifactsAlloc(io, dir, allocator, brain_base, conv_id, &result);
     return result;
 }
 
@@ -1188,6 +1237,32 @@ pub fn readDiscoveryTracked(
     ancestor_opened: ?*usize,
     admission: ?*const core.Admission,
 ) !Discovery {
+    return readDiscoveryTrackedWithSummary(
+        io,
+        dir,
+        allocator,
+        layout,
+        sender_parent,
+        first_line_is_user_input,
+        max_bytes,
+        ancestor_opened,
+        admission,
+        null,
+    );
+}
+
+pub fn readDiscoveryTrackedWithSummary(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    layout: PathIdentity,
+    sender_parent: ?[]const u8,
+    first_line_is_user_input: bool,
+    max_bytes: ?usize,
+    ancestor_opened: ?*usize,
+    admission: ?*const core.Admission,
+    cache: ?*SummaryDbCache,
+) !Discovery {
     var result = Discovery{
         .queried = true,
         .queried_path_digest = try layout.discoveryKey(io, dir),
@@ -1200,6 +1275,8 @@ pub fn readDiscoveryTracked(
     const brain_base = layout.brain_base orelse return result;
     var budget = ByteBudget{ .limit = max_bytes, .ancestor_opened = ancestor_opened };
     try readAnnotationInto(io, dir, allocator, brain_base, conv_id, &budget, &result);
+    try summary_db.applySummaryDbInto(io, dir, allocator, brain_base, conv_id, cache, &result);
+    try summary_db.readBrainArtifactsAlloc(io, dir, allocator, brain_base, conv_id, &result);
     if (sender_parent) |parent_id| {
         try probeParentSidecar(
             io,
@@ -1773,7 +1850,7 @@ fn resolveRootSession(
         }
         try visited.ensureUnusedCapacity(allocator, 1);
         visited.appendAssumeCapacity(try allocator.dupe(u8, current));
-        const variants = try admittedVariants(allocator, layout, current, admission);
+        const variants = try admittedVariants(io, dir, allocator, layout, current, admission);
         result.queried_variants[depth] = variants;
         var next_step = try resolveNextAncestorHop(
             io,
@@ -2439,15 +2516,19 @@ fn classifyHintLineAlloc(
 }
 
 pub fn parentTranscriptPresent(
+    io: std.Io,
+    dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     layout: PathIdentity,
     parent_id: []const u8,
     admission: ?*const core.Admission,
 ) !bool {
-    return (try admittedVariants(allocator, layout, parent_id, admission)).count() != 0;
+    return (try admittedVariants(io, dir, allocator, layout, parent_id, admission)).count() != 0;
 }
 
 fn admittedVariants(
+    io: std.Io,
+    dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     layout: PathIdentity,
     parent_id: []const u8,
@@ -2455,7 +2536,9 @@ fn admittedVariants(
 ) !VariantSet {
     const brain_base = layout.brain_base orelse return .empty;
     const set = admission orelse return .full;
-    if (set.antigravity_ancestry == .discovered and set.admits(layout.source_path)) {
+    if (set.excludesAntigravityId(parent_id)) return .empty;
+    const discovered = set.antigravity_ancestry == .discovered and set.admits(layout.source_path);
+    if (discovered and set.excluded_path == null and set.excluded_real_path == null) {
         return .full;
     }
     var variants: VariantSet = .empty;
@@ -2465,7 +2548,8 @@ fn admittedVariants(
             &.{ brain_base, parent_id, ".system_generated", "logs", name },
         );
         defer allocator.free(p);
-        if (set.admits(p)) variants.set(index);
+        if (try set.excludesPath(io, dir, p)) continue;
+        if (discovered or set.admits(p)) variants.set(index);
     }
     return variants;
 }
@@ -2671,14 +2755,42 @@ fn exerciseMetadataOom(allocator: std.mem.Allocator, dir: std.Io.Dir) !void {
     try std.testing.expectEqualStrings("/a/c", cwd);
     const id = "20000000-0000-4000-8000-000000000002";
     const layout = PathIdentity.read("brain/" ++ id ++ "/.system_generated/logs/transcript.jsonl");
-    var facts = try readDiscovery(std.testing.io, dir, allocator, layout, null, true, null);
+    var cache = SummaryDbCache{ .allocator = allocator };
+    defer cache.deinit(allocator);
+    var facts = try readDiscoveryTrackedWithSummary(
+        std.testing.io,
+        dir,
+        allocator,
+        layout,
+        null,
+        true,
+        null,
+        null,
+        null,
+        &cache,
+    );
     defer facts.deinit(allocator);
     try std.testing.expectEqualStrings("Café", facts.title.?);
+    try std.testing.expectEqualStrings("Done", facts.summary_preview.?);
+    try std.testing.expectEqual(1, facts.artifact_paths.items.len);
 }
 
 test "antigravity metadata propagates allocation failures through discovery" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const id = "20000000-0000-4000-8000-000000000002";
+    try tmp.dir.createDirPath(std.testing.io, "brain/" ++ id);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "brain/" ++ id ++ "/a.md", .data = "" });
+    try core.sqlite_readonly.writeTestSummaryDb(
+        std.testing.io,
+        tmp.dir,
+        std.testing.allocator,
+        "conversation_summaries.db",
+        id,
+        "[\"file:///repo\"]",
+        "Title",
+        "Done",
+    );
     try tmp.dir.createDirPath(std.testing.io, "annotations");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "annotations/20000000-0000-4000-8000-000000000002.pbtxt",
@@ -2890,6 +3002,8 @@ test "parentTranscriptPresent strictly respects Admission without live-disk bypa
     defer admission.deinit(allocator);
     const layout = PathIdentity.read(c_path);
     try std.testing.expect(!try parentTranscriptPresent(
+        io,
+        tmp.dir,
         allocator,
         layout,
         p_id,
