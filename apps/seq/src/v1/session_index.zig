@@ -4,7 +4,7 @@ const definition_core = @import("definition_core");
 const durable_store = @import("durable_store");
 const trace_core = @import("trace_core");
 
-pub const index_format_version: u16 = 4;
+pub const index_format_version: u16 = 5;
 pub const index_bytes_max: u32 = 64 * 1024 * 1024;
 pub const index_entries_max: u32 = 250_000;
 pub const field_bytes_max: u32 = 64 * 1024;
@@ -549,14 +549,24 @@ fn currentSummaryRowDigest(
 fn annotationMatches(io: std.Io, dir: std.Io.Dir, entry: *const Entry) !bool {
     const path = entry.annotation_path orelse return true;
     const parent = std.fs.path.dirname(path) orelse return false;
-    const base = if (std.fs.path.isAbsolute(parent)) std.Io.Dir.cwd() else dir;
-    const st = base.statFile(io, parent, .{ .follow_symlinks = false }) catch |err| switch (err) {
+    const app = std.fs.path.dirname(parent) orelse ".";
+    const discovery = trace_core.antigravity_discovery;
+    const pinned = try discovery.openCanonicalSubdirChain(io, dir, app, &.{"annotations"}, false);
+    const annotations = switch (pinned) {
+        .opened => |opened| opened,
+        .absent, .non_canonical => return entry.annotation_mtime_ns == null,
+        .unreadable => return false,
+    };
+    defer annotations.close(io);
+    const name = std.fs.path.basename(path);
+    const result = annotations.statFile(io, name, .{ .follow_symlinks = false });
+    const stat = result catch |err| switch (err) {
         error.Canceled => return err,
         error.FileNotFound => return entry.annotation_mtime_ns == null,
         else => return false,
     };
-    if (st.kind != .directory) return entry.annotation_mtime_ns == null;
-    return mtimeMatches(io, dir, path, entry.annotation_mtime_ns);
+    if (stat.kind != .file or stat.mtime.nanoseconds != entry.annotation_mtime_ns) return false;
+    return try discovery.checkChildExactCase(io, annotations, name) == .match;
 }
 
 fn mtimeMatches(io: std.Io, dir: std.Io.Dir, path_opt: ?[]const u8, cached: ?i128) !bool {
@@ -905,6 +915,7 @@ test "session index rejects truncation, trailing bytes and single header or fiel
     );
     const Mutation = struct { offset: usize, value: u8, expected: anyerror };
     for ([_]Mutation{
+        .{ .offset = 1, .value = 4, .expected = error.CacheFormatMismatch },
         .{ .offset = 1, .value = 0, .expected = error.CacheFormatMismatch },
         .{ .offset = 2, .value = 1, .expected = error.CacheCountTooLarge },
         .{ .offset = 5, .value = 2, .expected = error.CachePayloadTruncated },
@@ -1057,7 +1068,7 @@ test "session index leaves uncacheable and identical entries without marking it 
     try std.testing.expect(!idx.entries.contains("s"));
 }
 
-test "session index distrusts an annotation behind a symlinked annotations directory" {
+test "session index rejects a case-only annotation rename and a symlinked annotations directory" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1087,6 +1098,14 @@ test "session index distrusts an annotation behind a symlinked annotations direc
     var idx = Index{};
     defer idx.deinit(allocator);
     try std.testing.expect(try idx.putFromTrace(allocator, path, stat, &trace, false));
+    try std.testing.expect(try idx.isFresh(io, tmp.dir, allocator, path, stat, &cache) != null);
+
+    const upper = "app/annotations/A" ++ conv[1..] ++ ".pbtxt";
+    try tmp.dir.rename(annotation, tmp.dir, upper, io);
+    const renamed = try tmp.dir.statFile(io, upper, .{});
+    try std.testing.expectEqual(annotation_stat.mtime.nanoseconds, renamed.mtime.nanoseconds);
+    try std.testing.expect(try idx.isFresh(io, tmp.dir, allocator, path, stat, &cache) == null);
+    try tmp.dir.rename(upper, tmp.dir, annotation, io);
     try std.testing.expect(try idx.isFresh(io, tmp.dir, allocator, path, stat, &cache) != null);
 
     try tmp.dir.rename("app/annotations", tmp.dir, "app/moved", io);

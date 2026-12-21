@@ -1505,6 +1505,7 @@ fn resolveGraphPaths(
     if (args.selectors.path) |path| {
         std.debug.assert(std.fs.path.isAbsolute(path));
         try args.selection().validateText();
+        if (try seq.native.excludesCurrentOpenCode(args.selectors, path)) return .empty;
         if (allow_agy and selection.acceptsPath(path)) {
             if (try resolveAntigravitySelectedFamily(
                 allocator,
@@ -1660,6 +1661,7 @@ fn readMaterializedGraphPaths(
     const session_selection = graphSessionSelection(selectors, selection, sessions_only);
     for (paths) |path| {
         if (seq.opencode_adapter.recognizes(path)) {
+            if (try seq.native.excludesCurrentOpenCode(selectors, path)) continue;
             return error.GraphObservationOpenCodeUnsupported;
         }
         const input_bound = graph.plans.definition_plan.bounds.max_input_bytes;
@@ -2010,14 +2012,15 @@ const DiscoveredSessions = struct {
         if (args.selectors.exclude_current) {
             const selection = graphSessionSelection(args.selectors, .corpus, false);
             var retained: usize = 0;
-            for (paths.items) |path| {
-                if (!selection.acceptsPath(path)) {
-                    allocator.free(path);
-                    continue;
+            for (paths.items, 0..) |path, index| {
+                if (!selection.acceptsPath(path)) continue;
+                if (try seq.native.excludesCurrentOpenCode(args.selectors, path)) continue;
+                if (retained != index) {
+                    std.mem.swap([]u8, &paths.items[retained], &paths.items[index]);
                 }
-                paths.items[retained] = path;
                 retained += 1;
             }
+            for (paths.items[retained..]) |path| allocator.free(path);
             paths.items.len = retained;
         }
         var options = args.freshnessOptions();
@@ -3047,7 +3050,7 @@ fn feedPhysicalFile(
     admission: *const seq.trace_adapter.Admission,
 ) !seq.execution.Feed {
     if (seq.opencode_adapter.recognizes(path)) {
-        if (excludesCurrentPath(args.selectors, path)) return .continue_scanning;
+        if (try seq.native.excludesCurrentOpenCode(args.selectors, path)) return .continue_scanning;
         return feedOpenCodeFile(
             io,
             dir,
@@ -3075,11 +3078,6 @@ fn feedPhysicalFile(
         metrics,
         admission,
     );
-}
-
-fn excludesCurrentPath(selectors: seq.native.Options, path: []const u8) bool {
-    if (!selectors.exclude_current) return false;
-    return std.mem.eql(u8, path, selectors.excluded_pi_path orelse return false);
 }
 
 fn feedOpenCodeFile(
@@ -5405,7 +5403,8 @@ test "an excluded explicit OpenCode prompt history is never opened" {
     defer allocator.free(path);
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
-    try env.put("PI_SESSION_FILE", path);
+    var buffer: [64]u8 = undefined;
+    const id = try seq.opencode_adapter.sessionId(&buffer, path);
     var plans = try loadDefinition(io, tmp.dir, allocator, &env, "def.json", .{});
     defer plans.deinit(allocator);
     var program = try seq.execution.compile(
@@ -5418,29 +5417,42 @@ test "an excluded explicit OpenCode prompt history is never opened" {
     defer program.deinit(allocator);
     const out = try allocator.alloc(seq.execution.Value, 10);
     defer allocator.free(out);
-    for ([_]bool{ false, true }) |exclude_current| {
-        var selectors = seq.native.Options{
-            .path = path,
-            .environment = &env,
-            .exclude_current = exclude_current,
-        };
-        selectors.excluded_pi_path = try seq.native.excludedPiPathAlloc(
-            allocator,
-            selectors,
-            io,
-            tmp.dir,
-        );
-        defer if (selectors.excluded_pi_path) |excluded| allocator.free(excluded);
-        try std.testing.expectEqual(exclude_current, selectors.excluded_pi_path != null);
-        const args = testObservation(selectors);
-        var exec = try executeObservation(io, tmp.dir, allocator, &args, &plans, &program, out);
-        defer exec.deinit(allocator);
-        const expected: usize = if (exclude_current) 0 else 1;
-        try std.testing.expectEqual(expected, exec.files_opened);
-        try std.testing.expectEqual(expected, exec.corpus_sessions);
-        try std.testing.expectEqual(exclude_current, exec.bytes_read == 0);
-        try std.testing.expectEqual(exclude_current, exec.result.row_count == 0);
-        try std.testing.expectEqual(@as(usize, 0), exec.discovery_bytes_read);
+    const keys = [_][]const u8{
+        "PI_SESSION_FILE",        "PI_SESSION_ID",               "CODEX_THREAD_ID",
+        "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID",
+    };
+    for (keys, 0..) |key, index| {
+        try env.put(key, if (index == 0) path else id);
+        defer env.clearRetainingCapacity();
+        for ([_]bool{ false, true }) |exclude_current| {
+            var selectors = seq.native.Options{
+                .path = path,
+                .environment = &env,
+                .exclude_current = exclude_current,
+            };
+            selectors.excluded_pi_path = try seq.native.excludedPiPathAlloc(
+                allocator,
+                selectors,
+                io,
+                tmp.dir,
+            );
+            defer if (selectors.excluded_pi_path) |excluded| allocator.free(excluded);
+            const has_path = selectors.excluded_pi_path != null;
+            try std.testing.expectEqual(exclude_current and index == 0, has_path);
+            const args = testObservation(selectors);
+            var exec = try executeObservation(io, tmp.dir, allocator, &args, &plans, &program, out);
+            defer exec.deinit(allocator);
+            const expected: usize = if (exclude_current) 0 else 1;
+            try std.testing.expectEqual(expected, exec.files_opened);
+            try std.testing.expectEqual(expected, exec.corpus_sessions);
+            try std.testing.expectEqual(exclude_current, exec.bytes_read == 0);
+            try std.testing.expectEqual(exclude_current, exec.result.row_count == 0);
+            try std.testing.expectEqual(@as(usize, 0), exec.discovery_bytes_read);
+            if (!exclude_current) continue;
+            var paths = try testGraphPaths(allocator, io, tmp.dir, &args, false);
+            defer seq.native.freePaths(allocator, &paths);
+            try std.testing.expectEqual(0, paths.items.len);
+        }
     }
 }
 
@@ -5470,6 +5482,13 @@ test "streaming lineage never opens current Pi paths or canonical rollouts for d
     defer env.deinit();
     try env.put("CODEX_THREAD_ID", current);
     try env.put("PI_SESSION_FILE", pi);
+    const history = "corpus/prompt-history.jsonl";
+    try tmp.dir.writeFile(io, .{ .sub_path = history, .data = "invalid transcript" });
+    const history_path = try tmp.dir.realPathFileAlloc(io, history, allocator);
+    defer allocator.free(history_path);
+    var buffer: [64]u8 = undefined;
+    try env.put("PI_SESSION_ID", try seq.opencode_adapter.sessionId(&buffer, history_path));
+    try tmp.dir.setFilePermissions(io, history, .fromMode(0), .{});
     var plans = try loadDefinition(io, tmp.dir, allocator, &env, "def.json", .{});
     defer plans.deinit(allocator);
     const schedule = (try seq.relation_graph.streamingLineagePlan(

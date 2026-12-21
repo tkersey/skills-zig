@@ -1255,6 +1255,7 @@ fn runFindSession(
         SessionIndexContext{};
     defer idx_ctx.deinit(allocator);
     errdefer idx_ctx.saveAfterFailure(io, dir, allocator);
+    idx_ctx.require_full_warnings_clean = true;
     if (options.path == null) target_options.session_index = &idx_ctx;
     var admitted: trace_core.Admission = .{};
     defer admitted.deinit(allocator);
@@ -2196,7 +2197,15 @@ fn writeOpenCodeRelationRows(
     remaining.* -|= count;
 }
 
+pub fn excludesCurrentOpenCode(options: Options, path: []const u8) !bool {
+    if (!options.exclude_current or !opencode_adapter.recognizes(path)) return false;
+    var buffer: [64]u8 = undefined;
+    const id = try opencode_adapter.sessionId(&buffer, path);
+    return matchesCurrentSession(path, id, options);
+}
+
 fn openCodePathPasses(options: Options, path: []const u8) !bool {
+    if (try excludesCurrentOpenCode(options, path)) return false;
     if (options.repo != null or
         options.since_ms != null or
         options.until_ms != null)
@@ -2987,9 +2996,7 @@ fn finalizeResolvedTargets(
     }
     if (exact_session_id) |wanted| {
         try retainSessionId(io, dir, allocator, paths, wanted, facts.live_codex_root, options);
-        if (options.root != null) {
-            if (admitted) |set| set.required_id = .{ .any_source = try allocator.dupe(u8, wanted) };
-        }
+        if (paths.items.len != 0) try bindRequiredSessionId(allocator, admitted, wanted);
     }
     if (require_single or exact_session_id != null) {
         if (paths.items.len == 0) return error.SessionNotFound;
@@ -3085,6 +3092,23 @@ fn optionalFileStat(io: std.Io, dir: std.Io.Dir, path: []const u8) !?std.Io.File
     };
 }
 
+fn cachedWindowStart(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+    options: Options,
+    stat: ?std.Io.File.Stat,
+    source: trace_core.TraceSource,
+) !?[]const u8 {
+    const index = options.session_index orelse return null;
+    const current = stat orelse return null;
+    const fresh = try index.freshEntry(io, dir, allocator, path, current, options);
+    const entry = fresh orelse return null;
+    if (entry.source != source) return null;
+    return entry.start_time;
+}
+
 fn claudePathPassesWindow(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -3093,7 +3117,7 @@ fn claudePathPassesWindow(
     options: Options,
     facts: RootFacts,
 ) !bool {
-    if (!facts.claude_candidates) return true;
+    if (!facts.claude_candidates or !isClaudeLayoutPath(path)) return true;
     if (isCanonicalRolloutBasename(std.fs.path.basename(path))) return true;
     if (opencode_adapter.recognizes(path)) return true;
     if (trace_core.antigravity_parser.PathIdentity.read(path).canonical_layout) return true;
@@ -3108,22 +3132,13 @@ fn claudePathPassesWindow(
     else
         null;
     if (!since_rejects and upper == null) return true;
-    if (options.session_index) |idx| {
-        if (stat_opt) |st| {
-            if (try idx.freshEntry(io, dir, allocator, path, st, options)) |entry| {
-                const start = entry.start_time orelse return true;
-                if (since_rejects) return false;
-                const limit = upper orelse return true;
-                const start_ms = seq_time.parseIsoTimestampMillis(start) orelse return true;
-                return start_ms <= limit;
-            }
-        }
-    }
-    const reads = options.discovery_reads;
-    const discovered = try discoverClaudeIdentity(allocator, io, dir, path, reads);
-    var identity = discovered orelse return true;
-    defer identity.deinit(allocator);
-    const start = identity.start_time orelse return true;
+    const cached = try cachedWindowStart(allocator, io, dir, path, options, stat_opt, .claude);
+    var identity = if (cached == null)
+        try discoverClaudeIdentity(allocator, io, dir, path, options.discovery_reads)
+    else
+        null;
+    defer if (identity) |*value| value.deinit(allocator);
+    const start = cached orelse (identity orelse return true).start_time orelse return true;
     if (since_rejects) return false;
     const limit = upper orelse return true;
     const start_ms = seq_time.parseIsoTimestampMillis(start) orelse return true;
@@ -3151,29 +3166,20 @@ fn antigravityPathPassesWindow(
     else
         null;
     if (!since_rejects and upper == null) return true;
-    if (options.session_index) |idx| {
-        if (stat_opt) |st| {
-            if (try idx.freshEntry(io, dir, allocator, path, st, options)) |entry| {
-                const start = entry.start_time orelse return true;
-                const start_ms = seq_time.parseIsoTimestampMillis(start) orelse return true;
-                if (since_rejects and start_ms < options.since_ms.?) return false;
-                const limit = upper orelse return true;
-                return start_ms <= limit;
-            }
-        }
-    }
-    const reads = options.discovery_reads;
-    const discovered = try antigravity_native.discoverAntigravityIdentityCached(
-        allocator,
-        io,
-        dir,
-        path,
-        reads,
-        options.antigravity_summary_cache,
-    );
-    var identity = discovered orelse return true;
-    defer identity.deinit(allocator);
-    const start = identity.start_time orelse return true;
+    const cached = try cachedWindowStart(allocator, io, dir, path, options, stat_opt, .antigravity);
+    var identity = if (cached == null)
+        try antigravity_native.discoverAntigravityIdentityCached(
+            allocator,
+            io,
+            dir,
+            path,
+            options.discovery_reads,
+            options.antigravity_summary_cache,
+        )
+    else
+        null;
+    defer if (identity) |*value| value.deinit(allocator);
+    const start = cached orelse (identity orelse return true).start_time orelse return true;
     const start_ms = seq_time.parseIsoTimestampMillis(start) orelse return true;
     if (since_rejects and start_ms < options.since_ms.?) return false;
     const limit = upper orelse return true;
@@ -4477,6 +4483,54 @@ test "OpenCode native surfaces preserve valid turn numbering and filtering" {
     try expectOpenCodeTurnSurfaces(path);
 }
 
+test "native commands exclude OpenCode by path or environment ID before opening" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const name = "prompt-history.jsonl";
+    const history = @embedFile("fixtures/opencode/prompt-history.jsonl");
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = history });
+    const path = try tmp.dir.realPathFileAlloc(io, name, allocator);
+    defer allocator.free(path);
+    var buffer: [64]u8 = undefined;
+    const id = try opencode_adapter.sessionId(&buffer, path);
+    const direct = [_][]const u8{ "--exclude-current", "--path", path };
+    const root = [_][]const u8{ "--exclude-current", "--root", "." };
+    const cases = [_]struct { command: Command, args: []const []const u8 }{
+        .{ .command = .turns, .args = &direct },
+        .{ .command = .tool_lifecycle, .args = &direct },
+        .{ .command = .sessions, .args = &root },
+        .{ .command = .find_session, .args = &(root ++ [_][]const u8{ "--prompt", "inspect" }) },
+        .{ .command = .find_session, .args = &(root ++ [_][]const u8{ "--session-id", id }) },
+    };
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PI_SESSION_FILE", "other.jsonl");
+    try env.put("PI_SESSION_ID", "other");
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    for (cases) |case| {
+        out.clearRetainingCapacity();
+        _ = try run(allocator, &env, case.command, case.args, &out.writer, io, tmp.dir, null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), id) != null);
+    }
+    try tmp.dir.setFilePermissions(io, name, .fromMode(0), .{});
+    const keys = [_][]const u8{
+        "PI_SESSION_FILE",        "PI_SESSION_ID",               "CODEX_THREAD_ID",
+        "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID",
+    };
+    for (keys, 0..) |key, index| {
+        env.clearRetainingCapacity();
+        try env.put(key, if (index == 0) name else id);
+        for (cases) |case| {
+            out.clearRetainingCapacity();
+            _ = try run(allocator, &env, case.command, case.args, &out.writer, io, tmp.dir, null);
+            try std.testing.expectEqualStrings("[]\n", out.written());
+        }
+    }
+}
+
 test "OpenCode native surfaces reject malformed source records" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5373,6 +5427,7 @@ const SessionIndexContext = struct {
     cache_dir: ?[]u8 = null,
     buckets: std.ArrayList(IndexBucket) = .empty,
     save_attempted: bool = false,
+    require_full_warnings_clean: bool = false,
 
     fn open(
         io: std.Io,
@@ -5414,18 +5469,25 @@ const SessionIndexContext = struct {
         agy_roots: ?*const antigravity_native.Roots,
     ) !void {
         const cache_dir = self.cache_dir orelse return;
-        for (all_sources) |src| {
+        sources: for (all_sources) |src| {
             if (!options.sources.contains(src)) continue;
-            var bucket = (try openSourceBucket(
+            var bucket = (try sourceBucket(
                 io,
                 dir,
                 allocator,
                 options,
                 src,
-                cache_dir,
                 agy_roots,
             )) orelse continue;
             errdefer bucket.deinit(allocator);
+            for (self.buckets.items) |*existing| {
+                if (!std.mem.eql(u8, &existing.cache_key, &bucket.cache_key)) continue;
+                try existing.prefixes.appendSlice(allocator, bucket.prefixes.items);
+                bucket.prefixes.deinit(allocator);
+                continue :sources;
+            }
+            const key = bucket.cache_key;
+            bucket.index = try session_index.Index.load(io, dir, allocator, cache_dir, key);
             try self.buckets.append(allocator, bucket);
         }
     }
@@ -5502,16 +5564,15 @@ const SessionIndexContext = struct {
         for (self.buckets.items) |*b| {
             if (b.prefixes.items.len == 0) {
                 try b.index.retainPaths(allocator, live_paths);
-                try b.index.save(io, dir, allocator, cache_dir, b.cache_key);
-                continue;
+            } else {
+                var subset: std.ArrayList([]const u8) = .empty;
+                defer subset.deinit(allocator);
+                for (live_paths) |p| {
+                    if (self.bucketForPathConst(p) == b) try subset.append(allocator, p);
+                }
+                try b.index.retainPaths(allocator, subset.items);
             }
-            var subset: std.ArrayList([]const u8) = .empty;
-            defer subset.deinit(allocator);
-            for (live_paths) |p| {
-                if (self.bucketForPathConst(p) == b) try subset.append(allocator, p);
-            }
-            try b.index.retainPaths(allocator, subset.items);
-            try b.index.save(io, dir, allocator, cache_dir, b.cache_key);
+            if (b.index.dirty) try b.index.save(io, dir, allocator, cache_dir, b.cache_key);
         }
     }
 
@@ -5525,7 +5586,10 @@ const SessionIndexContext = struct {
         options: Options,
     ) !?*const session_index.Entry {
         const b = self.bucketForPathConst(path) orelse return null;
-        return b.index.isFresh(io, dir, allocator, path, stat, options.antigravity_summary_cache);
+        const cache = options.antigravity_summary_cache;
+        const entry = try b.index.isFresh(io, dir, allocator, path, stat, cache) orelse return null;
+        if (self.require_full_warnings_clean and !entry.full_warnings_clean) return null;
+        return entry;
     }
 
     fn recordTrace(
@@ -5593,7 +5657,7 @@ const SessionIndexContext = struct {
             };
         const entry = (try self.freshEntry(io, dir, allocator, path, stat, options)) orelse
             return false;
-        if (!entry.full_warnings_clean) return false;
+        std.debug.assert(self.require_full_warnings_clean and entry.full_warnings_clean);
         var trace = try entry.toTrace(allocator);
         defer trace.deinit(allocator);
         if (options.session_id) |wanted| {
@@ -5648,13 +5712,12 @@ fn appendOwnedPrefix(
     try prefixes.append(allocator, owned);
 }
 
-fn openSourceBucket(
+fn sourceBucket(
     io: std.Io,
     dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     options: Options,
     src: Source,
-    cache_dir: []const u8,
     agy_roots: ?*const antigravity_native.Roots,
 ) !?IndexBucket {
     var prefixes: std.ArrayList([]u8) = .empty;
@@ -5682,7 +5745,6 @@ fn openSourceBucket(
     return .{
         .cache_key = key,
         .prefixes = prefixes,
-        .index = try session_index.Index.load(io, dir, allocator, cache_dir, key),
     };
 }
 
@@ -5902,6 +5964,10 @@ test "Claude window pruning rechecks eligibility before using a cached start tim
         .session_index = &ctx,
     };
     const facts = buildRootFacts(.claude_code, opts, false);
+    try std.testing.expect(!try claudePathPassesWindow(allocator, io, tmp.dir, path, opts, facts));
+    ctx.require_full_warnings_clean = true;
+    try std.testing.expect(try claudePathPassesWindow(allocator, io, tmp.dir, path, opts, facts));
+    entry.full_warnings_clean = true;
     try std.testing.expect(!try claudePathPassesWindow(allocator, io, tmp.dir, path, opts, facts));
     entry.was_ongoing_open = true;
     try std.testing.expect(try claudePathPassesWindow(allocator, io, tmp.dir, path, opts, facts));
@@ -6320,7 +6386,7 @@ fn swapTranscriptOnReopen(
     options: std.Io.Dir.OpenFileOptions,
 ) std.Io.File.OpenError!std.Io.File {
     const io = std.testing.io;
-    if (std.mem.eql(u8, name, id_fixture_name)) {
+    if (std.mem.eql(u8, std.fs.path.basename(name), id_fixture_name)) {
         dir.rename("pending", dir, "ready", io) catch |err| switch (err) {
             error.FileNotFound => dir.rename("ready", dir, name, io) catch return error.Unexpected,
             else => return error.Unexpected,
@@ -6426,6 +6492,42 @@ const pi_replaced_header =
     \\{"type":"session","version":3,"id":"pi-replaced","timestamp":"2026-10-01T10:00:00Z","cwd":"/repo"}
     \\
 ;
+
+test "tail --current --source all --once and single-source ID reject a replaced Pi header" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_SESSION_DIR", ".");
+    try env.put("PI_SESSION_ID", "pi-fixture");
+    var vtable = std.testing.io.vtable.*;
+    vtable.dirOpenFile = swapTranscriptOnReopen;
+    const io = std.Io{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    const cases = [_][]const []const u8{
+        &.{ "--current", "--source", "all", "--once" },
+        &.{ "--session-id", "pi-fixture", "--source", "pi", "--once" },
+    };
+    for (cases) |args| {
+        for ([_][]const u8{ pi_session_fixture, pi_replaced_header }, 0..) |replacement, i| {
+            try tmp.dir.writeFile(io, .{
+                .sub_path = id_fixture_name,
+                .data = pi_session_fixture,
+            });
+            try tmp.dir.writeFile(io, .{ .sub_path = "pending", .data = replacement });
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            defer out.deinit();
+            const result = run(allocator, &env, .tail, args, &out.writer, io, tmp.dir, null);
+            if (i == 0) {
+                try std.testing.expectEqual(0, try result);
+                try std.testing.expect(std.mem.indexOf(u8, out.written(), "pi-fixture") != null);
+            } else {
+                try std.testing.expectError(error.SessionNotFound, result);
+                try std.testing.expectEqual(0, out.written().len);
+            }
+        }
+    }
+}
 
 test "multi-source exact ID binds the admitted Pi session against a replaced header" {
     const allocator = std.testing.allocator;
@@ -6610,13 +6712,12 @@ test "source bucket owns its prefixes across allocation failures" {
             dir: std.Io.Dir,
             env: *const std.process.Environ.Map,
         ) !void {
-            var bucket = (try openSourceBucket(
+            var bucket = (try sourceBucket(
                 std.testing.io,
                 dir,
                 allocator,
                 .{ .environment = env },
                 .codex,
-                "missing",
                 null,
             )).?;
             defer bucket.deinit(allocator);
@@ -6692,6 +6793,63 @@ test "Codex window probes propagate stat cancellation" {
         retainCanonicalRolloutWindow(allocator, io, dir, &paths, opts, facts, null),
     );
     try std.testing.expectEqual(1, paths.items.len);
+}
+
+test "coincident Claude and Pi roots share one index and unchanged actions preserve the file" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = "data/projects";
+    try tmp.dir.createDirPath(io, root);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SEQ_CACHE_DIR", "cache");
+    try env.put("CLAUDE_CONFIG_DIR", "data");
+    try env.put("PI_CODING_AGENT_SESSION_DIR", root);
+    const sources = [_][]const u8{ "--source", "claude-code", "--source", "pi" };
+    const build = [_][]const u8{"build"} ++ sources;
+    const options = Options{ .environment = &env, .sources = .{ .claude_code = true, .pi = true } };
+    var ctx = try SessionIndexContext.open(io, tmp.dir, allocator, options, null);
+    defer ctx.deinit(allocator);
+    try std.testing.expectEqual(1, ctx.buckets.items.len);
+    const hex = definition_core.cache.keyHex(ctx.buckets.items[0].cache_key);
+    const file = try std.fmt.allocPrint(allocator, "cache/index/{s}.bin", .{hex});
+    defer allocator.free(file);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    _ = try run(allocator, &env, .index, &build, &out.writer, io, tmp.dir, null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, file, .{}));
+    const pi = root ++ "/pi.jsonl";
+    try tmp.dir.writeFile(io, .{ .sub_path = pi, .data = pi_session_fixture });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = root ++ "/" ++ regression_root ++ ".jsonl",
+        .data = regression_transcript,
+    });
+    out.clearRetainingCapacity();
+    _ = try run(allocator, &env, .index, &build, &out.writer, io, tmp.dir, null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"indexed\":2") != null);
+    try setModifiedSeconds(io, tmp.dir, file, 1_600_000_000);
+    const before = try tmp.dir.statFile(io, file, .{});
+    for ([_][]const []const u8{ &sources, &.{ "--root", root } }) |scope| {
+        for ([_][]const u8{ "status", "refresh", "build" }) |action| {
+            const args = try std.mem.concat(allocator, []const u8, &.{ &.{action}, scope });
+            defer allocator.free(args);
+            out.clearRetainingCapacity();
+            _ = try run(allocator, &env, .index, args, &out.writer, io, tmp.dir, null);
+            const counts = "\"files\":2,\"indexed\":2,\"reused\":2,\"parsed\":0";
+            try std.testing.expect(std.mem.indexOf(u8, out.written(), counts) != null);
+            const after = try tmp.dir.statFile(io, file, .{});
+            try std.testing.expectEqual(before.inode, after.inode);
+            try std.testing.expectEqual(before.mtime.nanoseconds, after.mtime.nanoseconds);
+        }
+    }
+    try tmp.dir.deleteFile(io, pi);
+    out.clearRetainingCapacity();
+    _ = try run(allocator, &env, .index, &build, &out.writer, io, tmp.dir, null);
+    var pruned = try SessionIndexContext.open(io, tmp.dir, allocator, options, null);
+    defer pruned.deinit(allocator);
+    try std.testing.expectEqual(1, pruned.buckets.items[0].index.entries.count());
 }
 
 test "index result file counters have fixed unsigned 64-bit width" {
@@ -6795,6 +6953,51 @@ test "find-session warming leaves sessions output identical to a cold summary pa
     try expectFindSessionWarmingKeepsSessions(aborted_rollout_transcript, "aborted-session");
 }
 
+test "find-session --since and session detail agree with summaries on root timestamp" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = "sessions/trace.jsonl";
+    const stamp = "2026-02-01T00:00:00Z";
+    const transcript = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"cx-time\"}}\n" ++
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\"," ++
+        "\"timestamp\":\"2025-02-01T00:00:00Z\",\"message\":\"needle\"}," ++
+        "\"timestamp\":\"" ++ stamp ++ "\"}\n";
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = transcript });
+    try setModifiedSeconds(io, tmp.dir, path, 1_600_000_000);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SEQ_CACHE_DIR", "cache");
+    var cold: std.Io.Writer.Allocating = .init(allocator);
+    defer cold.deinit();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const root = [_][]const u8{ "--root", "sessions" };
+    const find = root ++ .{ "--prompt", "needle", "--since", "2026-01-01T00:00:00Z" };
+    _ = try run(allocator, &env, .find_session, &find, &cold.writer, io, tmp.dir, null);
+    try std.testing.expect(std.mem.indexOf(u8, cold.written(), "cx-time") != null);
+    const status = [_][]const u8{"status"} ++ root;
+    _ = try run(allocator, &env, .index, &status, &out.writer, io, tmp.dir, null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"reused\":1") != null);
+    out.clearRetainingCapacity();
+    _ = try run(allocator, &env, .find_session, &find, &out.writer, io, tmp.dir, null);
+    try std.testing.expectEqualStrings(cold.written(), out.written());
+    const cases = [_]struct { Command, []const []const u8 }{
+        .{ .sessions, &root },
+        .{ .session_detail, &.{ "--path", path } },
+    };
+    for (cases) |case| {
+        out.clearRetainingCapacity();
+        _ = try run(allocator, &env, case[0], case[1], &out.writer, io, tmp.dir, null);
+        inline for (.{ "start_time", "end_time" }) |field| {
+            const expected = "\"" ++ field ++ "\":\"" ++ stamp ++ "\"";
+            try std.testing.expect(std.mem.indexOf(u8, out.written(), expected) != null);
+        }
+    }
+}
+
 test "find-session rejects full-parse warnings after the summary cache was warmed" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -6814,17 +7017,23 @@ test "find-session rejects full-parse warnings after the summary cache was warme
     try env.put("SEQ_CACHE_DIR", "cache");
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    const find = [_][]const u8{ "--root", "sessions", "--repo", repo, "--prompt", "needle" };
+    const common = [_][]const u8{ "--root", "sessions", "--prompt", "needle" };
+    const searches = [_][]const []const u8{
+        &(common ++ .{ "--repo", repo }),
+        &(common ++ .{ "--until", "2025-01-01T00:00:00Z" }),
+    };
     const status = [_][]const u8{ "status", "--root", "sessions" };
     const Warmer = struct { command: Command, args: []const []const u8 };
     const warmers = [_]Warmer{
         .{ .command = .index, .args = &.{ "build", "--root", "sessions" } },
         .{ .command = .sessions, .args = &.{ "--root", "sessions" } },
     };
-    try std.testing.expectError(
-        error.PhysicalSourceWarningsPresent,
-        run(allocator, &env, .find_session, &find, &out.writer, io, tmp.dir, null),
-    );
+    for (searches) |find| {
+        try std.testing.expectError(
+            error.PhysicalSourceWarningsPresent,
+            run(allocator, &env, .find_session, find, &out.writer, io, tmp.dir, null),
+        );
+    }
     for (warmers) |warmer| {
         out.clearRetainingCapacity();
         _ = try run(allocator, &env, warmer.command, warmer.args, &out.writer, io, tmp.dir, null);
@@ -6832,10 +7041,12 @@ test "find-session rejects full-parse warnings after the summary cache was warme
         _ = try run(allocator, &env, .index, &status, &out.writer, io, tmp.dir, null);
         try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"reused\":1") != null);
         out.clearRetainingCapacity();
-        try std.testing.expectError(
-            error.PhysicalSourceWarningsPresent,
-            run(allocator, &env, .find_session, &find, &out.writer, io, tmp.dir, null),
-        );
+        for (searches) |find| {
+            try std.testing.expectError(
+                error.PhysicalSourceWarningsPresent,
+                run(allocator, &env, .find_session, find, &out.writer, io, tmp.dir, null),
+            );
+        }
     }
 }
 

@@ -4,6 +4,7 @@ const discovery = @import("antigravity_discovery.zig");
 
 pub const page_size_bytes_max: u32 = 65536;
 pub const page_size_bytes_min: u32 = 512;
+const usable_page_bytes_min: u32 = 480;
 pub const pages_visited_max: u32 = 8192;
 pub const btree_depth_max: u8 = 32;
 pub const overflow_pages_max: u32 = 256;
@@ -334,18 +335,24 @@ fn parseDbHeader(buf: *const [100]u8, file_size: u64) Error!DbHeader {
         return error.InvalidSqliteHeader;
     }
     const reserved: usize = buf[20];
-    if (reserved >= page_size or page_size - reserved < 480) return error.InvalidSqliteHeader;
+    const usable_size = page_size -| reserved;
+    if (usable_size < usable_page_bytes_min) return error.InvalidSqliteHeader;
     const encoding = readU32Be(buf[56..60]);
     if (encoding != 1 and encoding != 0) return error.UnsupportedSqliteEncoding;
     const hdr_pages = readU32Be(buf[28..32]);
     const file_pages_u64 = file_size / page_size;
     const file_pages: u32 = std.math.cast(u32, file_pages_u64) orelse
         return error.SqliteBoundsExceeded;
-    const page_count = if (hdr_pages > 0) @min(hdr_pages, file_pages) else file_pages;
+    const change_counter = readU32Be(buf[24..28]);
+    const version_valid_for = readU32Be(buf[92..96]);
+    const page_count = if (hdr_pages > 0 and change_counter == version_valid_for)
+        @min(hdr_pages, file_pages)
+    else
+        file_pages;
     if (page_count == 0) return error.InvalidSqliteHeader;
     return .{
         .page_size = page_size,
-        .usable_size = page_size - reserved,
+        .usable_size = usable_size,
         .page_count = page_count,
     };
 }
@@ -858,6 +865,7 @@ fn readVarint(buf: []const u8, pos: *usize) Error!u64 {
 pub fn parseSummaryColumns(sql: []const u8) Error!ColumnLayout {
     const open = findTopLevelParen(sql) orelse return error.SqliteSchemaUnsupported;
     const body = sliceBalancedParens(sql, open) orelse return error.SqliteSchemaUnsupported;
+    if (tableWithoutRowid(sql[open + body.len + 2 ..])) return error.SqliteSchemaUnsupported;
     var conv_id: ?usize = null;
     var workspace_uris: ?usize = null;
     var title: ?usize = null;
@@ -900,6 +908,17 @@ pub fn parseSummaryColumns(sql: []const u8) Error!ColumnLayout {
 
 const SqlIdent = struct { name: []const u8, quoted: bool, end: usize };
 
+fn tableWithoutRowid(options: []const u8) bool {
+    var i: usize = 0;
+    while (i < options.len) : (i += 1) {
+        if (skipSqlQuotedOrComment(options, &i) or !isSqlWordByte(options[i])) continue;
+        if (!std.ascii.eqlIgnoreCase(sqlWord(options, &i), "WITHOUT")) continue;
+        const next = parseFirstSqlIdent(options[i + 1 ..]) orelse continue;
+        if (!next.quoted and std.ascii.eqlIgnoreCase(next.name, "ROWID")) return true;
+    }
+    return false;
+}
+
 fn columnIsGenerated(definition: []const u8) bool {
     var depth: usize = 0;
     var i: usize = 0;
@@ -909,13 +928,17 @@ fn columnIsGenerated(definition: []const u8) bool {
         if (c == '(') depth += 1;
         if (c == ')') depth -|= 1;
         if (depth != 0 or !isSqlWordByte(c)) continue;
-        const start = i;
-        while (i + 1 < definition.len and isSqlWordByte(definition[i + 1])) : (i += 1) {}
-        const word = definition[start .. i + 1];
+        const word = sqlWord(definition, &i);
         if (std.ascii.eqlIgnoreCase(word, "GENERATED")) return true;
         if (std.ascii.eqlIgnoreCase(word, "AS")) return true;
     }
     return false;
+}
+
+fn sqlWord(s: []const u8, i: *usize) []const u8 {
+    const start = i.*;
+    while (i.* + 1 < s.len and isSqlWordByte(s[i.* + 1])) : (i.* += 1) {}
+    return s[start .. i.* + 1];
 }
 
 fn isSqlWordByte(c: u8) bool {
@@ -1145,6 +1168,7 @@ fn initTestDbHeader(page1: []u8, page_size: u16, page_count: u32) void {
     std.mem.writeInt(u32, page1[24..28], 1, .big);
     std.mem.writeInt(u32, page1[28..32], page_count, .big);
     std.mem.writeInt(u32, page1[56..60], 1, .big);
+    std.mem.writeInt(u32, page1[92..96], 1, .big);
 }
 
 const test_wal_salt1: u32 = 0x12345678;
@@ -1232,6 +1256,38 @@ test "parseSummaryColumns handles quoted identifiers and table constraints" {
     try std.testing.expectEqual(@as(usize, 1), cols.title.?);
     try std.testing.expectEqual(@as(usize, 2), cols.preview.?);
     try std.testing.expectEqual(@as(usize, 3), cols.workspace_uris);
+}
+
+test "parseSummaryColumns distinguishes WITHOUT ROWID table options from comments" {
+    const sql = "CREATE TABLE conversation_summaries (" ++
+        "conversation_id TEXT PRIMARY KEY, workspace_uris TEXT DEFAULT 'WITHOUT ROWID')";
+    const unsupported = [_][]const u8{
+        sql ++ " WITHOUT ROWID",
+        sql ++ "\nWiThOuT/* option */-- gap\nrOwId, STRICT",
+        sql ++ " STRICT /* option */, WITHOUT\tROWID",
+    };
+    for (unsupported) |ddl| {
+        try std.testing.expectError(error.SqliteSchemaUnsupported, parseSummaryColumns(ddl));
+    }
+    _ = try parseSummaryColumns(sql ++ " /* WITHOUT ROWID */ STRICT -- WITHOUT ROWID");
+}
+
+test "SummaryDb classifies a WITHOUT ROWID index tree as an unsupported schema" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sql = "CREATE TABLE conversation_summaries (" ++
+        "conversation_id TEXT PRIMARY KEY, workspace_uris TEXT) WITHOUT ROWID";
+    const size = page_size_bytes_min;
+    var bytes: [size * 2]u8 = @splat(0);
+    try writeSchemaPage(allocator, bytes[0..size], 2, sql);
+    bytes[size] = 0x0a;
+    std.mem.writeInt(u16, bytes[size + 5 ..][0..2], size, .big);
+    try tmp.dir.writeFile(io, .{ .sub_path = "conversation_summaries.db", .data = &bytes });
+    var db = try discovery.SummaryDb.load(io, tmp.dir, allocator, ".", null);
+    defer db.deinit(allocator);
+    try std.testing.expectEqual(discovery.SummaryDbState.schema_unsupported, db.state);
 }
 
 fn buildWalTestFixture(
@@ -1628,11 +1684,20 @@ const boundary_row_id = "11111111-1111-4111-8111-111111111111";
 const boundary_record_header_len: usize = 6;
 
 fn writeBoundarySchemaPage(allocator: std.mem.Allocator, page: []u8, page_count: usize) !void {
-    initTestDbHeader(page, @intCast(page.len), @intCast(page_count));
     const sql =
         "CREATE TABLE conversation_summaries (" ++
         "conversation_id TEXT PRIMARY KEY, workspace_uris TEXT NOT NULL, " ++
         "title TEXT, preview TEXT)";
+    try writeSchemaPage(allocator, page, page_count, sql);
+}
+
+fn writeSchemaPage(
+    allocator: std.mem.Allocator,
+    page: []u8,
+    page_count: usize,
+    sql: []const u8,
+) !void {
+    initTestDbHeader(page, @intCast(page.len), @intCast(page_count));
     const schema = try buildRecord(allocator, &.{
         .{ .text = "table" },
         .{ .text = "conversation_summaries" },
@@ -2061,6 +2126,38 @@ test "a journal that turns hot during a rollback-mode read invalidates the snaps
         .journal = "test.db-journal.d",
     };
     try std.testing.expect(!try pr.snapshotUnchanged(special));
+}
+
+test "database header trusts a nonzero page count only when the change counters match" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bytes = try buildTestSummaryDbAlloc(allocator, boundary_row_id, "[]", null, null);
+    defer allocator.free(bytes);
+    const header = bytes[0..100];
+    std.mem.writeInt(u32, header[28..32], 0, .big);
+    try std.testing.expectEqual(2, (try parseDbHeader(header, bytes.len)).page_count);
+    std.mem.writeInt(u32, header[28..32], 1, .big);
+    try std.testing.expectEqual(1, (try parseDbHeader(header, bytes.len)).page_count);
+    std.mem.writeInt(u32, header[24..28], 2, .big);
+    try std.testing.expectEqual(2, (try parseDbHeader(header, bytes.len)).page_count);
+    try expectBoundedRead(tmp.dir, bytes, true);
+}
+
+test "database header checks the minimum page size and usable bytes" {
+    var header: [100]u8 = @splat(0);
+    initTestDbHeader(&header, 511, 1);
+    try std.testing.expectError(error.InvalidSqliteHeader, parseDbHeader(&header, 1024));
+    initTestDbHeader(&header, 513, 1);
+    try std.testing.expectError(error.InvalidSqliteHeader, parseDbHeader(&header, 1024));
+    initTestDbHeader(&header, 512, 1);
+    try std.testing.expectEqual(512, (try parseDbHeader(&header, 1024)).page_size);
+    header[20] = 31;
+    try std.testing.expectEqual(481, (try parseDbHeader(&header, 1024)).usable_size);
+    header[20] = 32;
+    try std.testing.expectEqual(480, (try parseDbHeader(&header, 1024)).usable_size);
+    header[20] = 33;
+    try std.testing.expectError(error.InvalidSqliteHeader, parseDbHeader(&header, 1024));
 }
 
 test "database header accepts read versions 1 and 2 and rejects 0 and 3" {
