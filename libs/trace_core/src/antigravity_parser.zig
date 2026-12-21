@@ -772,10 +772,6 @@ pub const AntigravityParser = struct {
                 try replaceOpt(self.allocator, &self.trace.session.root_session_id, sid);
             }
         }
-        if (self.trace.session.cwd == null and facts.workspace_paths.items.len > 0) {
-            const primary = facts.workspace_paths.items[0];
-            try replaceOpt(self.allocator, &self.trace.session.cwd, primary);
-        }
     }
 
     fn applySummaryAndArtifacts(
@@ -878,6 +874,11 @@ pub const AntigravityParser = struct {
 
     fn applyDerivedCwd(self: *AntigravityParser) !void {
         if (self.trace.session.cwd != null) return;
+        const workspaces = self.trace.session.workspace_paths.items;
+        if (workspaces.len > 0) {
+            self.trace.session.cwd = try self.allocator.dupe(u8, workspaces[0]);
+            return;
+        }
         for (self.tools.spawned.items) |child| {
             if (!child.inherits_workspace) continue;
             const uri = child.workspace_uri orelse continue;
@@ -3719,6 +3720,34 @@ test "antigravity summary DB populates cwd, workspaces, title, preview, artifact
     try std.testing.expectEqual(core.FileOp.edit, full.tools.items[1].file_op.?);
 }
 
+test "Antigravity worker without a sidecar retains its summary workspace" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try setupSidecarFixture(io, tmp.dir);
+    const id = "30000000-0000-4000-8000-000000000003";
+    const path = "brain/" ++ id ++ "/.system_generated/logs/transcript_full.jsonl";
+    try core.sqlite_readonly.writeTestSummaryDb(
+        io,
+        tmp.dir,
+        allocator,
+        "conversation_summaries.db",
+        id,
+        "[\"file:///worker\",\"file:///second\"]",
+        null,
+        null,
+    );
+    inline for (.{ core.parseSessionTrace, core.parseSessionSummaryTrace }) |parse| {
+        var trace = try parse(io, tmp.dir, allocator, path, .{});
+        defer trace.deinit(allocator);
+        try std.testing.expect(trace.session.is_external_worker);
+        try std.testing.expect(trace.session.lineage_conflict);
+        try std.testing.expect(trace.antigravity_limitations.worker_parent_unread);
+        try std.testing.expectEqualStrings("/worker", trace.session.cwd.?);
+    }
+}
+
 test "corrupt antigravity summary DB degrades softly with limitation" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -3803,7 +3832,7 @@ test "summary rows over the workspace limit raise the workspaces_incomplete limi
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const limit = core.sqlite_readonly.max_workspaces_per_row;
+    const limit = core.sqlite_readonly.workspaces_per_row_max;
     for ([_]usize{ limit, limit + 1 }) |distinct| {
         var uris: std.ArrayList(u8) = .empty;
         defer uris.deinit(allocator);

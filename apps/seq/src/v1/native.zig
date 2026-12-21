@@ -267,7 +267,28 @@ pub const Options = struct {
     antigravity_summary_cache: ?*trace_core.antigravity_discovery.SummaryDbCache = null,
     repo_matcher: ?*const trace_core.git_repo.RepoMatcher = null,
     session_index: ?*const SessionIndexContext = null,
-    seq_version: []const u8 = "1.10.0",
+    seq_version: []const u8 = std.mem.trim(u8, @embedFile("VERSION"), " \t\r\n"),
+
+    fn initRepoMatcher(
+        self: *Options,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        dir: std.Io.Dir,
+    ) !?trace_core.git_repo.RepoMatcher {
+        if (self.repo_matcher != null) return null;
+        const repo = self.repo orelse return null;
+        const absolute = try absolutePathAlloc(allocator, self.environment, repo, io, dir);
+        defer allocator.free(absolute);
+        const matcher = try trace_core.git_repo.RepoMatcher.init(
+            io,
+            dir,
+            allocator,
+            absolute,
+            false,
+        );
+        self.repo = matcher.requested_root;
+        return matcher;
+    }
 };
 
 pub const SourceDiagnostic = struct {
@@ -310,7 +331,7 @@ pub fn run(
         io,
         dir,
         diagnostic,
-        "1.10.0",
+        (Options{}).seq_version,
     );
 }
 
@@ -331,19 +352,10 @@ pub fn runWithVersion(
     options.seq_version = seq_version;
     options.excluded_pi_path = try excludedPiPathAlloc(allocator, options, io, dir);
     defer if (options.excluded_pi_path) |path| allocator.free(path);
-    const normalized_repo = if (options.repo) |repo|
-        try absolutePathAlloc(allocator, options.environment, repo, io, dir)
-    else
-        null;
-    defer if (normalized_repo) |repo| allocator.free(repo);
-    if (normalized_repo) |repo| options.repo = repo;
     var summary_cache = trace_core.antigravity_discovery.SummaryDbCache{ .allocator = allocator };
     defer summary_cache.deinit(allocator);
     options.antigravity_summary_cache = &summary_cache;
-    var matcher_opt: ?trace_core.git_repo.RepoMatcher = if (options.repo) |repo|
-        try trace_core.git_repo.RepoMatcher.init(io, dir, allocator, repo, false)
-    else
-        null;
+    var matcher_opt = try options.initRepoMatcher(allocator, io, dir);
     defer if (matcher_opt) |*m| m.deinit(allocator);
     if (matcher_opt) |*m| options.repo_matcher = m;
     var output: std.Io.Writer.Allocating = .init(allocator);
@@ -1282,7 +1294,7 @@ fn emitFindSessionPath(
     writer: *std.Io.Writer,
     options: Options,
     admitted: *const trace_core.Admission,
-    idx_ctx: *const SessionIndexContext,
+    idx_ctx: *SessionIndexContext,
     path: []const u8,
     first: *bool,
     remaining: *usize,
@@ -1312,6 +1324,7 @@ fn emitFindSessionPath(
         traceOptions(.messages, admitted, options),
     ) catch |err| return sourceFailure(options, path, err);
     defer trace.deinit(allocator);
+    _ = try idx_ctx.recordTrace(allocator, path, &trace);
     try rejectTraceWarnings(&trace, options);
     if (!findSessionMatches(&trace, options)) return;
     _ = try trace_adapter.writeRelationRowsJsonSelected(
@@ -1464,12 +1477,9 @@ fn runQueryObject(
     object: std.json.ObjectMap,
 ) !void {
     var query_options = try queryTargetOptions(options, object);
-    const normalized_repo = if (query_options.repo) |repo|
-        try absolutePathAlloc(allocator, query_options.environment, repo, io, dir)
-    else
-        null;
-    defer if (normalized_repo) |repo| allocator.free(repo);
-    if (normalized_repo) |repo| query_options.repo = repo;
+    var matcher_opt = try query_options.initRepoMatcher(allocator, io, dir);
+    defer if (matcher_opt) |*m| m.deinit(allocator);
+    if (matcher_opt) |*m| query_options.repo_matcher = m;
     var compilation = try compileQuery(allocator, object);
     defer compilation.deinit(allocator);
     if (query_options.format != .json) return error.UnsupportedNativeFormat;
@@ -2399,11 +2409,11 @@ fn runIndex(
 const IndexStats = struct {
     root: []u8,
     archive_root: ?[]u8 = null,
-    files: usize = 0,
-    indexed: usize = 0,
-    reused: usize = 0,
-    parsed: usize = 0,
-    failed_files: usize = 0,
+    files: u64 = 0,
+    indexed: u64 = 0,
+    reused: u64 = 0,
+    parsed: u64 = 0,
+    failed_files: u64 = 0,
     total_bytes: u64 = 0,
     newest_mtime_ns: i128 = 0,
 
@@ -2922,6 +2932,15 @@ fn resolveSingleSourceTargets(
     else
         try collectTargetJsonlPaths(allocator, io, dir, root.?, options, source, live_codex);
     errdefer freePaths(allocator, &paths);
+    if (options.exclude_current and exact_session_id == null) {
+        if (options.excluded_pi_path) |excluded| {
+            for (paths.items, 0..) |path, i| {
+                if (!std.mem.eql(u8, path, excluded)) continue;
+                allocator.free(paths.orderedRemove(i));
+                break;
+            }
+        }
+    }
     if (facts.claude_candidates) {
         try excludeClaudeWorkflowJournals(allocator, io, dir, &paths, options.discovery_reads);
     }
@@ -3058,6 +3077,13 @@ fn retainAntigravityRolloutWindow(
 
 const claude_window_margin_ms: i64 = 2 * std.time.ms_per_day;
 
+fn optionalFileStat(io: std.Io, dir: std.Io.Dir, path: []const u8) !?std.Io.File.Stat {
+    return dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => null,
+    };
+}
+
 fn claudePathPassesWindow(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -3071,7 +3097,7 @@ fn claudePathPassesWindow(
     if (opencode_adapter.recognizes(path)) return true;
     if (trace_core.antigravity_parser.PathIdentity.read(path).canonical_layout) return true;
     const stat_opt = if (facts.live_claude_root or options.session_index != null)
-        dir.statFile(io, path, .{ .follow_symlinks = false }) catch null
+        try optionalFileStat(io, dir, path)
     else
         null;
     const since_rejects = facts.live_claude_root and
@@ -3114,7 +3140,7 @@ fn antigravityPathPassesWindow(
     if (!facts.antigravity_candidates or options.row_time_filter) return true;
     if (!trace_core.antigravity_parser.PathIdentity.read(path).canonical_layout) return true;
     const stat_opt = if (facts.live_antigravity_root or options.session_index != null)
-        dir.statFile(io, path, .{ .follow_symlinks = false }) catch null
+        try optionalFileStat(io, dir, path)
     else
         null;
     const since_rejects = facts.live_antigravity_root and
@@ -5626,11 +5652,7 @@ fn loadRelationTrace(
             return sourceFailure(options, path, err);
     }
     if (idx_ctx) |ctx| {
-        const stat_opt = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err|
-            switch (err) {
-                error.Canceled => return err,
-                else => null,
-            };
+        const stat_opt = try optionalFileStat(io, dir, path);
         if (stat_opt) |stat| {
             if (try ctx.freshEntry(io, dir, allocator, path, stat, options)) |entry| {
                 return entry.toTrace(allocator);
@@ -6486,6 +6508,93 @@ test "source bucket owns its prefixes across allocation failures" {
         Case.runCase,
         .{ tmp.dir, &env },
     );
+}
+
+test "Claude and Antigravity window probes propagate stat cancellation" {
+    var table = std.testing.io.vtable.*;
+    table.dirStatFile = struct {
+        fn cancel(
+            _: ?*anyopaque,
+            _: std.Io.Dir,
+            _: []const u8,
+            _: std.Io.Dir.StatFileOptions,
+        ) std.Io.Dir.StatFileError!std.Io.File.Stat {
+            return error.Canceled;
+        }
+    }.cancel;
+    const io = std.Io{ .userdata = std.testing.io.userdata, .vtable = &table };
+    const allocator = std.testing.allocator;
+    const dir = std.Io.Dir.cwd();
+    const opts = Options{ .since_ms = 1 };
+    const claude = buildRootFacts(.claude_code, opts, false);
+    const agy = buildRootFacts(.antigravity, opts, false);
+    try std.testing.expectError(
+        error.Canceled,
+        claudePathPassesWindow(allocator, io, dir, regression_parent_path, opts, claude),
+    );
+    try std.testing.expectError(
+        error.Canceled,
+        antigravityPathPassesWindow(allocator, io, dir, id_fixture_path, opts, agy),
+    );
+}
+
+test "index result file counters have fixed unsigned 64-bit width" {
+    inline for (.{ "files", "indexed", "reused", "parsed", "failed_files" }) |field| {
+        try std.testing.expectEqual(u64, @FieldType(IndexStats, field));
+    }
+}
+
+test "cold find-session persists parsed transcripts for index status" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sessions/trace.jsonl",
+        .data = demanded_query_trace,
+    });
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SEQ_CACHE_DIR", "cache");
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const find = [_][]const u8{ "--root", "sessions", "--prompt", "question" };
+    _ = try run(allocator, &env, .find_session, &find, &out.writer, io, tmp.dir, null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "session-1") != null);
+    out.clearRetainingCapacity();
+    const status = [_][]const u8{ "status", "--root", "sessions" };
+    _ = try run(allocator, &env, .index, &status, &out.writer, io, tmp.dir, null);
+    const counts = "\"files\":1,\"indexed\":1,\"reused\":1,\"parsed\":0,\"failed_files\":0";
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), counts) != null);
+}
+
+test "query spec repo selects a sibling worktree like the CLI flag" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const repo = try std.fs.path.join(allocator, &.{ base, "repo" });
+    defer allocator.free(repo);
+    const id = "f1000000-0000-4000-8000-000000000001";
+    try writeWorktreeMultiSourceFixture(allocator, io, tmp.dir, base, repo, id);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    const query = "{\"dataset\":\"sessions\",\"select\":[\"session_id\"]";
+    const spec = query ++ ",\"params\":{\"repo\":\"repo\"}}";
+    const root = "claude/projects";
+    const cases = [_][]const []const u8{
+        &.{ "--root", root, "--spec", spec },
+        &.{ "--root", root, "--spec", query ++ "}", "--repo", "repo" },
+    };
+    for (cases) |args| {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        _ = try run(allocator, &env, .query, args, &out.writer, io, tmp.dir, null);
+        try std.testing.expectEqualStrings("[{\"session_id\":\"" ++ id ++ "\"}]\n", out.written());
+    }
 }
 
 test "index build and refresh fail without a cache while status remains read only" {

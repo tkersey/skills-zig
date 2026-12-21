@@ -2,9 +2,9 @@ const std = @import("std");
 const discovery = @import("antigravity_discovery.zig");
 const sqlite = @import("sqlite_readonly.zig");
 
-pub const summary_db_max_bytes: usize = 16 * 1024 * 1024;
-pub const max_conv_dir_entries: usize = 1024;
-pub const max_artifacts_per_session: usize = 64;
+pub const summary_db_bytes_max: u32 = 16 * 1024 * 1024;
+pub const conv_dir_entries_max: u32 = 1024;
+pub const artifacts_per_session_max: u32 = 64;
 
 pub const SummaryDbState = enum(u8) {
     absent = 0,
@@ -52,7 +52,7 @@ pub const SummaryDb = struct {
         dir: std.Io.Dir,
         allocator: std.mem.Allocator,
         app_dir: []const u8,
-        max_bytes: ?usize,
+        bytes_max: ?usize,
     ) !SummaryDb {
         var opened_dir = discovery.openSearchDir(io, dir, app_dir, true) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => return .{ .state = .absent },
@@ -62,8 +62,8 @@ pub const SummaryDb = struct {
         defer opened_dir.close(io);
         var out = SummaryDb{ .state = .unreadable };
         errdefer out.deinit(allocator);
-        const limit = max_bytes orelse summary_db_max_bytes;
-        for (0..sqlite.max_retries) |_| {
+        const limit = bytes_max orelse summary_db_bytes_max;
+        for (0..sqlite.retries_max) |_| {
             out.readOnce(io, opened_dir, allocator, limit) catch |err| switch (err) {
                 error.SqliteConcurrentModification => continue,
                 error.OutOfMemory, error.Canceled, error.ObservationMetricOverflow => return err,
@@ -129,7 +129,13 @@ pub const SummaryDb = struct {
             wal_file,
             budget,
             &self.bytes_read,
-            .{ .dir = dir, .db = db_name, .wal = wal_name, .journal = journal_name },
+            .{
+                .dir = dir,
+                .db = db_name,
+                .wal = wal_name,
+                .journal = journal_name,
+                .opened = &self.opened,
+            },
         );
         defer raw.deinit(allocator);
         self.db_mtime_ns = raw.db_mtime_ns;
@@ -155,7 +161,11 @@ pub const SummaryDb = struct {
 };
 
 fn buildSummaryEntry(allocator: std.mem.Allocator, row: *const sqlite.SummaryRow) !SummaryEntry {
-    var workspaces = try decodeWorkspaceUrisAlloc(allocator, row.workspace_uris);
+    var workspaces = try decodeWorkspaceList(
+        allocator,
+        row.workspace_uris,
+        row.workspaces_incomplete,
+    );
     errdefer workspaces.deinit(allocator);
     const incomplete = workspaces.incomplete;
     const owned_paths = try workspaces.paths.toOwnedSlice(allocator);
@@ -193,38 +203,71 @@ pub fn decodeWorkspaceUrisAlloc(
     allocator: std.mem.Allocator,
     json_text: []const u8,
 ) !WorkspaceUris {
+    return decodeWorkspaceList(allocator, json_text, false);
+}
+
+fn decodeWorkspaceList(
+    allocator: std.mem.Allocator,
+    json_text: []const u8,
+    truncated: bool,
+) !WorkspaceUris {
     var out = WorkspaceUris{};
     errdefer out.deinit(allocator);
-    if (json_text.len == 0) return out;
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_text, .{}) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return out,
-        };
-    defer parsed.deinit();
-    const arr = switch (parsed.value) {
-        .array => |a| a,
-        else => return out,
+    scanWorkspaceUris(allocator, json_text, &out) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        if (!truncated or err != error.UnexpectedEndOfInput) {
+            out.deinit(allocator);
+            return .{ .incomplete = truncated };
+        }
     };
-    for (arr.items) |item| {
-        const uri = switch (item) {
-            .string => |s| s,
-            else => continue,
+    out.incomplete = out.incomplete or truncated;
+    return out;
+}
+
+fn scanWorkspaceUris(
+    allocator: std.mem.Allocator,
+    json_text: []const u8,
+    out: *WorkspaceUris,
+) !void {
+    var scanner = std.json.Scanner.initCompleteInput(allocator, json_text);
+    defer scanner.deinit();
+    if (try scanner.next() != .array_begin) return error.SyntaxError;
+    for (0..json_text.len) |_| {
+        switch (try scanner.peekNextTokenType()) {
+            .array_end => {
+                _ = try scanner.next();
+                if (try scanner.next() != .end_of_document) return error.SyntaxError;
+                return;
+            },
+            .end_of_document => return error.UnexpectedEndOfInput,
+            .object_end => return error.SyntaxError,
+            .string => {},
+            else => {
+                try scanner.skipValue();
+                continue;
+            },
+        }
+        const token = try scanner.nextAllocMax(allocator, .alloc_if_needed, json_text.len);
+        const uri = switch (token) {
+            .string, .allocated_string => |s| s,
+            else => return error.SyntaxError,
         };
+        defer if (token == .allocated_string) allocator.free(uri);
+        if (out.incomplete) continue;
         const decoded = (try discovery.decodeFileUriAlloc(allocator, uri)) orelse continue;
         if (containsSlice(out.paths.items, decoded)) {
             allocator.free(decoded);
             continue;
         }
-        if (out.paths.items.len == sqlite.max_workspaces_per_row) {
+        if (out.paths.items.len == sqlite.workspaces_per_row_max) {
             allocator.free(decoded);
             out.incomplete = true;
-            break;
+            continue;
         }
         errdefer allocator.free(decoded);
         try out.paths.append(allocator, decoded);
     }
-    return out;
+    return error.UnexpectedEndOfInput;
 }
 
 fn containsSlice(items: []const []const u8, needle: []const u8) bool {
@@ -356,7 +399,7 @@ pub fn readBrainArtifactsAlloc(
         else => result.artifacts_incomplete = true,
     }
     var it = conv_dir.iterate();
-    for (0..max_conv_dir_entries) |_| {
+    for (0..conv_dir_entries_max) |_| {
         const entry = (it.next(io) catch |err| switch (err) {
             error.Canceled => return err,
             else => {
@@ -383,7 +426,7 @@ pub fn readBrainArtifactsAlloc(
         const full = try std.fs.path.join(allocator, &.{ brain_base, conv_id, entry.name });
         errdefer allocator.free(full);
         try out.append(allocator, full);
-        if (out.items.len == max_artifacts_per_session) {
+        if (out.items.len == artifacts_per_session_max) {
             result.artifacts_incomplete = true;
             break;
         }
@@ -445,6 +488,51 @@ test "decodeWorkspaceUrisAlloc decodes and deduplicates file URIs" {
     try std.testing.expectEqualStrings("/Users/tk/other dir", workspaces.paths.items[1]);
 }
 
+test "only a truncated workspace list can retain a partial JSON array" {
+    const allocator = std.testing.allocator;
+    const raw =
+        \\["file:\/\/\/repo",{},false,"file:///other","file:///partial
+    ;
+    var complete = try decodeWorkspaceUrisAlloc(allocator, raw);
+    defer complete.deinit(allocator);
+    try std.testing.expectEqual(0, complete.paths.items.len);
+    var prefix = try decodeWorkspaceList(allocator, raw, true);
+    defer prefix.deinit(allocator);
+    try std.testing.expect(prefix.incomplete);
+    try std.testing.expectEqual(2, prefix.paths.items.len);
+    try std.testing.expectEqualStrings("/repo", prefix.paths.items[0]);
+    try std.testing.expectEqualStrings("/other", prefix.paths.items[1]);
+}
+
+test "oversized workspace JSON keeps the summary and complete URIs before the byte limit" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "11111111-2222-4333-8444-555555555555";
+    const json = "[\"file:///repo\",\"file:///" ++
+        @as([sqlite.text_field_bytes_max]u8, @splat('a')) ++ "\"]";
+    try sqlite.writeTestSummaryDb(
+        io,
+        tmp.dir,
+        allocator,
+        "conversation_summaries.db",
+        id,
+        json,
+        "title",
+        "preview",
+    );
+    var result = discovery.Discovery{};
+    defer result.deinit(allocator);
+    try applySummaryDbInto(io, tmp.dir, allocator, "brain", id, null, &result);
+    try std.testing.expectEqual(SummaryDbState.parsed, result.summary_db_state);
+    try std.testing.expect(result.workspaces_incomplete);
+    try std.testing.expectEqual(1, result.workspace_paths.items.len);
+    try std.testing.expectEqualStrings("/repo", result.workspace_paths.items[0]);
+    try std.testing.expectEqualStrings("title", result.summary_title.?);
+    try std.testing.expectEqualStrings("preview", result.summary_preview.?);
+}
+
 fn workspaceUrisJsonAlloc(allocator: std.mem.Allocator, distinct: usize) ![]u8 {
     var json: std.ArrayList(u8) = .empty;
     errdefer json.deinit(allocator);
@@ -461,7 +549,7 @@ fn workspaceUrisJsonAlloc(allocator: std.mem.Allocator, distinct: usize) ![]u8 {
 
 test "workspace URI decoding reports rows that exceed the per-row workspace limit" {
     const allocator = std.testing.allocator;
-    const limit = sqlite.max_workspaces_per_row;
+    const limit = sqlite.workspaces_per_row_max;
     for ([_]usize{ limit - 1, limit, limit + 1 }) |distinct| {
         const json = try workspaceUrisJsonAlloc(allocator, distinct);
         defer allocator.free(json);
@@ -503,11 +591,11 @@ test "Antigravity artifact scan reports both ceilings and preserves the discover
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "brain/id");
-    for (0..max_artifacts_per_session + 1) |i| {
+    for (0..artifacts_per_session_max + 1) |i| {
         var name: [64]u8 = undefined;
         const file = try std.fmt.bufPrint(&name, "brain/id/{d}.md", .{i});
         try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "" });
-        if (i + 2 < max_artifacts_per_session) continue;
+        if (i + 2 < artifacts_per_session_max) continue;
         var facts = discovery.Discovery{};
         defer facts.deinit(allocator);
         const st = try tmp.dir.statFile(io, "brain/id", .{});
@@ -515,9 +603,9 @@ test "Antigravity artifact scan reports both ceilings and preserves the discover
         var replay = try facts.clone(allocator);
         defer replay.deinit(allocator);
         try std.testing.expectEqual(st.mtime.nanoseconds, replay.conv_dir_mtime_ns.?);
-        const capped = i + 1 >= max_artifacts_per_session;
+        const capped = i + 1 >= artifacts_per_session_max;
         try std.testing.expectEqual(capped, replay.artifacts_incomplete);
-        const expected = @min(i + 1, max_artifacts_per_session);
+        const expected = @min(i + 1, artifacts_per_session_max);
         try std.testing.expectEqual(expected, replay.artifact_paths.items.len);
     }
     const Listing = struct {
@@ -540,12 +628,12 @@ test "Antigravity artifact scan reports both ceilings and preserves the discover
     var vtable = io.vtable.*;
     vtable.dirRead = Listing.read;
     const listed = std.Io{ .userdata = io.userdata, .vtable = &vtable };
-    for (max_conv_dir_entries - 1..max_conv_dir_entries + 2) |n| {
+    for (conv_dir_entries_max - 1..conv_dir_entries_max + 2) |n| {
         Listing.count = n;
         var facts = discovery.Discovery{};
         defer facts.deinit(allocator);
         try readBrainArtifactsAlloc(listed, tmp.dir, allocator, "brain", "id", &facts);
-        try std.testing.expectEqual(n >= max_conv_dir_entries, facts.artifacts_incomplete);
+        try std.testing.expectEqual(n >= conv_dir_entries_max, facts.artifacts_incomplete);
         try std.testing.expectEqual(0, facts.artifact_paths.items.len);
     }
 }

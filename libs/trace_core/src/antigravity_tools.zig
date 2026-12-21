@@ -627,6 +627,7 @@ pub const Queue = struct {
         errdefer if (owned) tool.deinit(self.allocator);
         tool.tool_name = try self.allocator.dupe(u8, name);
         tool.kind = toolKind(name, args);
+        tool.file_op = fileOperation(name);
         tool.namespace = try core.namespaceFromName(self.allocator, name);
         if (args) |map| {
             tool.arguments_json = try std.json.Stringify.valueAlloc(
@@ -677,8 +678,7 @@ pub const Queue = struct {
             tool.web_query = try dupOpt(self.allocator, stringField(args, "query"));
             return;
         }
-        if (fileOperation(name)) |file_op| {
-            tool.file_op = file_op;
+        if (tool.file_op != null) {
             if (stringField(args, "Path") orelse stringField(args, "TargetFile") orelse
                 stringField(args, "AbsolutePath") orelse stringField(args, "path")) |path|
             {
@@ -792,6 +792,22 @@ pub const Queue = struct {
         try tool.output_parts.append(self.allocator, part_json);
     }
 };
+
+test "Antigravity file tools retain operations without arguments" {
+    const body = "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"write_to_file\"}," ++
+        "{\"name\":\"view_file\",\"args\":null},{\"name\":\"edit_file\"}]}";
+    const allocator = std.testing.allocator;
+    const parse = core.parseSessionTraceBytes;
+    var trace = try parse(std.testing.io, allocator, "ide.jsonl", body, 0, .{});
+    defer trace.deinit(allocator);
+    const ops = [_]core.FileOp{ .write, .read, .edit };
+    try std.testing.expectEqual(ops.len, trace.tools.items.len);
+    for (ops, trace.tools.items) |op, tool| {
+        try std.testing.expectEqual(op, tool.file_op.?);
+        try std.testing.expectEqual(0, tool.touched_paths.items.len);
+    }
+}
 
 test "IDE file tools retain their operations and target paths" {
     const body =

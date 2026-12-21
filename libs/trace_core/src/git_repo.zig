@@ -1,15 +1,15 @@
 const std = @import("std");
 const discovery = @import("antigravity_discovery.zig");
 
-pub const max_ancestor_depth: usize = 64;
-pub const max_worktrees: usize = 512;
-pub const max_git_meta_file_bytes: usize = 256 * 1024;
-pub const max_gitdir_file_bytes: usize = 4096;
+pub const ancestor_depth_max: u32 = 64;
+pub const worktrees_max: u32 = 512;
+pub const git_meta_file_bytes_max: u32 = 256 * 1024;
+pub const gitdir_file_bytes_max: u32 = 4096;
 const local_origin_prefix = "local:";
 
 const OriginCache = struct {
     const slots_max = 128;
-    const scratch_bytes_max = 2 * max_git_meta_file_bytes + 16 * max_gitdir_file_bytes;
+    const scratch_bytes_max = 3 * git_meta_file_bytes_max + 16 * gitdir_file_bytes_max;
     const Entry = struct {
         path: [std.Io.Dir.max_path_bytes]u8,
         len: usize,
@@ -51,9 +51,14 @@ const OriginCache = struct {
     fn lookup(self: *OriginCache, path: []const u8, expected: []const u8) !bool {
         var fba = std.heap.FixedBufferAllocator.init(&self.scratch);
         const allocator = fba.allocator();
-        const common = try findGitCommonDirAlloc(self.io, self.dir, allocator, path) orelse
-            return false;
-        const key = try readOriginKeyAlloc(self.io, self.dir, allocator, common) orelse
+        const checkout = try findCheckout(
+            self.io,
+            self.dir,
+            allocator,
+            path,
+            ancestor_depth_max,
+        ) orelse return false;
+        const key = try readOriginKeyAlloc(self.io, self.dir, allocator, checkout) orelse
             return false;
         return std.mem.eql(u8, key, expected);
     }
@@ -120,11 +125,12 @@ pub const RepoMatcher = struct {
         const expected = self.origin_key orelse return false;
         const raw_url = recordedRemoteUrl(git_repository_url) orelse
             return self.checkoutOriginMatches(cwd, workspace_paths, expected);
-        var stack_buf: [1024]u8 = undefined;
-        var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
-        const norm = normalizeGitUrlAlloc(fba.allocator(), raw_url) catch return false;
-        const key = norm orelse return false;
-        return std.mem.eql(u8, key, expected);
+        const key = normalizedGitUrl(raw_url) orelse return false;
+        if (expected.len != key.bytes.len) return false;
+        for (expected, 0..) |byte, i| {
+            if (byte != key.at(i)) return false;
+        }
+        return true;
     }
 
     fn checkoutOriginMatches(
@@ -149,16 +155,26 @@ pub const RepoMatcher = struct {
         dir: std.Io.Dir,
         allocator: std.mem.Allocator,
     ) !void {
-        const common = (try findGitCommonDirAlloc(io, dir, allocator, self.requested_root)) orelse
-            return;
+        const checkout = try findCheckout(
+            io,
+            dir,
+            allocator,
+            self.requested_root,
+            ancestor_depth_max,
+        ) orelse return;
+        const common = checkout.common;
         defer allocator.free(common);
+        try appendUniqueDup(allocator, &self.worktree_roots, checkout.root);
+        if (try resolveRealPathOpt(io, dir, allocator, checkout.root)) |root| {
+            try appendUniqueOwned(allocator, &self.worktree_roots, root);
+        }
         if (std.mem.eql(u8, std.fs.path.basename(common), ".git")) {
             if (std.fs.path.dirname(common)) |main_root| {
                 try appendUniqueDup(allocator, &self.worktree_roots, main_root);
             }
         }
         try collectWorktrees(io, dir, allocator, common, &self.worktree_roots);
-        self.origin_key = try readOriginKeyAlloc(io, dir, allocator, common);
+        self.origin_key = try readOriginKeyAlloc(io, dir, allocator, checkout);
     }
 };
 
@@ -187,6 +203,24 @@ pub fn pathEqualOrDescendant(path: []const u8, root: []const u8) bool {
 }
 
 pub fn normalizeGitUrlAlloc(allocator: std.mem.Allocator, raw: []const u8) !?[]u8 {
+    const key = normalizedGitUrl(raw) orelse return null;
+    const out = try allocator.alloc(u8, key.bytes.len);
+    for (out, 0..) |*byte, i| byte.* = key.at(i);
+    return out;
+}
+
+const GitUrl = struct {
+    bytes: []const u8,
+    host_end: usize,
+
+    fn at(self: GitUrl, i: usize) u8 {
+        if (i < self.host_end) return std.ascii.toLower(self.bytes[i]);
+        if (i == self.host_end) return '/';
+        return self.bytes[i];
+    }
+};
+
+fn normalizedGitUrl(raw: []const u8) ?GitUrl {
     var s = std.mem.trim(u8, raw, " \t\r\n");
     if (s.len == 0) return null;
     const scheme = std.mem.indexOf(u8, s, "://");
@@ -205,8 +239,6 @@ pub fn normalizeGitUrlAlloc(allocator: std.mem.Allocator, raw: []const u8) !?[]u
     if (std.mem.endsWith(u8, s, ".git")) s = s[0 .. s.len - 4];
     while (s.len > 0 and s[s.len - 1] == '/') s = s[0 .. s.len - 1];
     if (s.len == 0) return null;
-    const out = try allocator.alloc(u8, s.len);
-    errdefer allocator.free(out);
     const first_slash = std.mem.indexOfScalar(u8, s, '/');
     const first_colon = std.mem.indexOfScalar(u8, s, ':');
     const host_end = if (scheme == null and first_colon != null and
@@ -214,23 +246,24 @@ pub fn normalizeGitUrlAlloc(allocator: std.mem.Allocator, raw: []const u8) !?[]u
         first_colon.?
     else
         first_slash orelse s.len;
-    for (s[0..host_end], 0..) |ch, i| out[i] = std.ascii.toLower(ch);
-    if (host_end < s.len) {
-        out[host_end] = if (s[host_end] == ':') '/' else s[host_end];
-        @memcpy(out[host_end + 1 ..], s[host_end + 1 ..]);
-    }
-    return out;
+    return .{ .bytes = s, .host_end = host_end };
 }
 
-fn findGitCommonDirAlloc(
+const Checkout = struct {
+    root: []const u8,
+    common: []u8,
+};
+
+fn findCheckout(
     io: std.Io,
     dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     start_path: []const u8,
-) !?[]u8 {
+    depth_max: usize,
+) !?Checkout {
     var cur = start_path;
     var depth: usize = 0;
-    while (depth < max_ancestor_depth) : (depth += 1) {
+    while (depth < depth_max) : (depth += 1) {
         const dot_git = try std.fs.path.join(allocator, &.{ cur, ".git" });
         defer allocator.free(dot_git);
         const st = statAbsoluteOrRel(io, dir, dot_git) catch |err| switch (err) {
@@ -239,11 +272,13 @@ fn findGitCommonDirAlloc(
         };
         if (st) |info| {
             if (info.kind == .directory) {
-                return (try resolveRealPathOpt(io, dir, allocator, dot_git)) orelse
+                const common = (try resolveRealPathOpt(io, dir, allocator, dot_git)) orelse
                     try allocator.dupe(u8, dot_git);
+                return .{ .root = cur, .common = common };
             }
             if (info.kind == .file) {
-                return try resolveLinkedGitCommonAlloc(io, dir, allocator, cur, dot_git);
+                const common = try resolveLinkedGitCommonAlloc(io, dir, allocator, cur, dot_git);
+                return .{ .root = cur, .common = common orelse return null };
             }
         }
         const parent = std.fs.path.dirname(cur) orelse break;
@@ -265,7 +300,7 @@ fn resolveLinkedGitCommonAlloc(
         dir,
         allocator,
         dot_git_file,
-        max_gitdir_file_bytes,
+        gitdir_file_bytes_max,
     )) orelse return null;
     defer allocator.free(raw);
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
@@ -284,7 +319,7 @@ fn resolveLinkedGitCommonAlloc(
         dir,
         allocator,
         commondir_path,
-        max_gitdir_file_bytes,
+        gitdir_file_bytes_max,
     );
     if (common_raw) |cr| {
         defer allocator.free(cr);
@@ -319,7 +354,7 @@ fn collectWorktrees(
     defer wt_dir.close(io);
     var it = wt_dir.iterate();
     var count: usize = 0;
-    while (count < max_worktrees) : (count += 1) {
+    while (count < worktrees_max) : (count += 1) {
         const entry = (it.next(io) catch |err| switch (err) {
             error.Canceled => return err,
             else => break,
@@ -335,7 +370,7 @@ fn collectWorktrees(
             dir,
             allocator,
             gitdir_file,
-            max_gitdir_file_bytes,
+            gitdir_file_bytes_max,
         )) orelse continue;
         defer allocator.free(raw);
         const trimmed = std.mem.trim(u8, raw, " \t\r\n");
@@ -349,9 +384,16 @@ fn collectWorktrees(
             std.fs.path.dirname(target) orelse continue
         else
             target;
-        const resolved = (try resolveRealPathOpt(io, dir, allocator, wt_root)) orelse
-            try std.fs.path.resolveAlloc(allocator, &.{wt_root});
-        try appendUniqueOwned(allocator, out, resolved);
+        if (try resolveRealPathOpt(io, dir, allocator, wt_root)) |resolved| {
+            defer allocator.free(resolved);
+            if (try findCheckout(io, dir, allocator, resolved, 1)) |checkout| {
+                defer allocator.free(checkout.common);
+                if (!std.mem.eql(u8, checkout.common, git_common_dir)) continue;
+            }
+            try appendUniqueDup(allocator, out, resolved);
+        } else {
+            try appendUniqueDup(allocator, out, wt_root);
+        }
     }
 }
 
@@ -359,33 +401,33 @@ fn readOriginKeyAlloc(
     io: std.Io,
     dir: std.Io.Dir,
     allocator: std.mem.Allocator,
-    git_common_dir: []const u8,
+    checkout: Checkout,
 ) !?[]u8 {
-    const cfg_path = try std.fs.path.join(allocator, &.{ git_common_dir, "config" });
+    const cfg_path = try std.fs.path.join(allocator, &.{ checkout.common, "config" });
     defer allocator.free(cfg_path);
     const bytes = (try readSmallFileOpt(
         io,
         dir,
         allocator,
         cfg_path,
-        max_git_meta_file_bytes,
+        git_meta_file_bytes_max,
     )) orelse return null;
     defer allocator.free(bytes);
     const url = (try parseOriginUrlFromConfigAlloc(allocator, bytes)) orelse return null;
     defer allocator.free(url);
     if (isLocalOriginUrl(url)) {
-        return localOriginKeyAlloc(io, dir, allocator, git_common_dir, url);
+        return localOriginKeyAlloc(io, dir, allocator, checkout.root, url);
     }
     return try normalizeGitUrlAlloc(allocator, url);
 }
 
 fn recordedRemoteUrl(git_repository_url: ?[]const u8) ?[]const u8 {
     const url = git_repository_url orelse return null;
+    if (std.mem.trim(u8, url, " \t\r\n").len == 0) return null;
     return if (isLocalOriginUrl(url)) null else url;
 }
 
-fn isLocalOriginUrl(raw: []const u8) bool {
-    const url = std.mem.trim(u8, raw, " \t\r\n");
+fn isLocalOriginUrl(url: []const u8) bool {
     if (url.len == 0) return false;
     if (std.mem.indexOf(u8, url, "://") != null) return false;
     const colon_idx = std.mem.indexOfScalar(u8, url, ':') orelse return true;
@@ -397,24 +439,23 @@ fn localOriginKeyAlloc(
     io: std.Io,
     dir: std.Io.Dir,
     allocator: std.mem.Allocator,
-    git_common_dir: []const u8,
-    raw_url: []const u8,
+    checkout: []const u8,
+    url: []const u8,
 ) !?[]u8 {
-    const url = std.mem.trim(u8, raw_url, " \t\r\n");
-    const checkout = if (std.mem.eql(u8, std.fs.path.basename(git_common_dir), ".git"))
-        std.fs.path.dirname(git_common_dir) orelse git_common_dir
-    else
-        git_common_dir;
+    const root = try resolveRealPathOpt(io, dir, allocator, checkout);
+    defer if (root) |owned| allocator.free(owned);
     const lexical = if (std.fs.path.isAbsolute(url))
         try std.fs.path.resolveAlloc(allocator, &.{url})
     else
-        try std.fs.path.resolveAlloc(allocator, &.{ checkout, url });
+        try std.fs.path.resolveAlloc(allocator, &.{ root orelse checkout, url });
     defer allocator.free(lexical);
     const real = try resolveRealPathOpt(io, dir, allocator, lexical);
     defer if (real) |owned| allocator.free(owned);
-    var target: []const u8 = std.mem.trimEnd(u8, real orelse lexical, "/");
-    if (std.mem.endsWith(u8, target, ".git")) target = target[0 .. target.len - 4];
-    target = std.mem.trimEnd(u8, target, "/");
+    const path = real orelse lexical;
+    const target = if (std.mem.eql(u8, std.fs.path.basename(path), ".git"))
+        std.fs.path.dirname(path) orelse return null
+    else
+        path;
     if (target.len == 0 or !std.fs.path.isAbsolute(target)) return null;
     return try std.mem.concat(allocator, u8, &.{ local_origin_prefix, target });
 }
@@ -424,8 +465,8 @@ pub fn parseOriginUrlFromConfigAlloc(
     config_bytes: []const u8,
 ) !?[]u8 {
     var in_origin = false;
-    var lines = std.mem.splitScalar(u8, config_bytes, '\n');
-    while (lines.next()) |raw_line| {
+    var remaining = config_bytes;
+    while (nextConfigLine(&remaining)) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0 or line[0] == '#' or line[0] == ';') continue;
         if (line[0] == '[') {
@@ -441,6 +482,30 @@ pub fn parseOriginUrlFromConfigAlloc(
         allocator.free(value);
     }
     return null;
+}
+
+fn nextConfigLine(remaining: *[]const u8) ?[]const u8 {
+    const bytes = remaining.*;
+    if (bytes.len == 0) return null;
+    var quoted = false;
+    var end: usize = 0;
+    while (end < bytes.len) : (end += 1) {
+        switch (bytes[end]) {
+            '\n' => break,
+            '"' => quoted = !quoted,
+            '#', ';' => if (!quoted) {
+                end = std.mem.indexOfScalarPos(u8, bytes, end, '\n') orelse bytes.len;
+                break;
+            },
+            '\\' => if (end + 1 < bytes.len) {
+                end += 1;
+                if (std.mem.startsWith(u8, bytes[end..], "\r\n")) end += 1;
+            },
+            else => {},
+        }
+    }
+    remaining.* = if (end == bytes.len) "" else bytes[end + 1 ..];
+    return bytes[0..end];
 }
 
 fn decodeConfigValueAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
@@ -459,7 +524,14 @@ fn decodeConfigValueAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
         }
         if (!quoted and (byte == '#' or byte == ';')) break;
         const escaped = byte == '\\' and index + 1 < raw.len;
-        if (escaped) index += 1;
+        if (escaped) {
+            index += 1;
+            if (raw[index] == '\n') continue;
+            if (std.mem.startsWith(u8, raw[index..], "\r\n")) {
+                index += 1;
+                continue;
+            }
+        }
         const blank = !quoted and !escaped and (byte == ' ' or byte == '\t');
         if (blank and written == 0) continue;
         decoded[written] = if (escaped) unescapedConfigByte(raw[index]) else byte;
@@ -523,7 +595,7 @@ fn readSmallFileOpt(
     dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     path: []const u8,
-    max_bytes: usize,
+    bytes_max: usize,
 ) !?[]u8 {
     const base = if (std.fs.path.isAbsolute(path)) std.Io.Dir.cwd() else dir;
     const before = base.statFile(io, path, .{ .follow_symlinks = false }) catch |err|
@@ -531,7 +603,7 @@ fn readSmallFileOpt(
             error.Canceled => return err,
             else => return null,
         };
-    if (before.kind != .file or before.size > max_bytes) return null;
+    if (before.kind != .file or before.size > bytes_max) return null;
     const file = discovery.openPinnedFile(io, base, path) catch |err| switch (err) {
         error.Canceled => return err,
         else => return null,
@@ -541,7 +613,7 @@ fn readSmallFileOpt(
         error.Canceled => return err,
         else => return null,
     };
-    if (st.kind != .file or st.size > max_bytes) return null;
+    if (st.kind != .file or st.size > bytes_max) return null;
     const size: usize = @intCast(st.size);
     const buf = try allocator.alloc(u8, size);
     errdefer allocator.free(buf);
@@ -635,6 +707,8 @@ test "origin fallback resolves each checkout independently and honors explicit U
     var matcher = try RepoMatcher.init(io, tmp.dir, allocator, "main", false);
     defer matcher.deinit(allocator);
     try std.testing.expect(matcher.matchesSession("clone/pkg", &.{}, null));
+    try std.testing.expect(matcher.matchesSession("clone/pkg", &.{}, ""));
+    try std.testing.expect(matcher.matchesSession(null, &.{"clone"}, " \t\r\n"));
     try std.testing.expect(!matcher.matchesSession("other", &.{}, null));
     try std.testing.expect(matcher.matchesSession(null, &.{ "other", "clone" }, null));
     try std.testing.expect(!matcher.matchesSession("clone", &.{}, "git@host:team/other"));
@@ -643,6 +717,93 @@ test "origin fallback resolves each checkout independently and honors explicit U
     var fresh = try RepoMatcher.init(io, tmp.dir, allocator, "main", false);
     defer fresh.deinit(allocator);
     try std.testing.expect(!fresh.matchesSession("clone", &.{}, null));
+}
+
+test "recorded and on-disk origins compare across the entire configured URL" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const prefix = "[remote \"origin\"]\nurl = git@HOST:";
+    const path = @as([git_meta_file_bytes_max - prefix.len - ".git\n".len]u8, @splat('a'));
+    const config = prefix ++ path ++ ".git\n";
+    const recorded = "https://host/" ++ path;
+    inline for (.{ "main", "clone" }) |checkout| {
+        try tmp.dir.createDirPath(io, checkout ++ "/.git");
+        try tmp.dir.writeFile(io, .{ .sub_path = checkout ++ "/.git/config", .data = config });
+    }
+    var matcher = try RepoMatcher.init(io, tmp.dir, allocator, "main", false);
+    defer matcher.deinit(allocator);
+    try std.testing.expect(matcher.matchesSession(null, &.{}, recorded));
+    try std.testing.expect(!matcher.matchesSession(null, &.{}, recorded[0 .. recorded.len - 1]));
+    const mutated = recorded[0 .. recorded.len - 1] ++ "b";
+    try std.testing.expect(!matcher.matchesSession(null, &.{}, mutated));
+    try std.testing.expect(matcher.matchesSession("clone", &.{}, null));
+    const cfg = "main/.git/config";
+    try tmp.dir.writeFile(io, .{ .sub_path = cfg, .data = config[0 .. config.len - 1] });
+    var shorter = try RepoMatcher.init(io, tmp.dir, allocator, "main", false);
+    defer shorter.deinit(allocator);
+    try std.testing.expect(shorter.matchesSession(null, &.{}, recorded));
+    try tmp.dir.writeFile(io, .{ .sub_path = cfg, .data = config ++ "\n" });
+    var longer = try RepoMatcher.init(io, tmp.dir, allocator, "main", false);
+    defer longer.deinit(allocator);
+    try std.testing.expect(longer.origin_key == null);
+}
+
+test "stale worktree pointers retain missing roots but reject unrelated checkouts" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "main/.git/worktrees/topic");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main/.git/worktrees/topic/gitdir",
+        .data = "../../../../sibling/.git\n",
+    });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const path = try std.fs.path.join(allocator, &.{ base, "sibling/pkg" });
+    defer allocator.free(path);
+    var missing = try RepoMatcher.init(io, tmp.dir, allocator, "main", false);
+    defer missing.deinit(allocator);
+    try std.testing.expect(missing.matchesPath(path));
+    try tmp.dir.createDirPath(io, "sibling/.git");
+    var reused = try RepoMatcher.init(io, tmp.dir, allocator, "main", false);
+    defer reused.deinit(allocator);
+    try std.testing.expect(!reused.matchesSession(path, &.{}, null));
+    try tmp.dir.deleteDir(io, "sibling/.git");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sibling/.git",
+        .data = "gitdir: ../main/.git/worktrees/topic\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main/.git/worktrees/topic/commondir",
+        .data = "../..\n",
+    });
+    var linked = try RepoMatcher.init(io, tmp.dir, allocator, "main", false);
+    defer linked.deinit(allocator);
+    try std.testing.expect(linked.matchesPath(path));
+}
+
+test "enclosing checkout with separate gitdir includes sibling directories" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "checkout/src");
+    try tmp.dir.createDirPath(io, "checkout/test");
+    try tmp.dir.createDirPath(io, "admin");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "checkout/.git",
+        .data = "gitdir: ../admin\n",
+    });
+    var matcher = try RepoMatcher.init(io, tmp.dir, allocator, "checkout/src", false);
+    defer matcher.deinit(allocator);
+    const sibling = try tmp.dir.realPathFileAlloc(io, "checkout/test", allocator);
+    defer allocator.free(sibling);
+    try std.testing.expect(matcher.matchesPath(sibling));
+    try std.testing.expect(matcher.matchesPath("checkout/test"));
+    try std.testing.expect(!matcher.matchesPath("admin"));
 }
 
 test "linked worktree gitdir is relative to its metadata directory" {
@@ -734,6 +895,11 @@ test "origin URL parsing honors inline comments, quotes, and escapes" {
         .{ "url = \"https://host/a#b;c\" # note", "https://host/a#b;c" },
         .{ "url = \"/srv/my repo \"", "/srv/my repo " },
         .{ "url = /srv/a\\\\b\\\"c", "/srv/a\\b\"c" },
+        .{ "url = git@host:te\\\nam/r.git", "git@host:team/r.git" },
+        .{ "url = \"https://host/\\\r\nr#1.git\"", "https://host/r#1.git" },
+        .{ "url = /a\\\\\nurl = b", "/a\\" },
+        .{ "url = # comment\\\nurl = /b", "/b" },
+        .{ "other = a\\\nurl = /ignored\nurl = /b", "/b" },
         .{ "url = # only a comment", null },
         .{ "# url = https://host/skipped.git", null },
     };
@@ -752,6 +918,41 @@ test "origin URL parsing honors inline comments, quotes, and escapes" {
             try std.testing.expect(url == null);
         }
     }
+}
+
+test "local origin paths preserve bare names and quoted whitespace" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "main/project/.git");
+    try tmp.dir.createDirPath(io, "main/project.git");
+    try tmp.dir.createDirPath(io, "main/ project ");
+    const prefix = "[remote \"origin\"]\nurl = ";
+    inline for (.{
+        .{ "main", "project" },
+        .{ "bare", "../main/project.git" },
+        .{ "child", "../main/project/.git" },
+        .{ "spaces", "\"../main/ project \"" },
+    }) |entry| {
+        try tmp.dir.createDirPath(io, entry[0] ++ "/.git");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = entry[0] ++ "/.git/config",
+            .data = prefix ++ entry[1],
+        });
+    }
+    var plain = try RepoMatcher.init(io, tmp.dir, allocator, "main", false);
+    defer plain.deinit(allocator);
+    try std.testing.expect(!plain.matchesSession("bare", &.{}, null));
+    try std.testing.expect(plain.matchesSession(null, &.{"child"}, null));
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main/.git/config",
+        .data = prefix ++ "\" project \"",
+    });
+    var spaced = try RepoMatcher.init(io, tmp.dir, allocator, "main", false);
+    defer spaced.deinit(allocator);
+    try std.testing.expect(!spaced.matchesSession("child", &.{}, null));
+    try std.testing.expect(spaced.matchesSession("spaces", &.{}, null));
 }
 
 test "local origins resolve per checkout and match one bare repository by any spelling" {

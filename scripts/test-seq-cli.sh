@@ -6,6 +6,12 @@ binary=$1
 unset CLAUDE_CODE_SESSION_ID CODEX_THREAD_ID PI_SESSION_ID PI_SESSION_FILE
 unset PI_CODING_AGENT_SESSION_DIR PI_CODING_AGENT_DIR
 unset ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_APP_DATA_DIR ANTIGRAVITY_AGENT
+unset CODEX_HOME CLAUDE_CONFIG_DIR
+temp_base=$(cd "${TMPDIR:-/tmp}" && pwd -P)
+cache_dir=$(mktemp -d "$temp_base/seq-v1-smoke.XXXXXX")
+trap 'test -n "${cache_dir:-}" && rm -rf -- "$cache_dir"' EXIT
+export HOME="$cache_dir/home" SEQ_CACHE_DIR="$cache_dir/cache"
+mkdir -p "$HOME"
 bash scripts/test-seq-observation-contract.sh "$binary"
 message_definition=apps/seq/src/v1/fixtures/message-observation.json
 external_definition=apps/seq/src/v1/fixtures/external-observation.json
@@ -16,10 +22,6 @@ rollout=apps/seq/src/v1/fixtures/rollout.jsonl
 opencode_history=apps/seq/src/v1/fixtures/opencode/prompt-history.jsonl
 pi_session=apps/seq/src/v1/fixtures/pi/session.jsonl
 nested_outputs=libs/trace_core/testdata/nested_tool_outputs.jsonl
-temp_base=$(cd "${TMPDIR:-/tmp}" && pwd -P)
-cache_dir=$(mktemp -d "$temp_base/seq-v1-smoke.XXXXXX")
-trap 'test -n "${cache_dir:-}" && rm -rf -- "$cache_dir"' EXIT
-export SEQ_CACHE_DIR="$cache_dir/cache"
 fixture_root="$cache_dir/fixture-root"
 cp -R apps/seq/src/v1/fixtures "$fixture_root"
 rm -rf -- "$fixture_root/claude" "$fixture_root/antigravity"
@@ -781,6 +783,26 @@ find_output=$("$binary" find-session \
   --session-id fixture-session \
   --format json)
 grep -Fq '"session_id":"fixture-session"' <<<"$find_output"
+
+slash_root="$cache_dir/slash-commands"
+mkdir -p "$slash_root"
+review='<command-name>/review</command-name><command-args>Check auth handling</command-args>'
+cost='<command-name>/cost</command-name><command-args></command-args>'
+jq -nc --arg review "$review" --arg cost "$cost" '
+  def prompt($id; $parent; $text):
+    {type:"user", sessionId:"slash", uuid:$id, parentUuid:$parent, turnOrigin:"user",
+     message:{role:"user", content:$text}};
+  prompt("review"; null; $review), prompt("cost"; "review"; $cost),
+  {type:"assistant", uuid:"done", sessionId:"slash", parentUuid:"cost",
+   message:{role:"assistant", id:"m", content:[{type:"text", text:"Done"}],
+            stop_reason:"end_turn"}}' >"$slash_root/commands.jsonl"
+slash_result=$("$binary" find-session --root "$slash_root" --prompt "Check auth handling")
+jq -e --arg review "$review" 'length == 1 and .[0].first_user_prompt == $review and
+  .[0].last_user_prompt == $review' <<<"$slash_result" >/dev/null
+slash_status=$("$binary" index status --root "$slash_root")
+jq -e '.files == 1 and .indexed == 1 and .reused == 1 and .parsed == 0' \
+  <<<"$slash_status" >/dev/null
+test "$("$binary" find-session --root "$slash_root" --prompt /cost)" = '[]'
 
 datasets_output=$("$binary" datasets --format json)
 grep -Fq '"dataset":"structured_values"' <<<"$datasets_output"

@@ -33,7 +33,9 @@ pub const Selection = struct {
         for (self.brain_roots) |brain| {
             if (!std.unicode.utf8ValidateSlice(brain)) return error.ObservationSelectionNotUtf8;
         }
-        inline for (.{ "path", "root", "archive_root", "session_id", "repo" }) |field| {
+        inline for (.{
+            "path", "root", "archive_root", "session_id", "repo", "excluded_pi_path",
+        }) |field| {
             if (@field(self, field)) |value| {
                 if (!std.unicode.utf8ValidateSlice(value)) {
                     return error.ObservationSelectionNotUtf8;
@@ -850,7 +852,8 @@ test "selection binds source roots and active exclusions even with an unchanged 
 
 test "selection text must be UTF-8 before any corpus is read" {
     try (Selection{ .path = "/sessions/one.jsonl", .root = "/sessions" }).validateText();
-    inline for (.{ "path", "root", "archive_root", "session_id", "repo" }) |field| {
+    const fields = .{ "path", "root", "archive_root", "session_id", "repo", "excluded_pi_path" };
+    inline for (fields) |field| {
         var selection = Selection{};
         @field(selection, field) = "/caf\xe9";
         try std.testing.expectError(error.ObservationSelectionNotUtf8, selection.validateText());

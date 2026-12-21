@@ -1501,10 +1501,11 @@ fn resolveGraphPaths(
     }
     const allow_agy = args.selectors.root == null and
         (args.selectors.source == null or args.selectors.source == .antigravity);
+    const selection = graphSessionSelection(args.selectors, .corpus, false);
     if (args.selectors.path) |path| {
         std.debug.assert(std.fs.path.isAbsolute(path));
         try args.selection().validateText();
-        if (allow_agy) {
+        if (allow_agy and selection.acceptsPath(path)) {
             if (try resolveAntigravitySelectedFamily(
                 allocator,
                 io,
@@ -1533,6 +1534,7 @@ fn resolveGraphPaths(
     if (args.selectors.root == null) {
         seq.native.freePaths(allocator, &paths);
         paths = .empty;
+        if (!selection.acceptsPath(selected_path)) return paths;
         const family = try seq.native.claudeFamilyPathsAlloc(
             allocator,
             io,
@@ -1991,6 +1993,7 @@ const streaming_retained_byte_bound: usize = 1536 * 1024 * 1024;
 
 const DiscoveredSessions = struct {
     items: []DiscoveredSession,
+    admission: seq.trace_adapter.Admission = .{},
     initialized_count: usize = 0,
     indices: std.StringHashMap(usize),
     identity_bytes: usize = 0,
@@ -2001,21 +2004,34 @@ const DiscoveredSessions = struct {
         io: std.Io,
         dir: std.Io.Dir,
         allocator: std.mem.Allocator,
-        paths: []const []const u8,
+        paths: *std.ArrayList([]u8),
         args: *const ObserveArgs,
-        admission: *const seq.trace_adapter.Admission,
     ) !DiscoveredSessions {
+        if (args.selectors.exclude_current) {
+            const selection = graphSessionSelection(args.selectors, .corpus, false);
+            var retained: usize = 0;
+            for (paths.items) |path| {
+                if (!selection.acceptsPath(path)) {
+                    allocator.free(path);
+                    continue;
+                }
+                paths.items[retained] = path;
+                retained += 1;
+            }
+            paths.items.len = retained;
+        }
         var options = args.freshnessOptions();
-        options.admission = admission;
         options.bind_antigravity_seed = args.selectors.path != null or
             args.selectors.session_id != null;
         var result: DiscoveredSessions = .{
-            .items = try allocator.alloc(DiscoveredSession, paths.len),
+            .items = try allocator.alloc(DiscoveredSession, paths.items.len),
             .indices = .init(allocator),
         };
         errdefer result.deinit(allocator);
+        result.admission = try seq.trace_adapter.Admission.initAlloc(allocator, paths.items);
+        options.admission = &result.admission;
         options.antigravity_ancestor_opened = &result.extra_opened;
-        for (paths, result.items, 0..) |path, *item, index| {
+        for (paths.items, result.items, 0..) |path, *item, index| {
             item.* = .{
                 .path_index = index,
                 .identity = try seq.trace_adapter.discoverSessionIdentity(
@@ -2043,16 +2059,14 @@ const DiscoveredSessions = struct {
         self: *DiscoveredSessions,
         graph: *const GraphObservationContext,
         paths: []const []const u8,
-        admission: *const seq.trace_adapter.Admission,
     ) !void {
         const repo = graph.args.selectors.repo orelse return;
         const bound = graph.plans.definition_plan.bounds.max_input_bytes;
         for (self.items) |*item| {
             if (item.identity.source != .antigravity) continue;
             if (!item.included() or item.identity.cwd_known) continue;
-            var options = graph.args.traceOptions(bound);
+            var options = graph.traceOptions(bound);
             options.antigravity_ancestor_opened = &self.extra_opened;
-            options.admission = admission;
             if (item.identity.claude_discovery) |*facts| options.claude_discovery = facts;
             if (item.identity.antigravity_discovery) |*facts| options.antigravity_discovery = facts;
             const resolved = try seq.trace_adapter.resolveSessionRepoMatch(
@@ -2083,6 +2097,7 @@ const DiscoveredSessions = struct {
     }
 
     fn deinit(self: *DiscoveredSessions, allocator: std.mem.Allocator) void {
+        self.admission.deinit(allocator);
         self.indices.deinit();
         for (self.items[0..self.initialized_count]) |*item| item.identity.deinit(allocator);
         allocator.free(self.items);
@@ -2560,12 +2575,10 @@ fn executeStreamingGraphObservation(
     var family = seq.native.DiscoveryReads{};
     var paths = try resolveGraphPaths(allocator, io, dir, args, false, &family, &graph);
     defer seq.native.freePaths(allocator, &paths);
-    var admission = try seq.trace_adapter.Admission.initAlloc(allocator, paths.items);
-    defer admission.deinit(allocator);
-    graph.admission = &admission;
-    var discovered = try DiscoveredSessions.init(io, dir, allocator, paths.items, args, &admission);
+    var discovered = try DiscoveredSessions.init(io, dir, allocator, &paths, args);
     defer discovered.deinit(allocator);
-    try discovered.resolveUnknownRepoMatches(&graph, paths.items, &admission);
+    graph.admission = &discovered.admission;
+    try discovered.resolveUnknownRepoMatches(&graph, paths.items);
     var session_seed = [_]seq.relation_graph.ScanInput{
         try buildSessionSeed(&graph, schedule, &discovered, paths.items),
     };
@@ -4211,6 +4224,10 @@ fn isHostSequenceOperand(raw: []const u8) bool {
     return std.ascii.isDigit(raw[offset]) or raw[offset] == '.';
 }
 
+test "native cache version matches the shipped seq version" {
+    try std.testing.expectEqualStrings(Version, (seq.native.Options{}).seq_version);
+}
+
 test "final command surface contains no skill or artifact commands" {
     try std.testing.expect(
         std.mem.indexOf(u8, Help, "skill-decision-audit") == null,
@@ -5368,6 +5385,94 @@ test "an excluded PI_SESSION_FILE is skipped before any of its bytes are read" {
     try std.testing.expectEqual(@as(usize, 0), exec.discovery_bytes_read);
     try std.testing.expectEqual(@as(usize, 1), exec.files_opened);
     try std.testing.expectEqual(@as(usize, 1), exec.corpus_sessions);
+}
+
+test "streaming lineage never opens current Pi paths or canonical rollouts for discovery" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const current = "019f9cf9-37b3-7692-9bd6-f479dc16e385";
+    const rollout = "corpus/rollout-2026-07-25T22-50-06-" ++ current ++ ".jsonl";
+    const workflow = "corpus/" ++ current ++ "/subagents/workflows/wf_1";
+    const pi = workflow ++ "/journal.jsonl";
+    try tmp.dir.createDirPath(io, workflow);
+    try tmp.dir.writeFile(io, .{ .sub_path = pi, .data = "{\"type\":\"launched\"}\n" });
+    for ([_][]const u8{ rollout, rollout ++ ".zst" }) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "invalid transcript" });
+        try tmp.dir.setFilePermissions(io, path, .fromMode(0), .{});
+    }
+    const renamed = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"" ++ current ++ "\"}}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "corpus/renamed.jsonl", .data = renamed });
+    const retained = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"retained\"}}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "corpus/z.jsonl", .data = retained });
+    try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = phase0_lineage_repo_def });
+    const root = try tmp.dir.realPathFileAlloc(io, "corpus", allocator);
+    defer allocator.free(root);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("CODEX_THREAD_ID", current);
+    try env.put("PI_SESSION_FILE", pi);
+    var plans = try loadDefinition(io, tmp.dir, allocator, &env, "def.json", .{});
+    defer plans.deinit(allocator);
+    const schedule = (try seq.relation_graph.streamingLineagePlan(
+        allocator,
+        &plans.definition_plan,
+        &plans.native_plan,
+        "rows",
+    )).?;
+    var args = testObservation(.{ .root = root, .environment = &env, .exclude_current = true });
+    const excluded = (try seq.native.excludedPiPathAlloc(allocator, args.selectors, io, tmp.dir)).?;
+    defer allocator.free(excluded);
+    args.selectors.excluded_pi_path = excluded;
+    var run = try executeStreamingGraphObservation(
+        io,
+        tmp.dir,
+        allocator,
+        &args,
+        &plans,
+        &empty_test_bindings,
+        schedule,
+    );
+    defer run.deinit(allocator);
+    try std.testing.expectEqual(1, run.corpus_sessions);
+    try std.testing.expectEqual(3, run.files_opened);
+    try std.testing.expectEqual(2, run.discovery_files_opened);
+    try std.testing.expectEqual(renamed.len + retained.len, run.discovery_bytes_read);
+    try std.testing.expectEqual(renamed.len + 2 * retained.len, run.bytes_read);
+    try std.testing.expectEqual(0, run.claude_limitations.workflow_journals_excluded);
+}
+
+test "excluded explicit paths never trigger lineage family probes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", root);
+    const id = "019f9cf9-37b3-7692-9bd6-f479dc16e385";
+    const logs = "brain/" ++ id ++ "/.system_generated/logs";
+    try tmp.dir.createDirPath(io, logs);
+    for ([_][]const u8{ id ++ ".jsonl", logs ++ "/transcript_full.jsonl" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{}\n" });
+        const path = try std.fs.path.join(allocator, &.{ root, name });
+        defer allocator.free(path);
+        const args = testObservation(.{
+            .path = path,
+            .environment = &env,
+            .exclude_current = true,
+            .excluded_pi_path = path,
+        });
+        var reads = seq.native.DiscoveryReads{};
+        var paths = try resolveGraphPaths(allocator, io, tmp.dir, &args, false, &reads, null);
+        defer seq.native.freePaths(allocator, &paths);
+        try std.testing.expectEqual(0, reads.opened);
+        try std.testing.expectEqual(0, reads.bytes);
+        try std.testing.expectEqual(0, paths.items.len);
+    }
 }
 
 fn writeAntigravityRepoLineageFixture(

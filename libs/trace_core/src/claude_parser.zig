@@ -41,7 +41,7 @@ const re_query_prefixes = [_][]const u8{
     "[structured-output-enforce]",
 };
 
-const visible_origins = [_][]const u8{ "human", "sdk", "peer" };
+const visible_origins = [_][]const u8{ "human", "user", "sdk", "peer" };
 
 pub fn signature(root: std.json.ObjectMap, line_number: usize) Signature {
     if (line_number == 1 and isPiHeader(root)) return .pi;
@@ -320,10 +320,8 @@ pub const Record = struct {
     }
 
     fn humanPrompt(self: Record) ?[]const u8 {
-        if (self.origin != null and !eql(self.origin, "human")) return null;
-        const text = std.mem.trimStart(u8, self.text orelse return null, " \t\r\n");
-        if (isCommandWrapperText(text)) return null;
-        return text;
+        if (eql(self.origin, "peer")) return null;
+        return self.visibleMessage();
     }
 
     fn visibleMessage(self: Record) ?[]const u8 {
@@ -334,19 +332,17 @@ pub const Record = struct {
     }
 };
 
-const command_wrapper_tags = [_][]const u8{
-    "<command-name>",
-    "<command-message>",
-    "<local-command-stdout>",
-    "<local-command-caveat>",
-};
-
 fn isCommandWrapperText(text: []const u8) bool {
     const body = std.mem.trimStart(u8, text, " \t\r\n");
-    for (command_wrapper_tags) |tag| {
-        if (std.mem.startsWith(u8, body, tag)) return true;
-    }
-    return false;
+    if (std.mem.startsWith(u8, body, "<local-command-stdout>") or
+        std.mem.startsWith(u8, body, "<local-command-caveat>")) return true;
+    if (!std.mem.startsWith(u8, body, "<command-name>") and
+        !std.mem.startsWith(u8, body, "<command-message>")) return false;
+    const tag = "<command-args>";
+    const start = std.mem.indexOf(u8, body, tag) orelse return true;
+    const args = body[start + tag.len ..];
+    const end = std.mem.indexOf(u8, args, "</command-args>") orelse return true;
+    return std.mem.trim(u8, args[0..end], " \t\r\n").len == 0;
 }
 
 pub const Extractor = struct {
@@ -2135,6 +2131,58 @@ test "Claude prompt excerpts use only modeled human openings in full and summary
         try std.testing.expectEqualStrings("Last", trace.session.last_user_prompt.?);
         try std.testing.expect(!trace.session.has_non_linear_branches);
     }
+}
+
+test "Claude user and sdk origins populate visible messages and prompt excerpts" {
+    const allocator = std.testing.allocator;
+    const raw = "{\"type\":\"user\",\"uuid\":\"u\",\"sessionId\":\"s\"," ++
+        "\"turnOrigin\":\"user\",\"message\":{\"content\":\"User request\"}}\n" ++
+        "{\"type\":\"user\",\"uuid\":\"v\",\"parentUuid\":\"u\",\"sessionId\":\"s\"," ++
+        "\"turnOrigin\":\"sdk\",\"message\":{\"content\":\"SDK request\"}}\n" ++
+        "{\"type\":\"user\",\"uuid\":\"w\",\"parentUuid\":\"v\",\"sessionId\":\"s\"," ++
+        "\"turnOrigin\":\"peer\",\"message\":{\"content\":\"Peer request\"}}\n";
+    const parse = core.parseSessionTraceBytes;
+    var trace = try parse(std.testing.io, allocator, "s.jsonl", raw, 0, .{});
+    defer trace.deinit(allocator);
+    try std.testing.expectEqualStrings("User request", trace.session.first_user_prompt.?);
+    try std.testing.expectEqualStrings("SDK request", trace.session.last_user_prompt.?);
+    try std.testing.expectEqual(3, trace.turns.items.len);
+    const texts = [_][]const u8{ "User request", "SDK request", "Peer request" };
+    for (trace.turns.items, texts) |turn, text| {
+        try std.testing.expectEqualStrings(text, turn.user_message.?);
+        try std.testing.expectEqualStrings(text, turn.user_preview.?);
+    }
+}
+
+test "Claude slash command instructions survive while local commands stay hidden" {
+    const allocator = std.testing.allocator;
+    const review = "<command-name>/review</command-name>" ++
+        "<command-args>Check auth handling</command-args>";
+    const raw = "{\"type\":\"user\",\"uuid\":\"u\",\"sessionId\":\"s\"," ++
+        "\"turnOrigin\":\"human\",\"message\":{\"content\":\"" ++ review ++ "\"}}\n" ++
+        "{\"type\":\"user\",\"uuid\":\"v\",\"parentUuid\":\"u\",\"sessionId\":\"s\"," ++
+        "\"turnOrigin\":\"human\",\"message\":{\"content\":\"<command-name>/cost</command-name>" ++
+        "<command-args></command-args>\"}}\n";
+    inline for (.{ core.parseSessionTraceReader, core.parseSessionSummaryTraceReader }) |parse| {
+        var reader = std.Io.Reader.fixed(raw);
+        var trace = try parse(std.testing.io, allocator, "s.jsonl", &reader, 0, .{});
+        defer trace.deinit(allocator);
+        try std.testing.expectEqualStrings(review, trace.session.first_user_prompt.?);
+        try std.testing.expectEqualStrings(review, trace.session.last_user_prompt.?);
+        if (parse == core.parseSessionTraceReader) {
+            try std.testing.expectEqual(2, trace.turns.items.len);
+            try std.testing.expectEqualStrings(review, trace.turns.items[0].user_message.?);
+            try std.testing.expectEqualStrings(review, trace.turns.items[0].user_preview.?);
+            try std.testing.expect(trace.turns.items[1].user_message == null);
+            try std.testing.expect(trace.turns.items[1].user_preview == null);
+        }
+    }
+    const message = "<command-message>review</command-message><command-args>";
+    try std.testing.expect(!isCommandWrapperText(message ++ " x </command-args>"));
+    try std.testing.expect(isCommandWrapperText(message ++ " \t\n </command-args>"));
+    try std.testing.expect(isCommandWrapperText(message ++ "unclosed"));
+    try std.testing.expect(isCommandWrapperText("<local-command-stdout>" ++ review));
+    try std.testing.expect(isCommandWrapperText("<local-command-caveat>" ++ review));
 }
 
 test "Claude command wrappers never populate turn messages or prompt excerpts" {

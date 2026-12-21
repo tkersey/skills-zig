@@ -1,17 +1,18 @@
 const std = @import("std");
 const claude_parser = @import("claude_parser.zig");
+const discovery = @import("antigravity_discovery.zig");
 
-pub const max_page_size: usize = 65536;
-pub const min_page_size: usize = 512;
-pub const max_pages_visited: usize = 8192;
-pub const max_btree_depth: u8 = 32;
-pub const max_overflow_pages: usize = 256;
-pub const max_record_bytes: usize = 1024 * 1024;
-pub const max_wal_frames: usize = 65536;
-pub const max_rows: usize = 250_000;
-pub const max_retries: usize = 3;
-pub const max_text_field_bytes: usize = 64 * 1024;
-pub const max_workspaces_per_row: usize = 32;
+pub const page_size_bytes_max: u32 = 65536;
+pub const page_size_bytes_min: u32 = 512;
+pub const pages_visited_max: u32 = 8192;
+pub const btree_depth_max: u8 = 32;
+pub const overflow_pages_max: u32 = 256;
+pub const record_bytes_max: u32 = 1024 * 1024;
+pub const wal_frames_max: u32 = 65536;
+pub const rows_max: u32 = 250_000;
+pub const retries_max: u32 = 3;
+pub const text_field_bytes_max: u32 = 64 * 1024;
+pub const workspaces_per_row_max: u32 = 32;
 
 const sqlite_magic = "SQLite format 3\x00";
 const wal_magic_le: u32 = 0x377f0682;
@@ -32,6 +33,7 @@ pub const Error = error{
 pub const SummaryRow = struct {
     conversation_id: []u8,
     workspace_uris: []u8,
+    workspaces_incomplete: bool = false,
     title: ?[]u8 = null,
     preview: ?[]u8 = null,
 
@@ -101,15 +103,33 @@ pub const SnapshotPaths = struct {
     db: []const u8,
     wal: []const u8,
     journal: []const u8,
+    opened: ?*usize = null,
 
-    fn journalIsHot(self: SnapshotPaths, io: std.Io) !bool {
-        const options: std.Io.Dir.StatFileOptions = .{ .follow_symlinks = false };
-        const stat = self.dir.statFile(io, self.journal, options) catch |err| switch (err) {
-            error.FileNotFound => return false,
+    fn journalIsHot(self: SnapshotPaths, pr: *const PageReader) !bool {
+        const journal = discovery.openPinnedFile(pr.io, self.dir, self.journal) catch |err|
+            switch (err) {
+                error.FileNotFound => return false,
+                error.Canceled => return err,
+                else => return true,
+            };
+        defer journal.close(pr.io);
+        if (self.opened) |opened| {
+            opened.* = std.math.add(usize, opened.*, 1) catch
+                return error.ObservationMetricOverflow;
+        }
+        const stat = journal.stat(pr.io) catch |err| switch (err) {
             error.Canceled => return err,
             else => return true,
         };
-        return stat.kind != .file or stat.size > 0;
+        if (stat.kind != .file) return true;
+        if (stat.size == 0) return false;
+        var header: [28]u8 = undefined;
+        if (stat.size < header.len) return true;
+        pr.readExact(journal, &header, 0) catch |err| switch (err) {
+            error.Canceled, error.SqliteBoundsExceeded => return err,
+            else => return true,
+        };
+        return !std.mem.allEqual(u8, &header, 0);
     }
 
     fn unchanged(
@@ -168,7 +188,7 @@ const PageReader = struct {
         if (page_no == 0 or page_no > self.effectivePageCount()) {
             return error.InvalidSqliteData;
         }
-        if (self.pages_visited >= max_pages_visited) return error.SqliteBoundsExceeded;
+        if (self.pages_visited >= pages_visited_max) return error.SqliteBoundsExceeded;
         if (out.len < self.header.page_size) return error.InvalidSqliteData;
         const buf = out[0..self.header.page_size];
         self.pages_visited += 1;
@@ -215,7 +235,7 @@ const PageReader = struct {
         const write_version = self.db_header[18];
         const read_version = self.db_header[19];
         if (write_version == wal_file_format and read_version == wal_file_format) return false;
-        return paths.journalIsHot(self.io);
+        return paths.journalIsHot(self);
     }
 };
 
@@ -242,7 +262,7 @@ pub fn readConversationSummaries(
         .journal = journal_path,
     };
     var total_bytes: usize = 0;
-    for (0..max_retries) |_| {
+    for (0..retries_max) |_| {
         return readSummariesOnce(
             io,
             allocator,
@@ -302,7 +322,7 @@ fn parseDbHeader(buf: *const [100]u8, file_size: u64) Error!DbHeader {
     if (!std.mem.eql(u8, buf[0..16], sqlite_magic)) return error.InvalidSqliteHeader;
     const raw_ps = readU16Be(buf[16..18]);
     const page_size: usize = if (raw_ps == 1) 65536 else raw_ps;
-    if (page_size < min_page_size or page_size > max_page_size or
+    if (page_size < page_size_bytes_min or page_size > page_size_bytes_max or
         !std.math.isPowerOfTwo(page_size))
     {
         return error.InvalidSqliteHeader;
@@ -366,7 +386,7 @@ fn walkWalFrames(
     var s0 = init_s0;
     var s1 = init_s1;
     var frame_idx: usize = 0;
-    while (frame_idx <= max_wal_frames) : (frame_idx += 1) {
+    while (frame_idx <= wal_frames_max) : (frame_idx += 1) {
         const off = 32 + @as(u64, frame_idx) * frame_bytes;
         if (off + frame_bytes > wal_size) break;
         var fh: [24]u8 = undefined;
@@ -378,7 +398,7 @@ fn walkWalFrames(
         walChecksum(out.endian, &next_s0, &next_s1, fh[0..8]);
         walChecksum(out.endian, &next_s0, &next_s1, page_buf);
         if (next_s0 != readU32Be(fh[16..20]) or next_s1 != readU32Be(fh[20..24])) break;
-        if (frame_idx == max_wal_frames) return error.SqliteBoundsExceeded;
+        if (frame_idx == wal_frames_max) return error.SqliteBoundsExceeded;
         s0 = next_s0;
         s1 = next_s1;
         const page_no = readU32Be(fh[0..4]);
@@ -548,12 +568,16 @@ fn scanSummaryLeaf(
         return error.InvalidSqliteData;
     }
     for (0..cell_count) |i| {
-        if (rows.count() >= max_rows) return error.SqliteBoundsExceeded;
+        try checkSummaryRowCount(rows.count() + 1);
         const ptr_off = ptr_base + i * 2;
         const cell_off = readU16Be(page[ptr_off .. ptr_off + 2]);
         const rec = try readLeafCellPayload(pr, page, cell_off, payload_buf);
         try decodeSummaryRow(pr.allocator, rec, layout, rows);
     }
+}
+
+fn checkSummaryRowCount(count: usize) Error!void {
+    if (count > rows_max) return error.SqliteBoundsExceeded;
 }
 
 fn decodeSummaryRow(
@@ -587,13 +611,12 @@ fn decodeSummaryRow(
         .text => |t| t,
         else => "",
     };
-    if (ws.len > max_text_field_bytes) return;
     var title_slice: ?[]const u8 = null;
     var preview_slice: ?[]const u8 = null;
     var idx: usize = 2;
     if (layout.title != null) {
         if (vals[idx] == .text and vals[idx].text.len > 0 and
-            vals[idx].text.len <= max_text_field_bytes and
+            vals[idx].text.len <= text_field_bytes_max and
             std.unicode.utf8ValidateSlice(vals[idx].text))
         {
             title_slice = vals[idx].text;
@@ -602,7 +625,7 @@ fn decodeSummaryRow(
     }
     if (layout.preview != null) {
         if (vals[idx] == .text and vals[idx].text.len > 0 and
-            vals[idx].text.len <= max_text_field_bytes and
+            vals[idx].text.len <= text_field_bytes_max and
             std.unicode.utf8ValidateSlice(vals[idx].text))
         {
             preview_slice = vals[idx].text;
@@ -621,7 +644,7 @@ fn storeSummaryRow(
 ) !void {
     const conversation_id = try allocator.dupe(u8, cid);
     errdefer allocator.free(conversation_id);
-    const workspace_uris = try allocator.dupe(u8, ws);
+    const workspace_uris = try allocator.dupe(u8, ws[0..@min(ws.len, text_field_bytes_max)]);
     errdefer allocator.free(workspace_uris);
     const title = if (title_slice) |t| try allocator.dupe(u8, t) else null;
     errdefer if (title) |t| allocator.free(t);
@@ -635,6 +658,7 @@ fn storeSummaryRow(
     gop.value_ptr.* = .{
         .conversation_id = conversation_id,
         .workspace_uris = workspace_uris,
+        .workspaces_incomplete = ws.len > text_field_bytes_max,
         .title = title,
         .preview = preview,
     };
@@ -648,7 +672,7 @@ fn pushInteriorChildren(
     depth: u8,
     stack: *std.ArrayList(StackItem),
 ) !void {
-    if (depth >= max_btree_depth) return error.SqliteBoundsExceeded;
+    if (depth >= btree_depth_max) return error.SqliteBoundsExceeded;
     if (hdr_off + 12 > usable_size) return error.InvalidSqliteData;
     const cell_count = readU16Be(page[hdr_off + 3 .. hdr_off + 5]);
     const right_child = readU32Be(page[hdr_off + 8 .. hdr_off + 12]);
@@ -678,18 +702,18 @@ fn readLeafCellPayload(
     var pos: usize = cell_off;
     if (pos >= usable) return error.InvalidSqliteData;
     const payload_size_u64 = try readVarint(page[0..usable], &pos);
-    _ = try readVarint(page[0..usable], &pos); // rowid
+    _ = try readVarint(page[0..usable], &pos);
     const payload_size = std.math.cast(usize, payload_size_u64) orelse
         return error.SqliteBoundsExceeded;
-    if (payload_size > max_record_bytes) return error.SqliteBoundsExceeded;
-    const max_local = usable - 35;
-    if (payload_size <= max_local) {
+    if (payload_size > record_bytes_max) return error.SqliteBoundsExceeded;
+    const local_bytes_max = usable - 35;
+    if (payload_size <= local_bytes_max) {
         if (pos + payload_size > usable) return error.InvalidSqliteData;
         return page[pos .. pos + payload_size];
     }
-    const min_local = ((usable - 12) * 32) / 255 - 23;
-    const k = min_local + ((payload_size - min_local) % (usable - 4));
-    const local_len = if (k <= max_local) k else min_local;
+    const local_bytes_min = ((usable - 12) * 32) / 255 - 23;
+    const k = local_bytes_min + ((payload_size - local_bytes_min) % (usable - 4));
+    const local_len = if (k <= local_bytes_max) k else local_bytes_min;
     if (pos + local_len + 4 > usable) return error.InvalidSqliteData;
     overflow_buf.clearRetainingCapacity();
     try overflow_buf.ensureTotalCapacity(pr.allocator, payload_size);
@@ -713,7 +737,7 @@ fn readOverflowChain(
     var steps: usize = 0;
     while (out.items.len < payload_size) {
         if (cur == 0) return error.InvalidSqliteData;
-        if (steps >= max_overflow_pages) return error.SqliteBoundsExceeded;
+        if (steps >= overflow_pages_max) return error.SqliteBoundsExceeded;
         if ((try seen.getOrPut(pr.allocator, cur)).found_existing) {
             return error.InvalidSqliteData;
         }
@@ -850,8 +874,7 @@ pub fn parseSummaryColumns(sql: []const u8) Error!ColumnLayout {
         }
         const part = std.mem.trim(u8, body[start..i], " \t\r\n");
         start = i + 1;
-        if (part.len == 0) continue;
-        const ident = parseFirstSqlIdent(part) orelse continue;
+        const ident = parseFirstSqlIdent(part) orelse return error.SqliteSchemaUnsupported;
         if (!ident.quoted and isTableConstraintKeyword(ident.name)) continue;
         if (columnIsGenerated(part[ident.end..])) return error.SqliteSchemaUnsupported;
         if (std.ascii.eqlIgnoreCase(ident.name, "conversation_id")) conv_id = col_idx;
@@ -889,7 +912,7 @@ fn columnIsGenerated(definition: []const u8) bool {
 }
 
 fn isSqlWordByte(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '_';
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '$' or c >= 0x80;
 }
 
 fn parseFirstSqlIdent(s: []const u8) ?SqlIdent {
@@ -902,11 +925,8 @@ fn parseFirstSqlIdent(s: []const u8) ?SqlIdent {
     if (i >= s.len) return null;
     const c = s[i];
     if (c == '`' or c == '"' or c == '\'' or c == '[') {
-        const close: u8 = if (c == '[') ']' else c;
         const start = i + 1;
-        i += 1;
-        while (i < s.len and s[i] != close) : (i += 1) {}
-        if (i >= s.len) return null;
+        if (!skipSqlQuotedOrComment(s, &i) or i >= s.len) return null;
         return .{ .name = s[start..i], .quoted = true, .end = i + 1 };
     }
     const start = i;
@@ -987,8 +1007,6 @@ fn readU32Be(b: []const u8) u32 {
 fn readU32(endian: std.builtin.Endian, b: []const u8) u32 {
     return std.mem.readInt(u32, b[0..4], endian);
 }
-
-// ---------- Synthetic SQLite3 + WAL builder & tests ----------
 
 fn encodeVarint(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u64) !void {
     var tmp: [9]u8 = undefined;
@@ -1098,24 +1116,6 @@ pub fn buildTestSummaryDbAlloc(
     title: ?[]const u8,
     preview: ?[]const u8,
 ) ![]u8 {
-    const ps: usize = 4096;
-    const db = try allocator.alloc(u8, ps * 2);
-    errdefer allocator.free(db);
-    @memset(db, 0);
-    initTestDbHeader(db[0..ps], ps, 2);
-    const schema_sql =
-        "CREATE TABLE conversation_summaries (" ++
-        "conversation_id TEXT PRIMARY KEY, workspace_uris TEXT NOT NULL, " ++
-        "title TEXT, preview TEXT)";
-    const s_rec = try buildRecord(allocator, &.{
-        .{ .text = "table" },
-        .{ .text = "conversation_summaries" },
-        .{ .text = "conversation_summaries" },
-        .{ .int = 2 },
-        .{ .text = schema_sql },
-    });
-    defer allocator.free(s_rec);
-    try writeLeafPage(allocator, db[0..ps], 100, &.{s_rec});
     const d_rec = try buildRecord(allocator, &.{
         .{ .text = conv_id },
         .{ .text = workspace_uris_json },
@@ -1123,8 +1123,7 @@ pub fn buildTestSummaryDbAlloc(
         if (preview) |p| .{ .text = p } else .null_val,
     });
     defer allocator.free(d_rec);
-    try writeLeafPage(allocator, db[ps .. ps * 2], 0, &.{d_rec});
-    return db;
+    return buildSingleRowDbAlloc(allocator, 4096, d_rec);
 }
 
 fn initTestDbHeader(page1: []u8, page_size: u16, page_count: u32) void {
@@ -1144,10 +1143,10 @@ fn initTestDbHeader(page1: []u8, page_size: u16, page_count: u32) void {
 const test_wal_salt1: u32 = 0x12345678;
 const test_wal_salt2: u32 = 0x9abcdef0;
 
-fn testWalHeader(page_size: usize, s0: *u32, s1: *u32) [32]u8 {
+fn testWalHeader(page_size: usize, version: u32, s0: *u32, s1: *u32) [32]u8 {
     var wh: [32]u8 = @splat(0);
     std.mem.writeInt(u32, wh[0..4], wal_magic_le, .big);
-    std.mem.writeInt(u32, wh[4..8], wal_format_version, .big);
+    std.mem.writeInt(u32, wh[4..8], version, .big);
     std.mem.writeInt(u32, wh[8..12], @intCast(page_size), .big);
     std.mem.writeInt(u32, wh[16..20], test_wal_salt1, .big);
     std.mem.writeInt(u32, wh[20..24], test_wal_salt2, .big);
@@ -1192,6 +1191,29 @@ test "parseSummaryColumns counts commented columns and skips commented constrain
     try std.testing.expectEqual(4, cols.workspace_uris);
 }
 
+test "parseSummaryColumns keeps physical positions through extended and escaped identifiers" {
+    const sql = "CREATE TABLE t (备注 TEXT, conversation_id TEXT, title TEXT, " ++
+        "title$extra TEXT, \"title\"\"copy\" TEXT, [preview] TEXT, " ++
+        "`preview``copy` TEXT, workspace_uris TEXT)";
+    const cols = try parseSummaryColumns(sql);
+    try std.testing.expectEqual(1, cols.conversation_id);
+    try std.testing.expectEqual(2, cols.title.?);
+    try std.testing.expectEqual(5, cols.preview.?);
+    try std.testing.expectEqual(7, cols.workspace_uris);
+}
+
+test "parseSummaryColumns rejects an unparseable column instead of shifting fields" {
+    for ([_][]const u8{ "? TEXT", "/* no name */", "", "\"unclosed TEXT" }) |bad| {
+        var buffer: [128]u8 = undefined;
+        const sql = try std.fmt.bufPrint(
+            &buffer,
+            "CREATE TABLE t (conversation_id TEXT, {s}, workspace_uris TEXT)",
+            .{bad},
+        );
+        try std.testing.expectError(error.SqliteSchemaUnsupported, parseSummaryColumns(sql));
+    }
+}
+
 test "parseSummaryColumns handles quoted identifiers and table constraints" {
     const sql =
         "CREATE TABLE `conversation_summaries` (" ++
@@ -1212,6 +1234,7 @@ fn buildWalTestFixture(
     id1: []const u8,
     id2: []const u8,
     id3: []const u8,
+    version: u32,
 ) !void {
     const ps: usize = 4096;
     const sql =
@@ -1258,7 +1281,15 @@ fn buildWalTestFixture(
     var wal_uncommitted: [ps]u8 = @splat(0);
     try writeLeafPage(allocator, &wal_uncommitted, 0, &.{ rec1, rec2, rec3 });
     std.mem.writeInt(u32, db_bytes[24..28], 2, .big);
-    try writeTestWalFile(io, dir, allocator, db_bytes[0..ps], &wal_page2, &wal_uncommitted);
+    try writeTestWalFile(
+        io,
+        dir,
+        allocator,
+        db_bytes[0..ps],
+        &wal_page2,
+        &wal_uncommitted,
+        version,
+    );
 }
 
 fn writeTestWalFile(
@@ -1268,12 +1299,13 @@ fn writeTestWalFile(
     committed_p1: []const u8,
     committed_p2: []const u8,
     uncommitted_p2: []const u8,
+    version: u32,
 ) !void {
     var wal_bytes: std.ArrayList(u8) = .empty;
     defer wal_bytes.deinit(allocator);
     var s0: u32 = 0;
     var s1: u32 = 0;
-    const wh = testWalHeader(committed_p1.len, &s0, &s1);
+    const wh = testWalHeader(committed_p1.len, version, &s0, &s1);
     try wal_bytes.appendSlice(allocator, &wh);
     try appendWalFrame(allocator, &wal_bytes, 1, 0, &s0, &s1, committed_p1);
     try appendWalFrame(allocator, &wal_bytes, 2, 2, &s0, &s1, committed_p2);
@@ -1289,7 +1321,7 @@ test "readConversationSummaries overlays committed WAL frames and ignores uncomm
     const id1 = "11111111-1111-4111-8111-111111111111";
     const id2 = "22222222-2222-4222-8222-222222222222";
     const id3 = "33333333-3333-4333-8333-333333333333";
-    try buildWalTestFixture(io, tmp.dir, allocator, id1, id2, id3);
+    try buildWalTestFixture(io, tmp.dir, allocator, id1, id2, id3, wal_format_version);
 
     const dbf = try tmp.dir.openFile(io, "test.db", .{});
     defer dbf.close(io);
@@ -1319,6 +1351,49 @@ test "readConversationSummaries overlays committed WAL frames and ignores uncomm
         readWalForAllocationProbe,
         .{ dbf, walf, bytes },
     );
+}
+
+test "WAL replay needs a complete commit, valid version and intact frame bytes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = "11111111-1111-4111-8111-111111111111";
+    const committed = "22222222-2222-4222-8222-222222222222";
+    const pending = "33333333-3333-4333-8333-333333333333";
+    const wal_name = "test.db-wal";
+    const frame_bytes = 24 + 4096;
+    const commit_end = 32 + 2 * frame_bytes;
+    const wal_bytes = 32 + 3 * frame_bytes;
+    const Case = struct {
+        length: usize,
+        corrupt: bool = false,
+        version: u32 = wal_format_version,
+        visible: bool,
+    };
+    for ([_]Case{
+        .{ .length = commit_end - 1, .visible = false },
+        .{ .length = commit_end, .visible = true },
+        .{ .length = commit_end + 1, .visible = true },
+        .{ .length = commit_end, .corrupt = true, .visible = false },
+        .{ .length = commit_end, .version = wal_format_version + 1, .visible = false },
+    }) |case| {
+        try buildWalTestFixture(io, tmp.dir, allocator, base, committed, pending, case.version);
+        const db = try tmp.dir.openFile(io, "test.db", .{});
+        defer db.close(io);
+        const bytes = try tmp.dir.readFileAlloc(io, wal_name, allocator, .limited(wal_bytes + 1));
+        defer allocator.free(bytes);
+        try std.testing.expectEqual(wal_bytes, bytes.len);
+        if (case.corrupt) bytes[commit_end - 1] ^= 1;
+        try tmp.dir.writeFile(io, .{ .sub_path = wal_name, .data = bytes[0..case.length] });
+        const wal = try tmp.dir.openFile(io, wal_name, .{});
+        defer wal.close(io);
+        var result = try readConversationSummaries(io, allocator, db, wal, null);
+        defer result.deinit(allocator);
+        try std.testing.expect(result.rows.contains(base));
+        try std.testing.expectEqual(case.visible, result.rows.contains(committed));
+        try std.testing.expect(!result.rows.contains(pending));
+    }
 }
 
 fn readWalForAllocationProbe(
@@ -1352,7 +1427,7 @@ test "readConversationSummaries shares one budget when a WAL appears after openi
     );
     try std.testing.expectError(
         error.SqliteConcurrentModification,
-        readConversationSummaries(io, allocator, db, null, max_retries * bytes),
+        readConversationSummaries(io, allocator, db, null, retries_max * bytes),
     );
 }
 
@@ -1427,7 +1502,6 @@ test "readConversationSummaries traverses interior B-tree pages and overflow cha
     var db: [ps * 5]u8 = @splat(0);
     initTestDbHeader(db[0..ps], ps, 5);
     try writeLeafPage(allocator, db[0..ps], 100, &.{schema_rec});
-    // Page 2: interior page -> left child 3, right child 4
     const p2 = db[ps .. ps * 2];
     p2[0] = 0x05;
     std.mem.writeInt(u16, p2[3..5], 1, .big);
@@ -1436,13 +1510,12 @@ test "readConversationSummaries traverses interior B-tree pages and overflow cha
     std.mem.writeInt(u16, p2[12..14], icell_off, .big);
     std.mem.writeInt(u32, p2[icell_off..][0..4], 3, .big);
     p2[icell_off + 4] = 1;
-    // Page 3: leaf with overflow into page 5
     const p3 = db[ps * 2 .. ps * 3];
     p3[0] = 0x0d;
     std.mem.writeInt(u16, p3[3..5], 1, .big);
-    const min_l = ((ps - 12) * 32) / 255 - 23;
-    const k = min_l + ((rec1.len - min_l) % (ps - 4));
-    const local_len = if (k <= ps - 35) k else min_l;
+    const local_bytes_min = ((ps - 12) * 32) / 255 - 23;
+    const k = local_bytes_min + ((rec1.len - local_bytes_min) % (ps - 4));
+    const local_len = if (k <= ps - 35) k else local_bytes_min;
     var cell: std.ArrayList(u8) = .empty;
     defer cell.deinit(allocator);
     try encodeVarint(&cell, allocator, rec1.len);
@@ -1454,9 +1527,7 @@ test "readConversationSummaries traverses interior B-tree pages and overflow cha
     const c_off: usize = ps - cell.items.len;
     @memcpy(p3[c_off .. c_off + cell.items.len], cell.items);
     std.mem.writeInt(u16, p3[8..10], @intCast(c_off), .big);
-    // Page 4: right leaf
     try writeLeafPage(allocator, db[ps * 3 .. ps * 4], 0, &.{rec2});
-    // Page 5: overflow payload remainder
     const p5 = db[ps * 4 .. ps * 5];
     @memcpy(p5[4 .. 4 + (rec1.len - local_len)], rec1[local_len..]);
 
@@ -1518,24 +1589,24 @@ test "parseSummaryColumns rejects generated columns and ignores nested or quoted
 
 test "interior cell offsets at the end of a 65536-byte page neither wrap nor overrun" {
     const allocator = std.testing.allocator;
-    const page = try allocator.alloc(u8, max_page_size);
+    const page = try allocator.alloc(u8, page_size_bytes_max);
     defer allocator.free(page);
     @memset(page, 0);
     page[0] = 0x05;
     std.mem.writeInt(u16, page[3..5], 1, .big);
     std.mem.writeInt(u32, page[8..12], 3, .big);
-    std.mem.writeInt(u32, page[max_page_size - 4 ..][0..4], 2, .big);
+    std.mem.writeInt(u32, page[page_size_bytes_max - 4 ..][0..4], 2, .big);
     var stack: std.ArrayList(StackItem) = .empty;
     defer stack.deinit(allocator);
-    std.mem.writeInt(u16, page[12..14], max_page_size - 4, .big);
-    try pushInteriorChildren(allocator, page, max_page_size, 0, 0, &stack);
+    std.mem.writeInt(u16, page[12..14], page_size_bytes_max - 4, .big);
+    try pushInteriorChildren(allocator, page, page_size_bytes_max, 0, 0, &stack);
     try std.testing.expectEqual(2, stack.items.len);
     try std.testing.expectEqual(3, stack.items[0].page_no);
     try std.testing.expectEqual(2, stack.items[1].page_no);
-    std.mem.writeInt(u16, page[12..14], max_page_size - 3, .big);
+    std.mem.writeInt(u16, page[12..14], page_size_bytes_max - 3, .big);
     try std.testing.expectError(
         error.InvalidSqliteData,
-        pushInteriorChildren(allocator, page, max_page_size, 0, 0, &stack),
+        pushInteriorChildren(allocator, page, page_size_bytes_max, 0, 0, &stack),
     );
 }
 
@@ -1544,8 +1615,10 @@ const boundary_record_header_len: usize = 6;
 
 fn writeBoundarySchemaPage(allocator: std.mem.Allocator, page: []u8, page_count: usize) !void {
     initTestDbHeader(page, @intCast(page.len), @intCast(page_count));
-    const sql = "CREATE TABLE conversation_summaries " ++
-        "(conversation_id text, workspace_uris text, filler text)";
+    const sql =
+        "CREATE TABLE conversation_summaries (" ++
+        "conversation_id TEXT PRIMARY KEY, workspace_uris TEXT NOT NULL, " ++
+        "title TEXT, preview TEXT)";
     const schema = try buildRecord(allocator, &.{
         .{ .text = "table" },
         .{ .text = "conversation_summaries" },
@@ -1558,7 +1631,7 @@ fn writeBoundarySchemaPage(allocator: std.mem.Allocator, page: []u8, page_count:
 }
 
 fn buildDepthChainDbAlloc(allocator: std.mem.Allocator, interior_levels: usize) ![]u8 {
-    const ps: usize = min_page_size;
+    const ps: usize = page_size_bytes_min;
     const page_count = interior_levels + 2;
     const db = try allocator.alloc(u8, ps * page_count);
     errdefer allocator.free(db);
@@ -1576,7 +1649,7 @@ fn buildDepthChainDbAlloc(allocator: std.mem.Allocator, interior_levels: usize) 
 }
 
 fn buildOverflowChainDbAlloc(allocator: std.mem.Allocator, overflow_pages: usize) ![]u8 {
-    const ps: usize = min_page_size;
+    const ps: usize = page_size_bytes_min;
     const local_len = ((ps - 12) * 32) / 255 - 23;
     const payload_len = local_len + overflow_pages * (ps - 4);
     const fixed_len = boundary_record_header_len + boundary_row_id.len + "[]".len;
@@ -1590,17 +1663,34 @@ fn buildOverflowChainDbAlloc(allocator: std.mem.Allocator, overflow_pages: usize
     });
     defer allocator.free(row);
     try std.testing.expectEqual(payload_len, row.len);
+    return buildSingleRowDbAlloc(allocator, ps, row);
+}
+
+fn buildSingleRowDbAlloc(allocator: std.mem.Allocator, ps: usize, row: []const u8) ![]u8 {
+    const local_bytes_min = ((ps - 12) * 32) / 255 - 23;
+    var local_len = row.len;
+    if (row.len > ps - 35) {
+        const k = local_bytes_min + ((row.len - local_bytes_min) % (ps - 4));
+        local_len = if (k <= ps - 35) k else local_bytes_min;
+    }
+    const overflow_pages = std.math.divCeil(usize, row.len - local_len, ps - 4) catch
+        return error.SqliteBoundsExceeded;
     const db = try allocator.alloc(u8, ps * (overflow_pages + 2));
     errdefer allocator.free(db);
     @memset(db, 0);
     try writeBoundarySchemaPage(allocator, db[0..ps], overflow_pages + 2);
+    if (overflow_pages == 0) {
+        try writeLeafPage(allocator, db[ps..][0..ps], 0, &.{row});
+        return db;
+    }
     try writeOverflowLeafCell(allocator, db[ps..][0..ps], row, local_len);
     for (0..overflow_pages) |index| {
         const page = db[ps * (index + 2) ..][0..ps];
         const next: u32 = if (index + 1 == overflow_pages) 0 else @intCast(index + 4);
         std.mem.writeInt(u32, page[0..4], next, .big);
         const start = local_len + index * (ps - 4);
-        @memcpy(page[4..], row[start..][0 .. ps - 4]);
+        const len = @min(ps - 4, row.len - start);
+        @memcpy(page[4..][0..len], row[start..][0..len]);
     }
     return db;
 }
@@ -1639,11 +1729,11 @@ fn expectBoundedRead(dir: std.Io.Dir, db: []const u8, within_bounds: bool) !void
     try std.testing.expectEqual(1, result.rows.count());
 }
 
-test "B-tree traversal accepts max_btree_depth interior levels and rejects one more" {
+test "B-tree traversal accepts btree_depth_max interior levels and rejects one more" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const limit: usize = max_btree_depth;
+    const limit: usize = btree_depth_max;
     for ([_]usize{ limit - 1, limit, limit + 1 }) |interior_levels| {
         const db = try buildDepthChainDbAlloc(allocator, interior_levels);
         defer allocator.free(db);
@@ -1651,11 +1741,73 @@ test "B-tree traversal accepts max_btree_depth interior levels and rejects one m
     }
 }
 
-test "overflow chains accept max_overflow_pages pages and reject one more" {
+test "summary text fields retain exactly the bounded prefix and flag oversized workspaces" {
+    const allocator = std.testing.allocator;
+    const limit = text_field_bytes_max;
+    const bytes = try allocator.alloc(u8, limit + 1);
+    defer allocator.free(bytes);
+    @memset(bytes, 'x');
+    const layout = ColumnLayout{
+        .conversation_id = 0,
+        .workspace_uris = 1,
+        .title = 2,
+        .preview = 3,
+    };
+    for ([_]usize{ limit - 1, limit, limit + 1 }) |size| {
+        const field = FieldVal{ .text = bytes[0..size] };
+        const row = try buildRecord(allocator, &.{
+            .{ .text = boundary_row_id }, field, field, field,
+        });
+        defer allocator.free(row);
+        var result = SummaryReadResult{ .db_mtime_ns = 0, .wal_mtime_ns = null };
+        defer result.deinit(allocator);
+        try decodeSummaryRow(allocator, row, layout, &result.rows);
+        const summary = result.rows.get(boundary_row_id).?;
+        try std.testing.expectEqual(size > limit, summary.workspaces_incomplete);
+        try std.testing.expectEqualStrings(bytes[0..@min(size, limit)], summary.workspace_uris);
+        if (size > limit) {
+            try std.testing.expect(summary.title == null and summary.preview == null);
+        } else {
+            try std.testing.expectEqualStrings(bytes[0..size], summary.title.?);
+            try std.testing.expectEqualStrings(bytes[0..size], summary.preview.?);
+        }
+    }
+}
+
+test "summary records accept record_bytes_max bytes and reject one more" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const limit = max_overflow_pages;
+    const limit = record_bytes_max;
+    const fixed = boundary_record_header_len + boundary_row_id.len + "[]".len;
+    const filler = try allocator.alloc(u8, limit + 1 - fixed);
+    defer allocator.free(filler);
+    @memset(filler, 'x');
+    for ([_]usize{ limit - 1, limit, limit + 1 }) |size| {
+        const row = try buildRecord(allocator, &.{
+            .{ .text = boundary_row_id },
+            .{ .text = "[]" },
+            .{ .text = filler[0 .. size - fixed] },
+        });
+        defer allocator.free(row);
+        try std.testing.expectEqual(size, row.len);
+        const db = try buildSingleRowDbAlloc(allocator, 4096, row);
+        defer allocator.free(db);
+        try expectBoundedRead(tmp.dir, db, size <= limit);
+    }
+}
+
+test "summary leaf accepts rows_max rows and rejects one more" {
+    try checkSummaryRowCount(rows_max - 1);
+    try checkSummaryRowCount(rows_max);
+    try std.testing.expectError(error.SqliteBoundsExceeded, checkSummaryRowCount(rows_max + 1));
+}
+
+test "overflow chains accept overflow_pages_max pages and reject one more" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const limit = overflow_pages_max;
     for ([_]usize{ limit - 1, limit, limit + 1 }) |overflow_pages| {
         const db = try buildOverflowChainDbAlloc(allocator, overflow_pages);
         defer allocator.free(db);
@@ -1663,7 +1815,7 @@ test "overflow chains accept max_overflow_pages pages and reject one more" {
     }
 }
 
-test "page reads accept max_pages_visited visits and reject one more" {
+test "page reads accept pages_visited_max visits and reject one more" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1685,13 +1837,13 @@ test "page reads accept max_pages_visited visits and reject one more" {
     defer pr.deinit();
     try pr.readHeaders();
     var page: [4096]u8 = undefined;
-    pr.pages_visited = max_pages_visited - 2;
+    pr.pages_visited = pages_visited_max - 2;
     try pr.readPage(2, &page);
-    try std.testing.expectEqual(max_pages_visited - 1, pr.pages_visited);
+    try std.testing.expectEqual(pages_visited_max - 1, pr.pages_visited);
     try pr.readPage(2, &page);
-    try std.testing.expectEqual(max_pages_visited, pr.pages_visited);
+    try std.testing.expectEqual(pages_visited_max, pr.pages_visited);
     try std.testing.expectError(error.SqliteBoundsExceeded, pr.readPage(2, &page));
-    try std.testing.expectEqual(max_pages_visited, pr.pages_visited);
+    try std.testing.expectEqual(pages_visited_max, pr.pages_visited);
 }
 
 fn buildCommitFramesAlloc(allocator: std.mem.Allocator, page: []const u8, frames: usize) ![]u8 {
@@ -1700,29 +1852,29 @@ fn buildCommitFramesAlloc(allocator: std.mem.Allocator, page: []const u8, frames
     try wal.ensureTotalCapacity(allocator, 32 + frames * (24 + page.len));
     var s0: u32 = 0;
     var s1: u32 = 0;
-    const header = testWalHeader(page.len, &s0, &s1);
+    const header = testWalHeader(page.len, wal_format_version, &s0, &s1);
     wal.appendSliceAssumeCapacity(&header);
     for (0..frames) |_| try appendWalFrame(allocator, &wal, 2, 2, &s0, &s1, page);
     return wal.toOwnedSlice(allocator);
 }
 
-test "WAL replay accepts max_wal_frames valid frames and rejects one more" {
+test "WAL replay accepts wal_frames_max valid frames and rejects one more" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const ps: usize = min_page_size;
+    const ps: usize = page_size_bytes_min;
     const db_bytes = try buildDepthChainDbAlloc(allocator, 0);
     defer allocator.free(db_bytes);
     try tmp.dir.writeFile(io, .{ .sub_path = "frames.db", .data = db_bytes });
-    const wal_bytes = try buildCommitFramesAlloc(allocator, db_bytes[ps..], max_wal_frames + 1);
+    const wal_bytes = try buildCommitFramesAlloc(allocator, db_bytes[ps..], wal_frames_max + 1);
     defer allocator.free(wal_bytes);
     try tmp.dir.writeFile(io, .{ .sub_path = "frames.db-wal", .data = wal_bytes });
     const db = try tmp.dir.openFile(io, "frames.db", .{});
     defer db.close(io);
     const wal = try tmp.dir.openFile(io, "frames.db-wal", .{});
     defer wal.close(io);
-    for ([_]usize{ max_wal_frames - 1, max_wal_frames, max_wal_frames + 1 }) |frames| {
+    for ([_]usize{ wal_frames_max - 1, wal_frames_max, wal_frames_max + 1 }) |frames| {
         var total: usize = 0;
         var pr = PageReader{
             .io = io,
@@ -1737,7 +1889,7 @@ test "WAL replay accepts max_wal_frames valid frames and rejects one more" {
         defer pr.deinit();
         pr.header = try parseDbHeader(db_bytes[0..100], db_bytes.len);
         const replay = loadWalState(&pr, wal, 32 + @as(u64, frames) * (24 + ps));
-        if (frames > max_wal_frames) {
+        if (frames > wal_frames_max) {
             try std.testing.expectError(error.SqliteBoundsExceeded, replay);
             continue;
         }
@@ -1773,6 +1925,82 @@ test "rollback-mode databases with a hot journal are treated as concurrently mod
     try tmp.dir.writeFile(io, .{ .sub_path = "test.db", .data = db_bytes });
     var wal_mode = try readConversationSummaries(io, allocator, db, null, null);
     wal_mode.deinit(allocator);
+}
+
+test "PERSIST journals require an empty file or the entire zeroed 28-byte header" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_bytes = try buildTestSummaryDbAlloc(allocator, boundary_row_id, "[]", null, null);
+    defer allocator.free(db_bytes);
+    db_bytes[18] = rollback_file_format;
+    db_bytes[19] = rollback_file_format;
+    try tmp.dir.writeFile(io, .{ .sub_path = "test.db", .data = db_bytes });
+    const db = try tmp.dir.openFile(io, "test.db", .{});
+    defer db.close(io);
+    var journal: [29]u8 = @splat(0);
+    journal[28] = 1;
+    const path = "test.db-journal";
+    for ([_]usize{ 27, 28, 29 }) |size| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = journal[0..size] });
+        const read = readConversationSummaries(io, allocator, db, null, null);
+        if (size < 28) {
+            try std.testing.expectError(error.SqliteConcurrentModification, read);
+            continue;
+        }
+        var settled = try read;
+        defer settled.deinit(allocator);
+        try std.testing.expectEqual(1, settled.rows.count());
+        try std.testing.expectEqual(db_bytes.len + 200 + 56, settled.bytes_read);
+    }
+    journal[27] = 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = &journal });
+    try std.testing.expectError(
+        error.SqliteConcurrentModification,
+        readConversationSummaries(io, allocator, db, null, null),
+    );
+}
+
+test "rollback journal checks reject symlinks and read failures and propagate cancellation" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const header: [28]u8 = @splat(0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "journal", .data = &header });
+    try tmp.dir.symLink(io, "journal", "alias", .{});
+    var paths = SnapshotPaths{ .dir = tmp.dir, .db = "db", .wal = "wal", .journal = "alias" };
+    const Probe = struct {
+        var failure: std.Io.File.ReadPositionalError = error.InputOutput;
+        fn read(
+            _: ?*anyopaque,
+            _: std.Io.File,
+            _: []const []u8,
+            _: u64,
+        ) std.Io.File.ReadPositionalError!usize {
+            return failure;
+        }
+    };
+    var total: usize = 0;
+    var vtable = io.vtable.*;
+    const pr = PageReader{
+        .io = .{ .userdata = io.userdata, .vtable = &vtable },
+        .allocator = std.testing.allocator,
+        .db_file = undefined,
+        .db_stat = undefined,
+        .wal_file = null,
+        .wal_stat = null,
+        .total_bytes = &total,
+        .byte_limit = header.len,
+    };
+    try std.testing.expect(try paths.journalIsHot(&pr));
+    paths.journal = "journal";
+    vtable.fileReadPositional = Probe.read;
+    Probe.failure = error.InputOutput;
+    try std.testing.expect(try paths.journalIsHot(&pr));
+    Probe.failure = error.Canceled;
+    try std.testing.expectError(error.Canceled, paths.journalIsHot(&pr));
+    try std.testing.expectEqual(0, total);
 }
 
 test "a journal that turns hot during a rollback-mode read invalidates the snapshot" {

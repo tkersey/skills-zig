@@ -121,23 +121,53 @@ pub fn seqSubdirAlloc(
             error.EnvironmentVariableNotFound => return null,
         };
     defer allocator.free(expanded_base);
-    const joined = if (root.namespace) |namespace|
-        try std.fs.path.join(allocator, &.{ expanded_base, namespace, leaf })
-    else
-        try std.fs.path.join(allocator, &.{ expanded_base, leaf });
-    defer allocator.free(joined);
-    const resolved = if (std.fs.path.isAbsolute(joined))
-        try std.fs.path.resolve(allocator, &.{joined})
+    const namespace = root.namespace orelse ".";
+    const resolved = if (std.fs.path.isAbsolute(expanded_base))
+        try std.fs.path.resolve(allocator, &.{ expanded_base, namespace })
     else blk: {
         const cwd = dir.realPathFileAlloc(io, ".", allocator) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => return null,
         };
         defer allocator.free(cwd);
-        break :blk try std.fs.path.resolve(allocator, &.{ cwd, joined });
+        break :blk try std.fs.path.resolve(allocator, &.{ cwd, expanded_base, namespace });
     };
     defer allocator.free(resolved);
-    return try canonicalizeExistingAncestorAlloc(io, dir, allocator, resolved);
+    const parent = try canonicalizeExistingAncestorAlloc(io, dir, allocator, resolved);
+    defer allocator.free(parent);
+    return try std.fs.path.join(allocator, &.{ parent, leaf });
+}
+
+test "cache roots resolve ancestor links but private leaves reject links without changing targets" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "cache");
+    try tmp.dir.symLink(io, "cache", "alias", .{ .is_directory = true });
+    try tmp.dir.createDirPath(io, "target");
+    try tmp.dir.setFilePermissions(io, "target", .fromMode(0o755), .{});
+    var target = try tmp.dir.openDir(io, "target", .{ .iterate = true });
+    defer target.close(io);
+    const before = try target.stat(io);
+    const fs = durable_store.Fs.init(io, tmp.dir);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SEQ_CACHE_DIR", "alias");
+    inline for (.{ "index", "definitions" }) |leaf| {
+        try tmp.dir.symLink(io, "../target", "cache/" ++ leaf, .{ .is_directory = true });
+        const path = (try seqSubdirAlloc(io, tmp.dir, allocator, &env, leaf)).?;
+        defer allocator.free(path);
+        const relative = try fromDirectory(fs, path);
+        try std.testing.expectEqualStrings("cache/" ++ leaf, relative);
+        try std.testing.expectError(
+            error.SymlinkComponent,
+            durable_store.PrivateDirectory.open(fs, relative, .create),
+        );
+        try std.testing.expectEqual(before.permissions, (try target.stat(io)).permissions);
+        var iterator = target.iterate();
+        try std.testing.expect(try iterator.next(io) == null);
+    }
 }
 
 test "cache path uses only direct descendants of the supplied directory" {

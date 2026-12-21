@@ -51,6 +51,10 @@ pub const SessionSelection = struct {
     current_path: ?[]const u8 = null,
     current_ids: [4]?[]const u8 = @splat(null),
 
+    pub fn acceptsPath(self: SessionSelection, path: []const u8) bool {
+        return !self.excludesPath(path) and canonicalPathPassesSessionSelection(path, self);
+    }
+
     fn excludesPath(self: SessionSelection, path: []const u8) bool {
         if (!self.exclude_current) return false;
         return std.mem.eql(u8, path, self.current_path orelse return false);
@@ -490,9 +494,7 @@ fn parseAdmittedFile(
     var admitted_options = options;
     if (admitted_options.sidecar_dir == null) admitted_options.sidecar_dir = dir;
     if (selection) |selected| {
-        if (selected.excludesPath(path) or !canonicalPathPassesSessionSelection(path, selected)) {
-            return skippedSelection(false, 0);
-        }
+        if (!selected.acceptsPath(path)) return skippedSelection(false, 0);
     }
     const file = try openTraceFile(io, dir, path);
     defer file.close(io);
@@ -1161,6 +1163,7 @@ fn canonicalPathPassesSessionSelection(
     {
         return true;
     }
+    if (selection.excludesCanonicalRollout(basename)) return false;
     if (selection.session_id) |wanted| {
         if (canonicalSessionFilenameSuffix(wanted)) |suffix| {
             return std.mem.endsWith(u8, basename, &suffix);
@@ -1171,7 +1174,7 @@ fn canonicalPathPassesSessionSelection(
             if (std.mem.endsWith(u8, basename, &suffix)) return false;
         }
     }
-    return !selection.excludesCanonicalRollout(basename);
+    return true;
 }
 
 fn canonicalSessionFilenameSuffix(session_id: []const u8) ?[42]u8 {
@@ -1219,6 +1222,31 @@ test "canonical rollout paths preselect exact and excluded sessions" {
         wanted_path ++ ".zst",
         .{ .exclude_session_id = wanted },
     ));
+}
+
+test "an exact session id cannot reopen the excluded current rollout" {
+    const current = "019f9cf9-37b3-7692-9bd6-f479dc16e385";
+    const path = "rollout-2026-07-25T22-50-06-" ++ current ++ ".jsonl";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ path, path ++ ".zst" }) |name| {
+        const skipped = try parseRelationsFileSelected(
+            std.testing.io,
+            tmp.dir,
+            std.testing.allocator,
+            &.{.sessions},
+            name,
+            .{},
+            .{
+                .session_id = current,
+                .exclude_current = true,
+                .current_ids = .{ current, null, null, null },
+            },
+        );
+        try std.testing.expect(!skipped.file_opened);
+        try std.testing.expectEqual(0, skipped.discovery_bytes_read);
+        try std.testing.expect(skipped.parsed == null);
+    }
 }
 
 test "current-session exclusion rejects the current path, rollout name, and session id" {

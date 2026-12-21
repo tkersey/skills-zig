@@ -284,6 +284,14 @@ fn isBlankText(text: []const u8) bool {
     return std.mem.trim(u8, text, " \t\r\n").len == 0;
 }
 
+fn hasCodexImages(payload: std.json.ObjectMap) bool {
+    for ([_][]const u8{ "images", "local_images" }) |field| {
+        const images = valueArray(payload.get(field) orelse continue) orelse continue;
+        if (images.items.len > 0) return true;
+    }
+    return false;
+}
+
 fn isCodexInjectedUserText(text: []const u8) bool {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     for (codex_injected_user_prefixes) |prefix| {
@@ -2143,6 +2151,9 @@ const PiParser = struct {
         if (stringField(message, "toolName")) |name| {
             try replaceOpt(self.allocator, &tool.tool_name, name);
             tool.kind = piToolKind(name);
+            if (tool.declared_line == null) {
+                try extractCodexToolFileOps(self.allocator, tool, name);
+            }
         }
         const output = try messageTextAlloc(self.allocator, message);
         defer self.allocator.free(output);
@@ -2605,10 +2616,14 @@ const TraceParser = struct {
         switch (kind) {
             .task_started => try self.start(record, payload),
             .user_message, .agent_message => {
-                const msg = stringField(payload, "message") orelse
+                var msg = stringField(payload, "message") orelse
                     stringField(payload, "text") orelse "";
                 if (kind == .user_message) {
-                    if (isBlankText(msg) or isCodexInjectedUserText(msg)) return;
+                    if (isCodexInjectedUserText(msg)) return;
+                    if (isBlankText(msg)) {
+                        if (!hasCodexImages(payload)) return;
+                        msg = "";
+                    }
                     try recordPromptExcerpt(self.allocator, &self.trace.session, msg);
                 }
                 const idx = try self.ensure(record, stringField(payload, "turn_id"));
@@ -8506,6 +8521,31 @@ test "Codex prompts that open with unrelated XML stay visible to turns and excer
     try std.testing.expectEqualStrings(prompt, summary.session.last_user_prompt.?);
 }
 
+test "Codex image-only user events open turns but empty or injected events do not" {
+    const allocator = std.testing.allocator;
+    const event = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",";
+    const Case = struct { payload: []const u8, opens: bool };
+    for ([_]Case{
+        .{
+            .payload = "\"message\":\"\",\"images\":[\"data:image/png;base64,AA==\"]",
+            .opens = true,
+        },
+        .{ .payload = "\"message\":\" \\t\",\"local_images\":[\"a.png\"]", .opens = true },
+        .{ .payload = "\"message\":\" \\t\",\"images\":[],\"local_images\":[]", .opens = false },
+        .{ .payload = "\"message\":\"\"", .opens = false },
+        .{ .payload = "\"message\":\"<skill>\",\"images\":[\"x\"]", .opens = false },
+    }) |case| {
+        const body = try std.mem.concat(allocator, u8, &.{ event, case.payload, "}}" });
+        defer allocator.free(body);
+        const parse = parseSessionTraceBytes;
+        var trace = try parse(std.testing.io, allocator, "cx.jsonl", body, 0, .{});
+        defer trace.deinit(allocator);
+        try std.testing.expectEqual(@intFromBool(case.opens), trace.turns.items.len);
+        try std.testing.expect(trace.session.first_user_prompt == null);
+        if (case.opens) try std.testing.expectEqualStrings("", trace.turns.items[0].user_message.?);
+    }
+}
+
 test "Codex image-only user messages open synthetic turns" {
     const response_items =
         \\{"type":"session_meta","payload":{"id":"cx"}}
@@ -8613,6 +8653,23 @@ test "Codex output parts retain explicit failures across subsequent results" {
     try std.testing.expect(trace.tools.items[0].hasFailedOutputPart());
     try std.testing.expect(trace.tools.items[1].hasFailedOutputPart());
     try std.testing.expect(!trace.tools.items[2].hasFailedOutputPart());
+}
+
+test "Pi infers file operations for undeclared tool results" {
+    const allocator = std.testing.allocator;
+    const raw = "{\"type\":\"session\",\"version\":3,\"id\":\"pi-fp\",\"cwd\":\"/repo\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"u\",\"parentId\":null,\"message\":" ++
+        "{\"role\":\"user\",\"content\":\"Save it\"}}\n" ++
+        "{\"type\":\"message\",\"id\":\"r\",\"parentId\":\"u\",\"message\":" ++
+        "{\"role\":\"toolResult\",\"toolCallId\":\"t\",\"toolName\":\"write\"," ++
+        "\"content\":\"done\"}}\n";
+    var trace = try parseSessionTraceBytes(std.testing.io, allocator, "pi.jsonl", raw, 0, .{});
+    defer trace.deinit(allocator);
+    try std.testing.expectEqual(1, trace.tools.items.len);
+    const tool = trace.tools.items[0];
+    try std.testing.expect(tool.declared_line == null);
+    try std.testing.expectEqual(FileOp.write, tool.file_op.?);
+    try std.testing.expectEqual(0, tool.touched_paths.items.len);
 }
 
 test "pi file tools populate file_op and touched_paths_json" {

@@ -5,13 +5,13 @@ const durable_store = @import("durable_store");
 const trace_core = @import("trace_core");
 
 pub const index_format_version: u16 = 3;
-pub const max_index_bytes: usize = 64 * 1024 * 1024;
-pub const max_index_entries: usize = 250_000;
-pub const max_field_bytes: usize = 64 * 1024;
-const max_workspace_paths = 64;
+pub const index_bytes_max: u32 = 64 * 1024 * 1024;
+pub const index_entries_max: u32 = 250_000;
+pub const field_bytes_max: u32 = 64 * 1024;
+const workspace_paths_max: u32 = 64;
 const index_limits = definition_core.cache.Limits{
-    .max_payload_bytes = max_index_bytes,
-    .max_entry_bytes = max_index_bytes + definition_core.cache.header_bytes,
+    .max_payload_bytes = index_bytes_max,
+    .max_entry_bytes = index_bytes_max + definition_core.cache.header_bytes,
 };
 
 pub const Entry = struct {
@@ -68,14 +68,14 @@ pub const Entry = struct {
     has_non_linear_branches: bool = false,
 
     fn fitsLimits(self: *const Entry) bool {
-        if (self.path.len > max_field_bytes or self.workspace_paths.len > max_workspace_paths) {
+        if (self.path.len > field_bytes_max or self.workspace_paths.len > workspace_paths_max) {
             return false;
         }
-        for (self.workspace_paths) |ws| if (ws.len > max_field_bytes) return false;
+        for (self.workspace_paths) |ws| if (ws.len > field_bytes_max) return false;
         inline for (@typeInfo(Entry).@"struct".field_names) |field| {
             if (comptime @TypeOf(@field(self, field)) != ?[]u8) continue;
             if (@field(self, field)) |value| {
-                if (value.len > max_field_bytes) return false;
+                if (value.len > field_bytes_max) return false;
             }
         }
         return true;
@@ -283,7 +283,7 @@ pub const Index = struct {
         stat: std.Io.File.Stat,
         trace: *const trace_core.CanonicalSessionTrace,
     ) !bool {
-        if (self.entries.count() >= max_index_entries and !self.entries.contains(path)) {
+        if (self.entries.count() >= index_entries_max and !self.entries.contains(path)) {
             return false;
         }
         var entry = try buildEntryFromTrace(allocator, path, stat, trace);
@@ -533,12 +533,12 @@ fn nextEncodable(it: *std.StringHashMapUnmanaged(Entry).ValueIterator) ?*const E
 }
 
 fn encodePayload(allocator: std.mem.Allocator, index: *const Index) ![]u8 {
-    var enc = definition_core.cache.Encoder.init(allocator, max_index_bytes);
+    var enc = definition_core.cache.Encoder.init(allocator, index_bytes_max);
     defer enc.deinit();
     try enc.writeU16(index_format_version);
     var it = index.entries.valueIterator();
     var count: usize = 0;
-    while (count < max_index_entries and nextEncodable(&it) != null) count += 1;
+    while (count < index_entries_max and nextEncodable(&it) != null) count += 1;
     try enc.writeCount(count);
     it = index.entries.valueIterator();
     for (0..count) |_| try encodeEntry(&enc, nextEncodable(&it).?);
@@ -600,10 +600,14 @@ fn encodeEntry(enc: *definition_core.cache.Encoder, e: *const Entry) !void {
     try enc.writeBool(e.has_non_linear_branches);
 }
 
+fn decodeEntryCount(dec: *definition_core.cache.Decoder) !usize {
+    if (try dec.readU16() != index_format_version) return error.CacheFormatMismatch;
+    return dec.readCount(index_entries_max);
+}
+
 fn decodePayload(allocator: std.mem.Allocator, bytes: []const u8) !Index {
     var dec = definition_core.cache.Decoder.init(bytes);
-    if (try dec.readU16() != index_format_version) return error.CacheFormatMismatch;
-    const count = try dec.readCount(max_index_entries);
+    const count = try decodeEntryCount(&dec);
     var out = Index{};
     errdefer out.deinit(allocator);
     try out.entries.ensureTotalCapacity(allocator, @intCast(count));
@@ -623,18 +627,18 @@ fn decodePayload(allocator: std.mem.Allocator, bytes: []const u8) !Index {
 
 fn decodeEntry(allocator: std.mem.Allocator, dec: *definition_core.cache.Decoder) !Entry {
     var e = Entry{
-        .path = try dec.readBytesAlloc(allocator, max_field_bytes),
+        .path = try dec.readBytesAlloc(allocator, field_bytes_max),
         .file_size = 0,
         .mtime_ns = 0,
     };
     errdefer e.deinit(allocator);
     e.file_size = try dec.readU64();
     e.mtime_ns = @bitCast(try dec.readU128());
-    e.sidecar_path = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.sidecar_path = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
     e.sidecar_mtime_ns = try readOptI128(dec);
-    e.annotation_path = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.annotation_path = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
     e.annotation_mtime_ns = try readOptI128(dec);
-    e.conv_dir_path = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.conv_dir_path = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
     e.conv_dir_mtime_ns = try readOptI128(dec);
     @memcpy(&e.summary_row_digest, try dec.readFixed(71));
     e.has_warnings = try dec.readBool();
@@ -649,20 +653,20 @@ fn decodeEntryFields(
     dec: *definition_core.cache.Decoder,
     e: *Entry,
 ) !void {
-    e.session_id = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.start_time = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.end_time = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.cwd = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.git_branch = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.git_commit_hash = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.git_repository_url = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.originator = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.cli_version = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.model = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.model_provider = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.thread_name = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.first_user_prompt = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.last_user_prompt = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.session_id = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.start_time = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.end_time = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.cwd = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.git_branch = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.git_commit_hash = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.git_repository_url = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.originator = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.cli_version = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.model = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.model_provider = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.thread_name = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.first_user_prompt = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.last_user_prompt = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
     e.turn_count = try dec.readI64();
     e.total_tokens = try readOptI64(dec);
     e.input_tokens = try readOptI64(dec);
@@ -670,22 +674,22 @@ fn decodeEntryFields(
     e.output_tokens = try readOptI64(dec);
     e.reasoning_output_tokens = try readOptI64(dec);
     e.was_ongoing_open = try dec.readBool();
-    e.status_reason = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.status_reason = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
     e.is_external_worker = try dec.readBool();
     e.is_inline_worker = try dec.readBool();
     e.spawned_worker_count = try dec.readI64();
-    e.root_session_id = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.parent_session_id = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.parent_relation = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.control_parent_session_id = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.forked_from_session_id = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
+    e.root_session_id = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.parent_session_id = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.parent_relation = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.control_parent_session_id = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.forked_from_session_id = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
     e.subagent_history_start_ordinal = try readOptU64(dec);
     e.token_usage_observation_count = try dec.readI64();
     e.lineage_conflict = try dec.readBool();
-    e.service_tier = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.workspace_paths_json = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    e.artifact_paths_json = try dec.readOptionalBytesAlloc(allocator, max_field_bytes);
-    const ws_count = try dec.readCount(max_workspace_paths);
+    e.service_tier = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.workspace_paths_json = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    e.artifact_paths_json = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
+    const ws_count = try dec.readCount(workspace_paths_max);
     if (ws_count > 0) {
         const list = try allocator.alloc([]u8, ws_count);
         var filled: usize = 0;
@@ -694,7 +698,7 @@ fn decodeEntryFields(
             allocator.free(list);
         }
         for (0..ws_count) |i| {
-            list[i] = try dec.readBytesAlloc(allocator, max_field_bytes);
+            list[i] = try dec.readBytesAlloc(allocator, field_bytes_max);
             filled += 1;
         }
         e.workspace_paths = list;
@@ -738,6 +742,108 @@ fn dupOpt(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
 
 fn freeOpt(allocator: std.mem.Allocator, value: ?[]u8) void {
     if (value) |v| allocator.free(v);
+}
+
+test "session index header bounds the entry count before allocation" {
+    const limit = index_entries_max;
+    for ([_]u32{ limit - 1, limit, limit + 1 }) |count| {
+        var header: [6]u8 = undefined;
+        std.mem.writeInt(u16, header[0..2], index_format_version, .big);
+        std.mem.writeInt(u32, header[2..6], count, .big);
+        var dec = definition_core.cache.Decoder.init(&header);
+        if (count > limit) {
+            try std.testing.expectError(error.CacheCountTooLarge, decodeEntryCount(&dec));
+        } else {
+            try std.testing.expectEqual(count, try decodeEntryCount(&dec));
+        }
+        try dec.finish();
+    }
+}
+
+test "session index payload round trips through the byte limit and rejects one more byte" {
+    const allocator = std.testing.allocator;
+    const field = try allocator.alloc(u8, field_bytes_max);
+    defer allocator.free(field);
+    @memset(field, 'w');
+    const count = index_bytes_max / field_bytes_max / workspace_paths_max;
+    var paths: [count][1]u8 = undefined;
+    var full: [workspace_paths_max][]u8 = @splat(field[0..0]);
+    var partial = full;
+    var idx = Index{};
+    defer idx.entries.deinit(allocator);
+    for (&paths, 0..) |*path, i| {
+        path[0] = @intCast('a' + i);
+        try idx.entries.putNoClobber(allocator, path, .{
+            .path = path,
+            .file_size = 0,
+            .mtime_ns = 0,
+            .workspace_paths = if (i == 0) &partial else &full,
+        });
+    }
+    const overhead = try encodePayload(allocator, &idx);
+    defer allocator.free(overhead);
+    @memset(&full, field);
+    partial = full;
+    const field_limit = field_bytes_max - overhead.len;
+    for ([_]usize{ field_limit - 1, field_limit }) |length| {
+        partial[0] = field[0..length];
+        const bytes = try encodePayload(allocator, &idx);
+        defer allocator.free(bytes);
+        try std.testing.expectEqual(index_bytes_max - (field_limit - length), bytes.len);
+        var decoded = try decodePayload(allocator, bytes);
+        defer decoded.deinit(allocator);
+        try std.testing.expectEqual(count, decoded.entries.count());
+        const restored = decoded.entries.getPtr(&paths[0]).?.workspace_paths;
+        try std.testing.expectEqualStrings(partial[0], restored[0]);
+    }
+    partial[0] = field[0 .. field_limit + 1];
+    try std.testing.expectError(error.CachePayloadTooLarge, encodePayload(allocator, &idx));
+}
+
+test "session index rejects truncation, trailing bytes and single header or field mutations" {
+    const allocator = std.testing.allocator;
+    var idx = Index{};
+    defer idx.entries.deinit(allocator);
+    var path = "p".*;
+    try idx.entries.putNoClobber(allocator, &path, .{
+        .path = &path,
+        .file_size = 1,
+        .mtime_ns = 1,
+    });
+    const bytes = try encodePayload(allocator, &idx);
+    defer allocator.free(bytes);
+    var valid = try decodePayload(allocator, bytes);
+    defer valid.deinit(allocator);
+    try std.testing.expect(valid.entries.contains(&path));
+    const last = bytes.len - 1;
+    try std.testing.expectError(
+        error.CachePayloadTruncated,
+        decodePayload(allocator, bytes[0..last]),
+    );
+    const extended = try std.mem.concat(allocator, u8, &.{ bytes, "\x00" });
+    defer allocator.free(extended);
+    try std.testing.expectError(
+        error.CachePayloadTrailingBytes,
+        decodePayload(allocator, extended),
+    );
+    const Mutation = struct { offset: usize, value: u8, expected: anyerror };
+    for ([_]Mutation{
+        .{ .offset = 1, .value = 0, .expected = error.CacheFormatMismatch },
+        .{ .offset = 2, .value = 1, .expected = error.CacheCountTooLarge },
+        .{ .offset = 5, .value = 2, .expected = error.CachePayloadTruncated },
+        .{ .offset = 6, .value = 1, .expected = error.CacheCountTooLarge },
+        .{
+            .offset = last - 1,
+            .value = workspace_paths_max + 1,
+            .expected = error.CacheCountTooLarge,
+        },
+        .{ .offset = last, .value = 2, .expected = error.CacheBooleanInvalid },
+    }) |mutation| {
+        const old = bytes[mutation.offset];
+        defer bytes[mutation.offset] = old;
+        bytes[mutation.offset] = mutation.value;
+        try std.testing.expectError(mutation.expected, decodePayload(allocator, bytes));
+    }
 }
 
 test "session index round-trips verified entries and rejects stale mtimes" {
@@ -884,23 +990,31 @@ test "session index skips oversized strings and workspace lists without corrupti
     };
     defer trace.deinit(allocator);
     trace.session.has_non_linear_branches = true;
-    trace.session.artifact_paths_json = try allocator.alloc(u8, max_field_bytes);
+    trace.session.artifact_paths_json = try allocator.alloc(u8, field_bytes_max - 1);
     @memset(trace.session.artifact_paths_json.?, 'a');
+    try std.testing.expect(try idx.putFromTrace(allocator, "keep", stat, &trace));
+    trace.session.artifact_paths_json = try allocator.realloc(
+        trace.session.artifact_paths_json.?,
+        field_bytes_max,
+    );
+    trace.session.artifact_paths_json.?[field_bytes_max - 1] = 'a';
     try std.testing.expect(try idx.putFromTrace(allocator, "keep", stat, &trace));
     try std.testing.expect(try idx.putFromTrace(allocator, "replace", stat, &trace));
     trace.session.artifact_paths_json = try allocator.realloc(
         trace.session.artifact_paths_json.?,
-        max_field_bytes + 1,
+        field_bytes_max + 1,
     );
-    trace.session.artifact_paths_json.?[max_field_bytes] = 'b';
+    trace.session.artifact_paths_json.?[field_bytes_max] = 'b';
     try std.testing.expect(!try idx.putFromTrace(allocator, "replace", stat, &trace));
     try std.testing.expect(!idx.entries.contains("replace"));
     allocator.free(trace.session.artifact_paths_json.?);
     trace.session.artifact_paths_json = null;
-    try trace.session.workspace_paths.ensureTotalCapacity(allocator, max_workspace_paths + 1);
-    for (0..max_workspace_paths) |_| {
+    try trace.session.workspace_paths.ensureTotalCapacity(allocator, workspace_paths_max + 1);
+    for (0..workspace_paths_max - 1) |_| {
         trace.session.workspace_paths.appendAssumeCapacity(try allocator.dupe(u8, "repo"));
     }
+    try std.testing.expect(try idx.putFromTrace(allocator, "workspaces", stat, &trace));
+    trace.session.workspace_paths.appendAssumeCapacity(try allocator.dupe(u8, "last"));
     try std.testing.expect(try idx.putFromTrace(allocator, "workspaces", stat, &trace));
     trace.session.workspace_paths.appendAssumeCapacity(try allocator.dupe(u8, "extra"));
     try std.testing.expect(!try idx.putFromTrace(allocator, "excess", stat, &trace));
@@ -910,12 +1024,12 @@ test "session index skips oversized strings and workspace lists without corrupti
     defer decoded.deinit(allocator);
     try std.testing.expectEqual(@as(u32, 2), decoded.entries.count());
     const entry = decoded.entries.getPtr("keep").?;
-    try std.testing.expectEqual(max_field_bytes, entry.artifact_paths_json.?.len);
+    try std.testing.expectEqual(field_bytes_max, entry.artifact_paths_json.?.len);
     var from_cache = try entry.toTrace(allocator);
     defer from_cache.deinit(allocator);
     try std.testing.expect(from_cache.session.has_non_linear_branches);
     const paths = decoded.entries.getPtr("workspaces").?.workspace_paths;
-    try std.testing.expectEqual(@as(usize, max_workspace_paths), paths.len);
+    try std.testing.expectEqual(@as(usize, workspace_paths_max), paths.len);
 }
 
 test "only a negative sibling sidecar scan makes a canonical Antigravity entry uncacheable" {
@@ -980,6 +1094,57 @@ const SiblingScanFixture = struct {
         return idx.entries.getPtr(transcript).?;
     }
 };
+
+test "session index bypasses incomplete Antigravity workspaces even with the same row digest" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = SiblingScanFixture.transcript;
+    try tmp.dir.createDirPath(io, std.fs.path.dirname(path).?);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = path,
+        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+            "\"status\":\"DONE\",\"content\":\"hi\"}\n",
+    });
+    const stat = try tmp.dir.statFile(io, path, .{});
+    const limit = trace_core.sqlite_readonly.text_field_bytes_max;
+    const json = try allocator.alloc(u8, limit + 1);
+    defer allocator.free(json);
+    const start = "[\"file:///repo\"";
+    @memcpy(json[0..start.len], start);
+    for ([_]usize{ limit, limit + 1 }) |length| {
+        @memset(json[start.len .. length - 1], ' ');
+        json[length - 1] = ']';
+        try trace_core.sqlite_readonly.writeTestSummaryDb(
+            io,
+            tmp.dir,
+            allocator,
+            "conversation_summaries.db",
+            SiblingScanFixture.child,
+            json[0..length],
+            "title",
+            "preview",
+        );
+        var cache = trace_core.antigravity_discovery.SummaryDbCache{};
+        defer cache.deinit(allocator);
+        var trace = try trace_core.parseSessionSummaryTrace(io, tmp.dir, allocator, path, .{
+            .antigravity_summary_cache = &cache,
+            .as_of_ns = stat.mtime.nanoseconds + 120 * std.time.ns_per_s,
+        });
+        defer trace.deinit(allocator);
+        try std.testing.expectEqualStrings("title", trace.session.thread_name.?);
+        const facts = trace.antigravity_discovery.?;
+        try std.testing.expectEqualStrings("preview", facts.summary_preview.?);
+        const incomplete = trace.antigravity_limitations.workspaces_incomplete;
+        try std.testing.expectEqual(length > limit, incomplete);
+        var idx = Index{};
+        defer idx.deinit(allocator);
+        try std.testing.expect(try idx.putFromTrace(allocator, path, stat, &trace));
+        const hit = try idx.isFresh(io, tmp.dir, allocator, path, stat, &cache);
+        try std.testing.expectEqual(length <= limit, hit != null);
+    }
+}
 
 test "a sibling parent sidecar added after indexing flips the entry to an external worker" {
     const allocator = std.testing.allocator;

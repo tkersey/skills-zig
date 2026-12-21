@@ -729,12 +729,12 @@ the body read is a warning and appears on the row without moving the closure.
 Turns open at an input that got a reply (a model response, an API error or an
 interruption marker) or that carries a recorded `turnOrigin`, which `turns.origin`
 exposes. Orphaned responses form fallback turns anchored at their chain root,
-never presented as user prompts. Client command wrappers (`<command-name>`,
-`<command-message>`, `<local-command-stdout>` and `<local-command-caveat>`
-records) are not prompts either: they never populate `turns.user_message`,
-`turns.user_preview` or a session prompt excerpt. Outcomes follow the recorded
-stop reason of a
-response that calls no tool (`claude_end_turn`, `claude_max_tokens`, ...), a
+never presented as user prompts. Seq omits `<local-command-stdout>` and
+`<local-command-caveat>` records from turn messages, previews and prompt excerpts.
+It keeps `<command-name>` and `<command-message>` records as searchable prompts
+only when `<command-args>...</command-args>` contains non-whitespace text.
+Outcomes follow the recorded stop reason of a response that calls no tool
+(`claude_end_turn`, `claude_max_tokens`, ...), a
 successful turn-ending tool result (`claude_tool_ended_turn`), an interruption
 (`claude_interrupted`), an API error (`claude_api_error`, status `error`) or the
 turn-limit attachment (`claude_max_turns_reached`). A pending re-query, seen as
@@ -841,11 +841,14 @@ Unreadable annotations or summary databases degrade cleanly and emit
 `antigravity_annotation_unreadable`, `antigravity_summary_db_unavailable`, or
 `antigravity_summary_db_schema_unsupported`. A rollback-mode database beside a
 hot `-journal`, or a WAL holding more valid frames than the reader's bound, is
-unavailable rather than read in a possibly uncommitted or truncated state. A
+unavailable rather than read in a possibly uncommitted or truncated state. An
+empty journal or a PERSIST journal with a fully zeroed 28-byte header is idle. A
 `conversation_summaries` table that declares generated columns is an
 unsupported schema, because stored records need not carry those columns. A summary
 row naming more than 32 distinct workspaces keeps the first 32, sets
 `workspaces_incomplete`, and reports `antigravity_workspaces_incomplete`.
+When `workspace_uris` exceeds 64 KiB, Seq reports the same limitation and keeps
+the title, preview and up to 32 complete workspaces from the first 64 KiB.
 Artifact discovery sets
 `artifacts_incomplete` and reports `antigravity_artifacts_incomplete` when
 the scan reaches 1,024 directory entries or 64 artifacts, skips a name that is
