@@ -500,6 +500,67 @@ def check_conflicts():
         assert judgments(receipt)["prefix"] == judgments(receipt)["observed"] == (U if safe else R)
 
 
+def invalid_fields(value, pointer, keys=None):
+    nullable = {"raw_target", "deployed_target", "raw_utf8", "deployed_utf8", "episode",
+                "proposed", "audit_path"}
+    if keys is None:
+        keys = value.keys() if isinstance(value, dict) else range(min(1, len(value)))
+    for key in keys:
+        original = value[key]
+        location = f"{pointer}/{key}"
+        if isinstance(value, dict):
+            missing = value.copy()
+            del missing[key]
+            yield missing, location, "invalid_document"
+        for wrong in (None, False, 1, "x", [], {}):
+            if type(wrong) is type(original) or (wrong is None and key in nullable):
+                continue
+            altered = value.copy()
+            altered[key] = wrong
+            code = "unsupported_schema" if key in ("profile", "schema") else "invalid_document"
+            yield altered, location, code
+        if isinstance(original, (dict, list)):
+            pair = (0, 1) if pointer.endswith("/path") else None
+            for nested, where, code in invalid_fields(original, location, pair):
+                altered = value.copy()
+                altered[key] = nested
+                yield altered, where, code
+
+
+def check_field_shapes():
+    c, s, e = publication()
+
+    def reject(contract, evidence, location, code):
+        evidence = dict(evidence, contract_sha256=digest(pack(contract)))
+        error = invoke(EXE, contract, s, evidence, expected=2)
+        assert (error["code"], error["location"]) == (code, location), (location, code, error)
+
+    for contract, location, code in invalid_fields(c, "", ["hoare"]):
+        reject(contract, e, location, code)
+    for evidence, location, code in invalid_fields(e, "", ["hoare"]):
+        reject(c, evidence, location, code)
+    for i, obligation in enumerate(c["obligations"]):
+        for altered, location, code in invalid_fields(obligation, f"/obligations/{i}", ["check"]):
+            rows = c["obligations"].copy()
+            rows[i] = altered
+            reject(dict(c, obligations=rows), e, location, code)
+    for record, location, code in invalid_fields(e["records"][0], "/records/0", ["observation"]):
+        reject(c, dict(e, records=[record, *e["records"][1:]]), location, code)
+    table = policy([([["probe", "up"]], "A")])
+    for altered, location, code in invalid_fields(table, ""):
+        error = assess(EXE, routes(), [CAPABILITY], raw=altered, expected=2)
+        assert (error["code"], error["location"]) == (code, "/hoare/raw_utf8"), error
+        assert f'"{location}"' in error["message"], (location, error)
+    for pair in (["probe"], ["probe", "up", "up"]):
+        malformed = policy([([pair], "A")])
+        error = assess(EXE, routes(), [CAPABILITY], raw=malformed, expected=2)
+        assert error["code"] == "invalid_document" and '"/entries/0/path/0"' in error["message"], error
+    episode = dict(start="start", steps=[dict(step("probe", "up"), proposed=None)], audit_path=None)
+    for log in (None, episode):
+        receipt = assess(EXE, routes(), [CAPABILITY], episode=log, expected=0)
+        assert replay(EXE, receipt)["episode"] == log
+
+
 def reject_documents():
     for mutation, code in (
         (lambda c, s, e: c["hoare"]["initial"].clear(), "invalid_document"),
@@ -794,6 +855,7 @@ def main():
     check_histories()
     check_gates()
     check_conflicts()
+    check_field_shapes()
     reject_documents()
     check_policy_precedence()
     print("Assay finite publication and inquiry passed (12 bundles, 27 route cases, "
