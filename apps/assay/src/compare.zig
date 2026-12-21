@@ -6,7 +6,6 @@ const Allocator = std.mem.Allocator;
 const Judgment = documents.Judgment;
 
 pub const IncompatibilityCode = enum {
-    kernel_changed,
     contract_changed,
     context_changed,
     support_artifacts_changed,
@@ -122,14 +121,6 @@ fn findIncompatibilities(
     var result: std.ArrayList(Incompatibility) = .empty;
     const left = &baseline.loaded;
     const right = &candidate.loaded;
-    const Kernel = @import("assess.zig").Kernel;
-    if (Kernel.of(left.contract) != Kernel.of(right.contract)) {
-        try result.append(arena, .{
-            .code = .kernel_changed,
-            .detail = "The assessment kernels differ.",
-            .artifact_ids = &.{},
-        });
-    }
     if (!std.mem.eql(u8, &left.contract_sha256, &right.contract_sha256)) {
         try result.append(arena, .{
             .code = .contract_changed,

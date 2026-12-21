@@ -55,27 +55,3 @@ comptime {
     std.debug.assert(artifact_bytes_max <= artifacts_bytes_max);
     std.debug.assert(text_bytes_max <= source_document_bytes_max);
 }
-
-pub const wp_states_max: u32 = 64;
-pub const wp_actions_max: u32 = 16;
-pub const wp_edges_max: u32 = 4096;
-pub const wp_horizon_max: u32 = 12;
-pub const wp_policy_bytes_max: u32 = 524288;
-pub const wp_entries_max: u32 = 2048;
-pub const wp_nodes_max: u32 = 4096;
-pub const wp_game_visits_max: u32 = 1048576;
-pub const wp_policy_keys_max: u32 = 65536;
-pub const wp_policy_visits_max: u32 = 1048576;
-
-pub const finite = [_]Entry{
-    .{ .key = "wp_states_max", .value = wp_states_max },
-    .{ .key = "wp_actions_max", .value = wp_actions_max },
-    .{ .key = "wp_edges_max", .value = wp_edges_max },
-    .{ .key = "wp_horizon_max", .value = wp_horizon_max },
-    .{ .key = "wp_policy_bytes_max", .value = wp_policy_bytes_max },
-    .{ .key = "wp_entries_max", .value = wp_entries_max },
-    .{ .key = "wp_nodes_max", .value = wp_nodes_max },
-    .{ .key = "wp_game_visits_max", .value = wp_game_visits_max },
-    .{ .key = "wp_policy_keys_max", .value = wp_policy_keys_max },
-    .{ .key = "wp_policy_visits_max", .value = wp_policy_visits_max },
-};

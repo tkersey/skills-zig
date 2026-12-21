@@ -1,13 +1,10 @@
 const std = @import("std");
 const diag = @import("diag.zig");
 
-const Kernel = @import("assess.zig").Kernel;
-
 pub const Command = enum { capabilities, assess, compare, explain };
 pub const Format = enum { json, text };
 
 pub const Flag = enum {
-    kernel,
     contract,
     subject,
     evidence,
@@ -20,7 +17,6 @@ pub const Flag = enum {
 
 pub const Options = struct {
     command: Command,
-    kernel: Kernel = .v1,
     format: Format = .json,
     values: std.enums.EnumArray(Flag, ?[]const u8) = .initFill(null),
 
@@ -35,7 +31,7 @@ pub const Options = struct {
 
 fn allowed(command: Command, flag: Flag) bool {
     return switch (command) {
-        .capabilities => flag == .kernel,
+        .capabilities => false,
         .assess => switch (flag) {
             .contract, .subject, .evidence, .@"subject-root", .format => true,
             else => false,
@@ -107,14 +103,6 @@ pub fn parse(arguments: []const []const u8, d: *diag.Diagnostic) error{Rejected}
         .positional => return d.fail(.invalid_usage, null, "unexpected positional argument", .{}),
         .flag => |entry| try admitFlag(&options, entry.name, entry.value, d),
     };
-    if (options.get(.kernel)) |name| {
-        for (std.enums.values(Kernel)) |version| {
-            if (std.mem.eql(u8, name, version.name())) {
-                options.kernel = version;
-                break;
-            }
-        } else return d.fail(.invalid_usage, null, "unsupported --kernel", .{});
-    }
     if (options.get(.format)) |format| {
         options.format = std.meta.stringToEnum(Format, format) orelse {
             return d.fail(.invalid_usage, null, "--format must be json or text", .{});

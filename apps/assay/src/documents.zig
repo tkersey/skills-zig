@@ -2,8 +2,6 @@ const std = @import("std");
 const limits = @import("limits.zig");
 const diag = @import("diag.zig");
 const json = @import("json.zig");
-const finite = @import("finite/documents.zig");
-const wp = @import("finite/types.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -11,22 +9,6 @@ const Loc = diag.Loc;
 const Diagnostic = diag.Diagnostic;
 const Fields = json.Fields;
 pub const Scalar = json.Scalar;
-
-pub const Kernel = enum {
-    v1,
-    v2,
-
-    pub fn name(self: Kernel) []const u8 {
-        return switch (self) {
-            .v1 => "assay-kernel/v1",
-            .v2 => "assay-kernel/v2",
-        };
-    }
-
-    pub fn of(contract: Contract) Kernel {
-        return if (contract.hoare != null) .v2 else .v1;
-    }
-};
 
 pub const ClaimKind = enum { artifact, repair, procedure };
 pub const Basis = enum { empirical, structural, qualified_judgment };
@@ -39,7 +21,6 @@ pub const Status = enum { observed, skipped, unavailable };
 pub const Check = union(enum) {
     scalar_equal: Scalar,
     domain_judgment: []const u8,
-    finite_wp: wp.Selector,
 };
 
 pub const Evaluator = struct {
@@ -70,7 +51,6 @@ pub const Contract = struct {
     obligations: []const Obligation,
     evaluator_ids: IdSet,
     obligation_ids: IdSet,
-    hoare: ?wp.Model = null,
 };
 
 pub const Artifact = struct {
@@ -109,7 +89,6 @@ pub const Run = struct {
 pub const Observation = union(enum) {
     scalar: Scalar,
     judgment: struct { judgment: Judgment, reason: []const u8 },
-    finite_wp,
 };
 
 pub const Record = struct {
@@ -133,7 +112,6 @@ pub const Evidence = struct {
     records: []const Record,
     artifacts: []const EvidenceArtifact,
     record_by_obligation: []const ?u32,
-    hoare: ?wp.Payload = null,
 };
 
 pub const IdSet = std.StringHashMapUnmanaged(u32);
@@ -152,25 +130,10 @@ fn claim(
     entry.value_ptr.* = @intCast(index);
 }
 
-pub fn decodeContract(
-    arena: Allocator,
-    d: *Diagnostic,
-    root: *const Value,
-    expected: ?Kernel,
-) diag.Error!Contract {
-    const fields = try Fields.of(d, "contract", &Loc.root, root);
-    const schema = try fields.field("schema");
-    const finite_schema = "assay-contract/v2";
-    const v2 = if (expected) |kernel|
-        kernel == .v2
-    else
-        schema.* == .string and std.mem.eql(u8, schema.string, finite_schema);
-    try fields.schema(if (v2) finite_schema else "assay-contract/v1");
-    const keys = [_][]const u8{
+pub fn decodeContract(arena: Allocator, d: *Diagnostic, root: *const Value) diag.Error!Contract {
+    const fields = try Fields.document(d, "contract", root, "assay-contract/v1", &.{
         "schema", "id", "claim_kind", "scope", "context_sha256", "evaluators", "obligations",
-    };
-    try fields.closed(if (v2) &(keys ++ .{"hoare"}) else &keys);
-    const model = if (v2) try finite.decodeModel(arena, fields) else null;
+    });
     var evaluator_ids: IdSet = .empty;
     const evaluators = try decodeEvaluators(arena, fields, &evaluator_ids);
     var obligation_ids: IdSet = .empty;
@@ -180,10 +143,9 @@ pub fn decodeContract(
         .scope = try fields.text("scope", limits.text_bytes_max, true),
         .context_sha256 = try fields.digest("context_sha256"),
         .evaluators = evaluators,
-        .obligations = try decodeObligations(arena, fields, &evaluator_ids, &obligation_ids, model),
+        .obligations = try decodeObligations(arena, fields, &evaluator_ids, &obligation_ids),
         .evaluator_ids = evaluator_ids,
         .obligation_ids = obligation_ids,
-        .hoare = model,
     };
 }
 
@@ -211,36 +173,17 @@ fn decodeObligations(
     parent: Fields,
     evaluators: *const IdSet,
     ids: *IdSet,
-    model: ?wp.Model,
 ) ![]Obligation {
     const items = try parent.array("obligations", limits.obligations_max);
     const result = try arena.alloc(Obligation, items.len);
     const list_loc = parent.loc.key("obligations");
     var required_count: usize = 0;
-    var finite_evaluator: ?u32 = null;
     for (items, result, 0..) |*item, *obligation, index| {
         const loc = list_loc.index(index);
+        obligation.* = try decodeObligation(parent.d, parent.role, &loc, item, evaluators);
         const fields = try Fields.of(parent.d, parent.role, &loc, item);
-        obligation.* = try decodeObligation(fields, evaluators, model);
         try claim(arena, ids, fields, obligation.id, index);
-        if (obligation.check == .finite_wp) {
-            if (obligation.basis != .structural) {
-                return fields.reject(.invalid_document, "basis", "structural basis required", .{});
-            }
-            if (finite_evaluator != null and finite_evaluator != obligation.evaluator) {
-                return fields.reject(
-                    .invalid_document,
-                    "evaluator_id",
-                    "finite checks require one evaluator",
-                    .{},
-                );
-            }
-            finite_evaluator = obligation.evaluator;
-        }
         required_count += @intFromBool(obligation.required);
-    }
-    if (model != null and finite_evaluator == null) {
-        return parent.reject(.invalid_document, "obligations", "finite check required", .{});
     }
     if (required_count == 0) {
         return parent.reject(
@@ -254,10 +197,13 @@ fn decodeObligations(
 }
 
 fn decodeObligation(
-    fields: Fields,
+    d: *Diagnostic,
+    role: []const u8,
+    loc: *const Loc,
+    item: *const Value,
     evaluators: *const IdSet,
-    model: ?wp.Model,
 ) diag.Error!Obligation {
+    const fields = try Fields.of(d, role, loc, item);
     try fields.closed(&.{
         "id",           "required",      "statement", "scope", "basis",
         "evaluator_id", "decisive_when", "check",
@@ -280,11 +226,11 @@ fn decodeObligation(
         .evaluator = evaluator,
         .supported_gate = try gates.enumeration(Gate, "supported"),
         .refuted_gate = try gates.enumeration(Gate, "refuted"),
-        .check = try decodeCheck(fields, model),
+        .check = try decodeCheck(fields),
     };
 }
 
-fn decodeCheck(parent: Fields, model: ?wp.Model) diag.Error!Check {
+fn decodeCheck(parent: Fields) diag.Error!Check {
     var loc: Loc = undefined;
     const fields = try parent.object("check", &loc);
     const kind = try fields.enumeration(std.meta.Tag(Check), "kind");
@@ -298,12 +244,6 @@ fn decodeCheck(parent: Fields, model: ?wp.Model) diag.Error!Check {
             return .{
                 .domain_judgment = try fields.text("qualification", limits.text_bytes_max, false),
             };
-        },
-        .finite_wp => {
-            const game = model orelse {
-                return fields.reject(.invalid_document, "kind", "unsupported value", .{});
-            };
-            return .{ .finite_wp = try finite.decodeSelector(fields, game) };
         },
     }
 }
@@ -407,22 +347,11 @@ pub fn decodeEvidence(
     root: *const Value,
     contract: Contract,
     raw: Raw,
-    scratch: Allocator,
-    subject: Subject,
 ) diag.Error!Evidence {
-    const keys = [_][]const u8{
+    const fields = try Fields.document(d, "evidence", root, "assay-evidence/v1", &.{
         "schema",    "contract_sha256", "subject_sha256", "context_sha256", "runs", "records",
         "artifacts",
-    };
-    const v2 = contract.hoare != null;
-    const fields = try Fields.document(
-        d,
-        "evidence",
-        root,
-        if (v2) "assay-evidence/v2" else "assay-evidence/v1",
-        if (v2) &(keys ++ .{"hoare"}) else &keys,
-    );
-    const targets = if (contract.hoare) |model| try finite.bindTargets(d, model, subject) else null;
+    });
     const bindings = [_]struct { name: []const u8, expected: []const u8, label: []const u8 }{
         .{ .name = "contract_sha256", .expected = raw.contract_sha256, .label = "contract" },
         .{ .name = "subject_sha256", .expected = raw.subject_sha256, .label = "subject" },
@@ -452,16 +381,11 @@ pub fn decodeEvidence(
         .artifact_ids = &artifact_ids,
         .by_obligation = by_obligation,
     };
-    const records = try decodeRecords(arena, fields, context);
     return .{
         .runs = runs,
-        .records = records,
+        .records = try decodeRecords(arena, fields, context),
         .artifacts = artifacts,
         .record_by_obligation = by_obligation,
-        .hoare = if (contract.hoare) |model|
-            try finite.decodePayload(arena, scratch, fields, model, targets.?, records, &run_ids)
-        else
-            null,
     };
 }
 
@@ -625,11 +549,10 @@ fn checkArtifactReferences(arena: Allocator, fields: Fields, known: *const IdSet
 fn decodeObservation(parent: Fields, check: Check) diag.Error!Observation {
     var loc: Loc = undefined;
     const fields = try parent.object("observation", &loc);
-    const kind = try fields.enumeration(std.meta.Tag(Observation), "kind");
+    const kind = try fields.enumeration(enum { scalar, judgment }, "kind");
     const expected: @TypeOf(kind) = switch (check) {
         .scalar_equal => .scalar,
         .domain_judgment => .judgment,
-        .finite_wp => .finite_wp,
     };
     if (kind != expected) {
         return fields.reject(.invalid_document, "kind", "observation kind differs from check", .{});
@@ -645,10 +568,6 @@ fn decodeObservation(parent: Fields, check: Check) diag.Error!Observation {
                 .judgment = try fields.enumeration(Judgment, "judgment"),
                 .reason = try fields.text("reason", limits.text_bytes_max, true),
             } };
-        },
-        .finite_wp => {
-            try fields.closed(&.{"kind"});
-            return .finite_wp;
         },
     }
 }
@@ -707,8 +626,4 @@ test "relative path grammar" {
     for (bad_paths) |bad| {
         try std.testing.expect(!isRelativePath(bad));
     }
-}
-
-test {
-    _ = finite;
 }

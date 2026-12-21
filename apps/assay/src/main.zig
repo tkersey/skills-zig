@@ -15,7 +15,7 @@ const help: core_cli.HelpSurface = .{
     \\assay — bounded assessment of obligations against supplied evidence
     \\
     \\Usage:
-    \\  assay capabilities [--kernel assay-kernel/v1|assay-kernel/v2]
+    \\  assay capabilities
     \\  assay assess --contract CONTRACT.json --subject SUBJECT.json \
     \\               --evidence EVIDENCE.json [--subject-root DIRECTORY] [--format json|text]
     \\  assay compare --baseline BASELINE.json --candidate CANDIDATE.json [--format json|text]
@@ -49,7 +49,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, argv: []const []const u8) u8 {
     var output: Writer.Allocating = .init(arena);
     var d: Diagnostic = .{};
     const format: cli.Format = if (argv.len > 1) cli.requestedFormat(argv[1..]) else .json;
-    const status = execute(io, arena, budget.allocator(), &output.writer, argv, &d) catch |err| {
+    const status = execute(io, arena, &output.writer, argv, &d) catch |err| {
         switch (err) {
             error.Rejected => {},
             error.OutOfMemory, error.WriteFailed => d.set(
@@ -100,7 +100,6 @@ const ExecuteError = error{ Rejected, OutOfMemory, WriteFailed };
 fn execute(
     io: std.Io,
     arena: std.mem.Allocator,
-    scratch: std.mem.Allocator,
     w: *Writer,
     argv: []const []const u8,
     d: *Diagnostic,
@@ -109,12 +108,12 @@ fn execute(
     const options = try cli.parse(argv[1..], d);
     switch (options.command) {
         .capabilities => {
-            try render.capabilities(w, producer, options.kernel);
+            try render.capabilities(w, producer);
             return 0;
         },
-        .assess => return assessCommand(io, arena, scratch, w, options, d),
-        .compare => return compareCommand(io, arena, scratch, w, options, d),
-        .explain => return explainCommand(io, arena, scratch, w, options, d),
+        .assess => return assessCommand(io, arena, w, options, d),
+        .compare => return compareCommand(io, arena, w, options, d),
+        .explain => return explainCommand(io, arena, w, options, d),
     }
 }
 
@@ -147,7 +146,6 @@ fn readInput(
 fn assessCommand(
     io: std.Io,
     arena: std.mem.Allocator,
-    scratch: std.mem.Allocator,
     w: *Writer,
     options: cli.Options,
     d: *Diagnostic,
@@ -158,13 +156,13 @@ fn assessCommand(
         .subject = try readInput(io, arena, d, options.required(.subject), "subject", bound),
         .evidence = try readInput(io, arena, d, options.required(.evidence), "evidence", bound),
     };
-    const loaded = try assay.assess.load(arena, scratch, d, sources, null);
+    const loaded = try assay.assess.load(arena, d, sources);
     var checked: assay.verify.Verification = .{};
     if (options.get(.@"subject-root")) |root| {
         const buffer = try arena.create([limits.hash_buffer_bytes]u8);
         checked = try assay.verify.verify(io, d, root, loaded.subject, buffer);
     }
-    const derivation = try assay.assess.derive(arena, scratch, &loaded);
+    const derivation = try assay.assess.derive(arena, &loaded);
     switch (options.format) {
         .json => try render.assessment(w, producer, &loaded, derivation, checked),
         .text => try render.assessmentText(w, &loaded, derivation, checked),
@@ -179,40 +177,23 @@ fn assessCommand(
 fn readReceipt(
     io: std.Io,
     arena: std.mem.Allocator,
-    scratch: std.mem.Allocator,
     d: *Diagnostic,
     path: []const u8,
     role: []const u8,
 ) error{ Rejected, OutOfMemory }!assay.receipt.Verified {
-    const bytes = try readInput(io, scratch, d, path, role, limits.receipt_bytes_max);
-    defer scratch.free(bytes);
-    return assay.receipt.check(arena, scratch, d, bytes, role);
+    const bytes = try readInput(io, arena, d, path, role, limits.receipt_bytes_max);
+    return assay.receipt.check(arena, d, bytes, role);
 }
 
 fn compareCommand(
     io: std.Io,
     arena: std.mem.Allocator,
-    scratch: std.mem.Allocator,
     w: *Writer,
     options: cli.Options,
     d: *Diagnostic,
 ) ExecuteError!u8 {
-    const baseline = try readReceipt(
-        io,
-        arena,
-        scratch,
-        d,
-        options.required(.baseline),
-        "baseline",
-    );
-    const candidate = try readReceipt(
-        io,
-        arena,
-        scratch,
-        d,
-        options.required(.candidate),
-        "candidate",
-    );
+    const baseline = try readReceipt(io, arena, d, options.required(.baseline), "baseline");
+    const candidate = try readReceipt(io, arena, d, options.required(.candidate), "candidate");
     const result = try assay.compare.compare(arena, &baseline, &candidate);
     switch (options.format) {
         .json => try render.comparison(w, result),
@@ -224,19 +205,11 @@ fn compareCommand(
 fn explainCommand(
     io: std.Io,
     arena: std.mem.Allocator,
-    scratch: std.mem.Allocator,
     w: *Writer,
     options: cli.Options,
     d: *Diagnostic,
 ) ExecuteError!u8 {
-    const verified = try readReceipt(
-        io,
-        arena,
-        scratch,
-        d,
-        options.required(.assessment),
-        "assessment",
-    );
+    const verified = try readReceipt(io, arena, d, options.required(.assessment), "assessment");
     switch (options.format) {
         .json => try render.explanation(w, &verified),
         .text => try render.explanationText(w, &verified),

@@ -67,9 +67,6 @@ jobs:
           zig-out/bin/assay --help
           zig-out/bin/assay capabilities |
             jq -e '.schema == "assay-capabilities/v1" and .product == "assay"' >/dev/null
-          zig-out/bin/assay capabilities --kernel assay-kernel/v2 |
-            jq -e '.schema == "assay-capabilities/v2" and .kernel == "assay-kernel/v2"
-              and .profiles == ["finite_wp/v1"] and (.check_kinds | index("finite_wp") != null)' >/dev/null
           staging="$(mktemp -d "${RUNNER_TEMP}/assay-release.XXXXXX")"
           trap 'rm -rf "$staging"' EXIT
           cp zig-out/bin/assay "$staging/assay"

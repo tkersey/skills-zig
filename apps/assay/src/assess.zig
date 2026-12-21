@@ -8,10 +8,7 @@ const Diagnostic = diag.Diagnostic;
 const Judgment = documents.Judgment;
 const Gate = documents.Gate;
 
-const finite = @import("finite/types.zig");
-const report = @import("finite/report.zig");
-
-pub const Kernel = documents.Kernel;
+pub const kernel = "assay-kernel/v1";
 pub const Hex = [64]u8;
 
 pub fn sha256Hex(bytes: []const u8) Hex {
@@ -20,10 +17,9 @@ pub fn sha256Hex(bytes: []const u8) Hex {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
-pub fn assessmentId(kernel: Kernel, contract: Hex, subject: Hex, evidence: Hex) Hex {
+pub fn assessmentId(contract: Hex, subject: Hex, evidence: Hex) Hex {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update(kernel.name());
-    hasher.update("\ncontract=");
+    hasher.update(kernel ++ "\ncontract=");
     hasher.update(&contract);
     hasher.update("\nsubject=");
     hasher.update(&subject);
@@ -52,25 +48,19 @@ pub const Loaded = struct {
     assessment_id: Hex,
 };
 
-pub fn load(
-    arena: Allocator,
-    scratch: Allocator,
-    d: *Diagnostic,
-    sources: Sources,
-    expected: ?Kernel,
-) diag.Error!Loaded {
+pub fn load(arena: Allocator, d: *Diagnostic, sources: Sources) diag.Error!Loaded {
     const contract_sha256 = sha256Hex(sources.contract);
     const subject_sha256 = sha256Hex(sources.subject);
     const evidence_sha256 = sha256Hex(sources.evidence);
     const contract_value = try json.parse(arena, sources.contract, d, "contract");
-    const contract = try documents.decodeContract(arena, d, &contract_value, expected);
+    const contract = try documents.decodeContract(arena, d, &contract_value);
     const subject_value = try json.parse(arena, sources.subject, d, "subject");
     const subject = try documents.decodeSubject(arena, d, &subject_value);
     const evidence_value = try json.parse(arena, sources.evidence, d, "evidence");
     const evidence = try documents.decodeEvidence(arena, d, &evidence_value, contract, .{
         .contract_sha256 = &contract_sha256,
         .subject_sha256 = &subject_sha256,
-    }, scratch, subject);
+    });
     try documents.bindContractToSubject(d, contract, subject);
     return .{
         .sources = sources,
@@ -80,12 +70,7 @@ pub fn load(
         .contract_sha256 = contract_sha256,
         .subject_sha256 = subject_sha256,
         .evidence_sha256 = evidence_sha256,
-        .assessment_id = assessmentId(
-            Kernel.of(contract),
-            contract_sha256,
-            subject_sha256,
-            evidence_sha256,
-        ),
+        .assessment_id = assessmentId(contract_sha256, subject_sha256, evidence_sha256),
     };
 }
 
@@ -94,9 +79,6 @@ pub const ReasonCode = enum {
     scalar_unequal,
     qualified_judgment,
     evaluator_unresolved,
-    finite_supported,
-    finite_refuted,
-    finite_unresolved,
     missing_observation,
     skipped,
     unavailable,
@@ -122,27 +104,17 @@ pub const Counts = struct {
 
 pub const Derivation = struct {
     items: []const Derived,
-    finite: ?finite.Report,
     overall: Judgment,
     counts: Counts,
     run_outcomes: std.enums.EnumArray(documents.Outcome, u32),
 };
 
-pub fn derive(
-    arena: Allocator,
-    scratch: Allocator,
-    loaded: *const Loaded,
-) error{OutOfMemory}!Derivation {
+pub fn derive(arena: Allocator, loaded: *const Loaded) error{OutOfMemory}!Derivation {
     const obligations = loaded.contract.obligations;
     const items = try arena.alloc(Derived, obligations.len);
-    const shared = if (loaded.contract.hoare != null)
-        try report.analyze(arena, scratch, loaded.contract, loaded.evidence)
-    else
-        null;
-    var findings: []const finite.Finding = if (shared) |value| value.findings else &.{};
     var counts: Counts = .{};
     for (obligations, items, 0..) |obligation, *item, index| {
-        item.* = deriveOne(loaded, @intCast(index), &findings);
+        item.* = deriveOne(loaded, @intCast(index));
         const slot = switch (item.judgment) {
             .supported => if (obligation.required)
                 &counts.required_supported
@@ -159,7 +131,6 @@ pub fn derive(
         };
         slot.* += 1;
     }
-    std.debug.assert(findings.len == 0);
     var outcomes: std.enums.EnumArray(documents.Outcome, u32) = .initFill(0);
     for (loaded.evidence.runs) |run| outcomes.getPtr(run.outcome).* += 1;
     const overall: Judgment = if (counts.required_refuted > 0)
@@ -169,16 +140,10 @@ pub fn derive(
     else
         .supported;
     std.debug.assert(overall != .supported or counts.required_supported > 0);
-    return .{
-        .items = items,
-        .finite = shared,
-        .overall = overall,
-        .counts = counts,
-        .run_outcomes = outcomes,
-    };
+    return .{ .items = items, .overall = overall, .counts = counts, .run_outcomes = outcomes };
 }
 
-fn deriveOne(loaded: *const Loaded, index: u32, findings: *[]const finite.Finding) Derived {
+fn deriveOne(loaded: *const Loaded, index: u32) Derived {
     const obligation = loaded.contract.obligations[index];
     const unresolved: Derived = .{
         .obligation = index,
@@ -201,19 +166,9 @@ fn deriveOne(loaded: *const Loaded, index: u32, findings: *[]const finite.Findin
         else
             .{ .refuted, .scalar_unequal },
         .judgment => |value| .{ value.judgment, .qualified_judgment },
-        .finite_wp => blk: {
-            const finding = findings.*[0];
-            std.debug.assert(std.mem.eql(u8, finding.obligation_id, obligation.id));
-            findings.* = findings.*[1..];
-            break :blk .{ finding.result, switch (finding.result) {
-                .supported => .finite_supported,
-                .refuted => .finite_refuted,
-                .unresolved => .finite_unresolved,
-            } };
-        },
     };
     if (proposal == .unresolved) {
-        result.reason_code = if (observation == .finite_wp) native else .evaluator_unresolved;
+        result.reason_code = .evaluator_unresolved;
         return result;
     }
     const gate = if (proposal == .supported) obligation.supported_gate else obligation.refuted_gate;
@@ -230,7 +185,7 @@ fn deriveOne(loaded: *const Loaded, index: u32, findings: *[]const finite.Findin
 
 test "assessment identity framing matches the published derivation" {
     const zero: Hex = @splat('0');
-    const id = assessmentId(.v1, zero, zero, zero);
+    const id = assessmentId(zero, zero, zero);
     const expected = sha256Hex("assay-kernel/v1\ncontract=" ++ zero ++ "\nsubject=" ++
         zero ++ "\nevidence=" ++ zero ++ "\n");
     try std.testing.expectEqualSlices(u8, &expected, &id);
