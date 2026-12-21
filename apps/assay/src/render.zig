@@ -220,6 +220,51 @@ fn explanationRuns(s: *Stringify, loaded: *const assess.Loaded) Error!void {
     try s.endArray();
 }
 
+fn sourceField(s: *Stringify, name: []const u8, root: std.json.Value) Error!void {
+    const Frame = struct {
+        keys: ?[]const []const u8 = null,
+        values: []const std.json.Value,
+    };
+    var parents: [limits.json_depth_max]Frame = undefined;
+    var depth: usize = 0;
+    const single = [_]std.json.Value{root};
+    var frame = Frame{ .values = &single };
+    try s.objectField(name);
+    while (frame.values.len > 0 or depth > 0) {
+        if (frame.values.len == 0) {
+            if (frame.keys != null) try s.endObject() else try s.endArray();
+            depth -= 1;
+            frame = parents[depth];
+            continue;
+        }
+        if (frame.keys) |keys| {
+            try s.objectField(keys[0]);
+            frame.keys = keys[1..];
+        }
+        const value = frame.values[0];
+        frame.values = frame.values[1..];
+        switch (value) {
+            .null => try s.write(null),
+            .bool => |flag| try s.write(flag),
+            .string => |text| try s.write(text),
+            .number_string => |token| try s.print("{s}", .{token}),
+            .integer, .float => unreachable,
+            .array, .object => {
+                std.debug.assert(depth < parents.len);
+                parents[depth] = frame;
+                depth += 1;
+                if (value == .object) {
+                    try s.beginObject();
+                    frame = .{ .keys = value.object.keys(), .values = value.object.values() };
+                } else {
+                    try s.beginArray();
+                    frame = .{ .values = value.array.items };
+                }
+            },
+        }
+    }
+}
+
 pub fn explanation(w: *Writer, verified: *const receipt.Verified) Error!void {
     var s: Stringify = .{ .writer = w };
     const loaded = &verified.loaded;
@@ -247,9 +292,9 @@ pub fn explanation(w: *Writer, verified: *const receipt.Verified) Error!void {
     try verification(&s, verified.recorded);
     try s.endObject();
     if (loaded.contract.hoare) |model| {
-        try field(&s, "model", model.source);
+        try sourceField(&s, "model", model.source);
         const episode = if (loaded.evidence.hoare) |payload| payload.episode else null;
-        try field(&s, "episode", if (episode) |event| event.source else null);
+        try sourceField(&s, "episode", if (episode) |event| event.source else .null);
     }
     try authority(&s);
     try s.endObject();

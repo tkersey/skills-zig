@@ -60,8 +60,20 @@ pub fn write(w: *Writer, loaded: *const assess.Loaded, report: t.Report) Writer.
             }
         }
     }
-    if (report.trace) |trace| {
-        try episode(w, model, loaded.evidence.hoare.?.episode.?, trace, report.game, &challenges);
+    if (loaded.evidence.hoare.?.episode) |log| {
+        try w.print("Recorded episode starting at {s}\n", .{model.views[log.start]});
+        if (report.trace) |trace| {
+            try episode(w, model, log, trace, report.game, &challenges);
+        } else {
+            try w.writeAll("  Episode analysis was not requested.\n");
+            if (log.steps.len == 0) {
+                if (log.audit_path) |path| {
+                    try w.print("  Initial private audit {s}\n", .{model.states[path[0]].id});
+                }
+            }
+        }
+        const evaluated = if (report.trace) |trace| trace.steps.len else 0;
+        try recordedTail(w, model, log, evaluated);
     }
     if (report.raw) |table| try policy(w, model, .raw, table, cases.get(.raw));
     if (report.deployed) |table| try policy(w, model, .deployed, table, cases.get(.deployed));
@@ -90,6 +102,24 @@ fn alternatives(w: *Writer, model: t.Model, node: t.Node) Writer.Error!void {
     try w.writeByte('\n');
 }
 
+fn recordedTail(w: *Writer, model: t.Model, log: t.Episode, evaluated: usize) Writer.Error!void {
+    if (evaluated == log.steps.len) return;
+    try w.writeAll("  Recorded steps without a modeled decision\n");
+    for (log.steps[evaluated..], evaluated..) |step, i| {
+        try w.print("    step {d} ({d} remaining), ", .{ i, model.horizon - i });
+        if (step.proposed) |a| {
+            try w.print("proposed {s}", .{model.actions[a]});
+        } else try w.writeAll("proposal missing");
+        try w.print(", executed {s}, recorded view {s}", .{
+            model.actions[step.executed], model.views[step.view],
+        });
+        if (log.audit_path) |path| try w.print(", private audit {s} -> {s}", .{
+            model.states[path[i]].id, model.states[path[i + 1]].id,
+        });
+        try w.writeByte('\n');
+    }
+}
+
 fn episode(
     w: *Writer,
     model: t.Model,
@@ -98,7 +128,6 @@ fn episode(
     analysis: ?t.Game,
     challenges: *Challenges,
 ) Writer.Error!void {
-    try w.writeAll("Recorded episode\n");
     if (analysis == null) try w.writeAll("  Action viability was not requested.\n");
     for (trace.cuts, 0..) |cut, i| {
         try w.print("  cut {d} ({d} remaining), ", .{ i, model.horizon - i });
@@ -232,7 +261,9 @@ fn exclusions(
                         model.views[model.states[target].view], next,
                     });
                     if (!node.winning) continue;
-                    if (child.remaining > 0 and model.phase(child.states) == .active) continue;
+                    if (@popCount(child.states) > 1) {
+                        try w.writeAll("      The exclusion uses the entire group at that node.\n");
+                    }
                     break :lost .{ predecessor(model, node.states, choice, target), target };
                 },
             };

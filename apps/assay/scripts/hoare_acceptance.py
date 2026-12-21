@@ -687,6 +687,71 @@ def check_compatibility():
     assert invoke(EXE, c, s, e, expected=2)["code"] == "unsupported_schema"
 
 
+def episode_outputs(directory, game, queries, log):
+    c, s, e = documents(game, queries, episode=log)
+    receipt = invoke(EXE, c, s, e)
+    explanation = replay(EXE, receipt)
+    assert explanation["model"] == c["hoare"] and explanation["episode"] == log
+    result = {S: 0, R: 1, U: 3}[receipt["derivation"]["overall"]]
+    direct = command("assess", "--contract", write(directory / "c.json", c),
+                     "--subject", write(directory / "s.json", s),
+                     "--evidence", write(directory / "e.json", e), "--format", "text", expected=result)
+    replayed = command("explain", "--assessment", write(directory / "a.json", receipt),
+                       "--format", "text")
+    return finite(receipt)["trace"], (direct, replayed)
+
+
+def check_recorded_steps(directory):
+    log = publication_episode("C", "B", "A")
+    for conflict in (None, 0, 1):
+        if conflict is not None:
+            log["audit_path"] = ["done", "C1", "done"] if conflict == 0 else ["C", "B1", "done"]
+        checks = [CAPABILITY] if conflict is None else [SAFETY]
+        trace, outputs = episode_outputs(directory, routes(), checks, log)
+        if conflict is None:
+            assert trace is None
+        else:
+            assert trace["conflict_cut"] == len(trace["steps"]) == conflict
+        for text in outputs:
+            assert text.count("proposed probe") == text.count("executed probe") == 1
+            assert "proposed B, executed A, recorded view receipt" in text, text
+    for proposed in (None, "A"):
+        log = dict(start="start", audit_path=None, steps=[
+            step("B", "refused"), dict(step("C", "receipt"), proposed=proposed)])
+        trace, outputs = episode_outputs(directory, routes(), [GOAL], log)
+        assert trace["conflict_cut"] == 2 and len(trace["steps"]) == 1
+        for text in outputs:
+            prefix = "proposed A" if proposed else "proposal missing"
+            assert prefix + ", executed C, recorded view receipt" in text, text
+            assert "executed C (" not in text
+
+
+def check_risk_prefix(directory):
+    actions = ["probe", "send", "safe"]
+    for joint in (False, True):
+        states = [state("left", "start", actions, probe=["x"]),
+                  state("right", "start", actions, probe=["y"]),
+                  state("x", "same", actions, send=["also" if joint else "done"], safe=["done"]),
+                  state("y", "same", actions, send=["trap"], safe=["done"]),
+                  state("trap", "stuck", actions, safe=["done" if joint else "miss"])]
+        if joint:
+            states.append(state("also", "stuck", actions, send=["done"]))
+        game = model(actions, states, ["left", "right"], 3)
+        log = dict(start="start", audit_path=["left", "x", "done"],
+                   steps=[step("probe", "same"), dict(step("safe", "receipt"), proposed="send")])
+        trace, outputs = episode_outputs(directory, game, [query("risk", "proposal", cut=1)], log)
+        assert trace["steps"][1]["proposal"] == "risked"
+        for text in outputs:
+            assert "private audit left" in text
+            assert "right --probe--> y --send--> trap" in text, text
+            if joint:
+                assert "exclusion uses the entire group" in text
+            group = "possible states trap" + (" also" if joint else "") + "\n"
+            assert group in text, text
+            proof = text.split(group, 1)[1].split("\n  node ", 1)[0]
+            assert all(f"{action} excluded" in proof for action in actions), proof
+
+
 def check_text(directory, publication_results, inquiry_results):
     def explain(receipt):
         path = write(directory / "text.json", receipt)
@@ -722,6 +787,8 @@ def main():
         reserved = check_inquiry(workspace)
         check_replay(published, reserved)
         check_text(workspace, published, reserved)
+        check_recorded_steps(workspace)
+        check_risk_prefix(workspace)
     check_interventions()
     check_reservations()
     check_histories()
