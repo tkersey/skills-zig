@@ -4,6 +4,7 @@ const definition_core = @import("definition_core");
 const durable_store = @import("durable_store");
 const definition = @import("definition.zig");
 const document = @import("document.zig");
+const fast_json = @import("fast_json.zig");
 const segmented_event_log = @import("segmented_event_log.zig");
 
 pub const SlotKind = enum {
@@ -596,18 +597,14 @@ pub fn compile(
     allocator: std.mem.Allocator,
     definition_plan: *const definition.Plan,
 ) !Plan {
-    var parsed = try std.json.parseFromSlice(
-        std.json.Value,
-        allocator,
+    var parse_arena = std.heap.ArenaAllocator.init(allocator);
+    defer parse_arena.deinit();
+    const parsed_value = try fast_json.parseValueLeaky(
+        parse_arena.allocator(),
         definition_plan.storage_json,
-        .{
-            .allocate = .alloc_always,
-            .duplicate_field_behavior = .@"error",
-            .parse_numbers = false,
-        },
+        .{ .parse_numbers = false },
     );
-    defer parsed.deinit();
-    const storage_object = try definition_core.json.object(parsed.value);
+    const storage_object = try definition_core.json.object(parsed_value);
     const slots = try compileSlots(
         allocator,
         definition_plan,

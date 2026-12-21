@@ -4,6 +4,7 @@ const definition_core = @import("definition_core");
 const durable_store = @import("durable_store");
 const definition = @import("definition.zig");
 const definition_archive = @import("definition_archive.zig");
+const fast_json = @import("fast_json.zig");
 const storage = @import("storage.zig");
 
 pub const binding_max_bytes: usize = 16 * 1024 * 1024;
@@ -96,8 +97,13 @@ pub const BindingHistoryReader = struct {
         if (self.last_revision) |revision| {
             accumulator.last_revision = try self.allocator.dupe(u8, revision);
         }
+        var scratch_buffer: [4096]u8 = undefined;
+        var fallback: std.heap.BufferFirstAllocator = .init(&scratch_buffer, self.allocator);
+        var scratch_arena = std.heap.ArenaAllocator.init(fallback.allocator());
+        defer scratch_arena.deinit();
         try parseAndAppendBindingRow(
             &accumulator,
+            scratch_arena.allocator(),
             line,
             .{
                 .definition_id = self.definition_id,
@@ -793,12 +799,16 @@ fn accumulateBindingRows(
     context: BindingContext,
     idempotency: ?IdempotencyQuery,
 ) !void {
+    var scratch_arena = std.heap.ArenaAllocator.init(accumulator.allocator);
+    defer scratch_arena.deinit();
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |line_with_cr| {
         const line = std.mem.trim(u8, line_with_cr, " \t\r");
         if (line.len == 0) continue;
+        _ = scratch_arena.reset(.retain_capacity);
         try parseAndAppendBindingRow(
             accumulator,
+            scratch_arena.allocator(),
             line,
             context,
             idempotency,
@@ -875,29 +885,22 @@ const BindingAccumulator = struct {
 
 fn parseAndAppendBindingRow(
     accumulator: *BindingAccumulator,
+    scratch: std.mem.Allocator,
     line: []const u8,
     context: BindingContext,
     idempotency: ?IdempotencyQuery,
 ) !void {
-    var parsed = try std.json.parseFromSlice(
-        std.json.Value,
-        accumulator.allocator,
-        line,
-        .{ .duplicate_field_behavior = .@"error" },
-    );
-    defer parsed.deinit();
-    const object = try definition_core.json.object(parsed.value);
+    const parsed = try fast_json.parseValueLeaky(scratch, line, .{});
+    const object = try definition_core.json.object(parsed);
     try validateBindingKeys(object);
     const parameter_environment = if (object.get("parameters")) |raw| value: {
-        _ = try definition_core.json.object(raw);
+        const param_obj = try definition_core.json.object(raw);
+        if (param_obj.count() == 0) break :value "{}";
         break :value try definition_core.canonical_json.canonicalJsonAlloc(
-            accumulator.allocator,
+            scratch,
             raw,
         );
     } else null;
-    defer if (parameter_environment) |environment| {
-        accumulator.allocator.free(environment);
-    };
     const row = try bindingIdentity(object, context);
     const extent = try bindingExtent(object, row.kind);
     try accumulator.append(.{
@@ -924,13 +927,22 @@ fn validateBindingKeys(object: std.json.ObjectMap) !void {
         "revision_after",         "idempotency_key",
     };
     const current_keys = legacy_keys ++ .{"parameters"};
-    if (object.get("parameters") == null) {
-        try definition_core.json.requireExactKeys(object, &legacy_keys);
-        try definition_core.json.requireFields(object, &legacy_keys);
-    } else {
-        try definition_core.json.requireExactKeys(object, &current_keys);
-        try definition_core.json.requireFields(object, &current_keys);
+    const expected: []const []const u8 = if (object.get("parameters") == null)
+        &legacy_keys
+    else
+        &current_keys;
+    if (object.count() == expected.len) {
+        var all_present = true;
+        for (expected) |key| {
+            if (!object.contains(key)) {
+                all_present = false;
+                break;
+            }
+        }
+        if (all_present) return;
     }
+    try definition_core.json.requireExactKeys(object, expected);
+    try definition_core.json.requireFields(object, expected);
 }
 
 fn bindingIdentity(

@@ -23,15 +23,30 @@ const Suffix = struct {
 const Tokenizer = struct {
     minimum_length: usize,
     stopwords: [][]u8,
+    stopword_set: std.StringHashMapUnmanaged(void) = .empty,
     suffixes: []Suffix,
 
     fn deinit(self: *Tokenizer, allocator: std.mem.Allocator) void {
+        self.stopword_set.deinit(allocator);
         freeStrings(allocator, self.stopwords);
         for (self.suffixes) |*suffix| suffix.deinit(allocator);
         allocator.free(self.suffixes);
         self.* = undefined;
     }
 };
+
+fn buildStopwordSet(
+    allocator: std.mem.Allocator,
+    stopwords: []const []u8,
+) !std.StringHashMapUnmanaged(void) {
+    var set: std.StringHashMapUnmanaged(void) = .empty;
+    errdefer set.deinit(allocator);
+    try set.ensureTotalCapacity(allocator, @intCast(stopwords.len));
+    for (stopwords) |word| {
+        set.putAssumeCapacity(word, {});
+    }
+    return set;
+}
 
 const Weights = struct {
     jaccard: f64,
@@ -410,9 +425,12 @@ fn decodeTokenizer(
         };
         suffix_initialized += 1;
     }
+    var stopword_set = try buildStopwordSet(allocator, stopwords);
+    errdefer stopword_set.deinit(allocator);
     return .{
         .minimum_length = minimum_length,
         .stopwords = stopwords,
+        .stopword_set = stopword_set,
         .suffixes = suffixes,
     };
 }
@@ -534,20 +552,32 @@ pub fn score(
     text_paths: []const definition_core.json_pointer.Pointer,
     value: std.json.Value,
 ) !?f64 {
-    var search_text: std.Io.Writer.Allocating = .init(allocator);
-    defer search_text.deinit();
+    var scratch_buffer: [8192]u8 = undefined;
+    var fallback: std.heap.BufferFirstAllocator = .init(&scratch_buffer, allocator);
+    var scratch_arena = std.heap.ArenaAllocator.init(fallback.allocator());
+    defer scratch_arena.deinit();
+    return scoreWithScratchLeaky(scratch_arena.allocator(), plan, prepared, text_paths, value);
+}
+
+pub fn scoreWithScratchLeaky(
+    scratch: std.mem.Allocator,
+    plan: Plan,
+    prepared: *const Prepared,
+    text_paths: []const definition_core.json_pointer.Pointer,
+    value: std.json.Value,
+) !?f64 {
+    var search_text: std.Io.Writer.Allocating = .init(scratch);
     try appendSelectedText(
-        allocator,
+        scratch,
         &search_text.writer,
         text_paths,
         value,
     );
     var record_tokens = try tokenizeSet(
-        allocator,
+        scratch,
         plan.tokenizer,
         search_text.written(),
     );
-    defer deinitOwnedStringSet(allocator, &record_tokens);
     const lexical = try lexicalScores(
         plan,
         prepared,
@@ -676,33 +706,45 @@ pub fn themeAlloc(
     plan: Plan,
     value: std.json.Value,
 ) !?[]u8 {
+    if (plan.diversity == null) return null;
+    var scratch_buffer: [4096]u8 = undefined;
+    var fallback: std.heap.BufferFirstAllocator = .init(&scratch_buffer, allocator);
+    var scratch_arena = std.heap.ArenaAllocator.init(fallback.allocator());
+    defer scratch_arena.deinit();
+    const theme = (try themeAllocWithScratchLeaky(scratch_arena.allocator(), plan, value)) orelse
+        return null;
+    return try allocator.dupe(u8, theme);
+}
+
+pub fn themeAllocWithScratchLeaky(
+    scratch: std.mem.Allocator,
+    plan: Plan,
+    value: std.json.Value,
+) !?[]u8 {
     const diversity = plan.diversity orelse return null;
-    var theme_text: std.Io.Writer.Allocating = .init(allocator);
-    defer theme_text.deinit();
+    var theme_text: std.Io.Writer.Allocating = .init(scratch);
     for (diversity.paths) |path| {
         const selected = definition_core.json_pointer.lookup(
             value,
             path,
         ) orelse continue;
-        try appendTextValue(allocator, &theme_text.writer, selected);
+        try appendTextValue(scratch, &theme_text.writer, selected);
         try theme_text.writer.writeByte(' ');
     }
     var tokens = try tokenizeSet(
-        allocator,
+        scratch,
         plan.tokenizer,
         theme_text.written(),
     );
-    defer deinitOwnedStringSet(allocator, &tokens);
-    if (tokens.count() == 0) return try allocator.dupe(u8, "");
+    if (tokens.count() == 0) return try scratch.dupe(u8, "");
     var items: std.ArrayList([]const u8) = .empty;
-    defer items.deinit(allocator);
+    try items.ensureTotalCapacity(scratch, tokens.count());
     var iterator = tokens.iterator();
     while (iterator.next()) |entry| {
-        try items.append(allocator, entry.key_ptr.*);
+        items.appendAssumeCapacity(entry.key_ptr.*);
     }
     std.sort.heap([]const u8, items.items, {}, lessString);
-    var output: std.Io.Writer.Allocating = .init(allocator);
-    errdefer output.deinit();
+    var output: std.Io.Writer.Allocating = .init(scratch);
     const count = @min(items.items.len, diversity.token_limit);
     for (items.items[0..count], 0..) |item, index| {
         if (index != 0) try output.writer.writeByte(' ');
@@ -779,9 +821,12 @@ fn compileTokenizer(
         };
         initialized += 1;
     }
+    var stopword_set = try buildStopwordSet(allocator, stopwords);
+    errdefer stopword_set.deinit(allocator);
     return .{
         .minimum_length = minimum_length,
         .stopwords = stopwords,
+        .stopword_set = stopword_set,
         .suffixes = suffixes,
     };
 }
@@ -1427,27 +1472,31 @@ fn tokenizeSet(
 ) !std.StringHashMap(void) {
     var output = std.StringHashMap(void).init(allocator);
     errdefer deinitOwnedStringSet(allocator, &output);
-    var token: std.ArrayList(u8) = .empty;
-    defer token.deinit(allocator);
+    var token_buf: [max_token_bytes]u8 = undefined;
+    var token_len: usize = 0;
     var overflowed = false;
     for (text) |raw| {
         const char = asciiLower(raw);
         if (std.ascii.isLower(char) or std.ascii.isDigit(char)) {
-            if (token.items.len < max_token_bytes) {
-                try token.append(allocator, char);
+            if (token_len < max_token_bytes) {
+                token_buf[token_len] = char;
+                token_len += 1;
             } else {
                 overflowed = true;
             }
             continue;
         }
         if (overflowed) {
-            token.clearRetainingCapacity();
+            token_len = 0;
             overflowed = false;
-        } else {
-            try flushToken(allocator, tokenizer, &output, &token);
+        } else if (token_len != 0) {
+            try flushToken(allocator, tokenizer, &output, token_buf[0..token_len]);
+            token_len = 0;
         }
     }
-    if (!overflowed) try flushToken(allocator, tokenizer, &output, &token);
+    if (!overflowed and token_len != 0) {
+        try flushToken(allocator, tokenizer, &output, token_buf[0..token_len]);
+    }
     return output;
 }
 
@@ -1455,29 +1504,26 @@ fn flushToken(
     allocator: std.mem.Allocator,
     tokenizer: Tokenizer,
     output: *std.StringHashMap(void),
-    token: *std.ArrayList(u8),
+    token: []const u8,
 ) !void {
-    if (token.items.len == 0) return;
-    var length = token.items.len;
+    var length = token.len;
     for (tokenizer.suffixes) |suffix| {
         if (length >= suffix.minimum_length and
-            std.mem.endsWith(u8, token.items[0..length], suffix.value))
+            std.mem.endsWith(u8, token[0..length], suffix.value))
         {
             length -= suffix.value.len;
             break;
         }
     }
-    const stemmed = token.items[0..length];
+    const stemmed = token[0..length];
     if (stemmed.len < tokenizer.minimum_length or
-        stringListContains(tokenizer.stopwords, stemmed) or
+        tokenizer.stopword_set.contains(stemmed) or
         output.contains(stemmed))
     {
-        token.clearRetainingCapacity();
         return;
     }
     const owned = try allocator.dupe(u8, stemmed);
     errdefer allocator.free(owned);
-    token.clearRetainingCapacity();
     try output.put(owned, {});
 }
 

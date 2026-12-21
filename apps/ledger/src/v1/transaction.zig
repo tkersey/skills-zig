@@ -3388,6 +3388,7 @@ fn prepareEffectReplay(
             scope,
             allocator,
             definition_plan,
+            event_protocol,
             slot,
             repo_root,
             parameters,
@@ -3426,6 +3427,7 @@ fn validateExistingEffectReplay(
     scope: *storage_root.Scope,
     allocator: std.mem.Allocator,
     definition_plan: *const definition.Plan,
+    event_protocol: ?*const protocol.Plan,
     slot: storage.ResolvedSlot,
     repo_root: []const u8,
     parameters: *const definition_core.parameters.Bindings,
@@ -3452,6 +3454,7 @@ fn validateExistingEffectReplay(
         scope,
         allocator,
         definition_plan,
+        event_protocol,
         slot,
         repo_root,
         parameters,
@@ -3489,6 +3492,7 @@ fn validateStreamedEffectReplay(
     scope: *storage_root.Scope,
     allocator: std.mem.Allocator,
     definition_plan: *const definition.Plan,
+    event_protocol: ?*const protocol.Plan,
     slot: storage.ResolvedSlot,
     repo_root: []const u8,
     parameters: *const definition_core.parameters.Bindings,
@@ -3498,8 +3502,12 @@ fn validateStreamedEffectReplay(
     observer: *DerivedMatchObserver,
 ) !replay.Stats {
     const snapshot = streamingReplaySlot(source, binding_before);
+    const current_plans: replay.CurrentPlans = .{
+        .definition_plan = definition_plan,
+        .protocol_plan = event_protocol,
+    };
     if (observer.active()) {
-        return replay.validateReplaySlotObserved(
+        return replay.validateReplaySlotObservedWithPlans(
             scope,
             allocator,
             repo_root,
@@ -3509,10 +3517,11 @@ fn validateStreamedEffectReplay(
             parameters,
             definition_plan.bounds.max_records,
             protocol_required,
+            current_plans,
             observer,
         );
     }
-    return replay.validateReplaySlot(
+    return replay.validateReplaySlotWithPlans(
         scope,
         allocator,
         repo_root,
@@ -3522,6 +3531,7 @@ fn validateStreamedEffectReplay(
         parameters,
         definition_plan.bounds.max_records,
         protocol_required,
+        current_plans,
     );
 }
 

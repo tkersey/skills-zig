@@ -93,11 +93,17 @@ pub fn execute(
         allocator.free(slots);
     }
     var healthy = pending_transactions == 0;
+    const current_plans: replay.CurrentPlans = .{
+        .definition_plan = definition_plan,
+        .storage_plan = storage_plan,
+        .protocol_plan = event_protocol,
+    };
     for (resolved_storage.slotSlice(), 0..) |slot, index| {
         slots[index] = inspectSlot(
             scope,
             allocator,
             definition_plan,
+            current_plans,
             repo_root,
             slot,
             parameters,
@@ -154,6 +160,7 @@ fn inspectSlot(
     scope: *storage_root.Scope,
     allocator: std.mem.Allocator,
     definition_plan: *const definition.Plan,
+    current_plans: replay.CurrentPlans,
     repo_root: []const u8,
     slot: storage.ResolvedSlot,
     parameters: *const definition_core.parameters.Bindings,
@@ -173,6 +180,7 @@ fn inspectSlot(
             scope,
             allocator,
             definition_plan,
+            current_plans,
             repo_root,
             slot,
             parameters,
@@ -309,6 +317,7 @@ fn inspectEventSlot(
     scope: *storage_root.Scope,
     allocator: std.mem.Allocator,
     definition_plan: *const definition.Plan,
+    current_plans: replay.CurrentPlans,
     repo_root: []const u8,
     slot: storage.ResolvedSlot,
     parameters: *const definition_core.parameters.Bindings,
@@ -318,7 +327,7 @@ fn inspectEventSlot(
         try custody.readReplaySlotOrMissing(scope, allocator, repo_root, definition_plan.id, slot);
     defer snapshot.deinit(allocator);
     if (!snapshot.exists) return error.StoreSlotMissing;
-    var replay_stats = replay.validateReplaySlot(
+    var replay_stats = replay.validateReplaySlotWithPlans(
         scope,
         allocator,
         repo_root,
@@ -328,6 +337,7 @@ fn inspectEventSlot(
         parameters,
         definition_plan.bounds.max_records,
         protocol_required,
+        current_plans,
     ) catch |err| switch (err) {
         error.ReplayRequiresMaterializedHistory => materialized_replay: {
             var materialized = try custody.readSlot(
@@ -338,7 +348,7 @@ fn inspectEventSlot(
                 slot,
             );
             defer materialized.deinit(allocator);
-            break :materialized_replay try replay.validateSlot(
+            break :materialized_replay try replay.validateSlotWithPlans(
                 scope,
                 allocator,
                 repo_root,
@@ -348,6 +358,7 @@ fn inspectEventSlot(
                 parameters,
                 definition_plan.bounds.max_records,
                 protocol_required,
+                current_plans,
             );
         },
         error.HistoricalInputDigestMismatch,

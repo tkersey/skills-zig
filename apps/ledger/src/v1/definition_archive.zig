@@ -3,6 +3,7 @@ const storage_root = @import("storage_root");
 const definition_core = @import("definition_core");
 const durable_store = @import("durable_store");
 const definition = @import("definition.zig");
+const fast_json = @import("fast_json.zig");
 
 pub const schema = "ledger-definition-archive/v1";
 pub const max_bytes: usize = 8 * 1024 * 1024;
@@ -103,18 +104,17 @@ pub fn load(
         max_bytes,
     );
     defer allocator.free(bytes);
-    var parsed = std.json.parseFromSlice(
-        std.json.Value,
-        allocator,
+    var parse_arena = std.heap.ArenaAllocator.init(allocator);
+    defer parse_arena.deinit();
+    const parsed_value = fast_json.parseValueLeaky(
+        parse_arena.allocator(),
         bytes,
-        .{
-            .allocate = .alloc_always,
-            .duplicate_field_behavior = .@"error",
-            .parse_numbers = false,
-        },
-    ) catch return error.InvalidDefinitionArchive;
-    defer parsed.deinit();
-    const object = try definition_core.json.object(parsed.value);
+        .{ .parse_numbers = false },
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidDefinitionArchive,
+    };
+    const object = try definition_core.json.object(parsed_value);
     const header = try archiveHeader(object, expected_digest);
     var closure = try archiveClosure(
         allocator,

@@ -1,5 +1,6 @@
 const std = @import("std");
 const definition_core = @import("definition_core");
+const fast_json = @import("fast_json.zig");
 const source_graph = @import("source_graph.zig");
 
 pub const schema = "ledger-artifact-definition/v1";
@@ -510,13 +511,14 @@ pub fn compileAdmitted(
     var result: Plan = undefined;
     var compiled_count: usize = 0;
     var frames: [max_import_depth + 1]CompileFrame = undefined;
-    frames[0] = try initCompileFrame(
+    try initCompileFrame(
         allocator,
         closure,
         entry_path,
         0,
         &compiled_count,
         &result,
+        &frames[0],
     );
     var count: usize = 1;
     errdefer {
@@ -528,13 +530,18 @@ pub fn compileAdmitted(
     while (count != 0) {
         const frame = &frames[count - 1];
         if (frame.initialized < frame.import_sources.len) {
-            const child = try childCompileFrame(allocator, closure, frame, count, &compiled_count);
-            std.debug.assert(count < frames.len);
-            frames[count] = child;
+            try childCompileFrame(
+                allocator,
+                closure,
+                frame,
+                count,
+                &compiled_count,
+                &frames,
+            );
             count += 1;
         } else {
             frame.target.* = try finishCompiledPlan(allocator, closure.digest, frame, admission);
-            frame.parsed.deinit();
+            frame.parse_arena.deinit();
             allocator.free(frame.entry_path);
             count -= 1;
             if (count != 0) frames[count - 1].initialized += 1;
@@ -544,7 +551,8 @@ pub fn compileAdmitted(
 }
 
 const CompileFrame = struct {
-    parsed: std.json.Parsed(std.json.Value),
+    parse_arena: std.heap.ArenaAllocator,
+    parsed_value: std.json.Value,
     entry_path: []u8,
     header: DefinitionHeader,
     import_sources: []const std.json.Value,
@@ -557,7 +565,7 @@ const CompileFrame = struct {
         allocator.free(self.header.imports);
         self.header.imports = &.{};
         self.header.deinit(allocator);
-        self.parsed.deinit();
+        self.parse_arena.deinit();
         allocator.free(self.entry_path);
         self.* = undefined;
     }
@@ -570,26 +578,23 @@ fn initCompileFrame(
     depth: usize,
     compiled_count: *usize,
     target: *Plan,
-) !CompileFrame {
+    out: *CompileFrame,
+) !void {
     if (depth > max_import_depth) return error.ImportDepthExceeded;
     compiled_count.* = std.math.add(usize, compiled_count.*, 1) catch
         return error.TooManyImportedDefinitions;
     if (compiled_count.* > max_imported_definitions) return error.TooManyImportedDefinitions;
     const entry = closure.find(entry_path) orelse
         return error.EntryDefinitionMissing;
-    var parsed = try std.json.parseFromSlice(
-        std.json.Value,
-        allocator,
+    out.parse_arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer out.parse_arena.deinit();
+    const parsed_value = try fast_json.parseValueLeaky(
+        out.parse_arena.allocator(),
         entry.canonical_json,
-        .{
-            .allocate = .alloc_always,
-            .duplicate_field_behavior = .@"error",
-            .parse_numbers = false,
-        },
+        .{ .parse_numbers = false },
     );
-    errdefer parsed.deinit();
-    const root = try definition_core.json.object(parsed.value);
-    try rejectExecutableFields(allocator, parsed.value);
+    const root = try definition_core.json.object(parsed_value);
+    try rejectExecutableFields(allocator, parsed_value);
     try validateDefinitionRoot(root);
     var header = try compileDefinitionHeader(allocator, root);
     errdefer header.deinit(allocator);
@@ -604,13 +609,13 @@ fn initCompileFrame(
         header.imports = &.{};
         return err;
     };
-    return .{
-        .parsed = parsed,
-        .entry_path = owned_path,
-        .header = header,
-        .import_sources = import_sources,
-        .target = target,
-    };
+    out.parsed_value = parsed_value;
+    out.entry_path = owned_path;
+    out.header = header;
+    out.import_sources = import_sources;
+    out.initialized = 0;
+    out.target = target;
+    out.declared_id = null;
 }
 
 fn childCompileFrame(
@@ -619,7 +624,8 @@ fn childCompileFrame(
     parent: *CompileFrame,
     depth: usize,
     compiled_count: *usize,
-) !CompileFrame {
+    frames: *[max_import_depth + 1]CompileFrame,
+) !void {
     const spec = try parseImportSpec(parent.import_sources[parent.initialized]);
     const normalized = try definition_core.closure.normalizeRelativeAlloc(
         allocator,
@@ -627,16 +633,17 @@ fn childCompileFrame(
         spec.path,
     );
     defer allocator.free(normalized);
-    var child = try initCompileFrame(
+    if (depth > max_import_depth) return error.ImportDepthExceeded;
+    try initCompileFrame(
         allocator,
         closure,
         normalized,
         depth,
         compiled_count,
         &parent.header.imports[parent.initialized],
+        &frames[depth],
     );
-    child.declared_id = spec.declared_id;
-    return child;
+    frames[depth].declared_id = spec.declared_id;
 }
 
 fn finishCompiledPlan(
@@ -645,7 +652,7 @@ fn finishCompiledPlan(
     frame: *CompileFrame,
     admission: Admission,
 ) !Plan {
-    const root = frame.parsed.value.object;
+    const root = frame.parsed_value.object;
     const header = &frame.header;
     sortImportedPlans(header.imports);
     try validateImportedPlans(header.imports);
@@ -2406,4 +2413,38 @@ test "artifact definition rejects shape documents on non-JSON inputs" {
     }
     try compileCodecShapeDefinition("json", string_shape);
     try compileCodecShapeDefinition("json", empty_document);
+}
+
+test "CompileFrame keeps parse_arena address stable for parsed std.json.Array allocators" {
+    const allocator = std.testing.allocator;
+    const source = try codecShapeDefinitionAlloc("json", "{}");
+    defer allocator.free(source);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "artifact.json", .data = source });
+    var closure = try definition_core.closure.loadFromDir(
+        std.testing.io,
+        allocator,
+        &tmp.dir,
+        "artifact.json",
+        .{},
+    );
+    defer closure.deinit(allocator);
+    var target: Plan = undefined;
+    var compiled_count: usize = 0;
+    var frame: CompileFrame = undefined;
+    try initCompileFrame(
+        allocator,
+        &closure,
+        "artifact.json",
+        0,
+        &compiled_count,
+        &target,
+        &frame,
+    );
+    defer frame.deinit(allocator);
+    const requires = frame.parsed_value.object.get("requires").?.object;
+    const operators = requires.get("operators").?.array;
+    const expected_ptr: *anyopaque = @ptrCast(&frame.parse_arena);
+    try std.testing.expectEqual(expected_ptr, operators.allocator.ptr);
 }
