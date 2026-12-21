@@ -112,6 +112,9 @@ pub const Admission = struct {
         antigravity: [36]u8,
         any_source: []u8,
     } = null,
+    excluded_antigravity_id: ?[]u8 = null,
+    excluded_path: ?[]u8 = null,
+    excluded_real_path: ?[]u8 = null,
     paths: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn initAlloc(allocator: std.mem.Allocator, paths: []const []const u8) !Admission {
@@ -131,9 +134,67 @@ pub const Admission = struct {
         if (self.required_id) |id| {
             if (id == .any_source) allocator.free(id.any_source);
         }
+        if (self.excluded_antigravity_id) |id| allocator.free(id);
+        if (self.excluded_path) |path| allocator.free(path);
+        if (self.excluded_real_path) |path| allocator.free(path);
         var keys = self.paths.keyIterator();
         while (keys.next()) |key| allocator.free(key.*);
         self.paths.deinit(allocator);
+    }
+
+    pub fn setCurrentExclusionAlloc(
+        self: *Admission,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        dir: std.Io.Dir,
+        antigravity_id: ?[]const u8,
+        excluded_path: ?[]const u8,
+    ) !void {
+        if (antigravity_id) |id| {
+            if (id.len > 0) try replaceOpt(allocator, &self.excluded_antigravity_id, id);
+        }
+        if (excluded_path) |path| {
+            if (path.len == 0) return;
+            try replaceOpt(allocator, &self.excluded_path, path);
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const base = if (std.fs.path.isAbsolute(path)) std.Io.Dir.cwd() else dir;
+            const len = base.realPathFile(io, path, &buffer) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return,
+            };
+            try replaceOpt(allocator, &self.excluded_real_path, buffer[0..len]);
+        }
+    }
+
+    pub fn hasExclusion(self: *const Admission) bool {
+        return self.excluded_antigravity_id != null or
+            self.excluded_path != null or
+            self.excluded_real_path != null;
+    }
+
+    pub fn excludesAntigravityId(self: *const Admission, id: []const u8) bool {
+        const excluded = self.excluded_antigravity_id orelse return false;
+        return std.mem.eql(u8, excluded, id);
+    }
+
+    pub fn excludesPath(
+        self: *const Admission,
+        io: std.Io,
+        dir: std.Io.Dir,
+        path: []const u8,
+    ) !bool {
+        if (self.excluded_path) |excluded| {
+            if (std.mem.eql(u8, excluded, path)) return true;
+        }
+        const real = self.excluded_real_path orelse return false;
+        if (std.mem.eql(u8, real, path)) return true;
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const base = if (std.fs.path.isAbsolute(path)) std.Io.Dir.cwd() else dir;
+        const len = base.realPathFile(io, path, &buffer) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return false,
+        };
+        return std.mem.eql(u8, real, buffer[0..len]);
     }
 
     pub fn admits(self: *const Admission, path: []const u8) bool {
@@ -269,7 +330,7 @@ pub fn recordPromptExcerpt(
 }
 
 const codex_injected_user_prefixes = [_][]const u8{
-    "# AGENTS.md instructions",
+    "# AGENTS.md instructions for ",
     "<environment_context>",
     "<skill>",
     "<user_instructions>",
@@ -3542,6 +3603,8 @@ const SkippedLine = struct {
     turn_id: ?[]const u8,
 };
 
+const summary_json_depth_max: usize = 64;
+
 fn scanSummaryLine(
     scanner: *std.json.Scanner,
     allocator: std.mem.Allocator,
@@ -3552,16 +3615,18 @@ fn scanSummaryLine(
     var timestamp: ?[]const u8 = null;
     var payload: LinePayload = .{};
     var has_record_type = false;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
     while (try nextObjectKey(scanner, allocator)) |key| {
+        if ((try seen.getOrPut(allocator, key)).found_existing) return error.DuplicateField;
         if (std.mem.eql(u8, key, "type")) {
-            root_type = try nextStringValue(scanner, allocator);
+            root_type = try nextStringValueStrict(scanner, allocator);
         } else if (std.mem.eql(u8, key, "timestamp")) {
-            timestamp = try nextStringValue(scanner, allocator);
+            timestamp = try nextStringValueStrict(scanner, allocator);
         } else if (std.mem.eql(u8, key, "payload")) {
             payload = try scanLinePayload(scanner, allocator);
         } else {
             if (std.mem.eql(u8, key, "record_type")) has_record_type = true;
-            try scanner.skipValue();
+            try skipJsonValueStrict(scanner, allocator);
         }
     }
     if (try scanner.next() != .end_of_document or has_record_type) return null;
@@ -3587,24 +3652,26 @@ fn scanSummaryLine(
 
 fn scanLinePayload(scanner: *std.json.Scanner, allocator: std.mem.Allocator) !LinePayload {
     if (try scanner.peekNextTokenType() != .object_begin) {
-        try scanner.skipValue();
+        try skipJsonValueStrict(scanner, allocator);
         return .{};
     }
     _ = try scanner.next();
     var payload: LinePayload = .{};
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
     while (try nextObjectKey(scanner, allocator)) |key| {
+        if ((try seen.getOrPut(allocator, key)).found_existing) return error.DuplicateField;
         if (std.mem.eql(u8, key, "type")) {
-            payload.kind = try nextStringValue(scanner, allocator);
+            payload.kind = try nextStringValueStrict(scanner, allocator);
         } else if (std.mem.eql(u8, key, "name")) {
-            payload.name = try nextStringValue(scanner, allocator);
+            payload.name = try nextStringValueStrict(scanner, allocator);
         } else if (std.mem.eql(u8, key, "role")) {
-            payload.role = try nextStringValue(scanner, allocator);
+            payload.role = try nextStringValueStrict(scanner, allocator);
         } else if (std.mem.eql(u8, key, "timestamp")) {
-            payload.timestamp = try nextStringValue(scanner, allocator);
+            payload.timestamp = try nextStringValueStrict(scanner, allocator);
         } else if (std.mem.eql(u8, key, "turn_id")) {
-            payload.turn_id = try nextStringValue(scanner, allocator);
+            payload.turn_id = try nextStringValueStrict(scanner, allocator);
         } else {
-            try scanner.skipValue();
+            try skipJsonValueStrict(scanner, allocator);
         }
     }
     return payload;
@@ -3619,9 +3686,9 @@ fn nextObjectKey(scanner: *std.json.Scanner, allocator: std.mem.Allocator) !?[]c
     };
 }
 
-fn nextStringValue(scanner: *std.json.Scanner, allocator: std.mem.Allocator) !?[]const u8 {
+fn nextStringValueStrict(scanner: *std.json.Scanner, allocator: std.mem.Allocator) !?[]const u8 {
     if (try scanner.peekNextTokenType() != .string) {
-        try scanner.skipValue();
+        try skipJsonValueStrict(scanner, allocator);
         return null;
     }
     return switch (try scanner.nextAlloc(allocator, .alloc_if_needed)) {
@@ -3629,6 +3696,62 @@ fn nextStringValue(scanner: *std.json.Scanner, allocator: std.mem.Allocator) !?[
         .allocated_string => |value| value,
         else => error.UnexpectedToken,
     };
+}
+
+const SkipFrame = union(enum) {
+    array,
+    object: std.StringHashMapUnmanaged(void),
+};
+
+const summary_json_steps_max: usize = 65536;
+
+fn skipJsonValueStrict(scanner: *std.json.Scanner, allocator: std.mem.Allocator) !void {
+    var stack: [summary_json_depth_max]SkipFrame = undefined;
+    var depth: usize = 0;
+    var steps: usize = 0;
+    while (steps < summary_json_steps_max) : (steps += 1) {
+        if (depth > 0) {
+            switch (stack[depth - 1]) {
+                .array => {
+                    if (try scanner.peekNextTokenType() == .array_end) {
+                        _ = try scanner.next();
+                        depth -= 1;
+                        if (depth == 0) return;
+                        continue;
+                    }
+                },
+                .object => |*seen| {
+                    const key = (try nextObjectKey(scanner, allocator)) orelse {
+                        depth -= 1;
+                        if (depth == 0) return;
+                        continue;
+                    };
+                    if ((try seen.getOrPut(allocator, key)).found_existing) {
+                        return error.DuplicateField;
+                    }
+                },
+            }
+        }
+        switch (try scanner.peekNextTokenType()) {
+            .object_begin => {
+                if (depth >= summary_json_depth_max) return error.DuplicateField;
+                _ = try scanner.next();
+                stack[depth] = .{ .object = .empty };
+                depth += 1;
+            },
+            .array_begin => {
+                if (depth >= summary_json_depth_max) return error.DuplicateField;
+                _ = try scanner.next();
+                stack[depth] = .array;
+                depth += 1;
+            },
+            else => {
+                try scanner.skipValue();
+                if (depth == 0) return;
+            },
+        }
+    }
+    return error.DuplicateField;
 }
 
 fn applySessionContextFields(
@@ -8957,5 +9080,78 @@ test "canonical empty fallback needs EOF and a bounded object check cannot mint 
     try std.testing.expectError(
         error.LineTooLong,
         readSessionDiscoveryPrefixAlloc(allocator, path, &oversized, blanks.len + late.len - 1),
+    );
+}
+
+test "Codex summary fast path rejects duplicate JSON keys matching full parse" {
+    const allocator = std.testing.allocator;
+    const raw =
+        "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-19T10:00:00Z\"," ++
+        "\"payload\":{\"id\":\"dup-1\",\"cwd\":\"/repo\"}}\n" ++
+        "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-19T10:00:01Z\"," ++
+        "\"payload\":{\"type\":\"agent_message\",\"message\":\"a\",\"message\":\"b\"}}\n" ++
+        "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-19T10:00:02Z\"," ++
+        "\"payload\":{\"type\":\"agent_message\",\"meta\":{\"x\":1,\"x\":2}}}\n" ++
+        "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-19T10:00:03Z\"," ++
+        "\"payload\":{\"type\":\"task_complete\"}}\n";
+    var full_r = std.Io.Reader.fixed(raw);
+    var full = try parseSessionTraceReader(std.testing.io, allocator, "dup.jsonl", &full_r, 0, .{});
+    defer full.deinit(allocator);
+    var sum_r = std.Io.Reader.fixed(raw);
+    var summary = try parseSessionSummaryTraceReader(
+        std.testing.io,
+        allocator,
+        "dup.jsonl",
+        &sum_r,
+        0,
+        .{},
+    );
+    defer summary.deinit(allocator);
+    try std.testing.expectEqual(full.warnings.items.len, summary.warnings.items.len);
+    try std.testing.expectEqual(@as(usize, 2), summary.warnings.items.len);
+    try std.testing.expectEqual(full.session.turn_count, summary.session.turn_count);
+    try std.testing.expectEqual(@as(i64, 0), summary.session.turn_count);
+}
+
+test "Codex injected marker requires the trailing for boundary" {
+    const allocator = std.testing.allocator;
+    const raw =
+        "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-19T10:00:00Z\"," ++
+        "\"payload\":{\"id\":\"agents-1\",\"cwd\":\"/repo\"}}\n" ++
+        "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-19T10:00:01Z\"," ++
+        "\"payload\":{\"type\":\"user_message\"," ++
+        "\"message\":\"# AGENTS.md instructions for /repo\\n<INSTRUCTIONS>x</INSTRUCTIONS>\"}}\n" ++
+        "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-19T10:00:02Z\"," ++
+        "\"payload\":{\"type\":\"user_message\"," ++
+        "\"message\":\"# AGENTS.md instructions.md review please\"}}\n";
+    var full_r = std.Io.Reader.fixed(raw);
+    var full = try parseSessionTraceReader(
+        std.testing.io,
+        allocator,
+        "agents.jsonl",
+        &full_r,
+        0,
+        .{},
+    );
+    defer full.deinit(allocator);
+    var sum_r = std.Io.Reader.fixed(raw);
+    var summary = try parseSessionSummaryTraceReader(
+        std.testing.io,
+        allocator,
+        "agents.jsonl",
+        &sum_r,
+        0,
+        .{},
+    );
+    defer summary.deinit(allocator);
+    try std.testing.expectEqual(@as(i64, 1), full.session.turn_count);
+    try std.testing.expectEqual(@as(i64, 1), summary.session.turn_count);
+    try std.testing.expectEqualStrings(
+        "# AGENTS.md instructions.md review please",
+        full.session.first_user_prompt.?,
+    );
+    try std.testing.expectEqualStrings(
+        full.session.first_user_prompt.?,
+        summary.session.first_user_prompt.?,
     );
 }

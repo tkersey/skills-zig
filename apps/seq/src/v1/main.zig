@@ -1001,13 +1001,22 @@ const ObservationPaths = struct {
         errdefer paths.deinit(allocator);
         inline for (fields, 0..) |field, index| {
             if (@field(selectors, field)) |raw| {
-                paths.values[index] = try seq.native.absolutePathAlloc(
-                    allocator,
-                    selectors.environment,
-                    raw,
-                    io,
-                    dir,
-                );
+                paths.values[index] = if (std.mem.eql(u8, field, "path"))
+                    try seq.native.explicitPathAlloc(
+                        allocator,
+                        selectors.environment,
+                        raw,
+                        io,
+                        dir,
+                    )
+                else
+                    try seq.native.absolutePathAlloc(
+                        allocator,
+                        selectors.environment,
+                        raw,
+                        io,
+                        dir,
+                    );
             }
         }
         inline for (fields, 0..) |field, index| @field(selectors, field) = paths.values[index];
@@ -1823,6 +1832,7 @@ fn executeMaterializedGraphObservation(
         physical_selection and args.selectors.path != null,
     );
     defer admission.deinit(allocator);
+    try seq.native.applyAdmissionExclusions(allocator, io, dir, &admission, args.selectors);
     graph.admission = &admission;
     try readMaterializedGraphPaths(&graph, &rows, paths.items, &metrics, &digest_set, selection);
     try metrics.recordSummaryReads(args);
@@ -2898,6 +2908,7 @@ fn executePhysicalObservation(
         args.selectors.path != null,
     );
     defer admission.deinit(allocator);
+    try seq.native.applyAdmissionExclusions(allocator, io, dir, &admission, args.selectors);
     for (paths.items) |path| {
         const feed = try feedPhysicalFile(
             io,

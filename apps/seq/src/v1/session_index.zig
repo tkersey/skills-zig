@@ -4,7 +4,7 @@ const definition_core = @import("definition_core");
 const durable_store = @import("durable_store");
 const trace_core = @import("trace_core");
 
-pub const index_format_version: u16 = 6;
+pub const index_format_version: u16 = 7;
 pub const index_bytes_max: u32 = 64 * 1024 * 1024;
 pub const index_entries_max: u32 = 250_000;
 pub const field_bytes_max: u32 = 64 * 1024;
@@ -291,6 +291,7 @@ pub const Index = struct {
         const entry = self.entries.getPtr(path) orelse return null;
         if (!entry.isCacheable()) return null;
         if (entry.file_size != stat.size or entry.mtime_ns != stat.mtime.nanoseconds) return null;
+        if (!try isReadableFile(io, dir, path)) return null;
         if (!try mtimeMatches(io, dir, entry.sidecar_path, entry.sidecar_mtime_ns)) return null;
         if (!try annotationMatches(io, dir, entry)) return null;
         if (!try mtimeMatches(io, dir, entry.conv_dir_path, entry.conv_dir_mtime_ns)) return null;
@@ -566,7 +567,22 @@ fn annotationMatches(io: std.Io, dir: std.Io.Dir, entry: *const Entry) !bool {
         else => return false,
     };
     if (stat.kind != .file or stat.mtime.nanoseconds != entry.annotation_mtime_ns) return false;
-    return try discovery.checkChildExactCase(io, annotations, name) == .match;
+    if (try discovery.checkChildExactCase(io, annotations, name) != .match) return false;
+    annotations.access(io, name, .{ .follow_symlinks = false, .read = true }) catch |err|
+        switch (err) {
+            error.Canceled => return err,
+            else => return false,
+        };
+    return true;
+}
+
+fn isReadableFile(io: std.Io, dir: std.Io.Dir, path: []const u8) !bool {
+    const base = if (std.fs.path.isAbsolute(path)) std.Io.Dir.cwd() else dir;
+    base.access(io, path, .{ .read = true }) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return false,
+    };
+    return true;
 }
 
 fn mtimeMatches(io: std.Io, dir: std.Io.Dir, path_opt: ?[]const u8, cached: ?i128) !bool {
@@ -577,7 +593,15 @@ fn mtimeMatches(io: std.Io, dir: std.Io.Dir, path_opt: ?[]const u8, cached: ?i12
         error.FileNotFound => return cached == null,
         else => return false,
     };
-    return st.mtime.nanoseconds == cached;
+    if (st.mtime.nanoseconds != cached) return false;
+    if (st.kind == .file) {
+        base.access(io, path, .{ .follow_symlinks = false, .read = true }) catch |err|
+            switch (err) {
+                error.Canceled => return err,
+                else => return false,
+            };
+    }
+    return true;
 }
 
 pub fn indexCacheKey(
@@ -915,6 +939,7 @@ test "session index rejects truncation, trailing bytes and single header or fiel
     );
     const Mutation = struct { offset: usize, value: u8, expected: anyerror };
     for ([_]Mutation{
+        .{ .offset = 1, .value = 6, .expected = error.CacheFormatMismatch },
         .{ .offset = 1, .value = 5, .expected = error.CacheFormatMismatch },
         .{ .offset = 1, .value = 4, .expected = error.CacheFormatMismatch },
         .{ .offset = 1, .value = 0, .expected = error.CacheFormatMismatch },
@@ -1407,4 +1432,61 @@ test "index cache directory expands ~ and canonicalizes symlinked ancestors" {
     try idx.save(io, tmp.dir, allocator, canonical, indexCacheKey("1.10.0", base, null));
     const saved = try tmp.dir.statFile(io, "real/home/cache/index", .{});
     try std.testing.expect(saved.kind == .directory);
+}
+
+test "session index invalidates unreadable transcripts and annotations without opening them" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "88888888-8888-4888-8888-888888888888";
+    const log_dir = "app/brain/" ++ id ++ "/.system_generated/logs";
+    const log_path = log_dir ++ "/transcript_full.jsonl";
+    const ann_path = "app/annotations/" ++ id ++ ".pbtxt";
+    try tmp.dir.createDirPath(io, log_dir);
+    try tmp.dir.createDirPath(io, "app/annotations");
+    const raw =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"created_at\":\"2026-11-10T10:00:00Z\",\"content\":\"hi\"}\n" ++
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"created_at\":\"2026-11-10T10:00:01Z\",\"content\":\"ok\"}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = log_path, .data = raw });
+    try tmp.dir.writeFile(io, .{ .sub_path = ann_path, .data = "title: \"Cached Title\"\n" });
+    const abs = try tmp.dir.realPathFileAlloc(io, log_path, allocator);
+    defer allocator.free(abs);
+    const st = try tmp.dir.statFile(io, log_path, .{});
+    var trace = try trace_core.parseSessionSummaryTrace(io, tmp.dir, allocator, abs, .{});
+    defer trace.deinit(allocator);
+    var idx = Index{};
+    defer idx.deinit(allocator);
+    try std.testing.expect(try idx.putFromTrace(allocator, abs, st, &trace, true));
+    var cache = trace_core.antigravity_discovery.SummaryDbCache{ .allocator = allocator };
+    defer cache.deinit(allocator);
+    try std.testing.expect((try idx.isFresh(io, tmp.dir, allocator, abs, st, &cache)) != null);
+    const Probe = struct {
+        var deny_suffix: []const u8 = "";
+        var err: std.Io.Dir.AccessError = error.AccessDenied;
+        fn access(
+            ud: ?*anyopaque,
+            dir: std.Io.Dir,
+            sub_path: []const u8,
+            options: std.Io.Dir.AccessOptions,
+        ) std.Io.Dir.AccessError!void {
+            if (std.mem.endsWith(u8, sub_path, deny_suffix)) return err;
+            return std.testing.io.vtable.dirAccess(ud, dir, sub_path, options);
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirAccess = Probe.access;
+    const mocked = std.Io{ .userdata = io.userdata, .vtable = &vtable };
+    Probe.deny_suffix = "transcript_full.jsonl";
+    Probe.err = error.AccessDenied;
+    try std.testing.expect((try idx.isFresh(mocked, tmp.dir, allocator, abs, st, &cache)) == null);
+    Probe.deny_suffix = id ++ ".pbtxt";
+    try std.testing.expect((try idx.isFresh(mocked, tmp.dir, allocator, abs, st, &cache)) == null);
+    Probe.err = error.Canceled;
+    try std.testing.expectError(
+        error.Canceled,
+        idx.isFresh(mocked, tmp.dir, allocator, abs, st, &cache),
+    );
 }

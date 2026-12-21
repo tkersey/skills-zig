@@ -2727,6 +2727,24 @@ pub fn physicalAdmission(
     return admission;
 }
 
+pub fn applyAdmissionExclusions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    admission: *trace_core.Admission,
+    options: Options,
+) !void {
+    if (!options.exclude_current) return;
+    const agy_id = currentSessionId(options.environment, .antigravity);
+    const owned_pi = if (options.excluded_pi_path == null)
+        try excludedPiPathAlloc(allocator, options, io, dir)
+    else
+        null;
+    defer if (owned_pi) |path| allocator.free(path);
+    const excluded_path = options.excluded_pi_path orelse owned_pi;
+    try admission.setCurrentExclusionAlloc(allocator, io, dir, agy_id, excluded_path);
+}
+
 fn resolveAntigravityId(
     allocator: std.mem.Allocator,
     brains: []const []const u8,
@@ -2844,7 +2862,7 @@ fn resolveExplicitPathTarget(
 ) !std.ArrayList([]u8) {
     var paths: std.ArrayList([]u8) = .empty;
     errdefer paths.deinit(allocator);
-    const abs = try absolutePathAlloc(allocator, options.environment, path, io, dir);
+    const abs = try explicitPathAlloc(allocator, options.environment, path, io, dir);
     errdefer allocator.free(abs);
     if (try options.excludesPath(io, dir, abs)) {
         allocator.free(abs);
@@ -2878,25 +2896,30 @@ fn resolveTargets(
     if (options.current and options.sources.isMulti() and !options.sources.explicit_all) {
         try requireCurrentRoots(allocator, io, dir, options);
     }
-    if (options.path orelse current.path) |path| {
-        return resolveExplicitPathTarget(allocator, io, dir, options, path, admitted);
+    var paths = if (options.path orelse current.path) |path|
+        try resolveExplicitPathTarget(allocator, io, dir, options, path, admitted)
+    else if (!options.current and options.sources.isMulti() and options.root == null)
+        try resolveMultiSourceTargets(allocator, io, dir, options, require_single, admitted)
+    else blk: {
+        var selected = options;
+        selected.source = current.family orelse options.source;
+        selected.session_id = options.session_id orelse current.id;
+        var excluded = false;
+        break :blk try resolveSingleSourceTargets(
+            allocator,
+            io,
+            dir,
+            selected,
+            require_single,
+            admitted,
+            &excluded,
+        );
+    };
+    errdefer freePaths(allocator, &paths);
+    if (admitted) |set| {
+        try applyAdmissionExclusions(allocator, io, dir, set, options);
     }
-    if (!options.current and options.sources.isMulti() and options.root == null) {
-        return resolveMultiSourceTargets(allocator, io, dir, options, require_single, admitted);
-    }
-    var selected = options;
-    selected.source = current.family orelse options.source;
-    selected.session_id = options.session_id orelse current.id;
-    var excluded = false;
-    return resolveSingleSourceTargets(
-        allocator,
-        io,
-        dir,
-        selected,
-        require_single,
-        admitted,
-        &excluded,
-    );
+    return paths;
 }
 
 fn requireCurrentRoots(
@@ -3621,7 +3644,16 @@ fn summaryPathVerdict(
     options: Options,
     antigravity_only: bool,
 ) !PathVerdict {
-    const summary_options = traceOptions(.sessions, null, options);
+    var admission: ?trace_core.Admission = null;
+    defer if (admission) |*set| set.deinit(allocator);
+    if (options.exclude_current) {
+        var set = try physicalAdmission(allocator, &.{path}, true);
+        errdefer set.deinit(allocator);
+        try applyAdmissionExclusions(allocator, io, dir, &set, options);
+        admission = set;
+    }
+    const admission_ptr = if (admission) |*set| set else null;
+    const summary_options = traceOptions(.sessions, admission_ptr, options);
     const parsed = trace_core.parseSessionSummaryTrace(io, dir, allocator, path, summary_options);
     var trace = parsed catch |err|
         return .{ .failed = sourceFailure(options, path, err) };
@@ -3897,6 +3929,46 @@ pub fn sessionMetadataPasses(
     return true;
 }
 
+fn hasParentPathSegment(path: []const u8) bool {
+    var start: usize = 0;
+    while (start < path.len) {
+        while (start < path.len and std.fs.path.isSep(path[start])) : (start += 1) {}
+        var end = start;
+        while (end < path.len and !std.fs.path.isSep(path[end])) : (end += 1) {}
+        if (std.mem.eql(u8, path[start..end], "..")) return true;
+        start = end;
+    }
+    return false;
+}
+
+pub fn explicitPathAlloc(
+    allocator: std.mem.Allocator,
+    environment: ?*const std.process.Environ.Map,
+    path: []const u8,
+    io: std.Io,
+    dir: std.Io.Dir,
+) ![]u8 {
+    if (hasParentPathSegment(path)) {
+        return try canonicalPathAlloc(allocator, environment, path, io, dir);
+    }
+    return try absolutePathAlloc(allocator, environment, path, io, dir);
+}
+
+pub fn canonicalPathAlloc(
+    allocator: std.mem.Allocator,
+    environment: ?*const std.process.Environ.Map,
+    path: []const u8,
+    io: std.Io,
+    dir: std.Io.Dir,
+) ![]u8 {
+    const joined = try expandPathAlloc(allocator, environment, path, io, dir, .join);
+    defer allocator.free(joined);
+    if (!std.unicode.utf8ValidateSlice(joined)) return try allocator.dupe(u8, joined);
+    var exclusion = trace_adapter.PathExclusion{ .path = joined };
+    if (try exclusion.canonical(io, dir)) |real| return try allocator.dupe(u8, real);
+    return try std.fs.path.resolve(allocator, &.{joined});
+}
+
 pub fn excludedPiPathAlloc(
     allocator: std.mem.Allocator,
     options: Options,
@@ -3905,12 +3977,7 @@ pub fn excludedPiPathAlloc(
 ) !?[]u8 {
     if (!options.exclude_current) return null;
     const path = environmentValue(options.environment, "PI_SESSION_FILE") orelse return null;
-    const joined = try expandPathAlloc(allocator, options.environment, path, io, dir, .join);
-    defer allocator.free(joined);
-    if (!std.unicode.utf8ValidateSlice(joined)) return try allocator.dupe(u8, joined);
-    var exclusion = trace_adapter.PathExclusion{ .path = joined };
-    if (try exclusion.canonical(io, dir)) |real| return try allocator.dupe(u8, real);
-    return try std.fs.path.resolve(allocator, &.{joined});
+    return try canonicalPathAlloc(allocator, options.environment, path, io, dir);
 }
 
 fn currentSessionId(
@@ -7482,4 +7549,101 @@ fn verifyMultiSourceIndexAndQueries(
     );
     try std.testing.expect(std.mem.indexOf(u8, out.written(), cl_id) != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "cx-root") != null);
+}
+
+test "explicit --path and PI_SESSION_FILE traverse symlinks before parent segments consistently" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.createDirPath(io, "b/sub");
+    try tmp.dir.symLink(io, "../b/sub", "a/link", .{ .is_directory = true });
+    const session_a =
+        "{\"type\":\"session\",\"id\":\"pi-a\",\"cwd\":\"/a\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m1\",\"message\":{\"role\":\"user\"," ++
+        "\"content\":\"from-a\"}}\n";
+    const session_b =
+        "{\"type\":\"session\",\"id\":\"pi-b\",\"cwd\":\"/b\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m2\",\"message\":{\"role\":\"user\"," ++
+        "\"content\":\"from-b\"}}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/active.jsonl", .data = session_a });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/active.jsonl", .data = session_b });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const aliased = try std.fmt.allocPrint(allocator, "{s}/a/link/../active.jsonl", .{base});
+    defer allocator.free(aliased);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PI_SESSION_FILE", aliased);
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    _ = try run(
+        allocator,
+        &env,
+        .turns,
+        &.{ "--path", aliased, "--exclude-current" },
+        &out.writer,
+        io,
+        tmp.dir,
+        null,
+    );
+    try std.testing.expectEqualStrings("[]\n", out.written());
+}
+
+test "Antigravity direct worker targets never open an excluded parent ancestor" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p_id = "90000000-0000-4000-8000-000000000001";
+    const w_id = "90000000-0000-4000-8000-000000000002";
+    const p_log = "app/brain/" ++ p_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    const w_log = "app/brain/" ++ w_id ++ "/.system_generated/logs/transcript_full.jsonl";
+    const sub_path = "app/brain/" ++ p_id ++ "/.system_generated/subagents/" ++ w_id ++ ".json";
+    try tmp.dir.createDirPath(io, "app/brain/" ++ p_id ++ "/.system_generated/logs");
+    try tmp.dir.createDirPath(io, "app/brain/" ++ p_id ++ "/.system_generated/subagents");
+    try tmp.dir.createDirPath(io, "app/brain/" ++ w_id ++ "/.system_generated/logs");
+    const p_data =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"created_at\":\"2026-11-10T10:00:00Z\",\"content\":\"parent\"}\n";
+    const w_data =
+        "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+        "\"status\":\"DONE\",\"created_at\":\"2026-11-10T10:00:02Z\"," ++
+        "\"content\":\"[Message] timestamp=2026-11-10T10:00:02Z sender=" ++ p_id ++
+        " priority=MESSAGE_PRIORITY_HIGH content=work\"}\n";
+    const s_data = "{\"conversationId\":\"" ++ w_id ++ "\",\"spawnStepIndex\":1}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = p_log, .data = p_data });
+    try tmp.dir.writeFile(io, .{ .sub_path = w_log, .data = w_data });
+    try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = s_data });
+    const p_abs = try tmp.dir.realPathFileAlloc(io, p_log, allocator);
+    defer allocator.free(p_abs);
+    const w_abs = try tmp.dir.realPathFileAlloc(io, w_log, allocator);
+    defer allocator.free(w_abs);
+    const Case = struct { key: []const u8, val: []const u8 };
+    for ([_]Case{
+        .{ .key = "PI_SESSION_FILE", .val = p_abs },
+        .{ .key = "ANTIGRAVITY_CONVERSATION_ID", .val = p_id },
+    }) |case| {
+        var env = std.process.Environ.Map.init(allocator);
+        defer env.deinit();
+        try env.put(case.key, case.val);
+        var admitted: trace_core.Admission = .{};
+        defer admitted.deinit(allocator);
+        var paths = try resolveAdmittedTargets(
+            allocator,
+            io,
+            tmp.dir,
+            .{ .environment = &env, .path = w_abs, .exclude_current = true },
+            true,
+            &admitted,
+        );
+        defer freePaths(allocator, &paths);
+        var trace = try trace_core.parseSessionSummaryTrace(io, tmp.dir, allocator, w_abs, .{
+            .admission = &admitted,
+        });
+        defer trace.deinit(allocator);
+        try std.testing.expect(trace.antigravity_limitations.worker_parent_missing);
+        try std.testing.expectEqual(@as(usize, 0), trace.antigravity_discovery.?.ancestry_bytes);
+    }
 }

@@ -766,7 +766,7 @@ pub const AntigravityParser = struct {
             return;
         }
         if (facts.parent_id) |parent_id| {
-            try self.applyWorkerParentLineage(layout, facts, parent_id);
+            try self.applyWorkerParentLineage(io, layout, facts, parent_id);
         } else if (!self.trace.session.lineage_conflict) {
             if (self.trace.session.session_id) |sid| {
                 try replaceOpt(self.allocator, &self.trace.session.root_session_id, sid);
@@ -808,15 +808,20 @@ pub const AntigravityParser = struct {
 
     fn ancestorsAdmitted(
         self: *AntigravityParser,
+        io: std.Io,
         layout: PathIdentity,
         facts: discovery_mod.Discovery,
         parent_id: []const u8,
     ) !bool {
         const admission = self.options.admission orelse return true;
+        const dir = self.options.sidecar_dir orelse std.Io.Dir.cwd();
         if (admission.antigravity_ancestry == .discovered and
-            admission.admits(self.trace.session.path)) return true;
+            admission.admits(self.trace.session.path) and
+            !admission.hasExclusion()) return true;
         if (facts.ancestor_ids.items.len == 0) {
             return discovery_mod.parentTranscriptPresent(
+                io,
+                dir,
                 self.allocator,
                 layout,
                 parent_id,
@@ -825,6 +830,8 @@ pub const AntigravityParser = struct {
         }
         for (facts.ancestor_ids.items) |anc_id| {
             if (!try discovery_mod.parentTranscriptPresent(
+                io,
+                dir,
                 self.allocator,
                 layout,
                 anc_id,
@@ -838,6 +845,7 @@ pub const AntigravityParser = struct {
 
     fn applyWorkerParentLineage(
         self: *AntigravityParser,
+        io: std.Io,
         layout: PathIdentity,
         facts: discovery_mod.Discovery,
         parent_id: []const u8,
@@ -852,7 +860,7 @@ pub const AntigravityParser = struct {
             try replaceOpt(self.allocator, &self.trace.session.cwd, cwd);
         }
         const parent_missing = facts.parent_transcript_absent or
-            !try self.ancestorsAdmitted(layout, facts, parent_id);
+            !try self.ancestorsAdmitted(io, layout, facts, parent_id);
         if (parent_missing) {
             self.trace.session.lineage_conflict = true;
             self.trace.antigravity_limitations.worker_parent_missing = true;

@@ -59,12 +59,18 @@ const OriginCache = struct {
         const allocator = fba.allocator();
         const real = try resolveRealPathOpt(self.io, self.dir, allocator, path);
         defer if (real) |owned| allocator.free(owned);
-        if (matcher.matchesPath(real)) return .{ .family = true };
+        const lexical = if (real == null and hasParentSegment(path))
+            try std.fs.path.resolveAlloc(allocator, &.{path})
+        else
+            null;
+        defer if (lexical) |owned| allocator.free(owned);
+        const candidate = real orelse lexical orelse path;
+        if (matcher.matchesPath(candidate)) return .{ .family = true };
         const checkout = try findCheckout(
             self.io,
             self.dir,
             allocator,
-            real orelse path,
+            candidate,
             ancestor_depth_max,
         ) orelse return .{};
         if (matcher.git_common_dir) |common| {
@@ -133,6 +139,7 @@ pub const RepoMatcher = struct {
 
     pub fn matchesPath(self: *const RepoMatcher, cwd: ?[]const u8) bool {
         const actual = cwd orelse return false;
+        if (!self.exact_only and hasParentSegment(actual)) return false;
         if (pathEqualOrDescendant(actual, self.requested_root)) return true;
         if (self.exact_only) return false;
         for (self.worktree_roots.items) |root| {
@@ -281,6 +288,18 @@ pub fn sessionMatchesRepo(session: anytype, repo: []const u8, matcher: ?*const R
     return false;
 }
 
+fn hasParentSegment(path: []const u8) bool {
+    var start: usize = 0;
+    while (start < path.len) {
+        while (start < path.len and std.fs.path.isSep(path[start])) : (start += 1) {}
+        var end = start;
+        while (end < path.len and !std.fs.path.isSep(path[end])) : (end += 1) {}
+        if (std.mem.eql(u8, path[start..end], "..")) return true;
+        start = end;
+    }
+    return false;
+}
+
 pub fn pathEqualOrDescendant(path: []const u8, root: []const u8) bool {
     if (std.mem.eql(u8, path, root)) return true;
     if (!std.mem.startsWith(u8, path, root)) return false;
@@ -385,6 +404,22 @@ fn findCheckout(
     return null;
 }
 
+fn resolveGitPointerPathAlloc(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    base_dir: []const u8,
+    target: []const u8,
+) ![]u8 {
+    const joined = if (std.fs.path.isAbsolute(target))
+        try allocator.dupe(u8, target)
+    else
+        try std.fs.path.join(allocator, &.{ base_dir, target });
+    defer allocator.free(joined);
+    return (try resolveRealPathOpt(io, dir, allocator, joined)) orelse
+        try std.fs.path.resolveAlloc(allocator, &.{joined});
+}
+
 fn resolveLinkedGitCommonAlloc(
     io: std.Io,
     dir: std.Io.Dir,
@@ -400,14 +435,11 @@ fn resolveLinkedGitCommonAlloc(
         gitdir_file_bytes_max,
     )) orelse return null;
     defer allocator.free(raw);
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (!std.mem.startsWith(u8, trimmed, "gitdir:")) return null;
-    const target = std.mem.trim(u8, trimmed["gitdir:".len..], " \t\r\n");
+    const line = std.mem.trimEnd(u8, raw, "\r\n");
+    if (!std.mem.startsWith(u8, line, "gitdir:")) return null;
+    const target = std.mem.trimStart(u8, line["gitdir:".len..], " \t");
     if (target.len == 0) return null;
-    const wt_gitdir = if (std.fs.path.isAbsolute(target))
-        try std.fs.path.resolveAlloc(allocator, &.{target})
-    else
-        try std.fs.path.resolveAlloc(allocator, &.{ wt_root, target });
+    const wt_gitdir = try resolveGitPointerPathAlloc(io, dir, allocator, wt_root, target);
     defer allocator.free(wt_gitdir);
     const commondir_path = try std.fs.path.join(allocator, &.{ wt_gitdir, "commondir" });
     defer allocator.free(commondir_path);
@@ -420,19 +452,12 @@ fn resolveLinkedGitCommonAlloc(
     );
     if (common_raw) |cr| {
         defer allocator.free(cr);
-        const rel = std.mem.trim(u8, cr, " \t\r\n");
+        const rel = std.mem.trimEnd(u8, cr, "\r\n");
         if (rel.len > 0) {
-            const joined = if (std.fs.path.isAbsolute(rel))
-                try std.fs.path.resolveAlloc(allocator, &.{rel})
-            else
-                try std.fs.path.resolveAlloc(allocator, &.{ wt_gitdir, rel });
-            defer allocator.free(joined);
-            return (try resolveRealPathOpt(io, dir, allocator, joined)) orelse
-                try allocator.dupe(u8, joined);
+            return try resolveGitPointerPathAlloc(io, dir, allocator, wt_gitdir, rel);
         }
     }
-    return (try resolveRealPathOpt(io, dir, allocator, wt_gitdir)) orelse
-        try allocator.dupe(u8, wt_gitdir);
+    return try allocator.dupe(u8, wt_gitdir);
 }
 
 fn collectWorktrees(
@@ -457,10 +482,9 @@ fn collectWorktrees(
             else => break,
         }) orelse break;
         if (entry.kind != .directory and entry.kind != .unknown) continue;
-        const gitdir_file = try std.fs.path.join(
-            allocator,
-            &.{ wt_dir_path, entry.name, "gitdir" },
-        );
+        const entry_dir = try std.fs.path.join(allocator, &.{ wt_dir_path, entry.name });
+        defer allocator.free(entry_dir);
+        const gitdir_file = try std.fs.path.join(allocator, &.{ entry_dir, "gitdir" });
         defer allocator.free(gitdir_file);
         const raw = (try readSmallFileOpt(
             io,
@@ -470,12 +494,9 @@ fn collectWorktrees(
             gitdir_file_bytes_max,
         )) orelse continue;
         defer allocator.free(raw);
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        const trimmed = std.mem.trimEnd(u8, raw, "\r\n");
         if (trimmed.len == 0) continue;
-        const target = try std.fs.path.resolveAlloc(
-            allocator,
-            &.{ wt_dir_path, entry.name, trimmed },
-        );
+        const target = try resolveGitPointerPathAlloc(io, dir, allocator, entry_dir, trimmed);
         defer allocator.free(target);
         const wt_root = if (std.mem.eql(u8, std.fs.path.basename(target), ".git"))
             std.fs.path.dirname(target) orelse continue
@@ -1707,7 +1728,7 @@ test "Git pointer files honor the 4095, 4096 and 4097 byte boundaries independen
     }
     const limit = gitdir_file_bytes_max;
     for (pointers) |pointer| {
-        var padded: [limit + 1]u8 = @splat(' ');
+        var padded: [limit + 1]u8 = @splat('\n');
         @memcpy(padded[0..pointer.data.len], pointer.data);
         for ([_]u32{ limit - 1, limit, limit + 1 }) |size| {
             try tmp.dir.writeFile(io, .{ .sub_path = pointer.path, .data = padded[0..size] });
@@ -1783,4 +1804,61 @@ test "worktree discovery honors the entry limit at 511, 512, and 513 worktrees" 
         const discovered = matcher.worktree_roots.items.len - base_roots;
         try std.testing.expectEqual(@min(count, limit), discovered);
     }
+}
+
+test "recorded parent-traversal paths resolve before matching enclosing Git roots" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.createDirPath(io, "checkout/.git");
+    try tmp.dir.createDirPath(io, "checkout/apps/seq");
+    const root = try tmp.dir.realPathFileAlloc(io, "checkout", allocator);
+    defer allocator.free(root);
+    const app = try tmp.dir.realPathFileAlloc(io, "checkout/apps/seq", allocator);
+    defer allocator.free(app);
+    var matcher = try RepoMatcher.init(io, tmp.dir, allocator, app, false);
+    defer matcher.deinit(allocator);
+    const escape = try std.mem.concat(allocator, u8, &.{ root, "/../outside" });
+    defer allocator.free(escape);
+    const inside = try std.mem.concat(allocator, u8, &.{ root, "/apps/../apps/seq" });
+    defer allocator.free(inside);
+    try std.testing.expect(!matcher.matchesSession(escape, &.{}, null));
+    try std.testing.expect(matcher.matchesSession(inside, &.{}, null));
+}
+
+test "Git pointers traverse symlinks before parent segments and keep trailing spaces" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "store/admin");
+    try tmp.dir.createDirPath(io, "storage/subdir");
+    try tmp.dir.createDirPath(io, "storage/admin");
+    try tmp.dir.createDirPath(io, "storage/admin ");
+    try tmp.dir.createDirPath(io, "wt-link");
+    try tmp.dir.createDirPath(io, "wt-space");
+    try tmp.dir.symLink(io, "../storage/subdir", "store/link", .{ .is_directory = true });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const link_target = try std.fmt.allocPrint(allocator, "gitdir: {s}/store/link/../admin\n", .{
+        base,
+    });
+    defer allocator.free(link_target);
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt-link/.git", .data = link_target });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "wt-space/.git",
+        .data = "gitdir: ../storage/admin \n",
+    });
+    const phys_admin = try tmp.dir.realPathFileAlloc(io, "storage/admin", allocator);
+    defer allocator.free(phys_admin);
+    const space_admin = try tmp.dir.realPathFileAlloc(io, "storage/admin ", allocator);
+    defer allocator.free(space_admin);
+    var m_link = try RepoMatcher.init(io, tmp.dir, allocator, "wt-link", false);
+    defer m_link.deinit(allocator);
+    try std.testing.expectEqualStrings(phys_admin, m_link.git_common_dir.?);
+    var m_space = try RepoMatcher.init(io, tmp.dir, allocator, "wt-space", false);
+    defer m_space.deinit(allocator);
+    try std.testing.expectEqualStrings(space_admin, m_space.git_common_dir.?);
 }

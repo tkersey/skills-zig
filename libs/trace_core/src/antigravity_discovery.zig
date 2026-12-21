@@ -238,7 +238,7 @@ pub const Discovery = struct {
         if (!std.mem.eql(u8, &key, &current)) return false;
         const queried = @min(self.ancestor_ids.items.len, ancestry_depth_max);
         for (self.ancestor_ids.items[0..queried], 0..) |id, i| {
-            const variants = try admittedVariants(allocator, layout, id, admission);
+            const variants = try admittedVariants(io, dir, allocator, layout, id, admission);
             if (!self.queried_variants[i].eql(variants)) return false;
         }
         return true;
@@ -1850,7 +1850,7 @@ fn resolveRootSession(
         }
         try visited.ensureUnusedCapacity(allocator, 1);
         visited.appendAssumeCapacity(try allocator.dupe(u8, current));
-        const variants = try admittedVariants(allocator, layout, current, admission);
+        const variants = try admittedVariants(io, dir, allocator, layout, current, admission);
         result.queried_variants[depth] = variants;
         var next_step = try resolveNextAncestorHop(
             io,
@@ -2516,15 +2516,19 @@ fn classifyHintLineAlloc(
 }
 
 pub fn parentTranscriptPresent(
+    io: std.Io,
+    dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     layout: PathIdentity,
     parent_id: []const u8,
     admission: ?*const core.Admission,
 ) !bool {
-    return (try admittedVariants(allocator, layout, parent_id, admission)).count() != 0;
+    return (try admittedVariants(io, dir, allocator, layout, parent_id, admission)).count() != 0;
 }
 
 fn admittedVariants(
+    io: std.Io,
+    dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     layout: PathIdentity,
     parent_id: []const u8,
@@ -2532,7 +2536,9 @@ fn admittedVariants(
 ) !VariantSet {
     const brain_base = layout.brain_base orelse return .empty;
     const set = admission orelse return .full;
-    if (set.antigravity_ancestry == .discovered and set.admits(layout.source_path)) {
+    if (set.excludesAntigravityId(parent_id)) return .empty;
+    const discovered = set.antigravity_ancestry == .discovered and set.admits(layout.source_path);
+    if (discovered and set.excluded_path == null and set.excluded_real_path == null) {
         return .full;
     }
     var variants: VariantSet = .empty;
@@ -2542,7 +2548,8 @@ fn admittedVariants(
             &.{ brain_base, parent_id, ".system_generated", "logs", name },
         );
         defer allocator.free(p);
-        if (set.admits(p)) variants.set(index);
+        if (try set.excludesPath(io, dir, p)) continue;
+        if (discovered or set.admits(p)) variants.set(index);
     }
     return variants;
 }
@@ -2995,6 +3002,8 @@ test "parentTranscriptPresent strictly respects Admission without live-disk bypa
     defer admission.deinit(allocator);
     const layout = PathIdentity.read(c_path);
     try std.testing.expect(!try parentTranscriptPresent(
+        io,
+        tmp.dir,
         allocator,
         layout,
         p_id,
