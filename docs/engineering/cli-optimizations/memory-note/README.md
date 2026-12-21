@@ -1,5 +1,8 @@
 # Memory-note inventory comparison
 
+This comparison predates the retirement of `memory-note`. Use the original
+[measurement revision](https://github.com/tkersey/skills-zig/commit/3d2fb7d06cec352386c62bef0bd4df6018ec3ac3) for the candidate.
+
 Build the baseline and candidate with Zig 0.17.0 and identical ReleaseFast settings.
 The baseline for this change is commit `8e470a24b533dba479f39f7ae3cc7f07b5fc5aeb`.
 In each checkout:

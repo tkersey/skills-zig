@@ -11,8 +11,8 @@ git init -q
 git config user.email test@example.invalid
 git config user.name release-apps-test
 
-apps=(seq lift ledger memory-note siwc assay)
-all_apps=seq,lift,ledger,memory-note,siwc,assay
+apps=(seq ledger siwc assay)
+all_apps=seq,ledger,siwc,assay
 shared_build_paths=(apps/seq/build_support.zig tools/install_guard.zig)
 for path in "${shared_build_paths[@]}"; do
   mkdir -p "$(dirname "$path")"
@@ -35,7 +35,7 @@ mkdir -p build/new-directory
 printf '// shared construction\n' >build/support.zig
 printf '// unknown build owner\n' >build/new-directory/owner.zig
 printf '// unknown app build owner\n' >build/apps/new-runtime.zig
-printf 'const lift_meta = "apps/lift/VERSION";\npub fn build() void {}\n' >build.zig
+printf 'const siwc_meta = "apps/siwc/VERSION";\npub fn build() void {}\n' >build.zig
 printf '.{}\n' >build.zig.zon
 mkdir -p libs/core/src
 printf 'legacy contract\n' >libs/core/src/perf_contract.zig
@@ -145,7 +145,7 @@ write_multiple_owners() {
   write_path build/apps/ledger.zig
   write_path build/apps/seq.zig
   write_path apps/ledger/src/release-owner.zig
-  write_path build/apps/memory-note.zig
+  write_path build/apps/assay.zig
 }
 
 write_seq() {
@@ -164,11 +164,11 @@ write_ledger() {
 }
 
 write_retired_build() {
-  printf 'const lift_meta = "apps/lift/VERSION";\npub fn build() void {}\nfn buildRetired() void {\n  _ = "apps/retired/src/main.zig";\n}\n' >build.zig
+  printf 'const siwc_meta = "apps/siwc/VERSION";\npub fn build() void {}\nfn buildRetired() void {\n  _ = "apps/retired/src/main.zig";\n}\n' >build.zig
 }
 
-write_mixed_memory_note_retired_build() {
-  printf 'const lift_meta = "apps/lift/VERSION";\npub fn build() void {}\nconst memory_note_tests = .{ .path = "apps/memory-note", .test_deps = &.{} };\nfn buildRetired() void {\n  _ = "apps/retired/src/main.zig";\n}\n' >build.zig
+write_mixed_assay_retired_build() {
+  printf 'const siwc_meta = "apps/siwc/VERSION";\npub fn build() void {}\nconst assay_tests = .{ .path = "apps/assay", .test_deps = &.{} };\nfn buildRetired() void {\n  _ = "apps/retired/src/main.zig";\n}\n' >build.zig
 }
 
 write_definition_core() {
@@ -226,59 +226,59 @@ write_tool_perf_contract() {
 }
 
 write_perf_hub_build() {
-  printf 'const lift_meta = "apps/lift/VERSION";\nconst core_perf_contract = b.createModule(.{});\npub fn build() void {\n  addRunStepPrefixed(\n    b,\n    perf_hub,\n    "perf-report-local",\n    &.{"report"},\n  );\n}\n' >build.zig
+  printf 'const siwc_meta = "apps/siwc/VERSION";\nconst core_perf_contract = b.createModule(.{});\npub fn build() void {\n  addRunStepPrefixed(\n    b,\n    perf_hub,\n    "perf-report-local",\n    &.{"report"},\n  );\n}\n' >build.zig
 }
 
 write_build_only() {
-  printf 'const lift_meta = "apps/lift/VERSION";\npub fn build() void { @panic("changed"); }\n' >build.zig
+  printf 'const siwc_meta = "apps/siwc/VERSION";\npub fn build() void { @panic("changed"); }\n' >build.zig
 }
 
 write_seq_build() {
-  printf 'const seq_root = "apps/seq/src/v1/main.zig";\nconst lift_meta = "apps/lift/VERSION";\npub fn build() void {}\n' >build.zig
+  printf 'const seq_root = "apps/seq/src/v1/main.zig";\nconst siwc_meta = "apps/siwc/VERSION";\npub fn build() void {}\n' >build.zig
 }
 
 write_cas_control_plane_build() {
-  printf 'const cas_app_server_preflight = b.addExecutable(.{});\nconst cas_automation_install = b.addInstallArtifact(cas_automation, .{});\nconst lift_meta = "apps/lift/VERSION";\npub fn build() void {}\n' >build.zig
+  printf 'const cas_app_server_preflight = b.addExecutable(.{});\nconst cas_automation_install = b.addInstallArtifact(cas_automation, .{});\nconst siwc_meta = "apps/siwc/VERSION";\npub fn build() void {}\n' >build.zig
 }
 
 write_cas_runtime_only_build() {
-  printf 'const lift_meta = "apps/lift/VERSION";\nconst cas_runtime = b.createModule(.{});\npub fn build() void {}\n' >build.zig
+  printf 'const siwc_meta = "apps/siwc/VERSION";\nconst cas_runtime = b.createModule(.{});\npub fn build() void {}\n' >build.zig
 }
 
 write_cas_hook_policy_only_build() {
-  printf 'const lift_meta = "apps/lift/VERSION";\nconst cas_hook_policy_root = b.createModule(.{});\npub fn build() void {}\n' >build.zig
+  printf 'const siwc_meta = "apps/siwc/VERSION";\nconst cas_hook_policy_root = b.createModule(.{});\npub fn build() void {}\n' >build.zig
 }
 
 write_unknown_bare_identifier_build() {
-  printf 'const lift_meta = "apps/lift/VERSION";\nshared_dep,\npub fn build() void {}\n' >build.zig
+  printf 'const siwc_meta = "apps/siwc/VERSION";\nshared_dep,\npub fn build() void {}\n' >build.zig
 }
 
 write_ledger_build() {
-  printf 'const ledger_root = "apps/ledger/src/v2/main.zig";\nconst lift_meta = "apps/lift/VERSION";\npub fn build() void {}\n' >build.zig
+  printf 'const ledger_root = "apps/ledger/src/v2/main.zig";\nconst siwc_meta = "apps/siwc/VERSION";\npub fn build() void {}\n' >build.zig
 }
 
 write_ledger_module_build() {
-  printf 'const ledger_v1_core = b.createModule(.{ .optimize = .ReleaseFast });\nconst lift_meta = "apps/lift/VERSION";\npub fn build() void {}\n' >build.zig
+  printf 'const ledger_v1_core = b.createModule(.{ .optimize = .ReleaseFast });\nconst siwc_meta = "apps/siwc/VERSION";\npub fn build() void {}\n' >build.zig
 }
 
 write_ledger_filtered_test_build() {
-  printf 'const ledger_v1_core = b.createModule(.{});\nconst lift_meta = "apps/lift/VERSION";\npub fn build() void {\n  const run_ledger_segmented_tests = addTestStepWithOptions(\n    b,\n    ledger_v1_core,\n    "test-ledger-segmented",\n    "Run Ledger segmented event-log tests",\n    .{ .filters = &.{"segmented"} },\n  );\n  _ = run_ledger_segmented_tests;\n}\n' >build.zig
+  printf 'const ledger_v1_core = b.createModule(.{});\nconst siwc_meta = "apps/siwc/VERSION";\npub fn build() void {\n  const run_ledger_segmented_tests = addTestStepWithOptions(\n    b,\n    ledger_v1_core,\n    "test-ledger-segmented",\n    "Run Ledger segmented event-log tests",\n    .{ .filters = &.{"segmented"} },\n  );\n  _ = run_ledger_segmented_tests;\n}\n' >build.zig
 }
 
 write_mixed_unknown_before_ledger_build() {
-  printf 'const lift_meta = "apps/lift/VERSION";\npub fn build() void {}\nfn buildSeq() void { @panic("changed"); }\nfn buildLedger() void {}\n' >build.zig
+  printf 'const siwc_meta = "apps/siwc/VERSION";\npub fn build() void {}\nfn buildSeq() void { @panic("changed"); }\nfn buildLedger() void {}\n' >build.zig
 }
 
 write_universalist_build() {
-  printf 'const universalist_plan = b.createModule(.{});\nconst lift_meta = "apps/lift/VERSION";\npub fn build() void {}\n' >build.zig
+  printf 'const universalist_plan = b.createModule(.{});\nconst siwc_meta = "apps/siwc/VERSION";\npub fn build() void {}\n' >build.zig
 }
 
 write_seq_strip_build() {
-  printf 'const seq_root = "apps/seq/src/v1/main.zig";\nconst lift_meta = "apps/lift/VERSION";\npub fn build() void { _ = .{ .strip = optimize == .ReleaseFast, seq_root }; }\n' >build.zig
+  printf 'const seq_root = "apps/seq/src/v1/main.zig";\nconst siwc_meta = "apps/siwc/VERSION";\npub fn build() void { _ = .{ .strip = optimize == .ReleaseFast, seq_root }; }\n' >build.zig
 }
 
 move_build_line() {
-  printf 'pub fn build() void {}\nconst lift_meta = "apps/lift/VERSION";\n' >build.zig
+  printf 'pub fn build() void {}\nconst siwc_meta = "apps/siwc/VERSION";\n' >build.zig
 }
 
 write_mixed_seq_unknown_build() {
@@ -351,8 +351,8 @@ write_frozen_cas_automation_fixture() {
 
 assert_affected seq write_seq
 for helper_path in "${shared_build_paths[@]}"; do
-  assert_affected seq,lift,ledger,memory-note,siwc,assay write_shared_build_helper "$helper_path"
-  assert_ci_affected seq,lift,ledger,memory-note,siwc,assay write_shared_build_helper "$helper_path"
+  assert_affected "$all_apps" write_shared_build_helper "$helper_path"
+  assert_ci_affected "$all_apps" write_shared_build_helper "$helper_path"
 done
 assert_affected ledger write_ledger
 assert_affected "$all_apps" write_frozen_cas_automation_fixture
@@ -362,11 +362,11 @@ assert_affected seq write_trace_core
 assert_affected "$all_apps" write_cas_runtime
 assert_affected "$all_apps" write_cas_hook_policy_source
 assert_affected "$all_apps" write_cas_launch_source
-assert_affected seq,ledger,memory-note,siwc write_store_core
+assert_affected seq,ledger,siwc write_store_core
 assert_affected "$all_apps" write_retired_build
-assert_affected "$all_apps" write_mixed_memory_note_retired_build
-assert_affected seq,ledger,memory-note,siwc write_jsonl_core
-assert_affected seq,lift,ledger,memory-note,siwc,assay change_shared_perf_contract
+assert_affected "$all_apps" write_mixed_assay_retired_build
+assert_affected seq,ledger,siwc write_jsonl_core
+assert_affected "$all_apps" change_shared_perf_contract
 assert_affected "" move_perf_contract_to_tools
 assert_affected "" write_tool_perf_contract
 assert_affected "$all_apps" write_perf_hub_build
@@ -374,7 +374,7 @@ assert_affected "$all_apps" write_seq_build
 assert_affected "$all_apps" write_cas_control_plane_build
 assert_affected "$all_apps" write_cas_runtime_only_build
 assert_affected "$all_apps" write_cas_hook_policy_only_build
-assert_affected seq,lift,ledger,memory-note,siwc,assay write_unknown_bare_identifier_build
+assert_affected "$all_apps" write_unknown_bare_identifier_build
 assert_affected "$all_apps" write_ledger_build
 assert_affected "$all_apps" write_ledger_module_build
 assert_affected "$all_apps" write_ledger_filtered_test_build
@@ -382,14 +382,14 @@ assert_affected "$all_apps" write_mixed_unknown_before_ledger_build
 assert_affected "$all_apps" write_universalist_build
 assert_affected "$all_apps" write_seq_strip_build
 assert_affected "$all_apps" move_build_line
-assert_affected seq,lift,ledger,memory-note,siwc,assay write_mixed_seq_unknown_build
+assert_affected "$all_apps" write_mixed_seq_unknown_build
 assert_affected "$all_apps" write_definition_package_path
 assert_affected "$all_apps" write_ledger_package_path
 assert_affected "$all_apps" write_learnings_package_path
 assert_affected "$all_apps" write_synesthesia_package_path
-assert_affected seq,lift,ledger,memory-note,siwc,assay write_unknown_package_change
-assert_affected seq,lift,ledger,memory-note,siwc,assay write_build_only
-assert_affected seq,lift,ledger,memory-note,siwc,assay write_unknown_app
+assert_affected "$all_apps" write_unknown_package_change
+assert_affected "$all_apps" write_build_only
+assert_affected "$all_apps" write_unknown_app
 assert_affected "" write_readme
 assert_affected seq write_durable_store_perf
 assert_ci_affected seq,ledger,assay write_definition_guard
@@ -399,7 +399,7 @@ assert_ci_affected seq write_seq_observation_contract
 assert_ci_affected ledger write_ledger_smoke
 assert_ci_affected ledger write_path scripts/test-ledger-gist.sh
 assert_affected "" write_ci_helper
-assert_ci_affected seq,lift,ledger,memory-note,siwc,assay write_ci_helper
+assert_ci_affected "$all_apps" write_ci_helper
 assert_affected "" write_path .github/workflows/pr-ci.yml
 assert_ci_affected "$all_apps" write_path .github/workflows/pr-ci.yml
 
@@ -411,7 +411,7 @@ for app in "${apps[@]}"; do
   assert_classification "$app" write_path "apps/$app/src/release-owner.zig"
   assert_classification "$app" rm "apps/$app/src/release-owner.zig"
 done
-assert_classification seq,ledger,memory-note write_multiple_owners
+assert_classification seq,ledger,assay write_multiple_owners
 for path in "${shared_build_paths[@]}"; do
   assert_classification "$all_apps" rm "$path"
   assert_classification "$all_apps" move_path "$path" tools/moved-helper.zig
@@ -425,7 +425,7 @@ for owner in "${shared_owners[@]}"; do
     trace_core) expected=seq ;;
     cas_runtime) expected=$all_apps ;;
     siwc) expected=siwc ;;
-    durable_store|jsonl_core) expected=seq,ledger,memory-note,siwc ;;
+    durable_store|jsonl_core) expected=seq,ledger,siwc ;;
     *) expected=$all_apps ;;
   esac
   assert_classification "$expected" write_path "libs/$owner/release-owner.zig"
@@ -438,7 +438,8 @@ for path in build/support.zig build/new-directory/owner.zig build/apps/new-runti
   assert_classification "$all_apps" write_path "$path"
   assert_classification "$all_apps" rm "$path"
 done
-for path in build/added-directory/owner.zig build/apps/seq_extra.zig build/apps/seq/sub.zig build/apps/memory_note.zig; do
+for path in build/added-directory/owner.zig build/apps/seq_extra.zig build/apps/seq/sub.zig \
+    build/apps/memory_note.zig build/apps/memory-note.zig build/apps/lift.zig; do
   assert_classification "$all_apps" write_path "$path"
 done
 assert_classification "$all_apps" write_path libs/new-shared-owner/source.zig
@@ -506,10 +507,8 @@ awk '/\.name = "core_json"/ {
 mv build.next build.zig
 git add build.zig
 git commit -qm unowned-dotted-dependency-import
-test "$(bash "$classifier" affected "$unowned_dependency_base" HEAD | paste -sd, -)" = \
-  seq,lift,ledger,memory-note,siwc,assay
-test "$(bash "$classifier" ci-affected "$unowned_dependency_base" HEAD | paste -sd, -)" = \
-  seq,lift,ledger,memory-note,siwc,assay
+test "$(bash "$classifier" affected "$unowned_dependency_base" HEAD | paste -sd, -)" = "$all_apps"
+test "$(bash "$classifier" ci-affected "$unowned_dependency_base" HEAD | paste -sd, -)" = "$all_apps"
 
 # Adjacent functions and referenced helper names cannot narrow root ownership.
 git reset --hard -q "$base"
@@ -552,7 +551,7 @@ test "$(bash "$classifier" affected "$referencing_base" HEAD | paste -sd, -)" = 
 git reset --hard -q "$base"
 mkdir -p apps/retired
 printf '1.0.0\n' >apps/retired/VERSION
-printf 'const retired_root = "apps/retired/main.zig";\nconst lift_meta = "apps/lift/VERSION";\npub fn build() void {}\n' >build.zig
+printf 'const retired_root = "apps/retired/main.zig";\nconst siwc_meta = "apps/siwc/VERSION";\npub fn build() void {}\n' >build.zig
 git add build.zig apps/retired/VERSION
 git commit -qm retired-build-owner
 retired_build_base=$(git rev-parse HEAD)
@@ -563,7 +562,7 @@ git commit -qm replace-retired-build-owner
 test "$(bash "$classifier" affected "$retired_build_base" HEAD | paste -sd, -)" = "$all_apps"
 
 git reset --hard -q "$retired_build_base"
-printf 'const lift_meta = "apps/lift/VERSION";\npub fn build() void {}\n' >build.zig
+printf 'const siwc_meta = "apps/siwc/VERSION";\npub fn build() void {}\n' >build.zig
 rm apps/retired/VERSION
 git add build.zig apps/retired/VERSION
 git commit -qm remove-retired-build-owner
@@ -607,7 +606,7 @@ done
 
 # Removed source/build/workflow/VERSION paths never re-enter dispatch. Shared
 # root changes still release every survivor, with an explicit version bump.
-for retired in typesafe cas; do
+for retired in typesafe cas lift memory-note; do
   git reset --hard -q "$base"
   git clean -fdq
   mkdir -p "apps/$retired/src" .github/workflows

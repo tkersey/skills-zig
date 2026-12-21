@@ -463,8 +463,6 @@ const CompatSetup = enum {
     ledger_transact,
     ledger_project,
     ledger_doctor,
-    bench_stats_help,
-    bench_stats_parse,
 };
 
 const CompatCase = struct {
@@ -648,33 +646,6 @@ const LedgerCoverages = [_]perf_contract.CommandCoverage{
     shallowCoverage("version", "command-surface gate"),
 };
 
-const MiscCases = [_]perf_contract.CaseDescriptor{
-    .{
-        .case_id = "bench-stats-help",
-        .binary = "bench_stats",
-        .family = "help",
-        .case_kind = .subprocess,
-        .measurement_mode = .latency_only,
-        .compat_case = true,
-    },
-    .{
-        .case_id = "bench-stats-parse",
-        .binary = "bench_stats",
-        .family = "parse",
-        .case_kind = .subprocess,
-        .measurement_mode = .latency_only,
-        .compat_case = true,
-    },
-};
-
-const MiscCoverages = [_]perf_contract.CommandCoverage{
-    .{
-        .family = "utilities",
-        .coverage = .shallow,
-        .reason = "current utility matrix",
-    },
-};
-
 const CompatCases = [_]CompatCase{
     rootCompat(
         SeqCases[0],
@@ -717,22 +688,6 @@ const CompatCases = [_]CompatCase{
         "zig-out/bin/ledger",
         .ledger_doctor,
     ),
-    .{
-        .descriptor = MiscCases[0],
-        .builder = .root,
-        .build_step = "build-lift",
-        .binary_path = "zig-out/bin/bench_stats",
-        .setup = .bench_stats_help,
-        .tolerance_pct = 25.0,
-    },
-    .{
-        .descriptor = MiscCases[1],
-        .builder = .root,
-        .build_step = "build-lift",
-        .binary_path = "zig-out/bin/bench_stats",
-        .setup = .bench_stats_parse,
-        .tolerance_pct = 25.0,
-    },
 };
 
 const DeepCases = [_]DeepCase{
@@ -805,7 +760,6 @@ fn allManifests() []const perf_contract.BinaryManifest {
             .cases = &SeqCases,
         },
         .{ .binary = "ledger", .coverages = &LedgerCoverages, .cases = &LedgerCases },
-        .{ .binary = "misc", .coverages = &MiscCoverages, .cases = &MiscCases },
         .{
             .binary = "optimization",
             .coverages = &OptimizationCoverages,
@@ -5010,7 +4964,6 @@ fn renderCompatRun(
         .ledger_project,
         .ledger_doctor,
         => try appendLedgerStoreArgs(allocator, &args, case_cfg.setup, binary_path, temp_root),
-        else => try appendMiscCompatArgs(allocator, &args, case_cfg.setup, binary_path),
     }
     return .{ .cwd = cwd, .argv = try args.toOwnedSlice(allocator) };
 }
@@ -5135,25 +5088,6 @@ fn appendLedgerStoreArgs(
             binary_path, "doctor",  "--definition", definition_path,
             "--repo",    repo_path, "--format",     "json",
         }),
-        else => return error.InvalidCommand,
-    }
-}
-
-fn appendMiscCompatArgs(
-    allocator: std.mem.Allocator,
-    args: *std.ArrayList([]const u8),
-    setup: CompatSetup,
-    binary_path: []const u8,
-) !void {
-    switch (setup) {
-        .bench_stats_help => try args.appendSlice(allocator, &.{ binary_path, "--help" }),
-        .bench_stats_parse => {
-            const input_path = try std.fs.path.join(
-                allocator,
-                &.{ ".", "apps/lift/perf/fixtures/bench_stats_input.txt" },
-            );
-            try args.appendSlice(allocator, &.{ binary_path, "--input", input_path, "--json" });
-        },
         else => return error.InvalidCommand,
     }
 }
@@ -7810,29 +7744,6 @@ test "compiler evidence retains sentinel path ownership" {
     evidence.deinit(allocator);
 }
 
-test "retained utility cases preserve executable and setup pairing" {
-    const expected = [_]struct {
-        id: []const u8,
-        binary: []const u8,
-        setup: CompatSetup,
-    }{
-        .{ .id = "bench-stats-help", .binary = "bench_stats", .setup = .bench_stats_help },
-        .{ .id = "bench-stats-parse", .binary = "bench_stats", .setup = .bench_stats_parse },
-    };
-    try std.testing.expectEqual(expected.len, MiscCases.len);
-    for (expected) |item| {
-        var matches: usize = 0;
-        for (CompatCases) |case| {
-            if (!std.mem.eql(u8, item.id, case.descriptor.case_id)) continue;
-            matches += 1;
-            try std.testing.expectEqualStrings(item.binary, case.descriptor.binary);
-            try std.testing.expectEqualStrings(item.binary, std.fs.path.basename(case.binary_path));
-            try std.testing.expectEqual(item.setup, case.setup);
-        }
-        try std.testing.expectEqual(@as(usize, 1), matches);
-    }
-}
-
 test "incompatible paired comparisons fail closed" {
     try std.testing.expect(!comparisonStatusFailed("PASS"));
     try std.testing.expect(comparisonStatusFailed("FAIL"));
@@ -8396,21 +8307,29 @@ fn expectChildCaptureAuthority(
     try std.testing.expectEqualStrings("supplied", result.stdout);
 }
 
-test "retired CAS has no executable performance surface" {
+test "retired CLIs have no executable performance surface" {
+    try expectRetiredCli("cas", "cas", "cas-");
+    try expectRetiredCli("lift", "bench_stats", "bench-stats-");
+    try expectRetiredCli("memory-note", "memory-note", "memory-note-");
+}
+
+fn expectRetiredCli(comptime app: []const u8, binary: []const u8, prefix: []const u8) !void {
+    try std.testing.expect(!isKnownBinaryName(app));
+    try std.testing.expect(!isKnownBinaryName(binary));
     for (allManifests()) |manifest| {
-        try std.testing.expect(!std.mem.eql(u8, manifest.binary, "cas"));
         for (manifest.cases) |case| {
-            try std.testing.expect(!std.mem.startsWith(u8, case.case_id, "cas-"));
+            try std.testing.expect(!std.mem.startsWith(u8, case.case_id, prefix));
         }
     }
     for (CompatCases) |case| {
         if (case.build_step) |step| {
-            try std.testing.expect(!std.mem.eql(u8, step, "build-cas"));
+            try std.testing.expect(!std.mem.eql(u8, step, "build-" ++ app));
         }
         const basename = std.fs.path.basename(case.binary_path);
-        try std.testing.expect(!std.mem.startsWith(u8, basename, "cas"));
+        try std.testing.expect(!std.mem.startsWith(u8, basename, binary));
+        try std.testing.expect(!std.mem.startsWith(u8, case.descriptor.case_id, prefix));
     }
     for (DeepCases) |case| {
-        try std.testing.expect(!std.mem.startsWith(u8, case.descriptor.case_id, "cas-"));
+        try std.testing.expect(!std.mem.startsWith(u8, case.descriptor.case_id, prefix));
     }
 }

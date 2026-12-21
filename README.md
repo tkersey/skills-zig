@@ -5,30 +5,24 @@ Monorepo for Zig CLIs with shared internal libraries and independent release str
 ## CLIs
 
 - `seq` (passive observation definitions over execution/session evidence)
-- `lift` (`bench_stats`)
 - `ledger` (passive artifact definitions, validation, transactions, replay, and projections)
-- `memory-note` (`memory-note`)
 - `siwc` (Sign in with ChatGPT credentials and application launching)
 - `assay` (passive assessment kernel deriving supported, refuted, and unresolved obligations from a contract, subject manifest, and evidence; no execution, network, or authority)
 
-The five Homebrew formulas expose five executable names: `seq`, `bench_stats`,
-`ledger`, `memory-note`, and `siwc`. Assay ships `assay` from GitHub releases;
-its tap formula follows the first release. A clean root `zig build` installs
-those six executables plus the local `perf_hub`, for seven names in
-`zig-out/bin`. There is no umbrella `lift` executable.
+Each Homebrew formula installs a command with the same name. A clean root
+`zig build` puts the four commands and the local performance tool `perf_hub`
+in `zig-out/bin`.
 
-CAS, TypeSafe, and `perf_report` are retired. Native Codex now owns the review
-and app-server execution used by the operating skills; no forwarding CAS binary
-or replacement client is shipped here. See
-[migration](docs/release/README.md#cli-retirement-migration) before uninstalling
-an existing CAS package, especially when local automations use its runner.
+Lift (`bench_stats`), `memory-note`, CAS, TypeSafe, and `perf_report` are retired.
+Native Codex now owns the review and app-server execution used by the operating
+skills. See the [migration notes](docs/release/README.md#cli-retirement-migration)
+before uninstalling an existing package, especially when local scripts or
+schedules use it.
 
 ## Layout
 
 - `apps/seq`
-- `apps/lift`
 - `apps/ledger`
-- `apps/memory-note`
 - `apps/siwc`
 - `apps/assay`
 - `libs/core`
@@ -70,9 +64,7 @@ Targeted build steps:
 
 ```bash
 zig build build-seq -Doptimize=fast
-zig build build-lift -Doptimize=fast
 zig build build-ledger -Doptimize=fast
-zig build build-memory-note -Doptimize=fast
 zig build build-siwc -Doptimize=fast
 zig build build-assay -Doptimize=fast
 ```
@@ -82,7 +74,7 @@ Run helpers:
 ```bash
 zig build -Doptimize=fast
 ./zig-out/bin/seq --help
-./zig-out/bin/bench_stats --help
+./zig-out/bin/ledger --help
 ./zig-out/bin/siwc --help
 ./zig-out/bin/assay --help
 ```
@@ -123,14 +115,6 @@ atomically updates `reports/current-capsule.json`, the non-authoritative
 locator verified by `perf-report-local`. Interrupted runs leave that locator
 incomplete; unmatched targets preserve the prior locator.
 Representative native qualification inputs remain beside the owning runtime.
-The Lift parser benchmark remains a development tool:
-
-```bash
-zig build bench-lift-bench-stats -Doptimize=fast -- --config /absolute/path/to/workload_config.json --artifact /absolute/path/to/result.json
-```
-
-This target creates no benchmark install artifact. See the
-[Lift](apps/lift/README.md) guide for workloads and gates.
 `perf-report-local` remains the existing `perf_hub report` entrypoint. Historical
 capsules retain their original bytes and revisions. Capsules containing retired
 utility cases may fail current registry-bound validation; inspect them with their
@@ -141,9 +125,7 @@ recorded original revision/toolchain where available.
 Per-app VERSION files are the source of truth:
 
 - `apps/seq/VERSION`
-- `apps/lift/VERSION`
 - `apps/ledger/VERSION`
-- `apps/memory-note/VERSION`
 - `apps/siwc/VERSION`
 - `apps/assay/VERSION`
 
@@ -157,7 +139,7 @@ surfaces such as
 `libs/definition_core/**` counts for `seq`, `ledger`, and `assay`;
 `libs/definition_compat/**` counts for `seq` and `ledger`;
 `libs/durable_store/**` and `libs/jsonl_core/**` count for `seq`,
-`ledger`, `memory-note`, and `siwc`;
+`ledger`, and `siwc`;
 `libs/trace_core/**` counts for `seq`; and
 `libs/siwc/**` counts for `siwc`.
 Do not close release-relevant CLI work with a local `./zig-out/bin` binary alone.
@@ -166,9 +148,7 @@ Release closure means the changed CLI has a tagged GitHub release, the tap formu
 Independent tags trigger independent workflows, and each tag must match its app VERSION file:
 
 - `seq-v*` -> `.github/workflows/release-seq.yml`
-- `lift-v*` -> `.github/workflows/release-lift.yml`
 - `ledger-v*` -> `.github/workflows/release-ledger.yml`
-- `memory-note-v*` -> `.github/workflows/release-memory-note.yml`
 - `siwc-v*` -> `.github/workflows/release-siwc.yml`
 - `assay-v*` -> `.github/workflows/release-assay.yml`
 
@@ -178,9 +158,7 @@ Manual tag pushes still work, but they are no longer the only path.
 Required tag forms:
 
 - `seq-v<version>` where `<version>` equals `apps/seq/VERSION`
-- `lift-v<version>` where `<version>` equals `apps/lift/VERSION`
 - `ledger-v<version>` where `<version>` equals `apps/ledger/VERSION`
-- `memory-note-v<version>` where `<version>` equals `apps/memory-note/VERSION`
 - `siwc-v<version>` where `<version>` equals `apps/siwc/VERSION`
 - `assay-v<version>` where `<version>` equals `apps/assay/VERSION`
 

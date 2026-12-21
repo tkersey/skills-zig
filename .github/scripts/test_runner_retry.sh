@@ -195,7 +195,7 @@ cat >"$FAKE_DIR/runs.json" <<'EOF'
 {"workflow_runs":[
   {"id":301,"conclusion":"failure","run_attempt":1,"path":".github/workflows/pr-ci.yml","head_branch":"feat/a","head_sha":"aaa"},
   {"id":302,"conclusion":"failure","run_attempt":1,"path":".github/workflows/pr-ci.yml","head_branch":"feat/a","head_sha":"aaa"},
-  {"id":303,"conclusion":"cancelled","run_attempt":4,"path":".github/workflows/release-lift.yml","head_branch":"lift-v1","head_sha":"ccc"},
+  {"id":303,"conclusion":"cancelled","run_attempt":4,"path":".github/workflows/release-siwc.yml","head_branch":"siwc-v1","head_sha":"ccc"},
   {"id":304,"conclusion":"success","run_attempt":1,"path":".github/workflows/pr-ci.yml","head_branch":"feat/a","head_sha":"aaa"},
   {"id":305,"conclusion":"failure","run_attempt":1,"path":".github/workflows/retry-unacquired-runners.yml","head_branch":"main","head_sha":"ddd"},
   {"id":306,"conclusion":"failure","run_attempt":1,"path":".github/workflows/pr-ci.yml","head_branch":"feat/old","head_sha":"old"},
