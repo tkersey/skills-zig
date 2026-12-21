@@ -23,4 +23,9 @@ test {
     _ = cli;
     _ = budget;
     _ = @import("kernel_test.zig");
+    _ = @import("finite/game.zig");
+    _ = @import("finite/inquiry_test.zig");
+    _ = @import("finite/policy.zig");
+    _ = @import("finite/report.zig");
+    _ = @import("finite/documents.zig");
 }

@@ -7,8 +7,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-BINARY = str(Path(sys.argv[1]).resolve(strict=True))
-FIXTURES = Path(sys.argv[2]).resolve(strict=True)
 NODE = shutil.which("node")
 EPISODE_SHA256 = "e909932c2fa27551a27a8bba191be51b5c693cdad4bcc17785c506547daa3440"
 FIXTURE_SHA256 = "f09102531a5ae7b8ed8d37a1eb39746f3a35965d52b1ae93426d1a51c9caa560"
@@ -42,6 +40,12 @@ NAN_DECODING = (
     "  return typeof value.timeout === 'number' ? {timeout: NaN} : value;\n"
     "}\n"
 )
+
+
+def configure(binary, fixtures):
+    global BINARY, FIXTURES
+    BINARY = str(Path(binary).resolve(strict=True))
+    FIXTURES = Path(fixtures).resolve(strict=True)
 
 
 def digest(data):
@@ -330,4 +334,6 @@ def main():
     print("Assay codec acceptance passed (retained fixture, 8 constructions, 6 integrity controls).")
 
 
-main()
+if __name__ == "__main__":
+    configure(*sys.argv[1:])
+    main()

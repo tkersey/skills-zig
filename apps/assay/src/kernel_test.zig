@@ -153,7 +153,7 @@ const Derived = struct { loaded: assess.Loaded, derivation: assess.Derivation };
 
 fn derive(arena: Allocator, input: assess.Sources) !Derived {
     var d: diag.Diagnostic = .{};
-    const loaded = assess.load(arena, &d, input) catch |err| {
+    const loaded = assess.load(arena, testing.allocator, &d, input) catch |err| {
         std.debug.print("unexpected rejection {s}: {s} at {?s}\n", .{
             @tagName(d.code), d.message(), d.location(),
         });
@@ -161,7 +161,7 @@ fn derive(arena: Allocator, input: assess.Sources) !Derived {
     };
     const result: Derived = .{ .loaded = loaded, .derivation = undefined };
     var owned = result;
-    owned.derivation = try assess.derive(arena, &owned.loaded);
+    owned.derivation = try assess.derive(arena, testing.allocator, &owned.loaded);
     return owned;
 }
 
@@ -172,7 +172,7 @@ fn expectRejected(
     at: ?[]const u8,
 ) !void {
     var d: diag.Diagnostic = .{};
-    try testing.expectError(error.Rejected, assess.load(arena, &d, input));
+    try testing.expectError(error.Rejected, assess.load(arena, testing.allocator, &d, input));
     testing.expectEqual(code, d.code) catch |err| {
         std.debug.print("got {s}: {s} at {?s}\n", .{
             @tagName(d.code), d.message(), d.location(),
@@ -415,7 +415,7 @@ test "documents are closed, typed, and reference-checked" {
     parts.obligations = replace(arena, base.obligations, "\"Holds.\"", "\"\"");
     try expectRejected(arena, sources(arena, parts), .invalid_document, "/obligations/0/statement");
     var input = sources(arena, base);
-    input.contract = replace(arena, input.contract, "assay-contract/v1", "assay-contract/v2");
+    input.contract = replace(arena, input.contract, "assay-contract/v1", "assay-contract/v3");
     try expectRejected(arena, input, .unsupported_schema, "/schema");
     input = sources(arena, base);
     input.subject = replace(arena, input.subject, "\"support\"", "\"context\"");
@@ -499,7 +499,10 @@ fn expectReceiptRejected(
     at: ?[]const u8,
 ) !void {
     var d: diag.Diagnostic = .{};
-    try testing.expectError(error.Rejected, receipt.check(arena, &d, bytes, "assessment"));
+    try testing.expectError(
+        error.Rejected,
+        receipt.check(arena, testing.allocator, &d, bytes, "assessment"),
+    );
     testing.expectEqual(code, d.code) catch |err| {
         std.debug.print("got {s}: {s} at {?s}\n", .{
             @tagName(d.code), d.message(), d.location(),
@@ -566,7 +569,7 @@ const alterations = [_]Alteration{
     },
     .{
         .old = "\"schema\":\"assay-assessment/v1\"",
-        .new = "\"schema\":\"assay-assessment/v2\",\"signature\":\"x\"",
+        .new = "\"schema\":\"assay-assessment/v3\",\"signature\":\"x\"",
         .code = .unsupported_schema,
         .at = "/schema",
     },
@@ -605,7 +608,7 @@ test "receipt envelopes accept equivalent number spellings in every count" {
     const supported = "\"required_supported\":1";
     const counted = replace(arena, spelled, supported, "\"required_supported\":10e-1");
     var d: diag.Diagnostic = .{};
-    const checked = try receipt.check(arena, &d, counted, "assessment");
+    const checked = try receipt.check(arena, testing.allocator, &d, counted, "assessment");
     try testing.expectEqual(@as(u64, 4), checked.recorded.files_checked);
 }
 
@@ -627,7 +630,7 @@ test "documents reject newer schemas before their unknown fields" {
             .subject => &input.subject,
             .evidence => &input.evidence,
         };
-        const newer = print(arena, "{s}2\",\"priority\":1", .{case.old[0 .. case.old.len - 2]});
+        const newer = print(arena, "{s}3\",\"priority\":1", .{case.old[0 .. case.old.len - 2]});
         slot.* = replace(arena, slot.*, case.old, newer);
         try expectRejected(arena, input, .unsupported_schema, "/schema");
     }
@@ -682,7 +685,7 @@ test "receipts recover exact inputs and reject altered derivations" {
     const result = try derive(arena, exotic);
     const bytes = receiptBytes(arena, &result, .{});
     var d: diag.Diagnostic = .{};
-    const checked = try receipt.check(arena, &d, bytes, "assessment");
+    const checked = try receipt.check(arena, testing.allocator, &d, bytes, "assessment");
     try testing.expectEqualStrings(exotic.contract, checked.loaded.sources.contract);
     try testing.expectEqualStrings(exotic.subject, checked.loaded.sources.subject);
     try testing.expectEqualStrings(exotic.evidence, checked.loaded.sources.evidence);
@@ -698,7 +701,7 @@ test "receipts recover exact inputs and reject altered derivations" {
     try expectReceiptRejected(arena, zeroed, .receipt_mismatch, "/derivation/evidence_sha256");
     try expectReceiptRejected(arena, bytes[0 .. bytes.len / 2], .invalid_json, null);
     const respelled = replace(arena, bytes, "\"required_refuted\":1", "\"required_refuted\":1.0e0");
-    _ = try receipt.check(arena, &d, respelled, "assessment");
+    _ = try receipt.check(arena, testing.allocator, &d, respelled, "assessment");
 }
 
 test "recorded verification is retained only as an unauthenticated claim" {
@@ -713,7 +716,7 @@ test "recorded verification is retained only as an unauthenticated claim" {
         .bytes_read = declared,
     });
     var d: diag.Diagnostic = .{};
-    const checked = try receipt.check(arena, &d, claimed, "assessment");
+    const checked = try receipt.check(arena, testing.allocator, &d, claimed, "assessment");
     const matched = verify.Status.matched_manifest_during_this_invocation;
     try testing.expectEqual(matched, checked.recorded.status);
     var output: std.Io.Writer.Allocating = .init(arena);
@@ -732,7 +735,7 @@ test "recorded verification is retained only as an unauthenticated claim" {
     const recorded = explanation.object.get("recorded_verification").?.object;
     try testing.expectEqualStrings("unauthenticated_receipt_claim", recorded.get("trust").?.string);
     const plain = receiptBytes(arena, &result, .{});
-    const other = try receipt.check(arena, &d, plain, "assessment");
+    const other = try receipt.check(arena, testing.allocator, &d, plain, "assessment");
     const left = try json.parse(arena, plain, &d, "a");
     const right = try json.parse(arena, plain, &d, "b");
     try testing.expect(try receipt.sameValue(arena, left, right));
@@ -742,7 +745,13 @@ test "recorded verification is retained only as an unauthenticated claim" {
 fn verified(arena: Allocator, parts: Parts) !receipt.Verified {
     const result = try derive(arena, sources(arena, parts));
     var d: diag.Diagnostic = .{};
-    return receipt.check(arena, &d, receiptBytes(arena, &result, .{}), "assessment");
+    return receipt.check(
+        arena,
+        testing.allocator,
+        &d,
+        receiptBytes(arena, &result, .{}),
+        "assessment",
+    );
 }
 
 fn twoCaseParts(arena: Allocator, a: []const u8, b: []const u8) Parts {
@@ -985,7 +994,10 @@ test "allocation exhaustion is a clean out-of-memory error" {
     var limited = std.heap.ArenaAllocator.init(budget.allocator());
     defer limited.deinit();
     var d: diag.Diagnostic = .{};
-    try testing.expectError(error.OutOfMemory, assess.load(limited.allocator(), &d, input));
+    try testing.expectError(
+        error.OutOfMemory,
+        assess.load(limited.allocator(), limited.allocator(), &d, input),
+    );
 }
 
 test "maximally escaped inputs survive a receipt round trip" {
@@ -1003,7 +1015,7 @@ test "maximally escaped inputs survive a receipt round trip" {
     const bytes = receiptBytes(arena, &result, .{});
     try testing.expect(bytes.len > 2 * input.contract.len);
     var d: diag.Diagnostic = .{};
-    const checked = try receipt.check(arena, &d, bytes, "assessment");
+    const checked = try receipt.check(arena, testing.allocator, &d, bytes, "assessment");
     try testing.expectEqualStrings(input.contract, checked.loaded.sources.contract);
     const first = checked.loaded.contract.obligations[0].statement;
     try testing.expectEqual(@as(usize, 2 + 8000), first.len);

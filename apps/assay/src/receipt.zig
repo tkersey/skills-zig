@@ -21,24 +21,40 @@ pub const Verified = struct {
 
 pub fn check(
     arena: Allocator,
+    scratch: Allocator,
     d: *Diagnostic,
     bytes: []const u8,
     role: []const u8,
 ) diag.Error!Verified {
-    const root = try json.parse(arena, bytes, d, role);
-    const fields = try Fields.document(d, role, &root, "assay-assessment/v1", &.{
+    var temporary = std.heap.ArenaAllocator.init(scratch);
+    defer temporary.deinit();
+    const work = temporary.allocator();
+    const root = try json.parse(work, bytes, d, role);
+    const fields = try Fields.of(d, role, &Loc.root, &root);
+    const schema = try fields.field("schema");
+    const kernel: assess.Kernel = if (schema.* == .string and
+        std.mem.eql(u8, schema.string, "assay-assessment/v2"))
+        .v2
+    else blk: {
+        try fields.schema("assay-assessment/v1");
+        break :blk .v1;
+    };
+    try checkProducer(fields, kernel);
+    try fields.closed(&.{
         "schema", "assessment_id", "producer", "inputs", "derivation", "verification",
     });
-    try checkProducer(fields);
-    const sources = try recoverSources(fields);
+    const sources = try recoverSources(arena, fields);
     const claimed_id = try fields.digest("assessment_id");
-    const loaded = assess.load(arena, d, sources) catch |err| switch (err) {
+    const loaded = assess.load(arena, scratch, d, sources) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Rejected => {
             const loc = Loc.root.key("inputs");
             return d.rewrap(.receipt_mismatch, &loc, role, "embedded documents are invalid");
         },
     };
+    if (assess.Kernel.of(loaded.contract) != kernel) {
+        return fields.reject(.unsupported_schema, "schema", "input kernel differs", .{});
+    }
     if (!std.mem.eql(u8, claimed_id, &loaded.assessment_id)) {
         return fields.reject(
             .receipt_mismatch,
@@ -47,8 +63,8 @@ pub fn check(
             .{},
         );
     }
-    const derivation = try assess.derive(arena, &loaded);
-    try compareDerivation(arena, fields, &loaded, derivation);
+    const derivation = try assess.derive(arena, scratch, &loaded);
+    try compareDerivation(work, fields, &loaded, derivation);
     return .{
         .loaded = loaded,
         .derivation = derivation,
@@ -56,12 +72,12 @@ pub fn check(
     };
 }
 
-fn checkProducer(parent: Fields) diag.Error!void {
+fn checkProducer(parent: Fields, expected: assess.Kernel) diag.Error!void {
     var loc: Loc = undefined;
     const fields = try parent.object("producer", &loc);
     const kernel = try fields.text("kernel", limits.id_bytes_max, true);
-    if (!std.mem.eql(u8, kernel, assess.kernel)) {
-        return fields.reject(.unsupported_schema, "kernel", "expected {s}", .{assess.kernel});
+    if (!std.mem.eql(u8, kernel, expected.name())) {
+        return fields.reject(.unsupported_schema, "kernel", "expected {s}", .{expected.name()});
     }
     try fields.closed(&.{ "product", "version", "kernel" });
     const product = try fields.text("product", limits.id_bytes_max, true);
@@ -71,15 +87,15 @@ fn checkProducer(parent: Fields) diag.Error!void {
     _ = try fields.text("version", limits.id_bytes_max, true);
 }
 
-fn recoverSources(parent: Fields) diag.Error!assess.Sources {
+fn recoverSources(arena: Allocator, parent: Fields) diag.Error!assess.Sources {
     var loc: Loc = undefined;
     const fields = try parent.object("inputs", &loc);
     try fields.closed(&.{ "contract_utf8", "subject_utf8", "evidence_utf8" });
     const bound = limits.source_document_bytes_max;
     return .{
-        .contract = try fields.text("contract_utf8", bound, false),
-        .subject = try fields.text("subject_utf8", bound, false),
-        .evidence = try fields.text("evidence_utf8", bound, false),
+        .contract = try arena.dupe(u8, try fields.text("contract_utf8", bound, false)),
+        .subject = try arena.dupe(u8, try fields.text("subject_utf8", bound, false)),
+        .evidence = try arena.dupe(u8, try fields.text("evidence_utf8", bound, false)),
     };
 }
 

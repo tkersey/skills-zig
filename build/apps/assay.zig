@@ -43,6 +43,17 @@ pub fn build(ctx: BuildContext, shared: SharedModules) Assay {
         "Run the Assay retained codec separating-control suite",
     );
     acceptance_step.dependOn(&acceptance.step);
+    const hoare = b.step("test-assay-hoare", "Check finite decisions and replayable witnesses");
+    for ([_][]const u8{
+        "hoare_acceptance.py", "hoare_oracle.py", "hoare_controls.py", "hoare_limits.py",
+    }) |script| {
+        const check = b.addSystemCommand(&.{ "python3", "-B" });
+        check.addFileArg(b.path(b.pathJoin(&.{ "apps/assay/scripts", script })));
+        check.addArtifactArg(executable.exe);
+        check.has_side_effects = true;
+        hoare.dependOn(&check.step);
+    }
+    acceptance_step.dependOn(hoare);
     const tests = b.step("test-assay", "Run Assay kernel, entry point, and process tests");
     tests.dependOn(&core_tests.step);
     tests.dependOn(&cli_tests.step);

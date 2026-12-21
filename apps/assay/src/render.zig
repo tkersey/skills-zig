@@ -7,6 +7,7 @@ const verify = @import("verify.zig");
 const receipt = @import("receipt.zig");
 const compare = @import("compare.zig");
 
+const finite = @import("finite/types.zig");
 const Stringify = std.json.Stringify;
 const Writer = std.Io.Writer;
 const Error = Stringify.Error;
@@ -36,6 +37,7 @@ fn observation(s: *Stringify, value: ?documents.Observation) Error!void {
     const present = value orelse return s.write(null);
     try s.beginObject();
     switch (present) {
+        .finite_wp => try field(s, "kind", "finite_wp"),
         .scalar => |actual| {
             try field(s, "kind", "scalar");
             try s.objectField("value");
@@ -50,13 +52,25 @@ fn observation(s: *Stringify, value: ?documents.Observation) Error!void {
     try s.endObject();
 }
 
-fn check(s: *Stringify, value: documents.Check) Error!void {
+fn check(s: *Stringify, value: documents.Check, model: ?finite.Model) Error!void {
     try s.beginObject();
     try field(s, "kind", std.meta.activeTag(value));
     switch (value) {
         .scalar_equal => |expected| {
             try s.objectField("expected");
             try scalar(s, expected);
+        },
+        .finite_wp => |selector| {
+            try field(s, "query", std.meta.activeTag(selector));
+            switch (selector) {
+                .proposal, .executed, .residual => |cut| try field(s, "cut", cut),
+                .policy => |side| try field(s, "side", side),
+                .policy_case => |case| {
+                    try field(s, "side", case.side);
+                    try field(s, "state", model.?.states[model.?.initial[case.index]].id);
+                },
+                .capability, .trace_safe, .trace_goal => {},
+            }
         },
         .domain_judgment => |qualification| try field(s, "qualification", qualification),
     }
@@ -97,7 +111,7 @@ pub fn derivation(
     value: assess.Derivation,
 ) Error!void {
     try s.beginObject();
-    try field(s, "kernel", assess.kernel);
+    try field(s, "kernel", assess.Kernel.of(loaded.contract).name());
     try field(s, "contract_sha256", &loaded.contract_sha256);
     try field(s, "subject_sha256", &loaded.subject_sha256);
     try field(s, "evidence_sha256", &loaded.evidence_sha256);
@@ -125,6 +139,7 @@ pub fn derivation(
         try s.endObject();
     }
     try s.endArray();
+    if (value.finite) |shared| try field(s, "finite", shared);
     try authority(s);
     try s.endObject();
 }
@@ -146,13 +161,17 @@ pub fn assessment(
 ) Error!void {
     var s: Stringify = .{ .writer = w };
     try s.beginObject();
-    try field(&s, "schema", "assay-assessment/v1");
+    try field(
+        &s,
+        "schema",
+        if (loaded.contract.hoare != null) "assay-assessment/v2" else "assay-assessment/v1",
+    );
     try field(&s, "assessment_id", &loaded.assessment_id);
     try s.objectField("producer");
     try s.beginObject();
     try field(&s, "product", "assay");
     try field(&s, "version", producer.version);
-    try field(&s, "kernel", assess.kernel);
+    try field(&s, "kernel", assess.Kernel.of(loaded.contract).name());
     try s.endObject();
     try s.objectField("inputs");
     try s.beginObject();
@@ -177,7 +196,7 @@ fn explanationItem(s: *Stringify, loaded: *const assess.Loaded, item: assess.Der
     try field(s, "statement", declared.statement);
     try field(s, "scope", declared.scope);
     try s.objectField("check");
-    try check(s, declared.check);
+    try check(s, declared.check, loaded.contract.hoare);
     try s.objectField("observation");
     try observation(s, if (record) |value| value.observation else null);
     try field(s, "reason_code", item.reason_code);
@@ -205,7 +224,11 @@ pub fn explanation(w: *Writer, verified: *const receipt.Verified) Error!void {
     var s: Stringify = .{ .writer = w };
     const loaded = &verified.loaded;
     try s.beginObject();
-    try field(&s, "schema", "assay-explanation/v2");
+    try field(
+        &s,
+        "schema",
+        if (loaded.contract.hoare != null) "assay-explanation/v3" else "assay-explanation/v2",
+    );
     try field(&s, "assessment_id", &loaded.assessment_id);
     try field(&s, "receipt_consistency", "verified");
     try s.objectField("derivation");
@@ -223,6 +246,11 @@ pub fn explanation(w: *Writer, verified: *const receipt.Verified) Error!void {
     try s.objectField("verification");
     try verification(&s, verified.recorded);
     try s.endObject();
+    if (loaded.contract.hoare) |model| {
+        try field(&s, "model", model.source);
+        const episode = if (loaded.evidence.hoare) |payload| payload.episode else null;
+        try field(&s, "episode", if (episode) |event| event.source else null);
+    }
     try authority(&s);
     try s.endObject();
     try w.writeByte('\n');
@@ -231,7 +259,9 @@ pub fn explanation(w: *Writer, verified: *const receipt.Verified) Error!void {
 pub fn comparison(w: *Writer, value: compare.Comparison) Error!void {
     var s: Stringify = .{ .writer = w };
     try s.beginObject();
-    try field(&s, "schema", "assay-comparison/v1");
+    const v2 = value.baseline.loaded.contract.hoare != null or
+        value.candidate.loaded.contract.hoare != null;
+    try field(&s, "schema", if (v2) "assay-comparison/v2" else "assay-comparison/v1");
     try field(&s, "baseline_assessment_id", &value.baseline.loaded.assessment_id);
     try field(&s, "candidate_assessment_id", &value.candidate.loaded.assessment_id);
     try field(&s, "comparability", if (value.comparable()) "comparable" else "incomparable");
@@ -266,17 +296,39 @@ const output_schemas = [_][]const u8{
     "assay-explanation/v2",  "assay-command-error/v1",
 };
 
-pub fn capabilities(w: *Writer, producer: Producer) Error!void {
+pub fn capabilities(w: *Writer, producer: Producer, kernel: assess.Kernel) Error!void {
     var s: Stringify = .{ .writer = w };
     try s.beginObject();
-    try field(&s, "schema", "assay-capabilities/v1");
+    try field(
+        &s,
+        "schema",
+        if (kernel == .v2) "assay-capabilities/v2" else "assay-capabilities/v1",
+    );
     try field(&s, "product", "assay");
     try field(&s, "version", producer.version);
-    try field(&s, "kernel", assess.kernel);
+    try field(&s, "kernel", kernel.name());
     try field(&s, "commands", commands);
-    try field(&s, "input_schemas", input_schemas);
-    try field(&s, "output_schemas", output_schemas);
-    try field(&s, "check_kinds", [_][]const u8{ "scalar_equal", "domain_judgment" });
+    if (kernel == .v2) {
+        try field(&s, "input_schemas", [_][]const u8{
+            "assay-contract/v2", "assay-subject/v1", "assay-evidence/v2", "assay-assessment/v2",
+        });
+        try field(&s, "output_schemas", [_][]const u8{
+            "assay-capabilities/v2", "assay-assessment/v2",    "assay-comparison/v2",
+            "assay-explanation/v3",  "assay-command-error/v1",
+        });
+        try field(
+            &s,
+            "check_kinds",
+            [_][]const u8{ "scalar_equal", "domain_judgment", "finite_wp" },
+        );
+        try field(&s, "profiles", [_][]const u8{"finite_wp/v1"});
+        try field(&s, "queries", std.enums.values(finite.Query));
+        try field(&s, "policy_schema", "assay-policy/v1");
+    } else {
+        try field(&s, "input_schemas", input_schemas);
+        try field(&s, "output_schemas", output_schemas);
+        try field(&s, "check_kinds", [_][]const u8{ "scalar_equal", "domain_judgment" });
+    }
     try field(&s, "formats", [_][]const u8{ "json", "text" });
     try field(&s, "default_format", "json");
     try field(&s, "exit_codes", .{
@@ -289,6 +341,9 @@ pub fn capabilities(w: *Writer, producer: Producer) Error!void {
     try s.objectField("limits");
     try s.beginObject();
     for (limits.published) |entry| try field(&s, entry.key, entry.value);
+    if (kernel == .v2) {
+        for (limits.finite) |entry| try field(&s, entry.key, entry.value);
+    }
     try s.endObject();
     try field(&s, "boundary", .{
         .executes_evaluators = false,
@@ -324,7 +379,7 @@ pub fn commandErrorText(w: *Writer, d: *const diag.Diagnostic) Error!void {
     try w.writeAll("\nauthority granted: false; storage mutated: false\n");
 }
 
-fn quoted(w: *Writer, text: []const u8) Error!void {
+pub fn quoted(w: *Writer, text: []const u8) Error!void {
     try Stringify.encodeJsonString(text, .{ .escape_unicode = true }, w);
 }
 
@@ -337,6 +392,7 @@ fn scalarText(w: *Writer, value: documents.Scalar) Error!void {
 fn observationText(w: *Writer, value: ?documents.Observation) Error!void {
     const present = value orelse return w.writeAll("none");
     switch (present) {
+        .finite_wp => try w.writeAll("finite_wp"),
         .scalar => |actual| try scalarText(w, actual),
         .judgment => |judged| {
             try w.print("{s} ", .{@tagName(judged.judgment)});
@@ -356,11 +412,16 @@ fn countsText(w: *Writer, counts: assess.Counts) Error!void {
     );
 }
 
-fn checkText(w: *Writer, value: documents.Check) Error!void {
+fn checkText(w: *Writer, value: documents.Check, model: ?finite.Model) Error!void {
     switch (value) {
         .scalar_equal => |expected| {
             try w.writeAll("  check: scalar_equal, expected ");
             try scalarText(w, expected);
+        },
+        .finite_wp => {
+            try w.writeAll("  check: ");
+            var s: Stringify = .{ .writer = w };
+            try check(&s, value, model);
         },
         .domain_judgment => |qualification| {
             try w.writeAll("  check: qualified evaluator judgment, ");
@@ -388,7 +449,7 @@ fn obligationText(w: *Writer, loaded: *const assess.Loaded, item: assess.Derived
         @tagName(declared.basis),
         loaded.contract.evaluators[declared.evaluator].id,
     });
-    try checkText(w, declared.check);
+    try checkText(w, declared.check, loaded.contract.hoare);
     try w.writeAll("  observed: ");
     try observationText(w, if (record) |value| value.observation else null);
     try w.writeAll("\n  run: ");
@@ -410,6 +471,7 @@ fn derivationText(w: *Writer, loaded: *const assess.Loaded, value: assess.Deriva
         @tagName(loaded.contract.claim_kind),
     });
     try countsText(w, value.counts);
+    if (value.finite) |shared| try @import("finite/text.zig").write(w, loaded, shared);
     try w.writeAll("obligations:\n");
     for (value.items) |item| try obligationText(w, loaded, item);
     if (loaded.evidence.runs.len > 0) try w.writeAll("runs:\n");
