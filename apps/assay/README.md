@@ -170,9 +170,11 @@ the choices and adverse alternatives. A challenge is evidence only.
 In addition to the common limits, allow up to 64 states, 16 actions,
 4,096 edges, 12 steps, and 2,048 entries and 524,288 decoded bytes per
 policy. Hard violations are command errors. Analysis allows 4,096 distinct
-game nodes, 65,536 history and state pairs per policy, and 1,048,576 edge
-visits per component. An overrun yields `analysis_limit` with no partial
-certificate for that component. Independent checks still run.
+game nodes and 65,536 history and state pairs per policy. The game and
+each policy have separate limits of 1,048,576 edge visits. Each key is
+charged once, on first expansion. Text explanations can revisit edges
+to reconstruct challenges from the model. An overrun yields `analysis_limit`
+with no partial certificate for that component. Independent checks still run.
 
 Results cover the supplied finite model. Real guarantees also need evidence
 of response completeness, observation fidelity and correspondence to the

@@ -561,6 +561,30 @@ def reject_documents():
         assert '"/entries/0/action"' in error["message"], error
 
 
+def check_policy_precedence():
+    for malformed, stale in (("raw", "deployed"), ("deployed", "raw")):
+        c, s, e = publication()
+        field = malformed + "_utf8"
+        e["hoare"][field] = "{"
+        target = next(a for a in s["artifacts"] if a["id"] == malformed)
+        target.update(sha256=digest(b"{"), size_bytes=1)
+        e["subject_sha256"] = digest(pack(s))
+        error = invoke(EXE, c, s, e, expected=2)
+        assert (error["code"], error["location"]) == ("invalid_json", "/hoare/" + field)
+        other = stale + "_utf8"
+        e["hoare"][other] = e["hoare"][other].replace("probe", "other", 1)
+        error = invoke(EXE, c, s, e, expected=2)
+        assert (error["code"], error["location"]) == ("identity_mismatch", "/hoare/" + other), error
+        e["hoare"]["episode"]["steps"][0]["view"] = "unknown"
+        error = invoke(EXE, c, s, e, expected=2)
+        assert (error["code"], error["location"]) == (
+            "unknown_reference", "/hoare/episode/steps/0/view"), error
+        e["hoare"]["episode"] = None
+        e["hoare"][field] = 0
+        error = invoke(EXE, c, s, e, expected=2)
+        assert (error["code"], error["location"]) == ("invalid_document", "/hoare/" + field), error
+
+
 def check_replay(routes_by_name, reservations):
     bb = routes_by_name["BB"]
     for original, mutate in (
@@ -683,6 +707,7 @@ def main():
     check_gates()
     check_conflicts()
     reject_documents()
+    check_policy_precedence()
     print("Assay finite publication and inquiry passed (12 bundles, 27 route cases, "
           "45 reservation policies, 48 inquiry histories, wire and replay controls).")
 

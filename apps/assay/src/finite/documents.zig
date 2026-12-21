@@ -296,10 +296,15 @@ pub fn decodePayload(
     if (observed_run != run) {
         return fields.reject(.identity_mismatch, "run_id", "payload run differs from records", .{});
     }
+    const raw = try policySource(fields, "raw_utf8", targets.raw);
+    const deployed = try policySource(fields, "deployed_utf8", targets.deployed);
+    const episode = try decodeEpisode(arena, fields, model);
+    if (raw) |source| try source.verify(fields);
+    if (deployed) |source| try source.verify(fields);
     return .{
-        .raw = try policy(arena, scratch, fields, model, "raw_utf8", targets.raw),
-        .deployed = try policy(arena, scratch, fields, model, "deployed_utf8", targets.deployed),
-        .episode = try decodeEpisode(arena, fields, model),
+        .raw = try policy(arena, scratch, fields, model, raw),
+        .deployed = try policy(arena, scratch, fields, model, deployed),
+        .episode = episode,
     };
 }
 
@@ -311,22 +316,39 @@ fn decodeStart(fields: Fields, model: wp.Model) diag.Error!u8 {
     return view;
 }
 
-fn policy(
-    arena: Allocator,
-    scratch: Allocator,
-    parent: Fields,
-    model: wp.Model,
+const PolicySource = struct {
     key: Id,
-    artifact: ?docs.Artifact,
-) diag.Error!?wp.Policy {
+    body: Id,
+    target: docs.Artifact,
+
+    fn verify(self: PolicySource, parent: Fields) diag.Error!void {
+        if (self.body.len != self.target.size_bytes or
+            !std.mem.eql(u8, &sha256Hex(self.body), self.target.sha256))
+        {
+            return parent.reject(.identity_mismatch, self.key, "policy differs from target", .{});
+        }
+    }
+};
+
+fn policySource(parent: Fields, key: Id, artifact: ?docs.Artifact) diag.Error!?PolicySource {
     if ((try parent.field(key)).* == .null) return null;
     const target = artifact orelse {
         return parent.reject(.invalid_document, key, "no policy target declared", .{});
     };
     const body = try parent.text(key, limits.wp_policy_bytes_max, false);
-    if (body.len != target.size_bytes or !std.mem.eql(u8, &sha256Hex(body), target.sha256)) {
-        return parent.reject(.identity_mismatch, key, "policy differs from target", .{});
-    }
+    return .{ .key = key, .body = body, .target = target };
+}
+
+fn policy(
+    arena: Allocator,
+    scratch: Allocator,
+    parent: Fields,
+    model: wp.Model,
+    source: ?PolicySource,
+) diag.Error!?wp.Policy {
+    const input = source orelse return null;
+    const key = input.key;
+    const body = input.body;
     var temporary = std.heap.ArenaAllocator.init(scratch);
     defer temporary.deinit();
     const loc = parent.loc.key(key);
@@ -472,7 +494,9 @@ fn loadPolicy(
         .sha256 = &sha256Hex(expected),
         .size_bytes = expected.len,
     };
-    return (try policy(arena, std.testing.allocator, fields, model, "raw_utf8", target)).?;
+    const input = (try policySource(fields, "raw_utf8", target)).?;
+    try input.verify(fields);
+    return (try policy(arena, std.testing.allocator, fields, model, input)).?;
 }
 
 test "finite policy keeps missing prefixes and distinguishes exact action histories" {
