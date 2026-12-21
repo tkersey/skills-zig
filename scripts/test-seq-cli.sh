@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+trap 'printf "seq CLI smoke failed at line %s\n" "$LINENO" >&2' ERR
 
 binary=$1
 unset CLAUDE_CODE_SESSION_ID CODEX_THREAD_ID PI_SESSION_ID PI_SESSION_FILE
+unset PI_CODING_AGENT_SESSION_DIR PI_CODING_AGENT_DIR
 unset ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_APP_DATA_DIR ANTIGRAVITY_AGENT
 bash scripts/test-seq-observation-contract.sh "$binary"
 message_definition=apps/seq/src/v1/fixtures/message-observation.json
@@ -104,6 +106,10 @@ opencode_tools=$("$binary" tool-lifecycle \
 grep -Fq "\"session_id\":\"$opencode_session_id\"" <<<"$opencode_tools"
 grep -Fq '"lifecycle_status":"completed"' <<<"$opencode_tools"
 grep -Fq '"output_text":"ok"' <<<"$opencode_tools"
+opencode_results=$("$binary" query --path "$opencode_history" --spec '{"dataset":"tool_results"}')
+jq -e 'length == 1 and (.[0] | .source_adapter == "opencode-prompt-history-jsonl/v1" and
+  has("touched_paths_json") and has("file_op") and .has_failed_output_part == false)' \
+  <<<"$opencode_results" >/dev/null
 
 opencode_query=$("$binary" query \
   --path "$opencode_history" \
@@ -124,10 +130,10 @@ jq -e 'length == 1 and (.[0] | .session_id == "pi-fixture" and
   .originator == "pi" and .cwd == "/pi-fixture-repo" and .turn_count == 2 and
   .thread_name == "Pi branch fixture" and .total_tokens == 80 and
   .input_tokens == 65 and .cached_input_tokens == 2 and .output_tokens == 15 and
-  .parent_session_id == null)' <<<"$pi_sessions" >/dev/null
+  .parent_session_id == null and .has_non_linear_branches == true)' <<<"$pi_sessions" >/dev/null
 
 pi_turns=$("$binary" turns --path "$pi_session" --format json)
-jq -e 'length == 2 and
+jq -e '(sort_by(.turn_index) | map(.is_active_branch)) == [true, false] and
   (any(.[]; .turn_index == 1 and .final_answer == "Alternative Pi FAILURE answer")) and
   (any(.[]; .turn_index == 2 and .final_answer == "Second Pi answer"))' \
   <<<"$pi_turns" >/dev/null
@@ -190,6 +196,9 @@ test "$("$binary" session-graph --path "$pi_session" --format json)" = '[]'
 pi_tail=$(CODEX_THREAD_ID= PI_SESSION_ID= PI_SESSION_FILE="$PWD/$pi_session" \
   "$binary" tail --current --once --format json)
 grep -Fq '"format":"pi_session_jsonl"' <<<"$pi_tail"
+pi_excluded=$(PI_SESSION_FILE="$pi_session" "$binary" turns --path "$pi_session" \
+  --exclude-current --format json)
+test "$pi_excluded" = '[]'
 pi_find=$("$binary" find-session --root apps/seq/src/v1/fixtures/pi \
   --session-id pi-fixture --format json)
 grep -Fq '"session_id":"pi-fixture"' <<<"$pi_find"
@@ -491,6 +500,10 @@ jq -e --arg root "$agy_root_id" --arg worker "$agy_worker_id" --arg sub "$agy_su
   (map(select(.session_id == $root))[0].spawned_worker_count == 1) and
   (map(select(.session_id == $worker))[0].spawned_worker_count == 1)' \
   <<<"$agy_sessions" >/dev/null
+agy_peer=$(agy_env find-session --source antigravity --prompt 'Check leaf.' --format json)
+test "$agy_peer" = '[]'
+agy_human=$(agy_env find-session --source antigravity --prompt 'Inspect FAILURE' --format json)
+jq -e --arg root "$agy_root_id" 'map(.session_id) == [$root]' <<<"$agy_human" >/dev/null
 agy_root_path="$agy_app/brain/$agy_root_id/.system_generated/logs/transcript_full.jsonl"
 touch -t 202501010000 "$agy_root_path"
 agy_restored=$(agy_env sessions --source antigravity --since 2026-11-10T10:00:00Z --format json)
@@ -587,6 +600,32 @@ agy_repo_obs=$(agy_env observe --definition "$cache_dir/agy-repo-exclusion.json"
 jq -e '.corpus.sessions == 3 and
   (.limitations | index("antigravity_root_cwd_unavailable: 1") != null)' \
   <<<"$agy_repo_obs" >/dev/null
+
+agy_db="$agy_app/conversation_summaries.db"
+printf '%0100d' 0 >"$agy_db"
+printf 'incomplete' >"$agy_db-wal"
+agy_db_obs=$(agy_env observe --definition "$cache_dir/agy-repo-exclusion.json" \
+  --projection rows --source antigravity --repo "/Users/tk/work dir/repo" \
+  --param exclude_session_id=none --format json)
+jq -se '
+  .[1].stats.discovery_files_opened == (.[0].stats.discovery_files_opened + 2) and
+  .[1].stats.discovery_bytes_read == (.[0].stats.discovery_bytes_read + 100) and
+  .[1].stats.corpus_bytes_read == .[0].stats.corpus_bytes_read and
+  (.[1].limitations | index("antigravity_summary_db_unavailable: 4") != null)' \
+  <<<"$agy_repo_obs$agy_db_obs" >/dev/null
+test ! -e "$agy_db-shm"
+test "$(cat "$agy_db-wal")" = incomplete
+test "$(cat "$agy_db")" = "$(printf '%0100d' 0)"
+rm -f -- "$agy_db" "$agy_db-wal"
+for n in {1..64}; do
+  printf 'artifact' >"$agy_app/brain/$agy_nocwd_id/$n.md"
+done
+agy_partial=$(agy_env observe --definition "$cache_dir/agy-repo-exclusion.json" \
+  --projection rows --source antigravity --repo "/Users/tk/work dir/repo" \
+  --param exclude_session_id=none --format json)
+jq -e '.corpus.sessions == 3 and
+  (.limitations | index("antigravity_artifacts_incomplete: 1") != null)' \
+  <<<"$agy_partial" >/dev/null
 
 agy_corrupt_id=a0000000-0000-4000-8000-000000000098
 mkdir -p "$agy_app/brain/$agy_corrupt_id/.system_generated/logs"
@@ -694,6 +733,11 @@ grep -Fq '"final_answer":"Observed FAILURE evidence"' <<<"$detail_output"
 test "$("$binary" tool-lifecycle --path "$rollout" --format json)" = '[]'
 test "$("$binary" session-graph --path "$rollout" --format json)" = '[]'
 
+nested_all=$("$binary" query --path "$nested_outputs" --spec '{"dataset":"tool_results"}')
+jq -e 'length == 6 and all(.[]; .source_adapter == "codex-rollout-jsonl/v1" and
+  has("touched_paths_json") and has("file_op") and
+  .has_failed_output_part == (.call_id == "batch" or .call_id == "progress"))' \
+  <<<"$nested_all" >/dev/null
 nested_results=$("$binary" query --path "$nested_outputs" \
   --spec '{"dataset":"tool_results","where":[{"field":"call_id","op":"exact","value":"batch"}],"select":["call_id","exit_code","source_event_id","output_parts_json"],"limit":1,"format":"json"}')
 jq -e 'length == 1 and (.[0] | .source_event_id as $source |
@@ -713,6 +757,7 @@ jq -e 'length == 1 and (.[0] | .source_event_id as $source |
 
 nested_lifecycle=$("$binary" tool-lifecycle --path "$nested_outputs" --format json)
 jq -e 'length == 6 and
+  all(.[]; .has_failed_output_part == (.call_id == "batch" or .call_id == "progress")) and
   (map(select(.call_id == "progress"))[0] |
     .exit_code == null and
     (.output_parts_json | length) == 2 and
@@ -790,26 +835,75 @@ index_refresh=$("$binary" index refresh \
   --format json)
 grep -Fq '"reused":1' <<<"$index_refresh"
 grep -Fq '"parsed":0' <<<"$index_refresh"
+for action in build refresh; do
+  if no_cache=$(env -u HOME -u SEQ_CACHE_DIR -u XDG_CACHE_HOME "$binary" index "$action" \
+    --root "$cache_dir/sessions" --format json); then
+    exit 1
+  fi
+  jq -e '.code == "CacheDirectoryUnavailable"' <<<"$no_cache" >/dev/null
+done
+printf '{"type":"paused"}\n' >"$cache_dir/sessions/stray.jsonl"
+index_partial=$("$binary" index refresh --root "$cache_dir/sessions" --format json)
+jq -e '.files == 2 and .failed_files == 1 and .indexed == 1' <<<"$index_partial" >/dev/null
 
-multi_smoke=$("$binary" sessions \
-  --source codex --source claude-code \
-  --roots-only --exclude-current --format json \
-  2>/dev/null || true)
 multi_home="$cache_dir/multi-home"
-mkdir -p "$multi_home/codex/sessions/2026/12/19" "$multi_home/claude/projects/-r"
+multi_env() {
+  HOME="$multi_home" CODEX_HOME="$multi_home/codex" CLAUDE_CONFIG_DIR="$multi_home/claude" \
+    "$binary" "$@"
+}
+named_sources=(--source codex --source claude-code)
+mkdir -p "$multi_home/codex/sessions/2026/12/19"
 cp "$rollout" "$multi_home/codex/sessions/2026/12/19/rollout.jsonl"
-cp "$claude_fixtures/fork-parent/$claude_current_id.jsonl" "$multi_home/claude/projects/-r/"
-multi_out=$(HOME="$multi_home" CODEX_HOME="$multi_home/codex" \
-  CLAUDE_CONFIG_DIR="$multi_home/claude" \
-  "$binary" sessions --source all --roots-only --format json)
+if missing_source=$(multi_env sessions "${named_sources[@]}" --format json); then
+  exit 1
+fi
+jq -e '.code == "SessionRootUnavailable"' <<<"$missing_source" >/dev/null
+mkdir -p "$multi_home/claude/projects"
+cp -R "$claude_fixtures/worker/proj" "$multi_home/claude/projects/-r"
+named_out=$(multi_env sessions "${named_sources[@]}" --roots-only --exclude-current --format json)
+jq -e --arg root "$claude_root_id" '(map(.session_id) | sort) == [$root, "fixture-session"]' \
+  <<<"$named_out" >/dev/null
+named_worker=$(multi_env session-detail "${named_sources[@]}" --session-id "$claude_worker_id" \
+  --format json)
+jq -e --arg root "$claude_root_id" '.session.control_parent_session_id == $root and
+  .session.lineage_conflict == false' <<<"$named_worker" >/dev/null
+if excluded_pi=$(PI_SESSION_FILE="$pi_session" multi_env tail "${named_sources[@]}" \
+  --current --once --format json); then
+  exit 1
+fi
+jq -e '.code == "CurrentSessionUnavailable"' <<<"$excluded_pi" >/dev/null
+multi_out=$(multi_env sessions --source all --roots-only --format json)
 jq -e 'length == 2 and
   any(.[]; .source_adapter == "codex-rollout-jsonl/v1") and
   any(.[]; .source_adapter == "claude-code-transcript-jsonl/v1")' <<<"$multi_out" >/dev/null
-multi_excluded=$(HOME="$multi_home" CODEX_HOME="$multi_home/codex" \
-  CLAUDE_CONFIG_DIR="$multi_home/claude" CODEX_THREAD_ID="fixture-session" \
-  "$binary" sessions --source all --roots-only --exclude-current --format json)
+multi_excluded=$(CODEX_THREAD_ID=fixture-session multi_env sessions --source all --roots-only \
+  --exclude-current --format json)
 jq -e 'length == 1 and .[0].source_adapter == "claude-code-transcript-jsonl/v1"' \
   <<<"$multi_excluded" >/dev/null
+for graph in session-self-join family-lineage; do
+  observe_graph=(observe --definition "$claude_definitions/$graph.json" --projection rows
+    "${named_sources[@]}" --format json)
+  combined=$(multi_env "${observe_graph[@]}")
+  jq -e --arg root "$claude_root_id" --arg worker "$claude_worker_id" '
+    .corpus.adapter == "seq-multi-source/v1" and .authority_granted == false and
+    (.data.rows | map(.session_id) | sort) == [$root, $worker, "fixture-session"]' \
+    <<<"$combined" >/dev/null
+  filtered=$(CODEX_THREAD_ID=fixture-session multi_env "${observe_graph[@]}" \
+    --roots-only --exclude-current)
+  jq -e --arg root "$claude_root_id" --arg digest "$(jq -r '.selection_digest' <<<"$combined")" '
+    .data.rows == [{"session_id": $root}] and
+    .selection.roots_only and .selection.exclude_current and
+    .selection_digest != $digest' <<<"$filtered" >/dev/null
+done
+scope_digest() {
+  multi_env observe --definition "$claude_definitions/session-self-join.json" \
+    --projection rows --format json --exclude-current "$@" | jq -er '.selection_digest'
+}
+scope_a=$(CODEX_THREAD_ID=absent-a scope_digest "${named_sources[@]}")
+scope_b=$(CODEX_THREAD_ID=absent-b scope_digest "${named_sources[@]}")
+scope_all=$(CODEX_THREAD_ID=absent-a scope_digest --source all)
+test "$scope_a" != "$scope_b"
+test "$scope_a" != "$scope_all"
 
 suffix_def="$cache_dir/suffix-def.json"
 cat >"$suffix_def" <<'JSON'
@@ -837,16 +931,21 @@ cat >"$suffix_def" <<'JSON'
           "name": "tail",
           "type": "string",
           "expr": {"op": "text-suffix", "args": [{"field": "text"}, 8]}
+        },
+        {
+          "name": "bytes",
+          "type": "integer",
+          "expr": {"op": "text-len", "args": [{"field": "text"}]}
         }
       ]
     },
-    {"op": "project", "input": "d", "as": "out", "fields": ["tail", "source_adapter"]}
+    {"op": "project", "input": "d", "as": "out", "fields": ["tail", "bytes", "source_adapter"]}
   ],
   "projections": {
     "rows": {
       "relation": "out",
       "schema": "example/suffix-smoke/v1",
-      "fields": ["tail", "source_adapter"],
+      "fields": ["tail", "bytes", "source_adapter"],
       "renderers": ["json"]
     }
   },
@@ -855,7 +954,8 @@ cat >"$suffix_def" <<'JSON'
 JSON
 suffix_obs=$("$binary" observe --definition "$suffix_def" --projection rows \
   --path "$rollout" --format json)
-jq -e 'any(.data.rows[]; .tail == "evidence" and .source_adapter == "codex-rollout-jsonl/v1")' \
+jq -e 'any(.data.rows[]; .tail == "evidence" and .bytes == 25 and
+  .source_adapter == "codex-rollout-jsonl/v1")' \
   <<<"$suffix_obs" >/dev/null
 
 capabilities=$("$binary" capabilities --format json)
@@ -865,6 +965,7 @@ grep -Fq '"id":"scan","version":2' <<<"$capabilities"
 grep -Fq '"id":"filter","version":3' <<<"$capabilities"
 grep -Fq '"id":"project","version":1' <<<"$capabilities"
 grep -Fq '"id":"derive","version":4' <<<"$capabilities"
+jq -e '.expression_operators | index("text-len") != null' <<<"$capabilities" >/dev/null
 grep -Fq '"id":"join","version":1' <<<"$capabilities"
 grep -Fq '"id":"aggregate","version":2' <<<"$capabilities"
 grep -Fq '"id":"sort","version":1' <<<"$capabilities"

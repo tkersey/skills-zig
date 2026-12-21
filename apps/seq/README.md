@@ -71,8 +71,14 @@ The envelope also includes `seq_version` and a `selection` receipt with absolute
 `--last`. `root` records the discovery root, including an environment/default
 root; `archive_root` records the additional default Codex archive discovery
 root and is null for an explicit root. `root_explicit` distinguishes default
-discovery from an explicit root selector. An
-external-only observation has no physical selection. Selection paths and the
+discovery from an explicit root selector. For harness discovery, `sources`
+lists the resolved harnesses in canonical order. `source_roots` maps them to
+their roots, and `antigravity_brain_roots` lists the individual brains.
+`all_sources` distinguishes `--source all` from an explicit list. The selection
+also binds `roots_only` and `exclude_current`. With current-session exclusion,
+`exclusion_digest` binds the current session IDs and absolute Pi session path
+without printing those environment values. An external-only observation has
+no physical selection. Selection paths and the
 session ID must be valid UTF-8; otherwise the observation fails with
 `ObservationSelectionNotUtf8` before any corpus scan. For a lineage `--path`
 that could select either an Antigravity family or the default Codex corpus,
@@ -92,7 +98,8 @@ to assess freshness. `ongoing_threshold_secs` records the policy, and
 `source_metadata_digest` binds, once per session and in source-path order, the path
 and exact nanosecond mtime of each trace session whose state the observation
 evaluated: every admitted session with the mtime it was parsed at and, for
-streaming lineage, every other discovered session that passes `--repo` with the
+streaming lineage, every other discovered session passing the repository, root
+and current-session filters with the
 mtime it was discovered at, because its session relation includes them. Files skipped by selection cannot affect the
 result and are not bound. Keep this context alongside corpus
 identity: identical session content can have different current liveness. The
@@ -376,7 +383,11 @@ prefixes and suffixes:
 `{"op":"text-suffix","args":[text, byte_limit]}`. Both require a nonnegative
 integer byte limit, preserve null text, reject invalid UTF-8, and never split a
 codepoint. Compare the excerpt with its input to detect truncation. Capabilities
-advertise `text-suffix` through `derive` version 4 and `ordered-fold` version 3.
+list `text-prefix`, `text-suffix`, and `text-len` in `expression_operators`
+for `derive` version 4 and `ordered-fold` version 3.
+`{"op":"text-len","args":[{"field":"text"}]}` returns the byte length of a
+string or encoded JSON value as an integer. Null yields null. Other input
+types produce `ObservationExpressionTypeMismatch`.
 Bounded excerpts are not automatic redaction or semantic contamination
 classification.
 
@@ -388,12 +399,14 @@ on `sessions`, `turns`, `session-detail`, `tool-lifecycle`, `find-session`,
 `index`, and `observe`. `--source all` scans every available default harness root
 and skips absent roots; explicit source lists fail if a named root is missing.
 Physical rows expose `source_adapter` on `sessions`, `turns`, `messages`, and
-`tool_lifecycle`. Multi-source observations set `corpus.adapter` to
-`"seq-multi-source/v1"`, while single-source and explicit `--root` observations
-preserve strict `MixedPhysicalSourceAdapters` checks.
+`tool_lifecycle` and `tool_results`. An explicit multi-source observation that
+encounters distinct adapters reports `"seq-multi-source/v1"` in `corpus.adapter`.
+Single-source and explicit `--root` observations preserve strict
+`MixedPhysicalSourceAdapters` checks.
 
 `sessions`, `find-session`, and `observe` accept `--roots-only` (excluding
-external worker and child sessions) and `--exclude-current` (excluding any
+external workers and any child or forked session with a non-null
+`parent_session_id` or `control_parent_session_id`) and `--exclude-current` (excluding any
 session matching `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`,
 `ANTIGRAVITY_CONVERSATION_ID`, `PI_SESSION_ID`, or `PI_SESSION_FILE`).
 `--exclude-current` also applies to `turns` and `tool-lifecycle`.
@@ -403,23 +416,36 @@ session matching `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`,
 in pure Zig (reading `.git` files, `commondir`, `worktrees/*/gitdir`, and
 `config` directly without spawning `git`), so sessions recorded in sibling
 worktrees or same-origin checkouts match `--repo` without breaking non-Git
-prefix matching.
+prefix matching. Passing `--repo <subdir>` inside a checkout selects the
+enclosing Git worktree family. When a session lacks a recorded remote, Seq
+checks the checkout containing its working directory or any workspace path.
+Explicit URL ports remain part of the normalized origin.
 
 `sessions` exposes `first_user_prompt`, `last_user_prompt`,
 `workspace_paths_json`, and `artifact_paths_json` (Antigravity
-`brain/<uuid>/*.md` regular files). `tool_lifecycle` exposes cross-harness
+`brain/<uuid>/*.md` regular files). Both `tool_lifecycle` and `tool_results` expose
 `file_op` (`read`, `edit`, `write`, `delete`) and `touched_paths_json` across
 Codex (`apply_patch`, `patch_apply_*`, file tools), Claude Code
 (`Read`/`Edit`/`MultiEdit`/`Write`/`NotebookEdit`), Antigravity
-(`read_file`/`edit_file`/`write_file`), and Pi (`read`/`edit`/`write`).
+(`read_file`/`edit_file`/`write_file`, `view_file`, `write_to_file`,
+`replace_file_content`, `multi_replace_file_content`), and Pi (`read`/`edit`/`write`).
+
+The appended nullable boolean `turns.is_active_branch` marks membership in the
+active Claude chain or the chain ending at Pi's latest entry. The non-null
+boolean `sessions.has_non_linear_branches` flags divergent Claude turns or
+leaves and Pi entries outside the active chain. Codex, Antigravity, and
+OpenCode report active turns and no divergence. Existing physical columns
+retain their positions, including for queries that select every field.
 
 `seq index [build|refresh|status]` maintains a verified per-source session summary
 cache under `${SEQ_CACHE_DIR:-$XDG_CACHE_HOME/seq}/index` (`0o700`/`0o600`,
 SHA-256 envelope, no symlinks). Every cache hit verifies exact `(file_size,
 mtime_ns)`, relevant sidecar/annotation/conversation-dir mtimes, and Antigravity
 summary-DB row digests; files with warnings, limitations, or currently open turns
-bypass the cache. Single-source and `--source all` commands share the same
-per-source index buckets.
+bypass the cache. Claude and Antigravity workers recheck live parent admission
+and lineage on each read. Single-source and `--source all` commands share the same
+per-source index buckets. Build and refresh require a cache directory and
+report parse failures in `failed_files`.
 
 `union` (capability version 1) concatenates two to sixteen relations into one,
 keeping every row: it never removes duplicates. Its inputs must carry the same
@@ -483,6 +509,11 @@ identity, source line, timestamp, and `payload_pointer` into
 `source_events.payload_json`. Repeated outputs for one call retain their earlier
 parts, including observations made before an asynchronous completion. Non-text
 blocks and unsupported forms remain available in the original source event.
+
+The appended non-null boolean `has_failed_output_part` on `tool_lifecycle` and
+`tool_results` is true when `patch_success` is false or a parsed output part
+or process result records a nonzero `exit_code` or `is_error: true`. A later
+successful part leaves earlier failure evidence intact.
 
 For `functions.exec` and `functions.wait` (also recorded as `exec` and `wait`),
 one complete text part may contain a process-result JSON object or an array of
@@ -733,7 +764,7 @@ Across sources, `tail --limit N` returns the final N events in file order.
 An empty canonical Antigravity transcript supplies a weak format hint.
 For a nonempty file, recognized records determine its format. Combining an empty
 canonical Antigravity transcript with a recognized file of another format in one
-observation reports `MixedPhysicalSourceAdapters`.
+single-source observation reports `MixedPhysicalSourceAdapters`.
 
 Session metadata uses pure-file sidecars and a pure-Zig read-only SQLite3/WAL
 reader for `<app_dir>/conversation_summaries.db`: conversation UUIDs come from
@@ -745,8 +776,12 @@ committed `-wal` frames in memory without creating `-shm` or mutating the DB),
 Tier 2 root `cwd` falls back to inherited-workspace `invoke_subagent` results,
 and titles prioritize `annotations/<uuid>.pbtxt` over summary-DB titles.
 Regular `.md` files directly under `brain/<uuid>/` populate
-`artifact_paths_json`. Sidecar bytes, summary-DB row digests, and mtimes are
-bound into `corpus.digest` and `source_metadata_digest`. When streaming lineage
+`artifact_paths_json`. Artifact paths and the conversation directory, database,
+and WAL mtimes contribute to both `corpus.digest` and `source_metadata_digest`.
+The corpus also binds sidecar bytes and the summary row, including its preview.
+Discovery counters include database and WAL opens and bytes once per load,
+including retry reads. Reusing the same summary cache adds no database I/O.
+When streaming lineage
 uses a session for discovery alone, the corpus digest covers its parsed prefix,
 sidecars, summary-DB row digest, and any matching repository probe. Unread
 transcript data stays outside the digest. Discovery reads do not increase the
@@ -757,7 +792,10 @@ deleted parent transcripts set `lineage_conflict` and emit
 `antigravity_worker_parent_unread` or `antigravity_worker_parent_missing`.
 Unreadable annotations or summary databases degrade cleanly and emit
 `antigravity_annotation_unreadable`, `antigravity_summary_db_unavailable`, or
-`antigravity_summary_db_schema_unsupported`.
+`antigravity_summary_db_schema_unsupported`. Artifact discovery sets
+`artifacts_incomplete` and reports `antigravity_artifacts_incomplete` when
+the scan reaches 1,024 directory entries or 64 artifacts, or cannot inspect
+the directory or a candidate file. A partial list is ineligible for cache reuse.
 
 `token_events` emits per-request rows (`usage_model = "per-request"`,
 `request_key = "<session_id>:step-<step_index>"`, `request_record = "here"` or

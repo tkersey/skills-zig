@@ -2,6 +2,7 @@ const std = @import("std");
 const definition_core = @import("definition_core");
 const source_cache = definition_core.source_cache;
 const cache_store = definition_core.cache_store;
+const cache_path = @import("cache_path.zig");
 const durable_store = @import("durable_store");
 const definition = @import("definition.zig");
 const plan = @import("plan.zig");
@@ -194,7 +195,8 @@ fn tryLoadCache(
     cache_dir: []const u8,
     closure_limits: definition_core.closure.Limits,
 ) !?PlanSet {
-    var cache_root = try cache_store.Directory.open(fs, cache_dir, .read_only);
+    const path = try cache_path.fromDirectory(fs, cache_dir);
+    var cache_root = try cache_store.Directory.open(fs, path, .read_only);
     defer cache_root.deinit();
     const locator_key = locatorKey(
         admitted_root,
@@ -281,7 +283,8 @@ fn writeCache(
     source_adapter_version: []const u8,
     plan_set: *const PlanSet,
 ) !void {
-    var cache_root = try cache_store.Directory.open(fs, cache_dir, .create);
+    const path = try cache_path.fromDirectory(fs, cache_dir);
+    var cache_root = try cache_store.Directory.open(fs, path, .create);
     defer cache_root.deinit();
     const publication = try writePlanEntry(
         allocator,
@@ -855,7 +858,8 @@ test "failed locator publication leaves a complete unadvertised plan and a usabl
     defer result.deinit(allocator);
     try std.testing.expect(result.stats.cache_write_failed);
     try std.testing.expect(!result.stats.cache_hit);
-    var root = try durable_store.PrivateDirectory.open(fs, cache_root, .read_only);
+    const cache_fs = durable_store.Fs.init(io, cache.dir);
+    var root = try durable_store.PrivateDirectory.open(cache_fs, ".", .read_only);
     defer root.deinit();
     var plans = try root.openChild("plans", .read_only);
     defer plans.deinit();

@@ -318,6 +318,18 @@ pub const Record = struct {
         const origin = self.origin orelse return true;
         return oneOf(origin, &visible_origins);
     }
+
+    fn humanPrompt(self: Record) ?[]const u8 {
+        if (self.origin != null and !eql(self.origin, "human")) return null;
+        const text = std.mem.trimStart(u8, self.text orelse return null, " \t\r\n");
+        const tags = [_][]const u8{
+            "<command-name>",
+            "<command-message>",
+            "<local-command-stdout>",
+        };
+        for (tags) |tag| if (std.mem.startsWith(u8, text, tag)) return null;
+        return text;
+    }
 };
 
 pub const Extractor = struct {
@@ -1447,11 +1459,11 @@ pub const ClaudeParser = struct {
             outcomes[turn].status == .ongoing
         else
             false;
-        for (self.records.items) |rec| {
-            if (!rec.isInput() or !rec.visibleOrigin()) continue;
-            if (rec.text) |text| {
-                try core.recordPromptExcerpt(self.allocator, session, text);
-            }
+        session.has_non_linear_branches = graph.hasNonLinearBranches();
+        for (graph.turns) |plan| {
+            if (plan.fallback) continue;
+            const text = self.records.items[plan.anchor].humanPrompt() orelse continue;
+            try core.recordPromptExcerpt(self.allocator, session, text);
         }
     }
 
@@ -1486,6 +1498,7 @@ pub const ClaudeParser = struct {
                 .turn_id = &.{},
                 .turn_index = @intCast(turn + 1),
                 .status = outcome.status,
+                .is_active_branch = graph.on_active[plan.anchor],
             };
             errdefer record.deinit(self.allocator);
             record.turn_id = if (anchor.uuid) |uuid|
@@ -1822,6 +1835,7 @@ pub const ClaudeParser = struct {
             tool.exit_code = reportedExitCode(result.first_text);
         }
         tool.lifecycle_status = if (result.is_error) .failed else .completed;
+        tool.failed_part_seen = result.is_error and result.parts.len != 0;
         if (!self.options.include_tool_output_parts) return;
         const source_event_id = if (record.occurrence) |occurrence|
             self.trace.occurrences.items[occurrence].sourceEventId()
@@ -1835,6 +1849,7 @@ pub const ClaudeParser = struct {
                 .payload_pointer = part.pointer,
                 .text = part.text,
                 .process_results = no_process_results,
+                .is_error = result.is_error,
             }, .{});
             errdefer self.allocator.free(json);
             try tool.output_parts.append(self.allocator, json);
@@ -1940,7 +1955,11 @@ fn applyClaudeFileOp(
         return;
     tool.file_op = op;
     const raw = input_json orelse return;
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return;
+    const decoded = std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    const parsed = decoded catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
     defer parsed.deinit();
     const obj = valueObject(parsed.value) orelse return;
     const path = stringField(obj, "file_path") orelse
@@ -2004,7 +2023,7 @@ test "claude prompts and file tools populate excerpts, file_op, and touched_path
     const raw =
         \\{"type":"user","uuid":"u1","parentUuid":null,"sessionId":"d1000000-0000-4000-8000-000000000001","cwd":"/repo","timestamp":"2026-12-19T10:00:00Z","message":{"role":"user","content":"Inspect files"}}
         \\{"type":"assistant","uuid":"a1","parentUuid":"u1","sessionId":"d1000000-0000-4000-8000-000000000001","cwd":"/repo","timestamp":"2026-12-19T10:00:01Z","message":{"id":"m1","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"c1","name":"Read","input":{"file_path":"/repo/a.zig"}},{"type":"tool_use","id":"c2","name":"MultiEdit","input":{"file_path":"/repo/b.zig"}},{"type":"tool_use","id":"c3","name":"Write","input":{"file_path":"/repo/c.zig"}}]}}
-        \\{"type":"user","uuid":"u2","parentUuid":"a1","sessionId":"d1000000-0000-4000-8000-000000000001","cwd":"/repo","timestamp":"2026-12-19T10:00:02Z","message":{"role":"user","content":"Ship it"}}
+        \\{"type":"user","uuid":"u2","parentUuid":"a1","sessionId":"d1000000-0000-4000-8000-000000000001","cwd":"/repo","timestamp":"2026-12-19T10:00:02Z","turnOrigin":"human","message":{"role":"user","content":"Ship it"}}
         \\
     ;
     var r: std.Io.Reader = .fixed(raw);
@@ -2028,6 +2047,112 @@ test "claude prompts and file tools populate excerpts, file_op, and touched_path
     try std.testing.expectEqual(core.FileOp.edit, trace.tools.items[1].file_op.?);
     try std.testing.expectEqual(core.ToolKind.patch_apply, trace.tools.items[1].kind);
     try std.testing.expectEqual(core.FileOp.write, trace.tools.items[2].file_op.?);
+}
+
+test "Claude file path extraction propagates each allocation failure" {
+    try @import("test_support").checkAllAllocationFailures(
+        std.testing.allocator,
+        checkClaudeFileOp,
+        .{},
+    );
+}
+
+test "Claude failure evidence survives projection of nested tool results" {
+    const allocator = std.testing.allocator;
+    const raw =
+        \\{"type":"user","uuid":"r","sessionId":"s","message":{"content":[{"type":"tool_result","tool_use_id":"err","is_error":true,"content":[{"type":"text","text":"denied"}]},{"type":"tool_result","tool_use_id":"ok","content":"done"}]}}
+        \\
+    ;
+    for ([_]bool{ false, true }) |retain| {
+        var reader: std.Io.Reader = .fixed(raw);
+        var trace = try core.parseSessionTraceReader(
+            std.testing.io,
+            allocator,
+            "s.jsonl",
+            &reader,
+            0,
+            .{ .include_tool_output_parts = retain },
+        );
+        defer trace.deinit(allocator);
+        try std.testing.expectEqual(2, trace.tools.items.len);
+        const failed = trace.tools.items[0];
+        try std.testing.expect(failed.hasFailedOutputPart());
+        try std.testing.expect(!trace.tools.items[1].hasFailedOutputPart());
+        if (retain) {
+            const parts = failed.output_parts_json.?;
+            try std.testing.expect(std.mem.indexOf(u8, parts, "\"is_error\":true") != null);
+        }
+    }
+}
+
+fn checkClaudeFileOp(allocator: std.mem.Allocator) !void {
+    var tool = core.ToolLifecycleRecord{ .path = &.{} };
+    defer tool.deinit(allocator);
+    try applyClaudeFileOp(allocator, &tool, "Read", "{");
+    try std.testing.expectEqual(0, tool.touched_paths.items.len);
+    try applyClaudeFileOp(allocator, &tool, "Read", "{\"file_path\":\"file.txt\"}");
+    try std.testing.expectEqualStrings("file.txt", tool.touched_paths.items[0]);
+}
+
+test "Claude prompt excerpts use only modeled human openings in full and summary traces" {
+    const allocator = std.testing.allocator;
+    const raw =
+        \\{"type":"user","uuid":"cmd","sessionId":"s","turnOrigin":"human","message":{"content":" <command-name>/cost</command-name>"}}
+        \\{"type":"user","uuid":"u","parentUuid":"cmd","sessionId":"s","message":{"content":"First"}}
+        \\{"type":"assistant","uuid":"a","parentUuid":"u","sessionId":"s","message":{"id":"m","content":"Done"}}
+        \\{"type":"user","uuid":"v","parentUuid":"a","sessionId":"s","turnOrigin":"human","message":{"content":"Last"}}
+        \\{"type":"user","uuid":"w","parentUuid":"v","sessionId":"s","turnOrigin":"human","message":{"content":"<command-message>cost"}}
+        \\{"type":"user","uuid":"x","parentUuid":"w","sessionId":"s","turnOrigin":"human","message":{"content":"<local-command-stdout>cost"}}
+        \\{"type":"user","uuid":"y","parentUuid":"x","sessionId":"s","turnOrigin":"scheduled","message":{"content":"timer"}}
+        \\{"type":"user","uuid":"z","parentUuid":"y","sessionId":"s","message":{"content":"unanswered"}}
+        \\{"type":"user","uuid":"inline","parentUuid":"x","sessionId":"s","isSidechain":true,"turnOrigin":"human","message":{"content":"inline"}}
+        \\
+    ;
+    inline for (.{ core.parseSessionTraceReader, core.parseSessionSummaryTraceReader }) |parse| {
+        var reader: std.Io.Reader = .fixed(raw);
+        var trace = try parse(std.testing.io, allocator, "s.jsonl", &reader, 0, .{
+            .include_message_bodies = false,
+        });
+        defer trace.deinit(allocator);
+        try std.testing.expectEqualStrings("First", trace.session.first_user_prompt.?);
+        try std.testing.expectEqualStrings("Last", trace.session.last_user_prompt.?);
+        try std.testing.expect(!trace.session.has_non_linear_branches);
+    }
+}
+
+test "Claude active ancestry distinguishes divergent turns and sibling responses" {
+    const allocator = std.testing.allocator;
+    const prompt =
+        \\{"type":"user","uuid":"u","sessionId":"s","turnOrigin":"human","message":{"content":"First"}}
+        \\
+    ;
+    const branches = [_][]const u8{
+        prompt ++
+            \\{"type":"user","uuid":"old","parentUuid":"u","sessionId":"s","turnOrigin":"human","message":{"content":"Old"}}
+            \\{"type":"user","uuid":"new","parentUuid":"u","sessionId":"s","turnOrigin":"human","message":{"content":"New"}}
+        ,
+        prompt ++
+            \\{"type":"assistant","uuid":"a","parentUuid":"u","sessionId":"s","message":{"id":"m","content":"Old"}}
+            \\{"type":"assistant","uuid":"b","parentUuid":"u","sessionId":"s","message":{"id":"n","content":"New"}}
+        ,
+    };
+    for (branches, [_]usize{ 3, 1 }) |raw, expected| {
+        var reader: std.Io.Reader = .fixed(raw);
+        var trace = try core.parseSessionTraceReader(
+            std.testing.io,
+            allocator,
+            "s.jsonl",
+            &reader,
+            0,
+            .{},
+        );
+        defer trace.deinit(allocator);
+        try std.testing.expect(trace.session.has_non_linear_branches);
+        try std.testing.expectEqual(expected, trace.turns.items.len);
+        for (trace.turns.items, 0..) |turn, index| {
+            try std.testing.expectEqual(index != 1, turn.is_active_branch.?);
+        }
+    }
 }
 
 pub fn isPrefixSeed(root: std.json.ObjectMap) bool {

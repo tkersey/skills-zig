@@ -259,6 +259,7 @@ pub const Options = struct {
     once: bool = false,
     roots_only: bool = false,
     exclude_current: bool = false,
+    excluded_pi_path: ?[]const u8 = null,
     limit: usize = native_output_rows_max,
     format: Format = .json,
     environment: ?*const std.process.Environ.Map = null,
@@ -328,13 +329,15 @@ pub fn runWithVersion(
     options.environment = environment;
     options.diagnostic = diagnostic;
     options.seq_version = seq_version;
+    options.excluded_pi_path = try excludedPiPathAlloc(allocator, options, io, dir);
+    defer if (options.excluded_pi_path) |path| allocator.free(path);
     const normalized_repo = if (options.repo) |repo|
         try absolutePathAlloc(allocator, options.environment, repo, io, dir)
     else
         null;
     defer if (normalized_repo) |repo| allocator.free(repo);
     if (normalized_repo) |repo| options.repo = repo;
-    var summary_cache = trace_core.antigravity_discovery.SummaryDbCache{};
+    var summary_cache = trace_core.antigravity_discovery.SummaryDbCache{ .allocator = allocator };
     defer summary_cache.deinit(allocator);
     options.antigravity_summary_cache = &summary_cache;
     var matcher_opt: ?trace_core.git_repo.RepoMatcher = if (options.repo) |repo|
@@ -890,7 +893,7 @@ fn emitRelationPath(
     try rejectTraceWarnings(&trace, options);
     if (relation == .sessions and !sessionPasses(trace.session, options)) return;
     if (relation != .sessions and options.exclude_current and
-        matchesCurrentEnvSession(trace.session, options.environment)) return;
+        matchesCurrentEnvSession(trace.session, options)) return;
     _ = try trace_adapter.writeRelationRowsJsonSelected(
         writer,
         &trace,
@@ -2375,12 +2378,14 @@ fn runIndex(
     try definition_core.canonical_json.writeCanonicalString(writer, action);
     try writer.print(
         ",\"files\":{d},\"indexed\":{d},\"reused\":{d},\"parsed\":{d}," ++
-            "\"total_bytes\":{d},\"newest_mtime_ns\":{d}}}\n",
+            "\"failed_files\":{d},\"total_bytes\":{d},\"newest_mtime_ns\":{d}," ++
+            "\"authority_granted\":false}}\n",
         .{
             stats.files,
             stats.indexed,
             stats.reused,
             stats.parsed,
+            stats.failed_files,
             stats.total_bytes,
             stats.newest_mtime_ns,
         },
@@ -2394,8 +2399,55 @@ const IndexStats = struct {
     indexed: usize = 0,
     reused: usize = 0,
     parsed: usize = 0,
+    failed_files: usize = 0,
     total_bytes: u64 = 0,
     newest_mtime_ns: i128 = 0,
+
+    fn indexFile(
+        self: *IndexStats,
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        idx_ctx: *SessionIndexContext,
+        path: []const u8,
+        options: Options,
+        summary_opts: trace_core.TraceParseOptions,
+        status_only: bool,
+    ) !void {
+        const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err|
+            switch (err) {
+                error.FileNotFound => return,
+                else => return err,
+            };
+        if (stat.kind != .file) return;
+        self.total_bytes = std.math.add(u64, self.total_bytes, stat.size) catch
+            return error.SessionCorpusByteCountOverflow;
+        self.newest_mtime_ns = @max(self.newest_mtime_ns, stat.mtime.nanoseconds);
+        self.files += 1;
+        if (opencode_adapter.recognizes(path)) return;
+        if (try idx_ctx.freshEntry(io, dir, allocator, path, stat, options) != null) {
+            self.reused += 1;
+            self.indexed += 1;
+            return;
+        }
+        if (status_only) return;
+        var trace = trace_core.parseSessionSummaryTrace(
+            io,
+            dir,
+            allocator,
+            path,
+            summary_opts,
+        ) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => {
+                self.failed_files += 1;
+                return;
+            },
+        };
+        defer trace.deinit(allocator);
+        self.parsed += 1;
+        if (try idx_ctx.recordTrace(allocator, path, stat, &trace)) self.indexed += 1;
+    }
 };
 
 fn executeIndexAction(
@@ -2410,6 +2462,9 @@ fn executeIndexAction(
     var target_options = options;
     if (agy_roots) |*r| target_options.antigravity_brains = r.brain_roots;
     const agy_ptr: ?*const antigravity_native.Roots = if (agy_roots) |*r| r else null;
+    var idx_ctx = try SessionIndexContext.open(io, dir, allocator, target_options, agy_ptr);
+    defer idx_ctx.deinit(allocator);
+    if (!status_only and idx_ctx.cache_dir == null) return error.CacheDirectoryUnavailable;
     const root_buf = try resolveIndexDisplayRoot(allocator, io, dir, target_options, agy_ptr);
     errdefer allocator.free(root_buf.root);
     errdefer if (root_buf.archive_root) |a| allocator.free(a);
@@ -2417,39 +2472,19 @@ fn executeIndexAction(
     defer admitted.deinit(allocator);
     var paths = try resolveAdmittedTargets(allocator, io, dir, target_options, false, &admitted);
     defer freePaths(allocator, &paths);
-    var idx_ctx = try SessionIndexContext.open(io, dir, allocator, target_options, agy_ptr);
-    defer idx_ctx.deinit(allocator);
     var out = IndexStats{ .root = root_buf.root, .archive_root = root_buf.archive_root };
     const summary_opts = traceOptions(.sessions, &admitted, target_options);
     for (paths.items) |path| {
-        const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err|
-            switch (err) {
-                error.FileNotFound => continue,
-                else => return err,
-            };
-        if (stat.kind != .file) continue;
-        out.total_bytes = std.math.add(u64, out.total_bytes, stat.size) catch
-            return error.SessionCorpusByteCountOverflow;
-        out.newest_mtime_ns = @max(out.newest_mtime_ns, stat.mtime.nanoseconds);
-        out.files += 1;
-        if (opencode_adapter.recognizes(path)) continue;
-        if (try idx_ctx.isFreshPath(io, dir, allocator, path, stat, target_options)) {
-            out.reused += 1;
-            out.indexed += 1;
-            continue;
-        }
-        if (status_only) continue;
-        var trace = trace_core.parseSessionSummaryTrace(
+        try out.indexFile(
             io,
             dir,
             allocator,
+            &idx_ctx,
             path,
+            target_options,
             summary_opts,
-        ) catch continue;
-        defer trace.deinit(allocator);
-        try idx_ctx.recordTrace(io, dir, allocator, path, stat, &trace);
-        out.parsed += 1;
-        out.indexed += 1;
+            status_only,
+        );
     }
     if (!status_only) {
         try idx_ctx.pruneAndSave(io, dir, allocator, paths.items);
@@ -2473,8 +2508,13 @@ fn resolveOptionalAntigravityRoots(
     if (!needs_agy) return null;
     return antigravity_native.resolveRootsAlloc(allocator, options.environment, io, dir) catch |err|
         switch (err) {
-            error.SessionRootUnavailable, error.FileNotFound, error.NotDir => {
+            error.SessionRootUnavailable,
+            error.FileNotFound,
+            error.NotDir,
+            error.EnvironmentVariableNotFound,
+            => {
                 if (options.sources.explicit_all) return null;
+                if (options.sources.isMulti()) return error.SessionRootUnavailable;
                 return err;
             },
             else => return err,
@@ -2519,39 +2559,19 @@ const CurrentSession = struct {
     id: ?[]const u8 = null,
     family: ?Source = null,
 
-    fn fromEnvironment(
-        environment: ?*const std.process.Environ.Map,
-        requested: ?Source,
-    ) !CurrentSession {
-        const codex = CurrentSession{
-            .id = environmentValue(environment, "CODEX_THREAD_ID"),
-            .family = .codex,
-        };
-        const pi = CurrentSession{
-            .path = environmentValue(environment, "PI_SESSION_FILE"),
-            .id = environmentValue(environment, "PI_SESSION_ID"),
-            .family = .pi,
-        };
-        const claude = CurrentSession{
-            .id = environmentValue(environment, "CLAUDE_CODE_SESSION_ID"),
-            .family = .claude_code,
-        };
-        const antigravity = CurrentSession{
-            .id = environmentValue(environment, "ANTIGRAVITY_CONVERSATION_ID"),
-            .family = .antigravity,
-        };
-        if (requested) |source| {
-            const selected = switch (source) {
-                .codex => codex,
-                .pi => pi,
-                .claude_code => claude,
-                .antigravity => antigravity,
-            };
-            if (!selected.present()) return error.CurrentSessionUnavailable;
-            return selected;
-        }
+    fn fromEnvironment(options: Options) !CurrentSession {
         var found: ?CurrentSession = null;
-        for ([_]CurrentSession{ codex, pi, claude, antigravity }) |candidate| {
+        for (all_sources) |family| {
+            if (options.source != null and family != options.source.?) continue;
+            if (options.sources.hasAny() and !options.sources.contains(family)) continue;
+            const candidate = CurrentSession{
+                .family = family,
+                .id = currentSessionId(options.environment, family),
+                .path = if (family == .pi)
+                    environmentValue(options.environment, "PI_SESSION_FILE")
+                else
+                    null,
+            };
             if (!candidate.present()) continue;
             if (found != null) return error.AmbiguousCurrentSessionSource;
             found = candidate;
@@ -2563,10 +2583,6 @@ const CurrentSession = struct {
         return self.path != null or self.id != null;
     }
 };
-
-fn effectiveSource(options: Options, current: CurrentSession) Source {
-    return current.family orelse options.source orelse .codex;
-}
 
 pub fn resolveSourceRootAlloc(
     allocator: std.mem.Allocator,
@@ -2640,7 +2656,9 @@ fn collectAntigravityDefaultPaths(
     io: std.Io,
     dir: std.Io.Dir,
     brain_roots: []const []const u8,
+    require_existing: bool,
 ) !std.ArrayList([]u8) {
+    if (require_existing and brain_roots.len == 0) return error.SessionRootUnavailable;
     var paths: std.ArrayList([]u8) = .empty;
     errdefer freePaths(allocator, &paths);
     var visited: usize = 0;
@@ -2650,7 +2668,7 @@ fn collectAntigravityDefaultPaths(
             io,
             dir,
             brain,
-            false,
+            require_existing,
             .antigravity,
             session_candidate_max,
             session_entry_visit_max,
@@ -2814,17 +2832,67 @@ fn resolveTargets(
     admitted: ?*trace_core.Admission,
 ) !std.ArrayList([]u8) {
     const current = if (options.current)
-        try CurrentSession.fromEnvironment(options.environment, options.source)
+        try CurrentSession.fromEnvironment(options)
     else
         CurrentSession{};
+    if (options.current and options.sources.isMulti() and !options.sources.explicit_all) {
+        try requireCurrentRoots(allocator, io, dir, options);
+    }
     if (options.path orelse current.path) |path| {
         return resolveExplicitPathTarget(allocator, io, dir, options, path, admitted);
     }
-    if (options.sources.isMulti() and options.root == null) {
+    if (!options.current and options.sources.isMulti() and options.root == null) {
         return resolveMultiSourceTargets(allocator, io, dir, options, require_single, admitted);
     }
-    const source = effectiveSource(options, current);
-    const exact_session_id = options.session_id orelse current.id;
+    var selected = options;
+    selected.source = current.family orelse options.source;
+    selected.session_id = options.session_id orelse current.id;
+    return resolveSingleSourceTargets(allocator, io, dir, selected, require_single, admitted);
+}
+
+fn requireCurrentRoots(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    options: Options,
+) !void {
+    for (all_sources) |source| {
+        if (!options.sources.contains(source)) continue;
+        if (source == .antigravity) {
+            var owned = try resolveOptionalAntigravityRoots(allocator, io, dir, options);
+            defer if (owned) |*roots| roots.deinit(allocator);
+            const brains = options.antigravity_brains orelse owned.?.brain_roots;
+            if (brains.len == 0) return error.SessionRootUnavailable;
+            continue;
+        }
+        const root = resolveSourceRootAlloc(allocator, options, source, io, dir) catch |err|
+            switch (err) {
+                error.EnvironmentVariableNotFound => return error.SessionRootUnavailable,
+                else => return err,
+            };
+        defer allocator.free(root);
+        const handle = dir.openDir(io, root, .{}) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return error.SessionRootUnavailable,
+            else => return err,
+        };
+        handle.close(io);
+    }
+}
+
+fn requiresExistingRoot(options: Options) bool {
+    return options.root != null or (options.sources.isMulti() and !options.sources.explicit_all);
+}
+
+fn resolveSingleSourceTargets(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    options: Options,
+    require_single: bool,
+    admitted: ?*trace_core.Admission,
+) !std.ArrayList([]u8) {
+    const source = options.source orelse .codex;
+    const exact_session_id = options.session_id;
     const use_brains = source == .antigravity and options.root == null;
     var owned = if (use_brains and options.antigravity_brains == null)
         try antigravity_native.resolveRootsAlloc(allocator, options.environment, io, dir)
@@ -2846,7 +2914,7 @@ fn resolveTargets(
         try isLiveNativeSessionRoot(allocator, options, root.?, io, dir);
     const facts = buildRootFacts(source, options, live_codex);
     var paths = if (brains) |list|
-        try collectAntigravityDefaultPaths(allocator, io, dir, list)
+        try collectAntigravityDefaultPaths(allocator, io, dir, list, requiresExistingRoot(options))
     else
         try collectTargetJsonlPaths(allocator, io, dir, root.?, options, source, live_codex);
     errdefer freePaths(allocator, &paths);
@@ -3011,15 +3079,12 @@ fn claudePathPassesWindow(
     if (!since_rejects and upper == null) return true;
     if (options.session_index) |idx| {
         if (stat_opt) |st| {
-            switch (idx.cachedStartTime(path, st)) {
-                .miss => {},
-                .hit => |start_opt| {
-                    const start = start_opt orelse return true;
-                    if (since_rejects) return false;
-                    const limit = upper orelse return true;
-                    const start_ms = seq_time.parseIsoTimestampMillis(start) orelse return true;
-                    return start_ms <= limit;
-                },
+            if (try idx.freshEntry(io, dir, allocator, path, st, options)) |entry| {
+                const start = entry.start_time orelse return true;
+                if (since_rejects) return false;
+                const limit = upper orelse return true;
+                const start_ms = seq_time.parseIsoTimestampMillis(start) orelse return true;
+                return start_ms <= limit;
             }
         }
     }
@@ -3057,15 +3122,12 @@ fn antigravityPathPassesWindow(
     if (!since_rejects and upper == null) return true;
     if (options.session_index) |idx| {
         if (stat_opt) |st| {
-            switch (idx.cachedStartTime(path, st)) {
-                .miss => {},
-                .hit => |start_opt| {
-                    const start = start_opt orelse return true;
-                    const start_ms = seq_time.parseIsoTimestampMillis(start) orelse return true;
-                    if (since_rejects and start_ms < options.since_ms.?) return false;
-                    const limit = upper orelse return true;
-                    return start_ms <= limit;
-                },
+            if (try idx.freshEntry(io, dir, allocator, path, st, options)) |entry| {
+                const start = entry.start_time orelse return true;
+                const start_ms = seq_time.parseIsoTimestampMillis(start) orelse return true;
+                if (since_rejects and start_ms < options.since_ms.?) return false;
+                const limit = upper orelse return true;
+                return start_ms <= limit;
             }
         }
     }
@@ -3564,7 +3626,7 @@ fn collectTargetJsonlPaths(
         io,
         dir,
         root,
-        options.root != null,
+        requiresExistingRoot(options),
         mode,
         session_candidate_max,
         session_entry_visit_max,
@@ -3628,7 +3690,9 @@ fn resolvePiRootAlloc(
     }
     const home = environmentValue(environment, "HOME") orelse
         return error.EnvironmentVariableNotFound;
-    return std.fs.path.join(allocator, &.{ home, ".pi", "agent", "sessions" });
+    const base = try absolutePathAlloc(allocator, environment, home, io, dir);
+    defer allocator.free(base);
+    return std.fs.path.join(allocator, &.{ base, ".pi", "agent", "sessions" });
 }
 
 fn isLiveNativeSessionRoot(
@@ -3706,7 +3770,7 @@ pub fn sessionMetadataPasses(
             return false;
         }
     }
-    if (options.exclude_current and matchesCurrentEnvSession(session, options.environment)) {
+    if (options.exclude_current and matchesCurrentEnvSession(session, options)) {
         return false;
     }
     if (options.repo) |repo| {
@@ -3737,24 +3801,52 @@ pub fn sessionMetadataPasses(
     return true;
 }
 
-pub fn matchesCurrentEnvSession(
-    session: trace_core.SessionRecord,
+pub fn excludedPiPathAlloc(
+    allocator: std.mem.Allocator,
+    options: Options,
+    io: std.Io,
+    dir: std.Io.Dir,
+) !?[]u8 {
+    if (!options.exclude_current) return null;
+    const path = environmentValue(options.environment, "PI_SESSION_FILE") orelse return null;
+    return try absolutePathAlloc(allocator, options.environment, path, io, dir);
+}
+
+fn currentSessionId(
     environment: ?*const std.process.Environ.Map,
+    source: Source,
+) ?[]const u8 {
+    return environmentValue(environment, switch (source) {
+        .codex => "CODEX_THREAD_ID",
+        .claude_code => "CLAUDE_CODE_SESSION_ID",
+        .antigravity => "ANTIGRAVITY_CONVERSATION_ID",
+        .pi => "PI_SESSION_ID",
+    });
+}
+
+pub fn currentSessionIds(
+    environment: ?*const std.process.Environ.Map,
+) [all_sources.len]?[]const u8 {
+    var ids: [all_sources.len]?[]const u8 = undefined;
+    for (all_sources, &ids) |source, *id| id.* = currentSessionId(environment, source);
+    return ids;
+}
+
+pub fn matchesCurrentEnvSession(session: trace_core.SessionRecord, options: Options) bool {
+    return matchesCurrentSession(session.path, session.session_id, options);
+}
+
+pub fn matchesCurrentSession(
+    path: []const u8,
+    id: ?[]const u8,
+    options: Options,
 ) bool {
-    if (environmentValue(environment, "PI_SESSION_FILE")) |p| {
-        if (std.mem.eql(u8, session.path, p)) return true;
+    if (options.excluded_pi_path) |p| {
+        if (std.mem.eql(u8, path, p)) return true;
     }
-    const sid = session.session_id orelse return false;
-    const vars = [_][]const u8{
-        "CODEX_THREAD_ID",
-        "CLAUDE_CODE_SESSION_ID",
-        "ANTIGRAVITY_CONVERSATION_ID",
-        "PI_SESSION_ID",
-    };
-    for (vars) |name| {
-        if (environmentValue(environment, name)) |val| {
-            if (std.mem.eql(u8, sid, val)) return true;
-        }
+    const sid = id orelse return false;
+    for (currentSessionIds(options.environment)) |value| {
+        if (std.mem.eql(u8, sid, value orelse continue)) return true;
     }
     return false;
 }
@@ -3769,6 +3861,9 @@ fn traceContainsPrompt(
         return true;
     }
     for (trace.turns.items) |turn| {
+        if (turn.origin) |origin| {
+            if (!std.mem.eql(u8, origin, "user") and !std.mem.eql(u8, origin, "human")) continue;
+        }
         if (containsIgnoreCase(turn.user_message, needle) or
             containsIgnoreCase(turn.user_preview, needle))
         {
@@ -3959,6 +4054,47 @@ test "current selector rejects conflicting Codex and Pi hints" {
         .{ .current = true, .environment = &environment },
         true,
     ));
+}
+
+test "current session selection respects repeated sources and normalizes relative Pi paths" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PI_SESSION_FILE", "./pi/../active.jsonl");
+    try env.put("CODEX_HOME", ".");
+    try env.put("CLAUDE_CONFIG_DIR", ".");
+    var options = Options{
+        .environment = &env,
+        .sources = .{ .codex = true, .claude_code = true },
+        .current = true,
+    };
+    try std.testing.expectError(
+        error.CurrentSessionUnavailable,
+        resolveTargetPaths(allocator, io, tmp.dir, options, true),
+    );
+    try env.put("CODEX_THREAD_ID", "codex-id");
+    try tmp.dir.createDirPath(io, "sessions");
+    try std.testing.expectError(
+        error.SessionRootUnavailable,
+        resolveTargetPaths(allocator, io, tmp.dir, options, true),
+    );
+    try tmp.dir.createDirPath(io, "projects");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sessions/codex.jsonl",
+        .data = testSession("codex-id", "2026-01-01T00:00:00Z"),
+    });
+    try expectTarget(tmp.dir, options, "sessions/codex.jsonl");
+    options.current = false;
+    options.exclude_current = true;
+    options.excluded_pi_path = try excludedPiPathAlloc(allocator, options, io, tmp.dir);
+    defer allocator.free(options.excluded_pi_path.?);
+    const active = try absolutePathAlloc(allocator, &env, "active.jsonl", io, tmp.dir);
+    defer allocator.free(active);
+    try std.testing.expect(matchesCurrentSession(active, null, options));
+    try std.testing.expect(!matchesCurrentSession("elsewhere", null, options));
 }
 
 test "Pi root overrides do not change the ordinary Codex default" {
@@ -4810,6 +4946,7 @@ test "default Codex discovery includes archives while explicit roots retain thei
 pub const DiscoveryReads = struct {
     const AncestryHashers = trace_core.antigravity_discovery.AncestryHashers;
 
+    summary_cache: ?*trace_core.antigravity_discovery.SummaryDbCache = null,
     bytes: usize = 0,
     opened: usize = 0,
     ancestor_opened: usize = 0,
@@ -5029,6 +5166,8 @@ pub fn rejectSourceConflict(options: Options) !void {
     }
 }
 
+const all_sources = std.enums.values(Source);
+
 fn resolveMultiSourceTargets(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -5037,45 +5176,94 @@ fn resolveMultiSourceTargets(
     require_single: bool,
     admitted: ?*trace_core.Admission,
 ) !std.ArrayList([]u8) {
+    var corpora: [all_sources.len]std.ArrayList([]u8) = @splat(.empty);
+    defer for (&corpora) |*corpus| freePaths(allocator, corpus);
     var combined: std.ArrayList([]u8) = .empty;
-    errdefer freePaths(allocator, &combined);
+    errdefer combined.deinit(allocator);
     var any_root_found = false;
-    const all_sources = [_]Source{ .codex, .claude_code, .antigravity, .pi };
-    for (all_sources) |src| {
+    for (all_sources, &corpora) |src, *corpus| {
         if (!options.sources.contains(src)) continue;
         var sub = options;
         sub.source = src;
-        sub.sources = .{};
-        sub.antigravity_brains = if (src == .antigravity) options.antigravity_brains else null;
-        var sub_paths = resolveTargets(allocator, io, dir, sub, false, null) catch |err|
+        sub.session_id = null;
+        sub.since_ms = null;
+        sub.until_ms = null;
+        corpus.* = resolveSingleSourceTargets(allocator, io, dir, sub, false, null) catch |err|
             switch (err) {
-                error.SessionRootUnavailable, error.FileNotFound, error.NotDir => {
+                error.SessionRootUnavailable, error.EnvironmentVariableNotFound => {
                     if (options.sources.explicit_all) continue;
-                    return err;
-                },
-                error.SessionNotFound => {
-                    any_root_found = true;
-                    continue;
+                    return error.SessionRootUnavailable;
                 },
                 else => return err,
             };
-        defer freePaths(allocator, &sub_paths);
         any_root_found = true;
-        if (sub_paths.items.len > session_candidate_max -| combined.items.len) {
+        if (corpus.items.len > session_candidate_max -| combined.items.len) {
             return error.SessionCandidateBoundExceeded;
         }
-        try combined.appendSlice(allocator, sub_paths.items);
-        sub_paths.items.len = 0;
+        try combined.appendSlice(allocator, corpus.items);
     }
     if (!any_root_found) return error.SessionRootUnavailable;
+    if (admitted) |set| set.* = try trace_core.Admission.initAlloc(allocator, combined.items);
+    combined.clearRetainingCapacity();
+    for (all_sources, &corpora) |src, *corpus| {
+        if (corpus.items.len == 0) continue;
+        try narrowSourceTargets(allocator, io, dir, src, corpus, options, admitted);
+        combined.appendSliceAssumeCapacity(corpus.items);
+    }
+    for (&corpora) |*corpus| corpus.items.len = 0;
+    errdefer for (combined.items) |path| allocator.free(path);
     std.mem.sort([]u8, combined.items, {}, lessThanPath);
     dedupSortedPaths(allocator, &combined);
-    if (admitted) |set| set.* = try trace_core.Admission.initAlloc(allocator, combined.items);
     if (require_single or options.session_id != null) {
         if (combined.items.len == 0) return error.SessionNotFound;
         if (combined.items.len != 1) return error.AmbiguousSessionTarget;
     }
     return combined;
+}
+
+fn narrowSourceTargets(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    src: Source,
+    paths: *std.ArrayList([]u8),
+    options: Options,
+    admitted: ?*trace_core.Admission,
+) !void {
+    const wanted = options.session_id orelse {
+        if (options.since_ms == null and options.until_ms == null) return;
+        const facts = buildRootFacts(src, options, src == .codex);
+        const root = if (src == .codex)
+            try resolveSourceRootAlloc(allocator, options, src, io, dir)
+        else
+            null;
+        defer if (root) |value| allocator.free(value);
+        const archive = if (root) |value| try archiveRootAlloc(allocator, value) else null;
+        defer if (archive) |value| allocator.free(value);
+        try retainCanonicalRolloutWindow(allocator, io, dir, paths, options, facts, archive);
+        return retainAntigravityRolloutWindow(allocator, io, dir, paths, options, facts);
+    };
+    if (src != .antigravity) {
+        return retainSessionId(io, dir, allocator, paths, wanted, src == .codex, options);
+    }
+    const hit = if (trace_core.claude_parser.isUuid(wanted))
+        try verifiedAntigravityPath(allocator, io, dir, paths.items, wanted, options)
+    else
+        null;
+    var kept: usize = 0;
+    for (paths.items) |path| {
+        if (hit != null and path.ptr == hit.?.ptr) {
+            paths.items[kept] = path;
+            kept += 1;
+        } else allocator.free(path);
+    }
+    paths.items.len = kept;
+    if (hit != null) {
+        if (admitted) |set| {
+            set.antigravity_ancestry = .discovered;
+            set.required_id = .{ .antigravity = wanted[0..36].* };
+        }
+    }
 }
 
 fn dedupSortedPaths(allocator: std.mem.Allocator, paths: *std.ArrayList([]u8)) void {
@@ -5148,16 +5336,14 @@ const SessionIndexContext = struct {
             try out.openMultiBuckets(io, dir, allocator, options, agy_roots);
             return out;
         }
-        const disp = resolveIndexDisplayRoot(allocator, io, dir, options, agy_roots) catch {
-            out.deinit(allocator);
-            return .{};
-        };
+        const disp = try resolveIndexDisplayRoot(allocator, io, dir, options, agy_roots);
         defer allocator.free(disp.root);
         defer if (disp.archive_root) |a| allocator.free(a);
         const key = session_index.indexCacheKey(options.seq_version, disp.root, disp.archive_root);
-        try out.buckets.append(allocator, .{
+        try out.buckets.ensureUnusedCapacity(allocator, 1);
+        out.buckets.appendAssumeCapacity(.{
             .cache_key = key,
-            .index = session_index.Index.load(io, dir, allocator, cache_dir, key),
+            .index = try session_index.Index.load(io, dir, allocator, cache_dir, key),
         });
         return out;
     }
@@ -5171,7 +5357,7 @@ const SessionIndexContext = struct {
         agy_roots: ?*const antigravity_native.Roots,
     ) !void {
         const cache_dir = self.cache_dir orelse return;
-        for ([_]Source{ .codex, .claude_code, .antigravity, .pi }) |src| {
+        for (all_sources) |src| {
             if (!options.sources.contains(src)) continue;
             var bucket = (try openSourceBucket(
                 io,
@@ -5269,25 +5455,7 @@ const SessionIndexContext = struct {
         }
     }
 
-    const CachedStartTime = union(enum) {
-        miss,
-        hit: ?[]const u8,
-    };
-
-    fn cachedStartTime(
-        self: *const SessionIndexContext,
-        path: []const u8,
-        stat: std.Io.File.Stat,
-    ) CachedStartTime {
-        if (self.cache_dir == null) return .miss;
-        const b = self.bucketForPathConst(path) orelse return .miss;
-        const entry = b.index.entries.getPtr(path) orelse return .miss;
-        if (entry.has_warnings) return .miss;
-        if (entry.file_size != stat.size or entry.mtime_ns != stat.mtime.nanoseconds) return .miss;
-        return .{ .hit = entry.start_time };
-    }
-
-    fn isFreshPath(
+    fn freshEntry(
         self: *const SessionIndexContext,
         io: std.Io,
         dir: std.Io.Dir,
@@ -5295,31 +5463,20 @@ const SessionIndexContext = struct {
         path: []const u8,
         stat: std.Io.File.Stat,
         options: Options,
-    ) !bool {
-        if (self.cache_dir == null) return false;
-        const b = self.bucketForPathConst(path) orelse return false;
-        return (try b.index.isFresh(
-            io,
-            dir,
-            allocator,
-            path,
-            stat,
-            options.antigravity_summary_cache,
-        )) != null;
+    ) !?*const session_index.Entry {
+        const b = self.bucketForPathConst(path) orelse return null;
+        return b.index.isFresh(io, dir, allocator, path, stat, options.antigravity_summary_cache);
     }
 
     fn recordTrace(
         self: *SessionIndexContext,
-        io: std.Io,
-        dir: std.Io.Dir,
         allocator: std.mem.Allocator,
         path: []const u8,
         stat: std.Io.File.Stat,
         trace: *const trace_core.CanonicalSessionTrace,
-    ) !void {
-        if (self.cache_dir == null) return;
-        const b = self.bucketForPath(path) orelse return;
-        try b.index.putFromTrace(io, dir, allocator, path, stat, trace);
+    ) !bool {
+        const b = self.bucketForPath(path) orelse return false;
+        return b.index.putFromTrace(allocator, path, stat, trace);
     }
 
     fn canSkipFindPath(
@@ -5331,16 +5488,13 @@ const SessionIndexContext = struct {
         options: Options,
     ) !bool {
         if (self.cache_dir == null) return false;
-        const b = self.bucketForPathConst(path) orelse return false;
-        const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch return false;
-        const entry = (try b.index.isFresh(
-            io,
-            dir,
-            allocator,
-            path,
-            stat,
-            options.antigravity_summary_cache,
-        )) orelse return false;
+        const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err|
+            switch (err) {
+                error.Canceled => return err,
+                else => return false,
+            };
+        const entry = (try self.freshEntry(io, dir, allocator, path, stat, options)) orelse
+            return false;
         var trace = try entry.toTrace(allocator);
         defer trace.deinit(allocator);
         if (options.session_id) |wanted| {
@@ -5350,6 +5504,15 @@ const SessionIndexContext = struct {
         return !sessionPasses(trace.session, options);
     }
 };
+
+fn appendOwnedPrefix(
+    allocator: std.mem.Allocator,
+    prefixes: *std.ArrayList([]u8),
+    owned: []u8,
+) !void {
+    errdefer allocator.free(owned);
+    try prefixes.append(allocator, owned);
+}
 
 fn openSourceBucket(
     io: std.Io,
@@ -5361,37 +5524,31 @@ fn openSourceBucket(
     agy_roots: ?*const antigravity_native.Roots,
 ) !?IndexBucket {
     var prefixes: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (prefixes.items) |p| allocator.free(p);
-        prefixes.deinit(allocator);
-    }
-    if (src == .antigravity) {
+    errdefer freePaths(allocator, &prefixes);
+    const key = if (src == .antigravity) agy: {
         const roots = agy_roots orelse return null;
-        for (roots.brain_roots) |br| {
-            const copy = try allocator.dupe(u8, br);
-            errdefer allocator.free(copy);
-            try prefixes.append(allocator, copy);
-        }
-        const key = session_index.indexCacheKey(options.seq_version, roots.display_root, null);
-        return .{
-            .cache_key = key,
-            .prefixes = prefixes,
-            .index = session_index.Index.load(io, dir, allocator, cache_dir, key),
-        };
-    }
-    const root = resolveSourceRootAlloc(allocator, options, src, io, dir) catch return null;
-    errdefer allocator.free(root);
-    try prefixes.append(allocator, root);
-    const archive = if (src == .codex) try archiveRootAlloc(allocator, root) else null;
-    if (archive) |arch| {
-        errdefer allocator.free(arch);
-        try prefixes.append(allocator, arch);
-    }
-    const key = session_index.indexCacheKey(options.seq_version, root, archive);
+        if (roots.brain_roots.len == 0) return null;
+        try prefixes.ensureUnusedCapacity(allocator, roots.brain_roots.len);
+        for (roots.brain_roots) |br| prefixes.appendAssumeCapacity(try allocator.dupe(u8, br));
+        break :agy session_index.indexCacheKey(options.seq_version, roots.display_root, null);
+    } else regular: {
+        const root = resolveSourceRootAlloc(allocator, options, src, io, dir) catch |err|
+            switch (err) {
+                error.EnvironmentVariableNotFound => {
+                    if (options.sources.explicit_all) return null;
+                    return error.SessionRootUnavailable;
+                },
+                else => return err,
+            };
+        try appendOwnedPrefix(allocator, &prefixes, root);
+        const archive = if (src == .codex) try archiveRootAlloc(allocator, root) else null;
+        if (archive) |arch| try appendOwnedPrefix(allocator, &prefixes, arch);
+        break :regular session_index.indexCacheKey(options.seq_version, root, archive);
+    };
     return .{
         .cache_key = key,
         .prefixes = prefixes,
-        .index = session_index.Index.load(io, dir, allocator, cache_dir, key),
+        .index = try session_index.Index.load(io, dir, allocator, cache_dir, key),
     };
 }
 
@@ -5412,19 +5569,8 @@ fn loadRelationTrace(
     const stat_opt = dir.statFile(io, path, .{ .follow_symlinks = false }) catch null;
     if (idx_ctx) |ctx| {
         if (stat_opt) |stat| {
-            if (ctx.cache_dir != null) {
-                if (ctx.bucketForPathConst(path)) |b| {
-                    if (try b.index.isFresh(
-                        io,
-                        dir,
-                        allocator,
-                        path,
-                        stat,
-                        options.antigravity_summary_cache,
-                    )) |entry| {
-                        return try entry.toTrace(allocator);
-                    }
-                }
+            if (try ctx.freshEntry(io, dir, allocator, path, stat, options)) |entry| {
+                return entry.toTrace(allocator);
             }
         }
     }
@@ -5438,7 +5584,7 @@ fn loadRelationTrace(
     errdefer trace.deinit(allocator);
     if (idx_ctx) |ctx| {
         if (stat_opt) |stat| {
-            try ctx.recordTrace(io, dir, allocator, path, stat, &trace);
+            _ = try ctx.recordTrace(allocator, path, stat, &trace);
         }
     }
     return trace;
@@ -5490,6 +5636,83 @@ const regression_root = "d0000000-0000-4000-8000-000000000001";
 const regression_transcript = @embedFile(
     "fixtures/claude/worker/proj/" ++ regression_root ++ ".jsonl",
 );
+
+test "multi-source exact ID preserves admission for the selected Claude worker parent" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("CODEX_HOME", ".");
+    try env.put("CLAUDE_CONFIG_DIR", ".");
+    const agent = "agent-a1b2c3d4e5f600001";
+    const stem = regression_root ++ "/subagents/" ++ agent;
+    const relative = stem ++ ".jsonl";
+    const parent = "projects/proj/" ++ regression_root ++ ".jsonl";
+    try tmp.dir.createDirPath(io, "projects/proj/" ++ regression_root ++ "/subagents");
+    try tmp.dir.writeFile(io, .{ .sub_path = parent, .data = regression_transcript });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "projects/proj/" ++ relative,
+        .data = @embedFile("fixtures/claude/worker/proj/" ++ relative),
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "projects/proj/" ++ stem ++ ".meta.json",
+        .data = @embedFile("fixtures/claude/worker/proj/" ++ stem ++ ".meta.json"),
+    });
+    const opts = Options{
+        .environment = &env,
+        .sources = .{ .codex = true, .claude_code = true },
+        .session_id = regression_root ++ "/" ++ agent,
+    };
+    try std.testing.expectError(
+        error.SessionRootUnavailable,
+        resolveTargetPaths(allocator, io, tmp.dir, opts, true),
+    );
+    try tmp.dir.createDirPath(io, "sessions");
+    var admission = trace_core.Admission{};
+    defer admission.deinit(allocator);
+    var paths = try resolveAdmittedTargets(allocator, io, tmp.dir, opts, true, &admission);
+    defer freePaths(allocator, &paths);
+    try std.testing.expectEqual(1, paths.items.len);
+    const root = try tmp.dir.realPathFileAlloc(io, parent, allocator);
+    defer allocator.free(root);
+    try std.testing.expect(admission.admits(root));
+    var trace = try trace_core.parseSessionSummaryTrace(io, tmp.dir, allocator, paths.items[0], .{
+        .admission = &admission,
+    });
+    defer trace.deinit(allocator);
+    try std.testing.expect(!trace.session.lineage_conflict);
+    try std.testing.expectEqualStrings(regression_root, trace.session.control_parent_session_id.?);
+}
+
+test "Claude window pruning rechecks eligibility before using a cached start time" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = regression_root ++ ".jsonl";
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = regression_transcript });
+    const stat = try tmp.dir.statFile(io, path, .{});
+    var ctx = SessionIndexContext{};
+    defer ctx.deinit(allocator);
+    try ctx.buckets.append(allocator, .{ .cache_key = @splat(0) });
+    var trace = try trace_core.parseSessionSummaryTrace(io, tmp.dir, allocator, path, .{});
+    defer trace.deinit(allocator);
+    try std.testing.expect(try ctx.recordTrace(allocator, path, stat, &trace));
+    const entry = ctx.buckets.items[0].index.entries.getPtr(path).?;
+    const saved = entry.start_time.?;
+    try std.testing.expect(std.mem.startsWith(u8, saved, "2026-"));
+    @memcpy(saved[0..4], "2040");
+    const opts = Options{
+        .until_ms = seq_time.parseIsoTimestampMillis("2027-01-01T00:00:00Z"),
+        .session_index = &ctx,
+    };
+    const facts = buildRootFacts(.claude_code, opts, false);
+    try std.testing.expect(!try claudePathPassesWindow(allocator, io, tmp.dir, path, opts, facts));
+    entry.was_ongoing_open = true;
+    try std.testing.expect(try claudePathPassesWindow(allocator, io, tmp.dir, path, opts, facts));
+}
 
 test "session id lookup probes each named Claude candidate once" {
     var tmp = std.testing.tmpDir(.{});
@@ -5674,6 +5897,91 @@ fn expectTarget(dir: std.Io.Dir, options: Options, suffix: []const u8) !void {
     defer freePaths(allocator, &paths);
     try std.testing.expectEqual(1, paths.items.len);
     try std.testing.expect(std.mem.endsWith(u8, paths.items[0], suffix));
+}
+
+test "prompt search accepts only human, user, or absent turn origins" {
+    var turns: [1]trace_core.TurnRecord = undefined;
+    var trace: trace_core.CanonicalSessionTrace = .{
+        .session = .{ .path = &.{} },
+        .turns = .initBuffer(&turns),
+    };
+    trace.turns.appendAssumeCapacity(.{
+        .path = &.{},
+        .turn_id = &.{},
+        .turn_index = 0,
+        .user_message = @constCast("needle"),
+    });
+    try std.testing.expect(traceContainsPrompt(&trace, "needle"));
+    for ([_][]const u8{ "human", "user" }) |origin| {
+        turns[0].origin = @constCast(origin);
+        try std.testing.expect(traceContainsPrompt(&trace, "needle"));
+    }
+    for ([_][]const u8{ "peer", "system", "sdk" }) |origin| {
+        turns[0].origin = @constCast(origin);
+        try std.testing.expect(!traceContainsPrompt(&trace, "needle"));
+    }
+}
+
+test "prompt search excludes Antigravity system wakeups while retaining human messages" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, id_fixture_dir);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = id_fixture_path,
+        .data =
+        \\{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=scheduler content=scheduled wakeup"}
+        \\{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"awake"}
+        \\{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"human request"}
+        ,
+    });
+    var trace = try trace_core.parseSessionTrace(io, tmp.dir, allocator, id_fixture_path, .{});
+    defer trace.deinit(allocator);
+    try std.testing.expectEqual(2, trace.turns.items.len);
+    try std.testing.expect(containsIgnoreCase(trace.turns.items[0].user_message, "wakeup"));
+    try std.testing.expect(!traceContainsPrompt(&trace, "wakeup"));
+    try std.testing.expect(traceContainsPrompt(&trace, "human request"));
+}
+
+test "multi-source exact Antigravity target retains verified identity and ancestry" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("CODEX_HOME", ".");
+    try env.put("ANTIGRAVITY_APP_DATA_DIR", ".");
+    try tmp.dir.createDirPath(io, "sessions");
+    const opts = Options{
+        .environment = &env,
+        .sources = .{ .codex = true, .antigravity = true },
+        .session_id = regression_root,
+    };
+    try std.testing.expectError(
+        error.SessionRootUnavailable,
+        resolveTargetPaths(allocator, io, tmp.dir, opts, true),
+    );
+    try tmp.dir.createDirPath(io, id_fixture_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = id_fixture_path, .data = id_fixture_record });
+    var admission = trace_core.Admission{};
+    defer admission.deinit(allocator);
+    var paths = try resolveAdmittedTargets(allocator, io, tmp.dir, opts, true, &admission);
+    defer freePaths(allocator, &paths);
+    try std.testing.expectEqual(1, paths.items.len);
+    try std.testing.expect(admission.antigravity_ancestry == .discovered);
+    try std.testing.expectEqualStrings(regression_root, &admission.required_id.?.antigravity);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = id_fixture_path,
+        .data = testSession(regression_root, "2026-11-11T10:00:00Z"),
+    });
+    try std.testing.expectError(
+        error.SessionNotFound,
+        trace_core.parseSessionTrace(io, tmp.dir, allocator, paths.items[0], .{
+            .admission = &admission,
+        }),
+    );
 }
 
 test "native exact IDs require positive evidence even when canonical layout votes Antigravity" {
@@ -5969,6 +6277,102 @@ fn writeMultiSourceTranscriptFixtures(
     const cl_sub = try std.fmt.allocPrint(allocator, "claude/projects/-wt/{s}.jsonl", .{cl_id});
     defer allocator.free(cl_sub);
     try dir.writeFile(io, .{ .sub_path = cl_sub, .data = cl_rec });
+}
+
+test "source bucket owns its prefixes across allocation failures" {
+    const Case = struct {
+        fn runCase(
+            allocator: std.mem.Allocator,
+            dir: std.Io.Dir,
+            env: *const std.process.Environ.Map,
+        ) !void {
+            var bucket = (try openSourceBucket(
+                std.testing.io,
+                dir,
+                allocator,
+                .{ .environment = env },
+                .codex,
+                "missing",
+                null,
+            )).?;
+            defer bucket.deinit(allocator);
+            try std.testing.expectEqual(2, bucket.prefixes.items.len);
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("CODEX_HOME", ".");
+    try @import("test_support").checkAllAllocationFailures(
+        std.testing.allocator,
+        Case.runCase,
+        .{ tmp.dir, &env },
+    );
+}
+
+test "index build and refresh fail without a cache while status remains read only" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    for ([_][]const u8{ "build", "refresh" }) |action| {
+        const args = [_][]const u8{ action, "--root", "." };
+        try std.testing.expectError(
+            error.CacheDirectoryUnavailable,
+            run(allocator, &env, .index, &args, &out.writer, io, tmp.dir, null),
+        );
+        try std.testing.expectEqual(0, out.written().len);
+    }
+    const args = [_][]const u8{ "status", "--root", "." };
+    _ = try run(allocator, &env, .index, &args, &out.writer, io, tmp.dir, null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"failed_files\":0") != null);
+}
+
+test "index counts failed transcripts and propagates cancellation and allocation failure" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = "invalid.jsonl.zst";
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "not a zstd frame" });
+    var idx = SessionIndexContext{};
+    defer idx.deinit(allocator);
+    var stats = IndexStats{ .root = &.{} };
+    try stats.indexFile(io, tmp.dir, allocator, &idx, path, .{}, .{}, false);
+    try std.testing.expectEqual(1, stats.failed_files);
+    try std.testing.expectEqual(0, stats.indexed);
+    try std.testing.expectEqual(0, stats.parsed);
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        stats.indexFile(io, tmp.dir, failing.allocator(), &idx, path, .{}, .{}, false),
+    );
+    var table = io.vtable.*;
+    table.dirOpenFile = struct {
+        fn cancel(
+            _: ?*anyopaque,
+            _: std.Io.Dir,
+            _: []const u8,
+            _: std.Io.Dir.OpenFileOptions,
+        ) std.Io.File.OpenError!std.Io.File {
+            return error.Canceled;
+        }
+    }.cancel;
+    const canceled = std.Io{ .userdata = io.userdata, .vtable = &table };
+    try std.testing.expectError(
+        error.Canceled,
+        stats.indexFile(canceled, tmp.dir, allocator, &idx, path, .{}, .{}, false),
+    );
+    try std.testing.expectEqual(1, stats.failed_files);
+    const stray = "stray.jsonl";
+    try tmp.dir.writeFile(io, .{ .sub_path = stray, .data = "{\"type\":\"paused\"}\n" });
+    try stats.indexFile(io, tmp.dir, allocator, &idx, stray, .{}, .{}, false);
+    try std.testing.expectEqual(2, stats.failed_files);
 }
 
 test "multi-source index, roots-only, exclude-current, and worktree repo matching" {

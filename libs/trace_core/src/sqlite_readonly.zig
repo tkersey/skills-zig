@@ -45,6 +45,8 @@ pub const SummaryRow = struct {
 pub const SummaryReadResult = struct {
     rows: std.StringHashMapUnmanaged(SummaryRow) = .empty,
     bytes_read: usize = 0,
+    db_mtime_ns: i128,
+    wal_mtime_ns: ?i128,
 
     pub fn deinit(self: *SummaryReadResult, allocator: std.mem.Allocator) void {
         var it = self.rows.valueIterator();
@@ -57,7 +59,6 @@ pub const SummaryReadResult = struct {
 const DbHeader = struct {
     page_size: usize,
     usable_size: usize,
-    change_counter: u32,
     page_count: u32,
 };
 
@@ -68,8 +69,7 @@ const WalState = struct {
     committed_frames: usize = 0,
     effective_page_count: ?u32 = null,
     pages: std.AutoHashMapUnmanaged(u32, u64) = .empty,
-    valid: bool = false,
-    wal_size: u64 = 0,
+    header: [32]u8 = @splat(0),
 
     fn deinit(self: *WalState, allocator: std.mem.Allocator) void {
         self.pages.deinit(allocator);
@@ -94,17 +94,41 @@ const ColumnLayout = struct {
     preview: ?usize = null,
 };
 
+pub const SnapshotPaths = struct {
+    dir: std.Io.Dir,
+    db: []const u8,
+    wal: []const u8,
+
+    fn unchanged(
+        self: SnapshotPaths,
+        io: std.Io,
+        name: []const u8,
+        before: ?std.Io.File.Stat,
+    ) !bool {
+        const after = self.dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err|
+            switch (err) {
+                error.FileNotFound => return before == null,
+                else => return err,
+            };
+        const initial = before orelse return false;
+        return after.kind == .file and after.inode == initial.inode and
+            after.size == initial.size and after.mtime.nanoseconds == initial.mtime.nanoseconds;
+    }
+};
+
 const PageReader = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     db_file: std.Io.File,
     wal_file: ?std.Io.File,
-    db_size: u64,
-    header: DbHeader,
-    wal: WalState,
-    bytes_read: usize = 0,
+    db_stat: std.Io.File.Stat,
+    wal_stat: ?std.Io.File.Stat,
+    db_header: [100]u8 = undefined,
+    header: DbHeader = undefined,
+    wal: WalState = .{},
+    total_bytes: *usize,
     pages_visited: usize = 0,
-    byte_limit: ?usize = null,
+    byte_limit: ?usize,
 
     fn deinit(self: *PageReader) void {
         self.wal.deinit(self.allocator);
@@ -115,13 +139,16 @@ const PageReader = struct {
         return self.wal.effective_page_count orelse self.header.page_count;
     }
 
-    fn chargeBytes(self: *PageReader, n: usize) !void {
-        const next = std.math.add(usize, self.bytes_read, n) catch
-            return error.SqliteBoundsExceeded;
-        if (self.byte_limit) |lim| {
-            if (next > lim) return error.SqliteBoundsExceeded;
+    fn readExact(self: *const PageReader, file: std.Io.File, buf: []u8, off: u64) !void {
+        const limit = self.byte_limit orelse std.math.maxInt(usize);
+        if (buf.len > limit -| self.total_bytes.*) return error.SqliteBoundsExceeded;
+        var pos: usize = 0;
+        while (pos < buf.len) {
+            const n = try file.readPositional(self.io, &.{buf[pos..]}, off + pos);
+            if (n == 0) return error.SqliteConcurrentModification;
+            self.total_bytes.* += n;
+            pos += n;
         }
-        self.bytes_read = next;
     }
 
     fn readPage(self: *PageReader, page_no: u32, out: []u8) !void {
@@ -131,20 +158,43 @@ const PageReader = struct {
         if (self.pages_visited >= max_pages_visited) return error.SqliteBoundsExceeded;
         if (out.len < self.header.page_size) return error.InvalidSqliteData;
         const buf = out[0..self.header.page_size];
-        try self.chargeBytes(buf.len);
         self.pages_visited += 1;
-        if (self.wal.valid) {
-            if (self.wal.pages.get(page_no)) |wal_off| {
-                const f = self.wal_file orelse return error.InvalidSqliteData;
-                const n = try f.readPositionalAll(self.io, buf, wal_off);
-                if (n != buf.len) return error.InvalidSqliteData;
-                return;
-            }
+        if (self.wal.pages.get(page_no)) |wal_off| {
+            const f = self.wal_file orelse return error.InvalidSqliteData;
+            return self.readExact(f, buf, wal_off);
         }
         const offset = @as(u64, page_no - 1) * @as(u64, self.header.page_size);
-        if (offset + buf.len > self.db_size) return error.InvalidSqliteData;
-        const n = try self.db_file.readPositionalAll(self.io, buf, offset);
-        if (n != buf.len) return error.InvalidSqliteData;
+        if (offset + buf.len > self.db_stat.size) return error.InvalidSqliteData;
+        try self.readExact(self.db_file, buf, offset);
+    }
+
+    fn readHeaders(self: *PageReader) !void {
+        try self.readExact(self.db_file, &self.db_header, 0);
+        self.header = try parseDbHeader(&self.db_header, self.db_stat.size);
+        const wf = self.wal_file orelse return;
+        try loadWalState(self, wf, self.wal_stat.?.size);
+        if (self.wal.pages.get(1)) |offset| {
+            var header: [100]u8 = undefined;
+            try self.readExact(wf, &header, offset);
+            const overlay = try parseDbHeader(&header, self.db_stat.size);
+            if (overlay.page_size != self.header.page_size) return error.InvalidSqliteHeader;
+            self.header = overlay;
+        }
+    }
+
+    fn snapshotUnchanged(self: *const PageReader, paths: SnapshotPaths) !bool {
+        var hdr: [100]u8 = undefined;
+        try self.readExact(self.db_file, &hdr, 0);
+        if (!std.mem.eql(u8, &hdr, &self.db_header)) return false;
+        if (self.wal_file) |wf| {
+            if (self.wal_stat.?.size >= self.wal.header.len) {
+                var wh: [32]u8 = undefined;
+                try self.readExact(wf, &wh, 0);
+                if (!std.mem.eql(u8, &wh, &self.wal.header)) return false;
+            }
+        }
+        return try paths.unchanged(self.io, paths.db, self.db_stat) and
+            try paths.unchanged(self.io, paths.wal, self.wal_stat);
     }
 };
 
@@ -155,99 +205,68 @@ pub fn readConversationSummaries(
     wal_file: ?std.Io.File,
     byte_limit: ?usize,
 ) !SummaryReadResult {
+    var db_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const db_path = db_buf[0..try db_file.realPath(io, &db_buf)];
+    var wal_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const wal_path = if (wal_file) |wf|
+        wal_buf[0..try wf.realPath(io, &wal_buf)]
+    else
+        try std.fmt.bufPrint(&wal_buf, "{s}-wal", .{db_path});
+    const paths = SnapshotPaths{ .dir = .cwd(), .db = db_path, .wal = wal_path };
     var total_bytes: usize = 0;
-    var attempt: usize = 0;
-    while (attempt < max_retries) : (attempt += 1) {
-        const rem = if (byte_limit) |lim| lim -| total_bytes else null;
-        var one = readSummariesOnce(io, allocator, db_file, wal_file, rem) catch |err| {
-            if (err == error.SqliteConcurrentModification and attempt + 1 < max_retries) {
-                continue;
-            }
-            return err;
+    for (0..max_retries) |_| {
+        return readSummariesOnce(
+            io,
+            allocator,
+            db_file,
+            wal_file,
+            byte_limit,
+            &total_bytes,
+            paths,
+        ) catch |err| switch (err) {
+            error.SqliteConcurrentModification => continue,
+            else => return err,
         };
-        total_bytes = std.math.add(usize, total_bytes, one.bytes_read) catch
-            return error.SqliteBoundsExceeded;
-        one.bytes_read = total_bytes;
-        return one;
     }
     return error.SqliteConcurrentModification;
 }
 
-fn readSummariesOnce(
+pub fn readSummariesOnce(
     io: std.Io,
     allocator: std.mem.Allocator,
     db_file: std.Io.File,
     wal_file: ?std.Io.File,
     byte_limit: ?usize,
+    total_bytes: *usize,
+    paths: SnapshotPaths,
 ) !SummaryReadResult {
     const db_stat = try db_file.stat(io);
     if (db_stat.kind != .file or db_stat.size < 100) return error.InvalidSqliteHeader;
-    var hdr_buf: [100]u8 = undefined;
-    if (try db_file.readPositionalAll(io, &hdr_buf, 0) != 100) return error.InvalidSqliteHeader;
-    var header = try parseDbHeader(&hdr_buf, db_stat.size);
-    var wal = WalState{};
-    errdefer wal.deinit(allocator);
-    var wal_bytes: usize = 0;
-    if (wal_file) |wf| {
-        wal_bytes = try loadWalState(io, allocator, wf, header.page_size, byte_limit, &wal);
-        if (wal.valid) {
-            if (wal.pages.get(1)) |p1_off| {
-                if (try wf.readPositionalAll(io, &hdr_buf, p1_off) != 100) {
-                    return error.InvalidSqliteHeader;
-                }
-                header = try parseDbHeader(&hdr_buf, db_stat.size);
-            }
-        }
-    }
     var pr = PageReader{
         .io = io,
         .allocator = allocator,
         .db_file = db_file,
         .wal_file = wal_file,
-        .db_size = db_stat.size,
-        .header = header,
-        .wal = wal,
+        .db_stat = db_stat,
+        .wal_stat = if (wal_file) |wf| try wf.stat(io) else null,
         .byte_limit = byte_limit,
+        .total_bytes = total_bytes,
     };
     defer pr.deinit();
-    try pr.chargeBytes(100 +| wal_bytes);
+    try pr.readHeaders();
     var meta = (try findTableMeta(&pr, "conversation_summaries")) orelse
         return error.SqliteSchemaUnsupported;
     defer meta.deinit(allocator);
     const layout = try parseSummaryColumns(meta.sql);
-    var out = SummaryReadResult{};
+    var out = SummaryReadResult{
+        .db_mtime_ns = db_stat.mtime.nanoseconds,
+        .wal_mtime_ns = if (pr.wal_stat) |st| st.mtime.nanoseconds else null,
+    };
     errdefer out.deinit(allocator);
     try scanSummaryTable(&pr, meta.root_page, layout, &out.rows);
-    if (!try snapshotUnchanged(io, db_file, wal_file, &pr)) {
-        return error.SqliteConcurrentModification;
-    }
-    out.bytes_read = pr.bytes_read;
+    if (!try pr.snapshotUnchanged(paths)) return error.SqliteConcurrentModification;
+    out.bytes_read = total_bytes.*;
     return out;
-}
-
-fn snapshotUnchanged(
-    io: std.Io,
-    db_file: std.Io.File,
-    wal_file: ?std.Io.File,
-    pr: *const PageReader,
-) !bool {
-    const st = try db_file.stat(io);
-    if (st.size != pr.db_size) return false;
-    var hdr: [100]u8 = undefined;
-    if (try db_file.readPositionalAll(io, &hdr, 0) != 100) return false;
-    const cc = readU32Be(hdr[24..28]);
-    if (pr.wal.valid) {
-        const wf = wal_file orelse return false;
-        const wst = try wf.stat(io);
-        if (wst.size != pr.wal.wal_size) return false;
-        var wh: [32]u8 = undefined;
-        if (try wf.readPositionalAll(io, &wh, 0) != 32) return false;
-        if (readU32Be(wh[16..20]) != pr.wal.salt1 or readU32Be(wh[20..24]) != pr.wal.salt2) {
-            return false;
-        }
-        return true;
-    }
-    return cc == pr.header.change_counter;
 }
 
 fn parseDbHeader(buf: *const [100]u8, file_size: u64) Error!DbHeader {
@@ -272,54 +291,43 @@ fn parseDbHeader(buf: *const [100]u8, file_size: u64) Error!DbHeader {
     return .{
         .page_size = page_size,
         .usable_size = page_size - reserved,
-        .change_counter = readU32Be(buf[24..28]),
         .page_count = page_count,
     };
 }
 
-fn loadWalState(
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    wal_file: std.Io.File,
-    page_size: usize,
-    byte_limit: ?usize,
-    out: *WalState,
-) !usize {
-    const st = try wal_file.stat(io);
-    if (st.kind != .file or st.size < 32) return 0;
-    out.wal_size = st.size;
-    var wh: [32]u8 = undefined;
-    if (try wal_file.readPositionalAll(io, &wh, 0) != 32) return 0;
+fn loadWalState(pr: *PageReader, wal_file: std.Io.File, wal_size: u64) !void {
+    const out = &pr.wal;
+    const wh = &out.header;
+    if (wal_size < wh.len) return;
+    try pr.readExact(wal_file, wh, 0);
     const magic = readU32Be(wh[0..4]);
     const endian: std.builtin.Endian = switch (magic) {
         wal_magic_le => .little,
         wal_magic_be => .big,
-        else => return 0,
+        else => return,
     };
-    if (readU32Be(wh[4..8]) != wal_format_version) return 0;
-    if (readU32Be(wh[8..12]) != page_size) return 0;
+    if (readU32Be(wh[4..8]) != wal_format_version) return;
+    if (readU32Be(wh[8..12]) != pr.header.page_size) return;
     var s0: u32 = 0;
     var s1: u32 = 0;
     walChecksum(endian, &s0, &s1, wh[0..24]);
-    if (s0 != readU32Be(wh[24..28]) or s1 != readU32Be(wh[28..32])) return 0;
+    if (s0 != readU32Be(wh[24..28]) or s1 != readU32Be(wh[28..32])) return;
     out.endian = endian;
     out.salt1 = readU32Be(wh[16..20]);
     out.salt2 = readU32Be(wh[20..24]);
-    out.valid = true;
-    return try walkWalFrames(io, allocator, wal_file, st.size, page_size, byte_limit, s0, s1, out);
+    try walkWalFrames(pr, wal_file, wal_size, s0, s1);
 }
 
 fn walkWalFrames(
-    io: std.Io,
-    allocator: std.mem.Allocator,
+    pr: *PageReader,
     wal_file: std.Io.File,
     wal_size: u64,
-    page_size: usize,
-    byte_limit: ?usize,
     init_s0: u32,
     init_s1: u32,
-    out: *WalState,
-) !usize {
+) !void {
+    const allocator = pr.allocator;
+    const page_size = pr.header.page_size;
+    const out = &pr.wal;
     const Pending = struct { page_no: u32, off: u64 };
     var pending: std.ArrayList(Pending) = .empty;
     defer pending.deinit(allocator);
@@ -328,20 +336,14 @@ fn walkWalFrames(
     defer allocator.free(page_buf);
     var s0 = init_s0;
     var s1 = init_s1;
-    var total_read: usize = 32;
     var frame_idx: usize = 0;
     while (frame_idx < max_wal_frames) : (frame_idx += 1) {
         const off = 32 + @as(u64, frame_idx) * frame_bytes;
         if (off + frame_bytes > wal_size) break;
-        const step_bytes = 24 + page_size;
-        if (byte_limit) |lim| {
-            if (total_read +| step_bytes > lim) return error.SqliteBoundsExceeded;
-        }
         var fh: [24]u8 = undefined;
-        if (try wal_file.readPositionalAll(io, &fh, off) != 24) break;
+        try pr.readExact(wal_file, &fh, off);
         if (readU32Be(fh[8..12]) != out.salt1 or readU32Be(fh[12..16]) != out.salt2) break;
-        if (try wal_file.readPositionalAll(io, page_buf, off + 24) != page_size) break;
-        total_read += step_bytes;
+        try pr.readExact(wal_file, page_buf, off + 24);
         var next_s0 = s0;
         var next_s1 = s1;
         walChecksum(out.endian, &next_s0, &next_s1, fh[0..8]);
@@ -360,7 +362,6 @@ fn walkWalFrames(
             out.committed_frames = frame_idx + 1;
         }
     }
-    return total_read;
 }
 
 fn walChecksum(endian: std.builtin.Endian, s0: *u32, s1: *u32, data: []const u8) void {
@@ -577,19 +578,36 @@ fn decodeSummaryRow(
             preview_slice = vals[idx].text;
         }
     }
-    var row = SummaryRow{
-        .conversation_id = try allocator.dupe(u8, cid),
-        .workspace_uris = try allocator.dupe(u8, ws),
-        .title = if (title_slice) |t| try allocator.dupe(u8, t) else null,
-        .preview = if (preview_slice) |p| try allocator.dupe(u8, p) else null,
-    };
-    errdefer row.deinit(allocator);
-    const gop = try rows.getOrPut(allocator, row.conversation_id);
+    try storeSummaryRow(allocator, rows, cid, ws, title_slice, preview_slice);
+}
+
+fn storeSummaryRow(
+    allocator: std.mem.Allocator,
+    rows: *std.StringHashMapUnmanaged(SummaryRow),
+    cid: []const u8,
+    ws: []const u8,
+    title_slice: ?[]const u8,
+    preview_slice: ?[]const u8,
+) !void {
+    const conversation_id = try allocator.dupe(u8, cid);
+    errdefer allocator.free(conversation_id);
+    const workspace_uris = try allocator.dupe(u8, ws);
+    errdefer allocator.free(workspace_uris);
+    const title = if (title_slice) |t| try allocator.dupe(u8, t) else null;
+    errdefer if (title) |t| allocator.free(t);
+    const preview = if (preview_slice) |p| try allocator.dupe(u8, p) else null;
+    errdefer if (preview) |p| allocator.free(p);
+    const gop = try rows.getOrPut(allocator, conversation_id);
     if (gop.found_existing) {
         gop.value_ptr.deinit(allocator);
-        gop.key_ptr.* = row.conversation_id;
+        gop.key_ptr.* = conversation_id;
     }
-    gop.value_ptr.* = row;
+    gop.value_ptr.* = .{
+        .conversation_id = conversation_id,
+        .workspace_uris = workspace_uris,
+        .title = title,
+        .preview = preview,
+    };
 }
 
 fn pushInteriorChildren(
@@ -823,7 +841,11 @@ const SqlIdent = struct { name: []const u8, quoted: bool };
 
 fn parseFirstSqlIdent(s: []const u8) ?SqlIdent {
     var i: usize = 0;
-    while (i < s.len and std.ascii.isWhitespace(s[i])) : (i += 1) {}
+    while (i < s.len) : (i += 1) {
+        if (std.ascii.isWhitespace(s[i])) continue;
+        if (s[i] != '-' and s[i] != '/') break;
+        if (!skipSqlQuotedOrComment(s, &i)) break;
+    }
     if (i >= s.len) return null;
     const c = s[i];
     if (c == '`' or c == '"' or c == '\'' or c == '[') {
@@ -1072,6 +1094,19 @@ fn appendWalFrame(
     try wal.appendSlice(allocator, page);
 }
 
+test "parseSummaryColumns counts commented columns and skips commented constraints" {
+    const sql =
+        "CREATE TABLE conversation_summaries (" ++
+        "/* unrelated, ) */ extra int, -- ignoring (,)\n [conversation_id] text, " ++
+        "/* a */ -- b\n/* c */ title text, /* d */ preview text, " ++
+        "-- e\n workspace_uris text, /* f */ PRIMARY KEY (conversation_id))";
+    const cols = try parseSummaryColumns(sql);
+    try std.testing.expectEqual(1, cols.conversation_id);
+    try std.testing.expectEqual(2, cols.title.?);
+    try std.testing.expectEqual(3, cols.preview.?);
+    try std.testing.expectEqual(4, cols.workspace_uris);
+}
+
 test "parseSummaryColumns handles quoted identifiers and table constraints" {
     const sql =
         "CREATE TABLE `conversation_summaries` (" ++
@@ -1137,14 +1172,15 @@ fn buildWalTestFixture(
     try writeLeafPage(allocator, &wal_page2, 0, &.{ rec1, rec2 });
     var wal_uncommitted: [ps]u8 = @splat(0);
     try writeLeafPage(allocator, &wal_uncommitted, 0, &.{ rec1, rec2, rec3 });
-    try writeTestWalFile(io, dir, allocator, ps, &wal_page2, &wal_uncommitted);
+    std.mem.writeInt(u32, db_bytes[24..28], 2, .big);
+    try writeTestWalFile(io, dir, allocator, db_bytes[0..ps], &wal_page2, &wal_uncommitted);
 }
 
 fn writeTestWalFile(
     io: std.Io,
     dir: std.Io.Dir,
     allocator: std.mem.Allocator,
-    ps: usize,
+    committed_p1: []const u8,
     committed_p2: []const u8,
     uncommitted_p2: []const u8,
 ) !void {
@@ -1153,7 +1189,7 @@ fn writeTestWalFile(
     var wh: [32]u8 = @splat(0);
     std.mem.writeInt(u32, wh[0..4], wal_magic_le, .big);
     std.mem.writeInt(u32, wh[4..8], wal_format_version, .big);
-    std.mem.writeInt(u32, wh[8..12], @intCast(ps), .big);
+    std.mem.writeInt(u32, wh[8..12], @intCast(committed_p1.len), .big);
     std.mem.writeInt(u32, wh[16..20], 0x12345678, .big);
     std.mem.writeInt(u32, wh[20..24], 0x9abcdef0, .big);
     var s0: u32 = 0;
@@ -1162,6 +1198,7 @@ fn writeTestWalFile(
     std.mem.writeInt(u32, wh[24..28], s0, .big);
     std.mem.writeInt(u32, wh[28..32], s1, .big);
     try wal_bytes.appendSlice(allocator, &wh);
+    try appendWalFrame(allocator, &wal_bytes, 1, 0, 0x12345678, 0x9abcdef0, &s0, &s1, committed_p1);
     try appendWalFrame(allocator, &wal_bytes, 2, 2, 0x12345678, 0x9abcdef0, &s0, &s1, committed_p2);
     try appendWalFrame(
         allocator,
@@ -1204,6 +1241,92 @@ test "readConversationSummaries overlays committed WAL frames and ignores uncomm
     );
     try std.testing.expectEqualStrings("Committed WAL Title", res.rows.get(id2).?.title.?);
     try std.testing.expect(res.rows.get(id3) == null);
+    const bytes = 3 * 100 + 2 * 32 + 3 * (4096 + 24) + 2 * 4096;
+    try std.testing.expectEqual(bytes, res.bytes_read);
+    try std.testing.expectError(
+        error.SqliteBoundsExceeded,
+        readConversationSummaries(io, allocator, dbf, walf, bytes - 1),
+    );
+    try @import("test_support").checkAllAllocationFailures(
+        allocator,
+        readWalForAllocationProbe,
+        .{ dbf, walf, bytes },
+    );
+}
+
+fn readWalForAllocationProbe(
+    allocator: std.mem.Allocator,
+    db: std.Io.File,
+    wal: std.Io.File,
+    limit: usize,
+) !void {
+    var res = try readConversationSummaries(std.testing.io, allocator, db, wal, limit);
+    defer res.deinit(allocator);
+    try std.testing.expectEqual(limit, res.bytes_read);
+}
+
+test "readConversationSummaries shares one budget when a WAL appears after opening" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "11111111-1111-4111-8111-111111111111";
+    try writeTestSummaryDb(io, tmp.dir, allocator, "test.db", id, "[]", null, null);
+    const db = try tmp.dir.openFile(io, "test.db", .{});
+    defer db.close(io);
+    const bytes = 2 * 100 + 2 * 4096;
+    var initial = try readConversationSummaries(io, allocator, db, null, bytes);
+    defer initial.deinit(allocator);
+    try std.testing.expectEqual(bytes, initial.bytes_read);
+    try tmp.dir.writeFile(io, .{ .sub_path = "test.db-wal", .data = "" });
+    try std.testing.expectError(
+        error.SqliteBoundsExceeded,
+        readConversationSummaries(io, allocator, db, null, bytes),
+    );
+    try std.testing.expectError(
+        error.SqliteConcurrentModification,
+        readConversationSummaries(io, allocator, db, null, max_retries * bytes),
+    );
+}
+
+test "readConversationSummaries compares original DB header, mtime and empty WAL size" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = SnapshotPaths{ .dir = tmp.dir, .db = "test.db", .wal = "test.db-wal" };
+    const id = "11111111-1111-4111-8111-111111111111";
+    try writeTestSummaryDb(io, tmp.dir, allocator, paths.db, id, "[]", null, null);
+    try tmp.dir.writeFile(io, .{ .sub_path = paths.wal, .data = "" });
+    const db = try tmp.dir.openFile(io, paths.db, .{});
+    defer db.close(io);
+    const wal = try tmp.dir.openFile(io, paths.wal, .{});
+    defer wal.close(io);
+    var total: usize = 0;
+    var pr = PageReader{
+        .io = io,
+        .allocator = allocator,
+        .db_file = db,
+        .wal_file = wal,
+        .db_stat = try db.stat(io),
+        .wal_stat = try wal.stat(io),
+        .total_bytes = &total,
+        .byte_limit = 600,
+    };
+    defer pr.deinit();
+    try pr.readHeaders();
+    try std.testing.expect(try pr.snapshotUnchanged(paths));
+    for ([_]usize{ 24, 92 }) |offset| {
+        pr.db_header[offset] ^= 1;
+        try std.testing.expect(!try pr.snapshotUnchanged(paths));
+        pr.db_header[offset] ^= 1;
+    }
+    pr.db_stat.mtime.nanoseconds -= 1;
+    try std.testing.expect(!try pr.snapshotUnchanged(paths));
+    pr.db_stat.mtime.nanoseconds += 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = paths.wal, .data = "growing" });
+    try std.testing.expect(!try pr.snapshotUnchanged(paths));
+    try std.testing.expectEqual(600, total);
 }
 
 test "readConversationSummaries traverses interior B-tree pages and overflow chains" {

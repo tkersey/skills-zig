@@ -2687,7 +2687,7 @@ pub fn familyPathsAllocWithPrefix(
         selected,
         discovery,
         prefetched,
-        null,
+        discovery.summary_cache,
     )) orelse return null;
     defer identity.deinit(allocator);
     bindSelectedAncestry(discovery, selected_id, &identity);

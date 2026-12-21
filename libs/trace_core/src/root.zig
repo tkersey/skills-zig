@@ -102,6 +102,7 @@ pub const TraceParseOptions = struct {
     antigravity_summary_cache: ?*antigravity_discovery.SummaryDbCache = null,
     antigravity_ancestor_opened: ?*usize = null,
     antigravity_edge_repo_filter: ?[]const u8 = null,
+    antigravity_edge_repo_matcher: ?*const git_repo.RepoMatcher = null,
     admission: ?*const Admission = null,
 };
 
@@ -211,6 +212,7 @@ pub const SessionRecord = struct {
     artifact_paths: std.ArrayList([]u8) = .empty,
     workspace_paths_json: ?[]u8 = null,
     artifact_paths_json: ?[]u8 = null,
+    has_non_linear_branches: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, path: []const u8) !SessionRecord {
         return .{ .path = try allocator.dupe(u8, path) };
@@ -290,11 +292,12 @@ fn recordCodexUserMessage(
     allocator: std.mem.Allocator,
     session: *SessionRecord,
     obj: std.json.ObjectMap,
-) !void {
+) !bool {
     const text = try messageTextAlloc(allocator, obj);
     defer allocator.free(text);
-    if (isCodexInjectedUserText(text)) return;
+    if (isCodexInjectedUserText(text)) return false;
     try recordPromptExcerpt(allocator, session, text);
+    return true;
 }
 
 pub fn utf8PrefixBounded(text: []const u8, max_bytes: usize) []const u8 {
@@ -349,6 +352,7 @@ pub const TurnRecord = struct {
     aborted_reason: ?[]u8 = null,
     spawned_worker_count: i64 = 0,
     origin: ?[]u8 = null,
+    is_active_branch: ?bool = true,
     session_metadata_borrowed: bool = false,
 
     pub fn deinit(self: *TurnRecord, allocator: std.mem.Allocator) void {
@@ -411,6 +415,11 @@ pub const ToolLifecycleRecord = struct {
     finalized_line: ?i64 = null,
     batch_start: ?*BatchStart = null,
     cwd_borrowed: bool = false,
+    failed_part_seen: bool = false,
+
+    pub fn hasFailedOutputPart(self: *const ToolLifecycleRecord) bool {
+        return self.patch_success == false or self.failed_part_seen;
+    }
 
     pub fn deinit(self: *ToolLifecycleRecord, allocator: std.mem.Allocator) void {
         freeOpt(allocator, self.session_id);
@@ -1714,6 +1723,12 @@ const PiTurnState = struct {
 const PiEntryContext = struct {
     turn_index: ?usize = null,
     settings_index: ?usize = null,
+    entry_index: ?usize = null,
+};
+
+const PiEntry = struct {
+    parent: ?usize,
+    turn_index: ?usize,
 };
 
 const PiSettings = struct {
@@ -1733,6 +1748,7 @@ const PiParser = struct {
     header_seen: bool = false,
     version: i64 = 1,
     entry_contexts: std.StringHashMapUnmanaged(PiEntryContext) = .empty,
+    entries: std.ArrayList(PiEntry) = .empty,
     turn_states: std.ArrayList(PiTurnState) = .empty,
     previous_context: PiEntryContext = .{},
     settings: std.ArrayList(PiSettings) = .empty,
@@ -1759,6 +1775,7 @@ const PiParser = struct {
         var keys = self.entry_contexts.keyIterator();
         while (keys.next()) |key| self.allocator.free(key.*);
         self.entry_contexts.deinit(self.allocator);
+        self.entries.deinit(self.allocator);
         self.turn_states.deinit(self.allocator);
         self.tool_lookup.deinit(self.allocator);
         self.settings.deinit(self.allocator);
@@ -1839,7 +1856,15 @@ const PiParser = struct {
         context.settings_index = self.settings.items.len - 1;
     }
 
-    fn rememberEntry(self: *PiParser, record: ParsedRecord, context: PiEntryContext) !void {
+    fn rememberEntry(self: *PiParser, record: ParsedRecord, inherited: PiEntryContext) !void {
+        var context = inherited;
+        if (self.version >= 2) {
+            context.entry_index = self.entries.items.len;
+            try self.entries.append(self.allocator, .{
+                .parent = inherited.entry_index,
+                .turn_index = inherited.turn_index,
+            });
+        }
         self.previous_context = context;
         const id = stringField(record.root, "id") orelse return;
         if (self.entry_contexts.getPtr(id)) |existing| {
@@ -2208,7 +2233,25 @@ const PiParser = struct {
         try self.trace.occurrences.append(self.allocator, occurrence);
     }
 
+    fn markActiveBranch(self: *PiParser) void {
+        if (self.version < 2) return;
+        for (self.trace.turns.items) |*turn| turn.is_active_branch = false;
+        var cursor = self.previous_context.entry_index;
+        var remaining = self.entries.items.len;
+        while (cursor) |index| {
+            const entry = self.entries.items[index];
+            if (!self.summary) {
+                if (entry.turn_index) |turn| self.trace.turns.items[turn].is_active_branch = true;
+            }
+            std.debug.assert(entry.parent == null or entry.parent.? < index);
+            cursor = entry.parent;
+            remaining -= 1;
+        }
+        self.trace.session.has_non_linear_branches = remaining != 0;
+    }
+
     fn finish(self: *PiParser, io: std.Io, source_mtime_ns: i128) !void {
+        self.markActiveBranch();
         const as_of_ns = self.options.as_of_ns orelse nowRealtimeNs(io);
         const age_secs = @divTrunc(as_of_ns - source_mtime_ns, std.time.ns_per_s);
         const fresh = age_secs <= self.options.ongoing_threshold_secs;
@@ -2546,31 +2589,23 @@ const TraceParser = struct {
             thread_name_updated,
         };
         const kind = std.meta.stringToEnum(Kind, event_type) orelse {
-            if (std.mem.endsWith(u8, event_type, "_end")) {
-                const idx = try self.ensure(record, stringField(payload, "turn_id"));
-                try finalizeToolEvent(
-                    self.allocator,
-                    self.trace,
-                    &self.tool_lookup,
-                    idx,
-                    payload,
-                    event_type,
-                    record.timestamp,
-                    record.line_number,
-                    self.options,
-                );
+            if (std.mem.endsWith(u8, event_type, "_end") or
+                std.mem.eql(u8, event_type, "patch_apply_begin"))
+            {
+                try applyToolEvent(self, record, payload, event_type);
             }
             return;
         };
         switch (kind) {
             .task_started => try self.start(record, payload),
             .user_message, .agent_message => {
-                const idx = try self.ensure(record, stringField(payload, "turn_id"));
                 const msg = stringField(payload, "message") orelse
                     stringField(payload, "text") orelse "";
-                if (kind == .user_message and !isCodexInjectedUserText(msg)) {
+                if (kind == .user_message) {
+                    if (isCodexInjectedUserText(msg)) return;
                     try recordPromptExcerpt(self.allocator, &self.trace.session, msg);
                 }
+                const idx = try self.ensure(record, stringField(payload, "turn_id"));
                 if (!self.options.include_message_bodies) return;
                 const turn = &self.trace.turns.items[idx];
                 if (kind == .user_message) {
@@ -2731,6 +2766,8 @@ const TraceParser = struct {
         const role = stringField(record.root, "role") orelse "";
         const is_user = std.mem.eql(u8, role, "user");
         if (!is_user and !std.mem.eql(u8, role, "assistant")) return;
+        if (is_user and
+            !try recordCodexUserMessage(self.allocator, &self.trace.session, record.root)) return;
         const idx = if (is_user)
             try startSyntheticTurn(
                 self.allocator,
@@ -2743,7 +2780,6 @@ const TraceParser = struct {
         else
             try self.ensure(record, null);
         const turn = &self.trace.turns.items[idx];
-        if (is_user) try recordCodexUserMessage(self.allocator, &self.trace.session, record.root);
         if (self.options.include_message_bodies) {
             const text = try messageTextAlloc(self.allocator, record.root);
             defer self.allocator.free(text);
@@ -2990,7 +3026,7 @@ const SummaryParser = struct {
         try applySessionTimestamp(self.allocator, &self.trace.session, record.timestamp);
         const entry_type = record.root_type orelse {
             if (std.mem.eql(u8, stringField(record.root, "role") orelse "", "user")) {
-                try recordCodexUserMessage(self.allocator, &self.trace.session, record.root);
+                _ = try recordCodexUserMessage(self.allocator, &self.trace.session, record.root);
             }
             return;
         };
@@ -2999,7 +3035,7 @@ const SummaryParser = struct {
             if (std.mem.eql(u8, stringField(payload, "type") orelse "", "message") and
                 std.mem.eql(u8, stringField(payload, "role") orelse "", "user"))
             {
-                try recordCodexUserMessage(self.allocator, &self.trace.session, payload);
+                _ = try recordCodexUserMessage(self.allocator, &self.trace.session, payload);
             }
             return;
         }
@@ -4383,7 +4419,9 @@ fn applyResponseItem(
     const payload_type = stringField(payload, "type") orelse return;
     const is_message = std.mem.eql(u8, payload_type, "message");
     const role = stringField(payload, "role") orelse "";
-    const idx = if (is_message and std.mem.eql(u8, role, "user") and !saw_task_started)
+    const is_user = is_message and std.mem.eql(u8, role, "user");
+    if (is_user and !try recordCodexUserMessage(allocator, &trace.session, payload)) return;
+    const idx = if (is_user and !saw_task_started)
         try startSyntheticTurn(
             allocator,
             trace,
@@ -4403,9 +4441,6 @@ fn applyResponseItem(
             stringField(payload, "turn_id"),
         );
     if (is_message) {
-        if (std.mem.eql(u8, role, "user")) {
-            try recordCodexUserMessage(allocator, &trace.session, payload);
-        }
         if (options.include_message_bodies) {
             try applyResponseMessage(
                 allocator,
@@ -4904,8 +4939,10 @@ fn declareTool(
     const call_id = stringField(payload, "call_id") orelse stringField(payload, "id") orelse return;
     if (lookup.find(trace, call_id)) |_| return;
     if (trace.omitted_tool_call_ids.contains(call_id)) return;
-    const name = stringField(payload, "name") orelse
-        stringField(payload, "tool_name") orelse "unknown";
+    const name = if (std.mem.eql(u8, stringField(payload, "type") orelse "", "patch_apply_begin"))
+        "apply_patch"
+    else
+        stringField(payload, "name") orelse stringField(payload, "tool_name") orelse "unknown";
     var record = try initToolRecord(allocator, trace, turn_idx, call_id);
     var record_owned = true;
     errdefer if (record_owned) record.deinit(allocator);
@@ -4913,7 +4950,13 @@ fn declareTool(
     record.kind = kindFromName(name);
     record.tool_name = try allocator.dupe(u8, name);
     record.namespace = try namespaceFromName(allocator, name);
-    record.arguments_json = try dupOpt(allocator, stringField(payload, "arguments"));
+    if (payload.get("arguments")) |args| {
+        record.arguments_json = switch (args) {
+            .string => |text| try allocator.dupe(u8, text),
+            .object => try stringifyJsonValue(allocator, args),
+            else => null,
+        };
+    }
     record.input_text = try dupOpt(allocator, stringField(payload, "input"));
     record.lifecycle_status = .declared;
     record.declared_line = @intCast(line_number);
@@ -4943,27 +4986,41 @@ fn initToolRecord(
     return record;
 }
 
-fn finalizeToolEvent(
-    allocator: std.mem.Allocator,
-    trace: *CanonicalSessionTrace,
-    lookup: *ToolLookup,
-    turn_idx: usize,
+fn applyToolEvent(
+    parser: *TraceParser,
+    record: ParsedRecord,
     payload: std.json.ObjectMap,
     event_type: []const u8,
-    timestamp: ?[]const u8,
-    line_number: usize,
-    options: TraceParseOptions,
 ) !void {
+    const turn_idx = try parser.ensure(record, stringField(payload, "turn_id"));
+    if (std.mem.eql(u8, event_type, "patch_apply_begin")) {
+        const id = stringField(payload, "call_id") orelse stringField(payload, "id") orelse return;
+        try declareTool(
+            parser.allocator,
+            parser.trace,
+            &parser.tool_lookup,
+            turn_idx,
+            payload,
+            record.timestamp,
+            record.line_number,
+            parser.options.max_tools,
+        );
+        const index = parser.tool_lookup.find(parser.trace, id) orelse return;
+        const rec = &parser.trace.tools.items[index];
+        rec.kind = .patch_apply;
+        if (payload.get("changes")) |changes| try applyPatchChanges(parser.allocator, rec, changes);
+        return;
+    }
     try finalizeToolOutput(
-        allocator,
-        trace,
-        lookup,
+        parser.allocator,
+        parser.trace,
+        &parser.tool_lookup,
         turn_idx,
         payload,
         event_type,
-        timestamp,
-        line_number,
-        options,
+        record.timestamp,
+        record.line_number,
+        parser.options,
     );
 }
 
@@ -5056,18 +5113,7 @@ fn applyToolOutput(
         if (stringField(inv, "tool")) |v| try replaceOpt(allocator, &rec.mcp_tool, v);
     }
     if (boolField(payload, "success")) |v| rec.patch_success = v;
-    if (payload.get("changes")) |changes| {
-        const json = try stringifyJsonValue(allocator, changes);
-        defer allocator.free(json);
-        try replaceOpt(allocator, &rec.patch_changes_json, json);
-        if (changes == .object) {
-            var it = changes.object.iterator();
-            while (it.next()) |kv| {
-                try appendUniquePath(allocator, &rec.touched_paths, kv.key_ptr.*);
-            }
-            if (rec.file_op == null and rec.touched_paths.items.len > 0) rec.file_op = .edit;
-        }
-    }
+    if (payload.get("changes")) |changes| try applyPatchChanges(allocator, rec, changes);
     if (stringField(payload, "query")) |v| try replaceOpt(allocator, &rec.web_query, v);
     if (objectField(payload, "action")) |action| {
         if (stringField(action, "url")) |v| try replaceOpt(allocator, &rec.web_url, v);
@@ -5093,6 +5139,7 @@ const ReportedProcessResult = struct {
     chunk_id: ?[]const u8,
     wall_time_seconds: f64,
     output: []const u8,
+    is_error: ?bool,
 };
 
 fn applyToolOutputText(
@@ -5116,7 +5163,7 @@ fn applyToolOutputText(
         if (decode_processes) {
             const pointer = try allocator.print("/{s}", .{field});
             defer allocator.free(pointer);
-            try appendToolOutputPart(allocator, rec, source, pointer, value.string, true);
+            try appendToolOutputPart(allocator, rec, source, pointer, value.string, true, null);
         }
         return;
     }
@@ -5135,7 +5182,15 @@ fn applyToolOutputText(
         if (source.include_parts) {
             const pointer = try allocator.print("/{s}/{d}/text", .{ field, index });
             defer allocator.free(pointer);
-            try appendToolOutputPart(allocator, rec, source, pointer, text, decode_processes);
+            try appendToolOutputPart(
+                allocator,
+                rec,
+                source,
+                pointer,
+                text,
+                decode_processes,
+                object,
+            );
         }
     }
     try replaceOpt(allocator, &rec.output_text, output.items);
@@ -5154,6 +5209,7 @@ fn appendToolOutputPart(
     pointer: []const u8,
     text: []const u8,
     decode_processes: bool,
+    block: ?std.json.ObjectMap,
 ) !void {
     // Scratch is bounded by this source text part. Returned JSON owns all bytes;
     // no parsed strings survive the current source record's lifetime.
@@ -5164,6 +5220,8 @@ fn appendToolOutputPart(
         try reportedProcessResults(temporary, text)
     else
         &.{};
+    const code = if (block) |obj| exactIntegerField(obj, "exit_code") else null;
+    const failed = if (block) |obj| boolField(obj, "is_error") else null;
     const json = try std.json.Stringify.valueAlloc(allocator, .{
         .source_event_id = source.source_event_id,
         .line_number = source.line_number,
@@ -5171,9 +5229,17 @@ fn appendToolOutputPart(
         .payload_pointer = pointer,
         .text = text,
         .process_results = results,
+        .exit_code = code,
+        .is_error = failed,
     }, .{});
     errdefer allocator.free(json);
     try rec.output_parts.append(allocator, json);
+    if ((code orelse 0) != 0 or failed == true) rec.failed_part_seen = true;
+    for (results) |result| {
+        if ((result.exit_code orelse 0) != 0 or result.is_error == true) {
+            rec.failed_part_seen = true;
+        }
+    }
 }
 
 fn reportedProcessResults(
@@ -5235,6 +5301,7 @@ fn reportedProcessResult(
         .chunk_id = stringField(object, "chunk_id"),
         .wall_time_seconds = seconds,
         .output = output,
+        .is_error = boolField(object, "is_error"),
     };
 }
 
@@ -5277,6 +5344,9 @@ test "nested process results retain independent status and source attribution" {
     var trace = try nestedOutputFixture(allocator);
     defer trace.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 6), trace.tools.items.len);
+    for (trace.tools.items, 0..) |*entry, i| {
+        try std.testing.expectEqual(i < 2, entry.hasFailedOutputPart());
+    }
     try std.testing.expectEqual(@as(i64, 6), trace.turns.items[0].tool_count);
     const tool = trace.tools.items[0];
     try std.testing.expectEqual(@as(?i64, 0), tool.exit_code);
@@ -5534,6 +5604,12 @@ fn parseExecArgsIntoRecord(
     if (stringField(obj, "cmd")) |v| try replaceOpt(allocator, &record.command_text, v);
     if (stringField(obj, "command")) |v| try replaceOpt(allocator, &record.command_text, v);
     if (stringField(obj, "cwd")) |v| try replaceOpt(allocator, &record.cwd, v);
+    if (record.kind == .patch_apply) {
+        for ([_][]const u8{ "input", "patch" }) |key| {
+            const patch = stringField(obj, key) orelse continue;
+            try extractApplyPatchPaths(allocator, record, patch);
+        }
+    }
 }
 
 const WorkerEvent = enum { collab_agent_spawn_end, sub_agent_activity };
@@ -5876,6 +5952,9 @@ test "Pi trees retain all branches and map assistant replies and tools to their 
     try std.testing.expectEqual(@as(?i64, 12), trace.session.output_tokens);
     try std.testing.expectEqual(@as(?i64, 1), trace.session.reasoning_output_tokens);
     try std.testing.expectEqual(@as(usize, 2), trace.turns.items.len);
+    try std.testing.expect(trace.session.has_non_linear_branches);
+    try std.testing.expectEqual(true, trace.turns.items[0].is_active_branch);
+    try std.testing.expectEqual(false, trace.turns.items[1].is_active_branch);
     try std.testing.expectEqualStrings("alternative answer", trace.turns.items[0].final_answer.?);
     try std.testing.expectEqualStrings("second answer", trace.turns.items[1].final_answer.?);
     try std.testing.expectEqualStrings("high", trace.turns.items[0].reasoning_effort.?);
@@ -5900,6 +5979,29 @@ test "Pi trees retain all branches and map assistant replies and tools to their 
     try std.testing.expectEqual(@as(usize, 0), trace.graph_edges.items.len);
     try std.testing.expect(trace.session.parent_session_id == null);
     try std.testing.expectEqual(@as(usize, 0), trace.warnings.items.len);
+}
+
+test "Pi sibling replies branch without creating a second user turn" {
+    const allocator = std.testing.allocator;
+    const linear =
+        \\{"type":"session","version":3,"id":"pi"}
+        \\{"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"ask"}}
+        \\{"type":"message","id":"a1","parentId":"u","message":{"role":"assistant","content":"one"}}
+        \\
+    ;
+    const sibling =
+        \\{"type":"message","id":"a2","parentId":"u","message":{"role":"assistant","content":"two"}}
+    ;
+    for ([_][]const u8{ linear, linear ++ sibling }, 0..) |raw, i| {
+        var full = try parseSessionTraceBytes(std.testing.io, allocator, "pi.jsonl", raw, 0, .{});
+        defer full.deinit(allocator);
+        var summary = try piTestSummary(allocator, raw, .{});
+        defer summary.deinit(allocator);
+        try std.testing.expectEqual(i == 1, full.session.has_non_linear_branches);
+        try std.testing.expectEqual(i == 1, summary.session.has_non_linear_branches);
+        try std.testing.expectEqual(1, full.turns.items.len);
+        try std.testing.expectEqual(true, full.turns.items[0].is_active_branch);
+    }
 }
 
 test "Pi thinking is private while public payloads keep envelope identity and exact raw is opt in" {
@@ -8249,37 +8351,60 @@ fn extractCodexToolFileOps(
     try appendUniquePath(allocator, &rec.touched_paths, path);
 }
 
+fn applyPatchChanges(
+    allocator: std.mem.Allocator,
+    rec: *ToolLifecycleRecord,
+    changes: std.json.Value,
+) !void {
+    const json = try stringifyJsonValue(allocator, changes);
+    freeOpt(allocator, rec.patch_changes_json);
+    rec.patch_changes_json = json;
+    if (changes != .object) return;
+    var it = changes.object.iterator();
+    while (it.next()) |kv| {
+        const change = valueObject(kv.value_ptr.*) orelse continue;
+        const kind = stringField(change, "type") orelse stringField(change, "kind") orelse continue;
+        const op: FileOp = if (std.mem.eql(u8, kind, "add"))
+            .write
+        else if (std.mem.eql(u8, kind, "delete"))
+            .delete
+        else if (std.mem.eql(u8, kind, "update"))
+            .edit
+        else
+            continue;
+        try appendUniquePath(allocator, &rec.touched_paths, kv.key_ptr.*);
+        if (stringField(change, "move_path")) |target| {
+            try appendUniquePath(allocator, &rec.touched_paths, target);
+        }
+        mergePatchOp(rec, op);
+    }
+}
+
+fn mergePatchOp(rec: *ToolLifecycleRecord, op: FileOp) void {
+    rec.file_op = if (rec.file_op == null or rec.file_op == op) op else .edit;
+}
+
 fn extractApplyPatchPaths(
     allocator: std.mem.Allocator,
     rec: *ToolLifecycleRecord,
     patch: []const u8,
 ) !void {
-    var saw_add = false;
-    var saw_update = false;
-    var saw_delete = false;
     var lines = std.mem.splitScalar(u8, patch, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
         if (std.mem.startsWith(u8, line, "*** Add File: ")) {
             try appendUniquePath(allocator, &rec.touched_paths, line["*** Add File: ".len..]);
-            saw_add = true;
+            mergePatchOp(rec, .write);
         } else if (std.mem.startsWith(u8, line, "*** Update File: ")) {
             try appendUniquePath(allocator, &rec.touched_paths, line["*** Update File: ".len..]);
-            saw_update = true;
+            mergePatchOp(rec, .edit);
         } else if (std.mem.startsWith(u8, line, "*** Delete File: ")) {
             try appendUniquePath(allocator, &rec.touched_paths, line["*** Delete File: ".len..]);
-            saw_delete = true;
+            mergePatchOp(rec, .delete);
         } else if (std.mem.startsWith(u8, line, "*** Move to: ")) {
             try appendUniquePath(allocator, &rec.touched_paths, line["*** Move to: ".len..]);
-            saw_update = true;
+            mergePatchOp(rec, .edit);
         }
-    }
-    if (saw_update or (saw_add and saw_delete)) {
-        rec.file_op = .edit;
-    } else if (saw_add) {
-        rec.file_op = .write;
-    } else if (saw_delete) {
-        rec.file_op = .delete;
     }
 }
 
@@ -8308,6 +8433,9 @@ test "codex response_item user prompts and apply_patch file_ops match full and s
     );
     defer sum.deinit(allocator);
     try std.testing.expectEqualStrings("First real prompt", full.session.first_user_prompt.?);
+    try std.testing.expectEqual(2, full.turns.items.len);
+    try std.testing.expectEqualStrings("First real prompt", full.turns.items[0].user_message.?);
+    try std.testing.expectEqualStrings("Final follow-up", full.turns.items[1].user_message.?);
     try std.testing.expectEqualStrings("Final follow-up", full.session.last_user_prompt.?);
     try std.testing.expectEqualStrings("First real prompt", sum.session.first_user_prompt.?);
     try std.testing.expectEqualStrings("Final follow-up", sum.session.last_user_prompt.?);
@@ -8318,6 +8446,77 @@ test "codex response_item user prompts and apply_patch file_ops match full and s
         "[\"src/a.zig\",\"src/b.zig\"]",
         full.tools.items[0].touched_paths_json.?,
     );
+}
+
+test "Codex injected messages cannot create turns or replace a human prompt" {
+    const raw =
+        \\{"type":"session_meta","payload":{"id":"cx"}}
+        \\{"type":"event_msg","payload":{"type":"user_message","message":"<environment_context>"}}
+        \\{"role":"user","content":"# AGENTS.md instructions for project"}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}
+        \\{"type":"response_item","payload":{"type":"message","role":"user","content":"<skill>"}}
+        \\{"type":"response_item","payload":{"type":"message","role":"user","content":"real prompt"}}
+        \\{"type":"event_msg","payload":{"type":"user_message","message":"<turn_aborted>"}}
+    ;
+    const allocator = std.testing.allocator;
+    var trace = try parseSessionTraceBytes(std.testing.io, allocator, "cx.jsonl", raw, 0, .{});
+    defer trace.deinit(allocator);
+    try std.testing.expectEqual(1, trace.turns.items.len);
+    try std.testing.expectEqualStrings("real prompt", trace.turns.items[0].user_message.?);
+    try std.testing.expectEqualStrings("real prompt", trace.session.last_user_prompt.?);
+    try std.testing.expectEqual(true, trace.turns.items[0].is_active_branch);
+    try std.testing.expect(!trace.session.has_non_linear_branches);
+    try std.testing.expectEqual(7, trace.occurrences.items.len);
+}
+
+test "Codex patches retain structured begin evidence and ignore counters" {
+    const raw =
+        \\{"type":"session_meta","payload":{"id":"cx"}}
+        \\{"type":"response_item","payload":{"type":"function_call","name":"apply_patch","call_id":"a","arguments":"{}"}}
+        \\{"type":"event_msg","payload":{"type":"patch_apply_begin","call_id":"a","changes":{"one":{"type":"add","content":"x"},"files":1}}}
+        \\{"type":"event_msg","payload":{"type":"patch_apply_begin","call_id":"b","changes":{"two":{"type":"delete","content":"y"}}}}
+        \\{"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"a","success":true}}
+        \\{"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"b","success":false}}
+        \\{"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"c","changes":{"files":1}}}
+        \\{"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"d","changes":{"x":{"type":"add"},"y":{"type":"delete"}}}}
+        \\{"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"e","changes":{"u":{"type":"update","move_path":"v"}}}}
+        \\{"type":"response_item","payload":{"type":"function_call","call_id":"f","name":"apply_patch","arguments":"{\"input\":\"*** Add File: f\"}"}}
+        \\{"type":"response_item","payload":{"type":"function_call","call_id":"g","name":"apply_patch","arguments":"{\"patch\":\"*** Delete File: g\"}"}}
+    ;
+    const allocator = std.testing.allocator;
+    var trace = try parseSessionTraceBytes(std.testing.io, allocator, "cx.jsonl", raw, 0, .{});
+    defer trace.deinit(allocator);
+    const tools = trace.tools.items;
+    try std.testing.expectEqual(7, tools.len);
+    try std.testing.expect(!tools[0].hasFailedOutputPart());
+    try std.testing.expect(tools[1].hasFailedOutputPart());
+    try std.testing.expect(tools[0].patch_changes_json != null);
+    try std.testing.expect(tools[2].touched_paths_json == null);
+    const ops = [_]?FileOp{ .write, .delete, null, .edit, .edit, .write, .delete };
+    for (tools, ops) |tool, expected| try std.testing.expectEqual(expected, tool.file_op);
+    try std.testing.expectEqualStrings("[\"one\"]", tools[0].touched_paths_json.?);
+    try std.testing.expectEqualStrings("[\"two\"]", tools[1].touched_paths_json.?);
+    try std.testing.expectEqualStrings("[\"x\",\"y\"]", tools[3].touched_paths_json.?);
+    try std.testing.expectEqualStrings("[\"u\",\"v\"]", tools[4].touched_paths_json.?);
+    try std.testing.expectEqualStrings("[\"f\"]", tools[5].touched_paths_json.?);
+    try std.testing.expectEqualStrings("[\"g\"]", tools[6].touched_paths_json.?);
+}
+
+test "Codex output parts retain explicit failures across subsequent results" {
+    const raw =
+        \\{"type":"session_meta","payload":{"id":"cx"}}
+        \\{"type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":[{"type":"text","text":"oops","is_error":true}]}}
+        \\{"type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":[{"type":"text","text":"ok","is_error":false}]}}
+        \\{"type":"response_item","payload":{"type":"function_call_output","call_id":"b","output":[{"type":"text","text":"oops","exit_code":-1}]}}
+        \\{"type":"response_item","payload":{"type":"function_call_output","call_id":"c","exit_code":1,"output":[{"type":"text","text":"ok","exit_code":0}]}}
+    ;
+    const allocator = std.testing.allocator;
+    var trace = try parseSessionTraceBytes(std.testing.io, allocator, "cx.jsonl", raw, 0, .{});
+    defer trace.deinit(allocator);
+    try std.testing.expectEqual(3, trace.tools.items.len);
+    try std.testing.expect(trace.tools.items[0].hasFailedOutputPart());
+    try std.testing.expect(trace.tools.items[1].hasFailedOutputPart());
+    try std.testing.expect(!trace.tools.items[2].hasFailedOutputPart());
 }
 
 test "pi file tools populate file_op and touched_paths_json" {

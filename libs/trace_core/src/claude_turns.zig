@@ -23,6 +23,13 @@ pub const Graph = struct {
     duplicate_uuid_lines: []usize,
     missing_uuid_lines: []usize,
     inline_sidechain_records: usize,
+
+    pub fn hasNonLinearBranches(self: *const Graph) bool {
+        for (self.modeled, self.on_active) |modeled, active| {
+            if (modeled and !active) return true;
+        }
+        return false;
+    }
 };
 
 pub fn build(

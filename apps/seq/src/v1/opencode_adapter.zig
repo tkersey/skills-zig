@@ -612,7 +612,7 @@ fn fillSession(
             1 => .{ .string = path },
             8 => .{ .string = "opencode" },
             13 => try usizeInteger(records),
-            19, 21, 22, 27 => .{ .boolean = false },
+            19, 21, 22, 27, 38 => .{ .boolean = false },
             23 => .{ .integer = 0 },
             2...7, 9...12, 14...18, 20, 24...26, 28...32, 34...37 => .null,
             33 => .{ .string = adapter_id },
@@ -702,6 +702,7 @@ fn fillTurn(
             24 => .{ .integer = 0 },
             4...6, 8, 10...18, 21...23, 25 => .null,
             26 => .{ .string = adapter_id },
+            27 => .{ .boolean = true },
             else => return error.InvalidOpenCodePhysicalFieldIndex,
         };
     }
@@ -786,12 +787,14 @@ fn toolResultValue(field: u16, values: ToolValues) !execution.Value {
     return switch (field) {
         0 => .{ .string = values.call_id },
         1 => .{ .string = values.session_id },
-        2, 4, 8...10, 12 => .null,
+        2, 4, 8...10, 12, 14, 15 => .null,
         3 => try usizeInteger(values.record_index - 1),
         5 => optionalString(values.output),
         6 => optionalInteger(values.exit_code),
         7 => optionalDuration(values.start, values.end),
         11 => .{ .string = values.path },
+        13 => .{ .string = adapter_id },
+        16 => .{ .boolean = false },
         else => return error.InvalidOpenCodePhysicalFieldIndex,
     };
 }
@@ -815,6 +818,7 @@ fn toolLifecycleValue(field: u16, values: ToolValues) !execution.Value {
         19 => .{ .string = values.path },
         21 => .{ .string = adapter_id },
         22, 23 => .null,
+        24 => .{ .boolean = false },
         else => return error.InvalidOpenCodePhysicalFieldIndex,
     };
 }
@@ -1252,6 +1256,40 @@ test "OpenCode tool results require a terminal lifecycle status" {
     try std.testing.expect(terminalToolStatus("failed"));
     try std.testing.expect(!terminalToolStatus("running"));
     try std.testing.expect(!terminalToolStatus("pending"));
+}
+
+test "OpenCode selects every continuation field without inventing tool output parts" {
+    var row: [4]execution.Value = undefined;
+    try fillSession(&row, &.{38}, "s", "history", 1, 0);
+    try std.testing.expect(!row[0].boolean);
+    try fillTurn(&row, &.{27}, "s", "r", "history", 1, .empty);
+    try std.testing.expect(row[0].boolean);
+    const values = ToolValues{
+        .session_id = "s",
+        .call_id = "c",
+        .tool = "shell",
+        .status = "failed",
+        .output = null,
+        .command = null,
+        .exit_code = 1,
+        .start = null,
+        .end = null,
+        .input_json = null,
+        .path = "history",
+        .record_index = 1,
+    };
+    for ([_]physical.Relation{ .tool_results, .tool_lifecycle }) |relation| {
+        for (relation.fields(), 0..) |field, i| {
+            const value = try toolValue(relation, @intCast(i), values);
+            if (!field.nullable) try std.testing.expect(value != .null);
+            if (std.mem.eql(u8, field.name, "source_adapter")) {
+                try std.testing.expectEqualStrings(adapter_id, value.string);
+            }
+            if (std.mem.eql(u8, field.name, "has_failed_output_part")) {
+                try std.testing.expect(!value.boolean);
+            }
+        }
+    }
 }
 
 test "OpenCode physical line numbers include blank source records" {

@@ -31,6 +31,7 @@ pub const SummaryEntry = struct {
 pub const SummaryDb = struct {
     state: SummaryDbState = .absent,
     entries: std.StringHashMapUnmanaged(SummaryEntry) = .empty,
+    opened: usize = 0,
     bytes_read: usize = 0,
     db_mtime_ns: ?i128 = null,
     wal_mtime_ns: ?i128 = null,
@@ -58,102 +59,98 @@ pub const SummaryDb = struct {
             else => return .{ .state = .unreadable },
         };
         defer opened_dir.close(io);
-        const db_res = try discovery.openRegularInPinnedDir(
-            io,
-            opened_dir,
-            "conversation_summaries.db",
-            null,
-        );
-        const db_open = switch (db_res) {
-            .absent => return .{ .state = .absent },
-            .non_regular => |mt| return .{ .state = .unreadable, .db_mtime_ns = mt },
-            .unreadable => |f| return .{ .state = .unreadable, .db_mtime_ns = f.mtime_ns },
-            .opened => |o| o,
-        };
-        defer db_open.file.close(io);
-        const wal_res = try discovery.openRegularInPinnedDir(
-            io,
-            opened_dir,
-            "conversation_summaries.db-wal",
-            null,
-        );
-        var wal_file: ?std.Io.File = null;
-        var wal_mtime: ?i128 = null;
-        switch (wal_res) {
-            .absent => {},
-            .opened => |o| {
-                wal_file = o.file;
-                wal_mtime = o.stat.mtime.nanoseconds;
+        var out = SummaryDb{ .state = .unreadable };
+        errdefer out.deinit(allocator);
+        const limit = max_bytes orelse summary_db_max_bytes;
+        for (0..sqlite.max_retries) |_| {
+            out.readOnce(io, opened_dir, allocator, limit) catch |err| switch (err) {
+                error.SqliteConcurrentModification => continue,
+                error.OutOfMemory, error.Canceled, error.ObservationMetricOverflow => return err,
+                error.SqliteSchemaUnsupported => out.state = .schema_unsupported,
+                else => out.state = .unreadable,
+            };
+            break;
+        }
+        return out;
+    }
+
+    fn readOnce(
+        self: *SummaryDb,
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        budget: usize,
+    ) !void {
+        const db_name = "conversation_summaries.db";
+        const wal_name = db_name ++ "-wal";
+        self.db_mtime_ns = null;
+        self.wal_mtime_ns = null;
+        const db = try discovery.openRegularInPinnedDir(io, dir, db_name, &self.opened);
+        const db_file = switch (db) {
+            .absent => {
+                self.state = .absent;
+                return;
             },
             .non_regular => |mt| {
-                return .{
-                    .state = .unreadable,
-                    .db_mtime_ns = db_open.stat.mtime.nanoseconds,
-                    .wal_mtime_ns = mt,
-                };
+                self.db_mtime_ns = mt;
+                return;
             },
             .unreadable => |f| {
-                return .{
-                    .state = .unreadable,
-                    .db_mtime_ns = db_open.stat.mtime.nanoseconds,
-                    .wal_mtime_ns = f.mtime_ns,
-                };
+                self.db_mtime_ns = f.mtime_ns;
+                return;
             },
-        }
-        defer if (wal_file) |wf| wf.close(io);
-        return readIntoSummaryDb(
-            io,
-            allocator,
-            db_open.file,
-            wal_file,
-            db_open.stat.mtime.nanoseconds,
-            wal_mtime,
-            max_bytes orelse summary_db_max_bytes,
-        );
-    }
-};
-
-fn readIntoSummaryDb(
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    db_file: std.Io.File,
-    wal_file: ?std.Io.File,
-    db_mtime_ns: i128,
-    wal_mtime_ns: ?i128,
-    budget: usize,
-) !SummaryDb {
-    var raw = sqlite.readConversationSummaries(io, allocator, db_file, wal_file, budget) catch |err|
-        switch (err) {
-            error.OutOfMemory, error.Canceled => return err,
-            error.SqliteSchemaUnsupported => return .{
-                .state = .schema_unsupported,
-                .db_mtime_ns = db_mtime_ns,
-                .wal_mtime_ns = wal_mtime_ns,
+            .opened => |o| o,
+        };
+        defer db_file.file.close(io);
+        self.db_mtime_ns = db_file.stat.mtime.nanoseconds;
+        const wal = try discovery.openRegularInPinnedDir(io, dir, wal_name, &self.opened);
+        const wal_file: ?std.Io.File = switch (wal) {
+            .absent => null,
+            .opened => |o| blk: {
+                self.wal_mtime_ns = o.stat.mtime.nanoseconds;
+                break :blk o.file;
             },
-            else => return .{
-                .state = .unreadable,
-                .db_mtime_ns = db_mtime_ns,
-                .wal_mtime_ns = wal_mtime_ns,
+            .non_regular => |mt| {
+                self.wal_mtime_ns = mt;
+                return;
+            },
+            .unreadable => |f| {
+                self.wal_mtime_ns = f.mtime_ns;
+                return;
             },
         };
-    defer raw.deinit(allocator);
-    var out = SummaryDb{
-        .state = .parsed,
-        .bytes_read = raw.bytes_read,
-        .db_mtime_ns = db_mtime_ns,
-        .wal_mtime_ns = wal_mtime_ns,
-    };
-    errdefer out.deinit(allocator);
-    var it = raw.rows.valueIterator();
-    while (it.next()) |row| {
-        const key = try allocator.dupe(u8, row.conversation_id);
-        errdefer allocator.free(key);
-        var entry = try buildSummaryEntry(allocator, row);
-        errdefer entry.deinit(allocator);
-        try out.entries.put(allocator, key, entry);
+        defer if (wal_file) |wf| wf.close(io);
+        var raw = try sqlite.readSummariesOnce(
+            io,
+            allocator,
+            db_file.file,
+            wal_file,
+            budget,
+            &self.bytes_read,
+            .{ .dir = dir, .db = db_name, .wal = wal_name },
+        );
+        defer raw.deinit(allocator);
+        self.db_mtime_ns = raw.db_mtime_ns;
+        self.wal_mtime_ns = raw.wal_mtime_ns;
+        try self.copyRows(allocator, &raw);
+        self.state = .parsed;
     }
-    return out;
-}
+
+    fn copyRows(
+        self: *SummaryDb,
+        allocator: std.mem.Allocator,
+        raw: *const sqlite.SummaryReadResult,
+    ) !void {
+        var it = raw.rows.valueIterator();
+        while (it.next()) |row| {
+            const key = try allocator.dupe(u8, row.conversation_id);
+            errdefer allocator.free(key);
+            var entry = try buildSummaryEntry(allocator, row);
+            errdefer entry.deinit(allocator);
+            try self.entries.put(allocator, key, entry);
+        }
+    }
+};
 
 fn buildSummaryEntry(allocator: std.mem.Allocator, row: *const sqlite.SummaryRow) !SummaryEntry {
     var paths = try decodeWorkspaceUrisAlloc(allocator, row.workspace_uris);
@@ -174,7 +171,7 @@ fn buildSummaryEntry(allocator: std.mem.Allocator, row: *const sqlite.SummaryRow
         .workspace_paths = owned_paths,
         .title = title,
         .preview = preview,
-        .row_digest = computeSummaryRowDigest(row.conversation_id, owned_paths, title),
+        .row_digest = computeSummaryRowDigest(row.conversation_id, owned_paths, title, preview),
     };
 }
 
@@ -226,12 +223,14 @@ fn computeSummaryRowDigest(
     conv_id: []const u8,
     paths: []const []const u8,
     title: ?[]const u8,
+    preview: ?[]const u8,
 ) [71]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update("\x00agy-summary-row/v1\x00");
     hashTagged(&hasher, 'I', conv_id);
     for (paths) |p| hashTagged(&hasher, 'W', p);
     if (title) |t| hashTagged(&hasher, 'T', t);
+    if (preview) |p| hashTagged(&hasher, 'P', p);
     const raw = hasher.finalResult();
     const hex = std.fmt.bytesToHex(raw, .lower);
     var out: [71]u8 = undefined;
@@ -249,16 +248,21 @@ fn hashTagged(hasher: *std.crypto.hash.sha2.Sha256, tag: u8, bytes: []const u8) 
 }
 
 pub const SummaryDbCache = struct {
-    by_app_dir: std.StringHashMapUnmanaged(SummaryDb) = .empty,
+    allocator: ?std.mem.Allocator = null,
+    mutex: std.Io.Mutex = .init,
+    by_app_dir: std.StringHashMapUnmanaged(*SummaryDb) = .empty,
+    total_opened: usize = 0,
     total_bytes_read: usize = 0,
 
-    pub fn deinit(self: *SummaryDbCache, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *SummaryDbCache, fallback: std.mem.Allocator) void {
+        const owner = self.allocator orelse fallback;
         var it = self.by_app_dir.iterator();
         while (it.next()) |kv| {
-            allocator.free(kv.key_ptr.*);
-            kv.value_ptr.deinit(allocator);
+            owner.free(kv.key_ptr.*);
+            kv.value_ptr.*.deinit(owner);
+            owner.destroy(kv.value_ptr.*);
         }
-        self.by_app_dir.deinit(allocator);
+        self.by_app_dir.deinit(owner);
         self.* = undefined;
     }
 
@@ -266,21 +270,31 @@ pub const SummaryDbCache = struct {
         self: *SummaryDbCache,
         io: std.Io,
         dir: std.Io.Dir,
-        allocator: std.mem.Allocator,
+        fallback: std.mem.Allocator,
         app_dir: []const u8,
     ) !*const SummaryDb {
-        const key = try canonicalCacheKeyAlloc(io, dir, allocator, app_dir);
-        errdefer allocator.free(key);
-        const gop = try self.by_app_dir.getOrPut(allocator, key);
-        if (gop.found_existing) {
-            allocator.free(key);
-            return gop.value_ptr;
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        const owner = self.allocator orelse fallback;
+        self.allocator = owner;
+        const key = try canonicalCacheKeyAlloc(io, dir, owner, app_dir);
+        errdefer owner.free(key);
+        if (self.by_app_dir.get(key)) |db| {
+            owner.free(key);
+            return db;
         }
-        errdefer _ = self.by_app_dir.remove(key);
-        const loaded = try SummaryDb.load(io, dir, allocator, app_dir, null);
-        gop.value_ptr.* = loaded;
-        self.total_bytes_read = self.total_bytes_read +| loaded.bytes_read;
-        return gop.value_ptr;
+        const loaded = try owner.create(SummaryDb);
+        errdefer owner.destroy(loaded);
+        loaded.* = try SummaryDb.load(io, dir, owner, app_dir, null);
+        errdefer loaded.deinit(owner);
+        const opened = std.math.add(usize, self.total_opened, loaded.opened) catch
+            return error.ObservationMetricOverflow;
+        const bytes = std.math.add(usize, self.total_bytes_read, loaded.bytes_read) catch
+            return error.ObservationMetricOverflow;
+        try self.by_app_dir.putNoClobber(owner, key, loaded);
+        self.total_opened = opened;
+        self.total_bytes_read = bytes;
+        return loaded;
     }
 };
 
@@ -307,12 +321,9 @@ pub fn readBrainArtifactsAlloc(
     allocator: std.mem.Allocator,
     brain_base: []const u8,
     conv_id: []const u8,
-) !std.ArrayList([]u8) {
-    var out: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (out.items) |p| allocator.free(p);
-        out.deinit(allocator);
-    }
+    result: *discovery.Discovery,
+) !void {
+    const out = &result.artifact_paths;
     var conv_dir = switch (try discovery.openCanonicalSubdirChain(
         io,
         dir,
@@ -321,32 +332,54 @@ pub fn readBrainArtifactsAlloc(
         true,
     )) {
         .opened => |d| d,
-        else => return out,
+        else => {
+            result.artifacts_incomplete = true;
+            return;
+        },
     };
     defer conv_dir.close(io);
+    if (conv_dir.stat(io)) |st| {
+        result.conv_dir_mtime_ns = st.mtime.nanoseconds;
+    } else |err| switch (err) {
+        error.Canceled => return err,
+        else => result.artifacts_incomplete = true,
+    }
     var it = conv_dir.iterate();
-    var scanned: usize = 0;
-    while (scanned < max_conv_dir_entries) : (scanned += 1) {
+    for (0..max_conv_dir_entries) |_| {
         const entry = (it.next(io) catch |err| switch (err) {
             error.Canceled => return err,
-            else => break,
+            else => {
+                result.artifacts_incomplete = true;
+                break;
+            },
         }) orelse break;
         if (entry.name.len <= 3 or entry.name[0] == '.') continue;
         if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
         if (entry.kind != .file and entry.kind != .unknown) continue;
-        const st = conv_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch
-            continue;
+        const st = conv_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err|
+            switch (err) {
+                error.Canceled => return err,
+                else => {
+                    result.artifacts_incomplete = true;
+                    continue;
+                },
+            };
         if (st.kind != .file) continue;
-        if (out.items.len >= max_artifacts_per_session) break;
         const full = try std.fs.path.join(allocator, &.{ brain_base, conv_id, entry.name });
+        errdefer allocator.free(full);
         try out.append(allocator, full);
+        if (out.items.len == max_artifacts_per_session) {
+            result.artifacts_incomplete = true;
+            break;
+        }
+    } else {
+        result.artifacts_incomplete = true;
     }
     std.mem.sort([]u8, out.items, {}, struct {
         fn lessThan(_: void, a: []u8, b: []u8) bool {
             return std.mem.order(u8, a, b) == .lt;
         }
     }.lessThan);
-    return out;
 }
 
 pub fn applySummaryDbInto(
@@ -369,6 +402,8 @@ pub fn applySummaryDbInto(
         break :blk &owned_db.?;
     };
     result.summary_db_state = db.state;
+    result.summary_db_mtime_ns = db.db_mtime_ns;
+    result.summary_wal_mtime_ns = db.wal_mtime_ns;
     if (db.state != .parsed) return;
     const entry = db.entries.get(conv_id) orelse return;
     result.summary_db_row_digest = entry.row_digest;
@@ -394,4 +429,186 @@ test "decodeWorkspaceUrisAlloc decodes and deduplicates file URIs" {
     try std.testing.expectEqual(@as(usize, 2), list.items.len);
     try std.testing.expectEqualStrings("/Users/tk/repo", list.items[0]);
     try std.testing.expectEqualStrings("/Users/tk/other dir", list.items[1]);
+}
+
+test "Antigravity artifact scan reports both ceilings and preserves the discovery timestamp" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "brain/id");
+    for (0..max_artifacts_per_session + 1) |i| {
+        var name: [64]u8 = undefined;
+        const file = try std.fmt.bufPrint(&name, "brain/id/{d}.md", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "" });
+        if (i + 2 < max_artifacts_per_session) continue;
+        var facts = discovery.Discovery{};
+        defer facts.deinit(allocator);
+        const st = try tmp.dir.statFile(io, "brain/id", .{});
+        try readBrainArtifactsAlloc(io, tmp.dir, allocator, "brain", "id", &facts);
+        var replay = try facts.clone(allocator);
+        defer replay.deinit(allocator);
+        try std.testing.expectEqual(st.mtime.nanoseconds, replay.conv_dir_mtime_ns.?);
+        const capped = i + 1 >= max_artifacts_per_session;
+        try std.testing.expectEqual(capped, replay.artifacts_incomplete);
+        const expected = @min(i + 1, max_artifacts_per_session);
+        try std.testing.expectEqual(expected, replay.artifact_paths.items.len);
+    }
+    const Listing = struct {
+        var count: usize = 0;
+
+        fn read(
+            _: ?*anyopaque,
+            reader: *std.Io.Dir.Reader,
+            out: []std.Io.Dir.Entry,
+        ) std.Io.Dir.Reader.Error!usize {
+            if (reader.index == count) {
+                reader.state = .finished;
+                return 0;
+            }
+            reader.index += 1;
+            out[0] = .{ .name = "directory", .kind = .directory, .inode = 0 };
+            return 1;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirRead = Listing.read;
+    const listed = std.Io{ .userdata = io.userdata, .vtable = &vtable };
+    for (max_conv_dir_entries - 1..max_conv_dir_entries + 2) |n| {
+        Listing.count = n;
+        var facts = discovery.Discovery{};
+        defer facts.deinit(allocator);
+        try readBrainArtifactsAlloc(listed, tmp.dir, allocator, "brain", "id", &facts);
+        try std.testing.expectEqual(n >= max_conv_dir_entries, facts.artifacts_incomplete);
+        try std.testing.expectEqual(0, facts.artifact_paths.items.len);
+    }
+}
+
+test "Antigravity artifact scan distinguishes incomplete scans and cancellation" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "brain/id");
+    try tmp.dir.writeFile(io, .{ .sub_path = "brain/id/file.md", .data = "" });
+    const Probe = struct {
+        var cancel: bool = false;
+
+        fn stat(
+            ud: ?*anyopaque,
+            dir: std.Io.Dir,
+            name: []const u8,
+            options: std.Io.Dir.StatFileOptions,
+        ) std.Io.Dir.StatFileError!std.Io.File.Stat {
+            if (std.mem.eql(u8, name, "file.md")) {
+                return if (cancel) error.Canceled else error.FileNotFound;
+            }
+            return std.testing.io.vtable.dirStatFile(ud, dir, name, options);
+        }
+
+        fn read(
+            _: ?*anyopaque,
+            _: *std.Io.Dir.Reader,
+            _: []std.Io.Dir.Entry,
+        ) std.Io.Dir.Reader.Error!usize {
+            return if (cancel) error.Canceled else error.SystemResources;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirStatFile = Probe.stat;
+    const race = std.Io{ .userdata = io.userdata, .vtable = &vtable };
+    for ([_]bool{ false, true }) |fail_iterator| {
+        if (fail_iterator) vtable.dirRead = Probe.read;
+        var facts = discovery.Discovery{};
+        defer facts.deinit(allocator);
+        Probe.cancel = false;
+        try readBrainArtifactsAlloc(race, tmp.dir, allocator, "brain", "id", &facts);
+        try std.testing.expect(facts.artifacts_incomplete);
+        try std.testing.expectEqual(0, facts.artifact_paths.items.len);
+        Probe.cancel = true;
+        try std.testing.expectError(
+            error.Canceled,
+            readBrainArtifactsAlloc(race, tmp.dir, allocator, "brain", "id", &facts),
+        );
+    }
+}
+
+test "Antigravity summary cache reopens a new WAL once and preserves metadata" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "20000000-0000-4000-8000-000000000002";
+    const db = "conversation_summaries.db";
+    const wal = db ++ "-wal";
+    try sqlite.writeTestSummaryDb(io, tmp.dir, allocator, db, id, "[]", null, "first");
+    try tmp.dir.writeFile(io, .{ .sub_path = wal, .data = "" });
+    const Probe = struct {
+        var initial: bool = true;
+
+        fn stat(
+            ud: ?*anyopaque,
+            dir: std.Io.Dir,
+            name: []const u8,
+            options: std.Io.Dir.StatFileOptions,
+        ) std.Io.Dir.StatFileError!std.Io.File.Stat {
+            if (initial and std.mem.eql(u8, name, wal)) {
+                initial = false;
+                return error.FileNotFound;
+            }
+            return std.testing.io.vtable.dirStatFile(ud, dir, name, options);
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirStatFile = Probe.stat;
+    const race = std.Io{ .userdata = io.userdata, .vtable = &vtable };
+    var cache = SummaryDbCache{ .allocator = allocator };
+    defer cache.deinit(allocator);
+    var first = discovery.Discovery{};
+    defer first.deinit(allocator);
+    try applySummaryDbInto(race, tmp.dir, allocator, "brain", id, &cache, &first);
+    try std.testing.expectEqual(.parsed, first.summary_db_state);
+    try std.testing.expectEqual(3, cache.total_opened);
+    const bytes = 2 * (2 * 4096 + 2 * 100);
+    try std.testing.expectEqual(bytes, cache.total_bytes_read);
+    const stat = try tmp.dir.statFile(io, db, .{});
+    const wal_stat = try tmp.dir.statFile(io, wal, .{});
+    var replay = try first.clone(allocator);
+    defer replay.deinit(allocator);
+    try std.testing.expectEqual(stat.mtime.nanoseconds, replay.summary_db_mtime_ns.?);
+    try std.testing.expectEqual(wal_stat.mtime.nanoseconds, replay.summary_wal_mtime_ns.?);
+    try sqlite.writeTestSummaryDb(io, tmp.dir, allocator, db, id, "[]", null, "next");
+    var cached = discovery.Discovery{};
+    defer cached.deinit(allocator);
+    try applySummaryDbInto(io, tmp.dir, allocator, "./brain", id, &cache, &cached);
+    try std.testing.expectEqual(first.summary_db_row_digest, cached.summary_db_row_digest);
+    try std.testing.expectEqual(3, cache.total_opened);
+    try std.testing.expectEqual(bytes, cache.total_bytes_read);
+    var fresh = discovery.Discovery{};
+    defer fresh.deinit(allocator);
+    try applySummaryDbInto(io, tmp.dir, allocator, "brain", id, null, &fresh);
+    try std.testing.expectEqualStrings("next", fresh.summary_preview.?);
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        &first.summary_db_row_digest,
+        &fresh.summary_db_row_digest,
+    ));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, db ++ "-shm", .{}));
+}
+
+test "Antigravity summary cache retains failed read costs without charging repeated lookups" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const garbage: [100]u8 = @splat(0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "conversation_summaries.db", .data = &garbage });
+    var cache = SummaryDbCache{};
+    defer cache.deinit(allocator);
+    for (0..2) |_| {
+        const db = try cache.getOrLoad(io, tmp.dir, allocator, ".");
+        try std.testing.expectEqual(.unreadable, db.state);
+        try std.testing.expectEqual(1, cache.total_opened);
+        try std.testing.expectEqual(100, cache.total_bytes_read);
+    }
 }

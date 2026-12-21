@@ -6,6 +6,14 @@ const execution = @import("execution.zig");
 pub const schema = "seq-observation-result/v2";
 
 pub const Selection = struct {
+    pub const Source = struct { name: []const u8, root: []const u8 };
+    sources: [4]?Source = @splat(null),
+    brain_roots: []const []const u8 = &.{},
+    all_sources: bool = false,
+    roots_only: bool = false,
+    exclude_current: bool = false,
+    excluded_ids: [4]?[]const u8 = @splat(null),
+    excluded_pi_path: ?[]const u8 = null,
     path: ?[]const u8 = null,
     root: ?[]const u8 = null,
     archive_root: ?[]const u8 = null,
@@ -16,6 +24,15 @@ pub const Selection = struct {
     until_ms: ?i64 = null,
 
     pub fn validateText(self: Selection) !void {
+        for (self.sources) |item| {
+            const source = item orelse continue;
+            if (!std.unicode.utf8ValidateSlice(source.root)) {
+                return error.ObservationSelectionNotUtf8;
+            }
+        }
+        for (self.brain_roots) |brain| {
+            if (!std.unicode.utf8ValidateSlice(brain)) return error.ObservationSelectionNotUtf8;
+        }
         inline for (.{ "path", "root", "archive_root", "session_id", "repo" }) |field| {
             if (@field(self, field)) |value| {
                 if (!std.unicode.utf8ValidateSlice(value)) {
@@ -25,18 +42,43 @@ pub const Selection = struct {
         }
     }
 
+    fn hashText(hasher: *std.crypto.hash.sha2.Sha256, value: ?[]const u8) void {
+        const text = value orelse return hasher.update(&.{0});
+        hasher.update(&.{1});
+        var length: [8]u8 = undefined;
+        std.mem.writeInt(u64, &length, @intCast(text.len), .big);
+        hasher.update(&length);
+        hasher.update(text);
+    }
+
+    fn exclusionDigest(self: Selection) [71]u8 {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update("seq-exclude-current/v1\x00");
+        for (self.excluded_ids) |id| hashText(&hasher, id);
+        hashText(&hasher, self.excluded_pi_path);
+        return "sha256:".* ++ std.fmt.bytesToHex(hasher.finalResult(), .lower);
+    }
+
     pub fn digest(self: Selection) [71]u8 {
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        hasher.update("seq-observation-selection/v2\x00");
-        hasher.update(&.{@intFromBool(self.root_explicit)});
+        hasher.update("seq-observation-selection/v3\x00");
+        hasher.update(&.{
+            @intFromBool(self.root_explicit),
+            @intFromBool(self.all_sources),
+            @intFromBool(self.roots_only),
+            @intFromBool(self.exclude_current),
+        });
+        if (self.exclude_current) hasher.update(&self.exclusionDigest());
+        for (self.sources) |item| {
+            if (item) |source| {
+                hashText(&hasher, source.name);
+                hashText(&hasher, source.root);
+            } else hashText(&hasher, null);
+        }
+        for (self.brain_roots) |brain| hashText(&hasher, brain);
+        hashText(&hasher, null);
         inline for (.{ "path", "root", "archive_root", "session_id", "repo" }) |field| {
-            if (@field(self, field)) |value| {
-                hasher.update(&.{1});
-                var length: [8]u8 = undefined;
-                std.mem.writeInt(u64, &length, @intCast(value.len), .big);
-                hasher.update(&length);
-                hasher.update(value);
-            } else hasher.update(&.{0});
+            hashText(&hasher, @field(self, field));
         }
         inline for (.{ "since_ms", "until_ms" }) |field| {
             if (@field(self, field)) |value| {
@@ -152,6 +194,7 @@ fn writeIdentityAndCorpus(
     }
     try output.raw(",\"root_explicit\":");
     try output.boolean(envelope.selection.root_explicit);
+    try writeSelectionScope(output, envelope.selection);
     try output.raw("},\"selection_digest\":");
     try output.string(&envelope.selection.digest());
     try output.raw(",\"context\":{\"as_of_ms\":");
@@ -161,6 +204,42 @@ fn writeIdentityAndCorpus(
     try output.raw(",\"source_metadata_digest\":");
     try output.string(envelope.context.source_metadata_digest);
     try output.raw("}");
+}
+
+fn writeSelectionScope(output: *BoundedJson, selection: Selection) !void {
+    try output.raw(",\"sources\":[");
+    var first = true;
+    for (selection.sources) |item| {
+        const source = item orelse continue;
+        if (!first) try output.raw(",");
+        first = false;
+        try output.string(source.name);
+    }
+    try output.raw("],\"source_roots\":{");
+    first = true;
+    for (selection.sources) |item| {
+        const source = item orelse continue;
+        if (!first) try output.raw(",");
+        first = false;
+        try output.string(source.name);
+        try output.raw(":");
+        try output.string(source.root);
+    }
+    try output.raw("},\"antigravity_brain_roots\":[");
+    for (selection.brain_roots, 0..) |brain, index| {
+        if (index > 0) try output.raw(",");
+        try output.string(brain);
+    }
+    try output.raw("],\"all_sources\":");
+    try output.boolean(selection.all_sources);
+    try output.raw(",\"roots_only\":");
+    try output.boolean(selection.roots_only);
+    try output.raw(",\"exclude_current\":");
+    try output.boolean(selection.exclude_current);
+    if (selection.exclude_current) {
+        try output.raw(",\"exclusion_digest\":");
+        try output.string(&selection.exclusionDigest());
+    }
 }
 
 fn writeRows(
@@ -736,6 +815,37 @@ test "selection identity retains every resolved selector and default-root proven
     var explicit = base;
     explicit.root_explicit = true;
     try std.testing.expect(!std.mem.eql(u8, &base.digest(), &explicit.digest()));
+}
+
+test "selection binds source roots and active exclusions even with an unchanged corpus" {
+    var base = Selection{ .root = "multi-source", .archive_root = "/archive" };
+    base.sources[0] = .{ .name = "codex", .root = "/sessions" };
+    base.sources[1] = .{ .name = "claude-code", .root = "/projects" };
+    base.sources[2] = .{ .name = "antigravity", .root = "/app" };
+    base.brain_roots = &.{ "/app/brain", "/cli/brain" };
+    for (0..9) |index| {
+        var changed = base;
+        switch (index) {
+            0 => changed.sources[1] = null,
+            1 => changed.sources[1].?.root = "/other",
+            2 => changed.archive_root = "/other",
+            3 => changed.brain_roots = &.{"/app/brain"},
+            4 => changed.roots_only = true,
+            5 => changed.all_sources = true,
+            6 => changed.exclude_current = true,
+            7 => changed.excluded_ids[2] = "x",
+            8 => changed.excluded_pi_path = "/current",
+            else => unreachable,
+        }
+        if (index >= 7) {
+            try std.testing.expectEqual(base.digest(), changed.digest());
+            changed.exclude_current = true;
+            var excluded = base;
+            excluded.exclude_current = true;
+            try std.testing.expect(!std.mem.eql(u8, &excluded.digest(), &changed.digest()));
+        }
+        try std.testing.expect(!std.mem.eql(u8, &base.digest(), &changed.digest()));
+    }
 }
 
 test "selection text must be UTF-8 before any corpus is read" {

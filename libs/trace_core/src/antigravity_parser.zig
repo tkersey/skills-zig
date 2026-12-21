@@ -301,11 +301,11 @@ pub const AntigravityParser = struct {
 
     fn edgeRepoFilterPasses(self: *const AntigravityParser) bool {
         const repo = self.options.antigravity_edge_repo_filter orelse return true;
-        const actual = self.trace.session.cwd orelse return false;
-        if (std.mem.eql(u8, actual, repo)) return true;
-        if (!std.mem.startsWith(u8, actual, repo)) return false;
-        if (repo.len == 0 or std.fs.path.isSep(repo[repo.len - 1])) return true;
-        return actual.len > repo.len and std.fs.path.isSep(actual[repo.len]);
+        return core.git_repo.sessionMatchesRepo(
+            self.trace.session,
+            repo,
+            self.options.antigravity_edge_repo_matcher,
+        );
     }
 
     pub fn finish(
@@ -782,6 +782,7 @@ pub const AntigravityParser = struct {
         self: *AntigravityParser,
         facts: discovery_mod.Discovery,
     ) !void {
+        self.trace.antigravity_limitations.artifacts_incomplete = facts.artifacts_incomplete;
         if (facts.annotation_state == .unreadable) {
             self.trace.antigravity_limitations.annotation_unreadable = true;
         }
@@ -2963,6 +2964,64 @@ test "malformed truncation markers warn even on rejected rows" {
 const spawn_result =
     \\{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","content":"{\"conversationId\":\"a0000000-0000-4000-8000-000000000002\",\"workspaceUris\":[\"file:///work/project\"]}"}
 ;
+
+test "deferred edge filtering uses the same worktree family as session selection" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "main/.git/worktrees/topic");
+    try tmp.dir.createDirPath(io, "sibling");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main/.git/worktrees/topic/gitdir",
+        .data = "../../../../sibling/.git\n",
+    });
+    var matcher = try core.git_repo.RepoMatcher.init(io, tmp.dir, allocator, "main", false);
+    defer matcher.deinit(allocator);
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPathFile(io, "sibling", &buf);
+    const workspace = buf[0..len];
+    const cid = "d0000000-0000-4000-8000-000000000001";
+    const log_dir = "app/brain/" ++ cid ++ "/.system_generated/logs";
+    try tmp.dir.createDirPath(io, log_dir);
+    const uris = try std.fmt.allocPrint(allocator, "[\"file:///a\",\"file://{s}\"]", .{workspace});
+    defer allocator.free(uris);
+    try core.sqlite_readonly.writeTestSummaryDb(
+        io,
+        tmp.dir,
+        allocator,
+        "app/conversation_summaries.db",
+        cid,
+        uris,
+        "Title",
+        "Preview",
+    );
+    var cache = discovery_mod.SummaryDbCache{};
+    defer cache.deinit(allocator);
+    const body =
+        \\{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"invoke_subagent"}]}
+        \\
+    ;
+    for ([_]bool{ true, false }) |use_matcher| {
+        var trace = try core.parseSessionTraceBytes(
+            io,
+            allocator,
+            log_dir ++ "/transcript_full.jsonl",
+            body ++ spawn_result,
+            0,
+            .{
+                .sidecar_dir = tmp.dir,
+                .antigravity_summary_cache = &cache,
+                .antigravity_edge_repo_filter = "main",
+                .antigravity_edge_repo_matcher = if (use_matcher) &matcher else null,
+            },
+        );
+        defer trace.deinit(allocator);
+        try std.testing.expectEqualStrings("/a", trace.session.cwd.?);
+        try std.testing.expectEqualStrings(workspace, trace.session.workspace_paths.items[1]);
+        try std.testing.expectEqual(@intFromBool(use_matcher), trace.graph_edges.items.len);
+    }
+}
 
 test "only absent or explicitly inherited workspace supplies a root cwd" {
     const allocator = std.testing.allocator;
