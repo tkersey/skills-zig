@@ -1,4 +1,5 @@
 pub const antigravity_native = @import("antigravity_native.zig");
+pub const cache_path = @import("cache_path.zig");
 pub const compiled_plan = @import("compiled_plan.zig");
 pub const definition = @import("definition.zig");
 pub const execution = @import("execution.zig");
@@ -16,6 +17,7 @@ pub const trace_core = @import("trace_core");
 
 test {
     _ = antigravity_native;
+    _ = cache_path;
     _ = compiled_plan;
     _ = definition;
     _ = execution;

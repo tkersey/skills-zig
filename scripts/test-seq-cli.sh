@@ -845,6 +845,14 @@ done
 printf '{"type":"paused"}\n' >"$cache_dir/sessions/stray.jsonl"
 index_partial=$("$binary" index refresh --root "$cache_dir/sessions" --format json)
 jq -e '.files == 2 and .failed_files == 1 and .indexed == 1' <<<"$index_partial" >/dev/null
+sym_index=$(HOME="$sym_base/home" SEQ_CACHE_DIR="$sym_base/cache-link/sub" "$binary" index build \
+  --root "$cache_dir/sessions" --format json)
+jq -e '.indexed == 1' <<<"$sym_index" >/dev/null
+test -d "$sym_base/real/cache-target/sub/index"
+tilde_index=$(HOME="$sym_base/home" SEQ_CACHE_DIR='~/tilde-cache' "$binary" index build \
+  --root "$cache_dir/sessions" --format json)
+jq -e '.indexed == 1' <<<"$tilde_index" >/dev/null
+test -d "$sym_base/home/tilde-cache/index"
 
 multi_home="$cache_dir/multi-home"
 multi_env() {

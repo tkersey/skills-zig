@@ -49,6 +49,7 @@ pub const Limitations = struct {
     summary_db_unavailable: bool = false,
     summary_db_schema_unsupported: bool = false,
     artifacts_incomplete: bool = false,
+    workspaces_incomplete: bool = false,
 };
 
 pub const PathIdentity = struct {
@@ -204,6 +205,7 @@ pub const Discovery = struct {
     summary_db_mtime_ns: ?i128 = null,
     summary_wal_mtime_ns: ?i128 = null,
     workspace_paths: std.ArrayList([]u8) = .empty,
+    workspaces_incomplete: bool = false,
     summary_title: ?[]u8 = null,
     summary_preview: ?[]u8 = null,
     artifact_paths: std.ArrayList([]u8) = .empty,
@@ -277,6 +279,7 @@ pub const Discovery = struct {
             .summary_db_row_digest = self.summary_db_row_digest,
             .summary_db_mtime_ns = self.summary_db_mtime_ns,
             .summary_wal_mtime_ns = self.summary_wal_mtime_ns,
+            .workspaces_incomplete = self.workspaces_incomplete,
             .artifacts_incomplete = self.artifacts_incomplete,
             .conv_dir_mtime_ns = self.conv_dir_mtime_ns,
             .ancestry_digest = self.ancestry_digest,
@@ -935,7 +938,7 @@ pub fn openTranscriptFileTracked(
     };
 }
 
-fn openPinnedFile(io: std.Io, dir: std.Io.Dir, name: []const u8) !std.Io.File {
+pub fn openPinnedFile(io: std.Io, dir: std.Io.Dir, name: []const u8) !std.Io.File {
     const threaded = comptime std.Io.Threaded.io(undefined).vtable.dirOpenFile;
     if ((builtin.os.tag == .macos or builtin.os.tag == .linux) and
         io.vtable.dirOpenFile == threaded)

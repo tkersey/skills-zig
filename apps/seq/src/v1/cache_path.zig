@@ -18,6 +18,128 @@ pub fn fromDirectory(fs: durable_store.Fs, path: []const u8) ![]const u8 {
     return suffix;
 }
 
+fn environmentValue(
+    environment: *const std.process.Environ.Map,
+    key: []const u8,
+) ?[]const u8 {
+    const value = environment.get(key) orelse return null;
+    return if (value.len == 0) null else value;
+}
+
+pub fn expandHomePathAlloc(
+    allocator: std.mem.Allocator,
+    environment: *const std.process.Environ.Map,
+    path: []const u8,
+) ![]u8 {
+    if (std.mem.eql(u8, path, "~")) {
+        const home = environmentValue(environment, "HOME") orelse
+            return error.EnvironmentVariableNotFound;
+        return allocator.dupe(u8, home);
+    }
+    if (std.mem.startsWith(u8, path, "~/")) {
+        const home = environmentValue(environment, "HOME") orelse
+            return error.EnvironmentVariableNotFound;
+        return std.fs.path.join(allocator, &.{ home, path[2..] });
+    }
+    return allocator.dupe(u8, path);
+}
+
+pub fn canonicalizeExistingAncestorAlloc(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+) ![]u8 {
+    var suffix: std.ArrayList([]const u8) = .empty;
+    defer suffix.deinit(allocator);
+    var current = path;
+    for (0..path.len + 1) |_| {
+        if (dir.realPathFileAlloc(io, current, allocator)) |real| {
+            defer allocator.free(real);
+            if (suffix.items.len == 0) return allocator.dupe(u8, real);
+            var parts: std.ArrayList([]const u8) = .empty;
+            defer parts.deinit(allocator);
+            try parts.ensureTotalCapacity(allocator, suffix.items.len + 1);
+            parts.appendAssumeCapacity(real);
+            var idx = suffix.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                parts.appendAssumeCapacity(suffix.items[idx]);
+            }
+            return std.fs.path.join(allocator, parts.items);
+        } else |err| switch (err) {
+            error.OutOfMemory, error.Canceled => return err,
+            error.FileNotFound, error.NotDir => {
+                if (dir.statFile(io, current, .{ .follow_symlinks = false })) |_| {
+                    return allocator.dupe(u8, path);
+                } else |stat_err| switch (stat_err) {
+                    error.Canceled => return stat_err,
+                    error.FileNotFound, error.NotDir => {},
+                    else => return allocator.dupe(u8, path),
+                }
+                const parent = std.fs.path.dirname(current) orelse
+                    return allocator.dupe(u8, path);
+                if (std.mem.eql(u8, parent, current)) return allocator.dupe(u8, path);
+                try suffix.append(allocator, std.fs.path.basename(current));
+                current = parent;
+            },
+            else => return allocator.dupe(u8, path),
+        }
+    }
+    return allocator.dupe(u8, path);
+}
+
+const SeqCacheRoot = struct {
+    base: []const u8,
+    namespace: ?[]const u8,
+};
+
+fn seqCacheRoot(environment: *const std.process.Environ.Map) ?SeqCacheRoot {
+    if (environmentValue(environment, "SEQ_CACHE_DIR")) |value| {
+        return .{ .base = value, .namespace = null };
+    }
+    if (environmentValue(environment, "XDG_CACHE_HOME")) |value| {
+        return .{ .base = value, .namespace = "seq" };
+    }
+    if (environmentValue(environment, "HOME")) |value| {
+        return .{ .base = value, .namespace = ".cache/seq" };
+    }
+    return null;
+}
+
+pub fn seqSubdirAlloc(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    environment: *const std.process.Environ.Map,
+    leaf: []const u8,
+) !?[]u8 {
+    const root = seqCacheRoot(environment) orelse return null;
+    const expanded_base = expandHomePathAlloc(allocator, environment, root.base) catch |err|
+        switch (err) {
+            error.OutOfMemory => return err,
+            error.EnvironmentVariableNotFound => return null,
+        };
+    defer allocator.free(expanded_base);
+    const joined = if (root.namespace) |namespace|
+        try std.fs.path.join(allocator, &.{ expanded_base, namespace, leaf })
+    else
+        try std.fs.path.join(allocator, &.{ expanded_base, leaf });
+    defer allocator.free(joined);
+    const resolved = if (std.fs.path.isAbsolute(joined))
+        try std.fs.path.resolve(allocator, &.{joined})
+    else blk: {
+        const cwd = dir.realPathFileAlloc(io, ".", allocator) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => return err,
+            else => return null,
+        };
+        defer allocator.free(cwd);
+        break :blk try std.fs.path.resolve(allocator, &.{ cwd, joined });
+    };
+    defer allocator.free(resolved);
+    return try canonicalizeExistingAncestorAlloc(io, dir, allocator, resolved);
+}
+
 test "cache path uses only direct descendants of the supplied directory" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

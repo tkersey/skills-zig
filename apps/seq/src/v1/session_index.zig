@@ -1,9 +1,10 @@
 const std = @import("std");
+const cache_path = @import("cache_path.zig");
 const definition_core = @import("definition_core");
 const durable_store = @import("durable_store");
 const trace_core = @import("trace_core");
 
-pub const index_format_version: u16 = 2;
+pub const index_format_version: u16 = 3;
 pub const max_index_bytes: usize = 64 * 1024 * 1024;
 pub const max_index_entries: usize = 250_000;
 pub const max_field_bytes: usize = 64 * 1024;
@@ -209,7 +210,7 @@ pub const Index = struct {
         cache_key: [32]u8,
     ) !Index {
         const fs = durable_store.Fs.init(io, dir);
-        const path = try @import("cache_path.zig").fromDirectory(fs, cache_dir);
+        const path = try cache_path.fromDirectory(fs, cache_dir);
         var pdir = try durable_store.PrivateDirectory.open(fs, path, .read_only);
         defer pdir.deinit();
         var leaf_buf: [68]u8 = undefined;
@@ -229,7 +230,7 @@ pub const Index = struct {
         cache_key: [32]u8,
     ) !void {
         const fs = durable_store.Fs.init(io, dir);
-        const path = try @import("cache_path.zig").fromDirectory(fs, cache_dir);
+        const path = try cache_path.fromDirectory(fs, cache_dir);
         var pdir = try durable_store.PrivateDirectory.open(fs, path, .create);
         defer pdir.deinit();
         const payload = try encodePayload(allocator, self);
@@ -430,6 +431,7 @@ fn populateEntrySidecars(
         entry.has_warnings = true;
         return;
     };
+    if (restsOnAbsentSiblingSidecar(&facts)) entry.has_warnings = true;
     const base = agy.brain_base orelse return;
     const conv = agy.conversation_id orelse return;
     entry.conv_dir_path = try std.fs.path.join(allocator, &.{ base, conv });
@@ -454,6 +456,11 @@ fn populateEntrySidecars(
         );
         entry.sidecar_mtime_ns = facts.subagent_mtime_ns;
     }
+}
+
+fn restsOnAbsentSiblingSidecar(facts: *const trace_core.antigravity_discovery.Discovery) bool {
+    return facts.parent_id == null and facts.queried_sender_parent == null and
+        !facts.queried_first_line_is_user_input;
 }
 
 fn currentSummaryRowDigest(
@@ -508,34 +515,7 @@ pub fn indexCacheDirAlloc(
     environment: ?*const std.process.Environ.Map,
 ) !?[]u8 {
     const env = environment orelse return null;
-    var base: []const u8 = undefined;
-    var suffix: []const u8 = undefined;
-    if (envValue(env, "SEQ_CACHE_DIR")) |v| {
-        base = v;
-        suffix = "index";
-    } else if (envValue(env, "XDG_CACHE_HOME")) |v| {
-        base = v;
-        suffix = "seq/index";
-    } else if (envValue(env, "HOME")) |v| {
-        base = v;
-        suffix = ".cache/seq/index";
-    } else return null;
-    const joined = try std.fs.path.join(allocator, &.{ base, suffix });
-    defer allocator.free(joined);
-    if (std.fs.path.isAbsolute(joined)) {
-        return try std.fs.path.resolveAlloc(allocator, &.{joined});
-    }
-    const cwd = dir.realPathFileAlloc(io, ".", allocator) catch |err| switch (err) {
-        error.OutOfMemory, error.Canceled => return err,
-        else => return null,
-    };
-    defer allocator.free(cwd);
-    return try std.fs.path.resolveAlloc(allocator, &.{ cwd, joined });
-}
-
-fn envValue(env: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
-    const v = env.get(name) orelse return null;
-    return if (v.len == 0) null else v;
+    return cache_path.seqSubdirAlloc(io, dir, allocator, env, "index");
 }
 
 fn formatLeaf(cache_key: [32]u8, out: *[68]u8) []const u8 {
@@ -936,4 +916,121 @@ test "session index skips oversized strings and workspace lists without corrupti
     try std.testing.expect(from_cache.session.has_non_linear_branches);
     const paths = decoded.entries.getPtr("workspaces").?.workspace_paths;
     try std.testing.expectEqual(@as(usize, max_workspace_paths), paths.len);
+}
+
+test "only a negative sibling sidecar scan makes a canonical Antigravity entry uncacheable" {
+    const allocator = std.testing.allocator;
+    var unanchored = trace_core.antigravity_discovery.Discovery{};
+    try std.testing.expect(restsOnAbsentSiblingSidecar(&unanchored));
+    unanchored.queried_first_line_is_user_input = true;
+    try std.testing.expect(!restsOnAbsentSiblingSidecar(&unanchored));
+
+    var named_by_sender = trace_core.antigravity_discovery.Discovery{};
+    defer named_by_sender.deinit(allocator);
+    named_by_sender.queried_sender_parent = try allocator.dupe(u8, "parent");
+    try std.testing.expect(!restsOnAbsentSiblingSidecar(&named_by_sender));
+
+    var found_by_scan = trace_core.antigravity_discovery.Discovery{};
+    defer found_by_scan.deinit(allocator);
+    found_by_scan.parent_id = try allocator.dupe(u8, "parent");
+    try std.testing.expect(!restsOnAbsentSiblingSidecar(&found_by_scan));
+}
+
+const SiblingScanFixture = struct {
+    const child = "71000000-0000-4000-8000-000000000001";
+    const parent = "71000000-0000-4000-8000-000000000002";
+    const transcript = "brain/" ++ child ++ "/.system_generated/logs/transcript_full.jsonl";
+    const subagents = "brain/" ++ parent ++ "/.system_generated/subagents";
+    const sidecar = subagents ++ "/" ++ child ++ ".json";
+
+    fn writeTranscript(io: std.Io, dir: std.Io.Dir) !void {
+        try dir.createDirPath(io, "brain/" ++ child ++ "/.system_generated/logs");
+        try dir.writeFile(io, .{
+            .sub_path = transcript,
+            .data = "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\"," ++
+                "\"status\":\"DONE\",\"content\":\"no sender here\"}\n",
+        });
+    }
+
+    fn writeParentSidecar(io: std.Io, dir: std.Io.Dir) !void {
+        try dir.createDirPath(io, subagents);
+        try dir.writeFile(io, .{
+            .sub_path = sidecar,
+            .data = "{\"conversationId\":\"" ++ child ++ "\"}\n",
+        });
+    }
+
+    fn reindex(
+        io: std.Io,
+        dir: std.Io.Dir,
+        idx: *Index,
+        summary_cache: *trace_core.antigravity_discovery.SummaryDbCache,
+    ) !*const Entry {
+        const allocator = std.testing.allocator;
+        const stat = try dir.statFile(io, transcript, .{});
+        if (try idx.isFresh(io, dir, allocator, transcript, stat, summary_cache)) |cached| {
+            return cached;
+        }
+        var trace = try trace_core.parseSessionSummaryTrace(io, dir, allocator, transcript, .{
+            .antigravity_summary_cache = summary_cache,
+        });
+        defer trace.deinit(allocator);
+        const parsed_stat = trace.parsed_file_stat.?;
+        try std.testing.expect(try idx.putFromTrace(allocator, transcript, parsed_stat, &trace));
+        return idx.entries.getPtr(transcript).?;
+    }
+};
+
+test "a sibling parent sidecar added after indexing flips the entry to an external worker" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var summary_cache = trace_core.antigravity_discovery.SummaryDbCache{ .allocator = allocator };
+    defer summary_cache.deinit(allocator);
+    var idx = Index{};
+    defer idx.deinit(allocator);
+    try SiblingScanFixture.writeTranscript(io, tmp.dir);
+
+    const unparented = try SiblingScanFixture.reindex(io, tmp.dir, &idx, &summary_cache);
+    try std.testing.expect(!unparented.is_external_worker);
+    try std.testing.expect(unparented.has_warnings);
+
+    try SiblingScanFixture.writeParentSidecar(io, tmp.dir);
+    const parented = try SiblingScanFixture.reindex(io, tmp.dir, &idx, &summary_cache);
+    try std.testing.expect(parented.is_external_worker);
+}
+
+test "index cache directory expands ~ and canonicalizes symlinked ancestors" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real/home");
+    try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const home = try std.fs.path.join(allocator, &.{ base, "link", "home" });
+    defer allocator.free(home);
+    const absolute = try std.fs.path.join(allocator, &.{ home, "cache" });
+    defer allocator.free(absolute);
+    const canonical = try std.fs.path.join(
+        allocator,
+        &.{ base, "real", "home", "cache", "index" },
+    );
+    defer allocator.free(canonical);
+    for ([_][]const u8{ "~/cache", absolute }) |configured| {
+        var environment = std.process.Environ.Map.init(allocator);
+        defer environment.deinit();
+        try environment.put("HOME", home);
+        try environment.put("SEQ_CACHE_DIR", configured);
+        const cache_dir = (try indexCacheDirAlloc(io, tmp.dir, allocator, &environment)).?;
+        defer allocator.free(cache_dir);
+        try std.testing.expectEqualStrings(canonical, cache_dir);
+    }
+    var idx = Index{};
+    defer idx.deinit(allocator);
+    try idx.save(io, tmp.dir, allocator, canonical, indexCacheKey("1.10.0", base, null));
+    const saved = try tmp.dir.statFile(io, "real/home/cache/index", .{});
+    try std.testing.expect(saved.kind == .directory);
 }

@@ -322,15 +322,32 @@ pub const Record = struct {
     fn humanPrompt(self: Record) ?[]const u8 {
         if (self.origin != null and !eql(self.origin, "human")) return null;
         const text = std.mem.trimStart(u8, self.text orelse return null, " \t\r\n");
-        const tags = [_][]const u8{
-            "<command-name>",
-            "<command-message>",
-            "<local-command-stdout>",
-        };
-        for (tags) |tag| if (std.mem.startsWith(u8, text, tag)) return null;
+        if (isCommandWrapperText(text)) return null;
+        return text;
+    }
+
+    fn visibleMessage(self: Record) ?[]const u8 {
+        if (!self.visibleOrigin()) return null;
+        const text = self.text orelse return null;
+        if (isCommandWrapperText(text)) return null;
         return text;
     }
 };
+
+const command_wrapper_tags = [_][]const u8{
+    "<command-name>",
+    "<command-message>",
+    "<local-command-stdout>",
+    "<local-command-caveat>",
+};
+
+fn isCommandWrapperText(text: []const u8) bool {
+    const body = std.mem.trimStart(u8, text, " \t\r\n");
+    for (command_wrapper_tags) |tag| {
+        if (std.mem.startsWith(u8, body, tag)) return true;
+    }
+    return false;
+}
 
 pub const Extractor = struct {
     arena: std.mem.Allocator,
@@ -1525,8 +1542,8 @@ pub const ClaudeParser = struct {
         record.thread_name = try dupOpt(allocator, self.trace.session.thread_name);
         if (!plan.fallback) {
             record.origin = try dupOpt(allocator, anchor.origin);
-            if (anchor.visibleOrigin() and self.options.include_message_bodies) {
-                if (anchor.text) |text| {
+            if (self.options.include_message_bodies) {
+                if (anchor.visibleMessage()) |text| {
                     record.user_message = try allocator.dupe(u8, text);
                     record.user_preview = try core.previewAlloc(allocator, text);
                 }
@@ -2118,6 +2135,38 @@ test "Claude prompt excerpts use only modeled human openings in full and summary
         try std.testing.expectEqualStrings("Last", trace.session.last_user_prompt.?);
         try std.testing.expect(!trace.session.has_non_linear_branches);
     }
+}
+
+test "Claude command wrappers never populate turn messages or prompt excerpts" {
+    const allocator = std.testing.allocator;
+    const raw =
+        \\{"type":"user","uuid":"cmd","sessionId":"s","turnOrigin":"human","message":{"content":"<command-name>/cost</command-name>"}}
+        \\{"type":"user","uuid":"cav","parentUuid":"cmd","sessionId":"s","turnOrigin":"human","message":{"content":"<local-command-caveat>Caveat</local-command-caveat>"}}
+        \\{"type":"user","uuid":"out","parentUuid":"cav","sessionId":"s","turnOrigin":"sdk","message":{"content":"<local-command-stdout>cost</local-command-stdout>"}}
+        \\{"type":"user","uuid":"u","parentUuid":"out","sessionId":"s","turnOrigin":"human","message":{"content":"Real prompt"}}
+        \\{"type":"assistant","uuid":"a","parentUuid":"u","sessionId":"s","message":{"id":"m","content":"Done"}}
+        \\
+    ;
+    var reader: std.Io.Reader = .fixed(raw);
+    var trace = try core.parseSessionTraceReader(
+        std.testing.io,
+        allocator,
+        "s.jsonl",
+        &reader,
+        0,
+        .{},
+    );
+    defer trace.deinit(allocator);
+    var prompts: usize = 0;
+    for (trace.turns.items) |turn| {
+        const message = turn.user_message orelse continue;
+        try std.testing.expectEqualStrings("Real prompt", message);
+        try std.testing.expectEqualStrings("Real prompt", turn.user_preview.?);
+        prompts += 1;
+    }
+    try std.testing.expectEqual(1, prompts);
+    try std.testing.expectEqualStrings("Real prompt", trace.session.first_user_prompt.?);
+    try std.testing.expectEqualStrings("Real prompt", trace.session.last_user_prompt.?);
 }
 
 test "Claude active ancestry distinguishes divergent turns and sibling responses" {

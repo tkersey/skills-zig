@@ -15,6 +15,7 @@ pub const SummaryDbState = enum(u8) {
 
 pub const SummaryEntry = struct {
     workspace_paths: [][]u8,
+    workspaces_incomplete: bool = false,
     title: ?[]u8 = null,
     preview: ?[]u8 = null,
     row_digest: [71]u8,
@@ -83,6 +84,7 @@ pub const SummaryDb = struct {
     ) !void {
         const db_name = "conversation_summaries.db";
         const wal_name = db_name ++ "-wal";
+        const journal_name = db_name ++ "-journal";
         self.db_mtime_ns = null;
         self.wal_mtime_ns = null;
         const db = try discovery.openRegularInPinnedDir(io, dir, db_name, &self.opened);
@@ -127,7 +129,7 @@ pub const SummaryDb = struct {
             wal_file,
             budget,
             &self.bytes_read,
-            .{ .dir = dir, .db = db_name, .wal = wal_name },
+            .{ .dir = dir, .db = db_name, .wal = wal_name, .journal = journal_name },
         );
         defer raw.deinit(allocator);
         self.db_mtime_ns = raw.db_mtime_ns;
@@ -153,12 +155,10 @@ pub const SummaryDb = struct {
 };
 
 fn buildSummaryEntry(allocator: std.mem.Allocator, row: *const sqlite.SummaryRow) !SummaryEntry {
-    var paths = try decodeWorkspaceUrisAlloc(allocator, row.workspace_uris);
-    errdefer {
-        for (paths.items) |p| allocator.free(p);
-        paths.deinit(allocator);
-    }
-    const owned_paths = try paths.toOwnedSlice(allocator);
+    var workspaces = try decodeWorkspaceUrisAlloc(allocator, row.workspace_uris);
+    errdefer workspaces.deinit(allocator);
+    const incomplete = workspaces.incomplete;
+    const owned_paths = try workspaces.paths.toOwnedSlice(allocator);
     errdefer {
         for (owned_paths) |p| allocator.free(p);
         allocator.free(owned_paths);
@@ -167,23 +167,34 @@ fn buildSummaryEntry(allocator: std.mem.Allocator, row: *const sqlite.SummaryRow
     errdefer if (title) |t| allocator.free(t);
     const preview = if (row.preview) |p| try allocator.dupe(u8, p) else null;
     errdefer if (preview) |p| allocator.free(p);
-    return .{
+    var entry = SummaryEntry{
         .workspace_paths = owned_paths,
+        .workspaces_incomplete = incomplete,
         .title = title,
         .preview = preview,
-        .row_digest = computeSummaryRowDigest(row.conversation_id, owned_paths, title, preview),
+        .row_digest = undefined,
     };
+    entry.row_digest = computeSummaryRowDigest(row.conversation_id, &entry);
+    return entry;
 }
+
+pub const WorkspaceUris = struct {
+    paths: std.ArrayList([]u8) = .empty,
+    incomplete: bool = false,
+
+    pub fn deinit(self: *WorkspaceUris, allocator: std.mem.Allocator) void {
+        for (self.paths.items) |p| allocator.free(p);
+        self.paths.deinit(allocator);
+        self.* = undefined;
+    }
+};
 
 pub fn decodeWorkspaceUrisAlloc(
     allocator: std.mem.Allocator,
     json_text: []const u8,
-) !std.ArrayList([]u8) {
-    var out: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (out.items) |p| allocator.free(p);
-        out.deinit(allocator);
-    }
+) !WorkspaceUris {
+    var out = WorkspaceUris{};
+    errdefer out.deinit(allocator);
     if (json_text.len == 0) return out;
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_text, .{}) catch |err|
         switch (err) {
@@ -196,18 +207,22 @@ pub fn decodeWorkspaceUrisAlloc(
         else => return out,
     };
     for (arr.items) |item| {
-        if (out.items.len >= sqlite.max_workspaces_per_row) break;
         const uri = switch (item) {
             .string => |s| s,
             else => continue,
         };
         const decoded = (try discovery.decodeFileUriAlloc(allocator, uri)) orelse continue;
-        if (containsSlice(out.items, decoded)) {
+        if (containsSlice(out.paths.items, decoded)) {
             allocator.free(decoded);
             continue;
         }
+        if (out.paths.items.len == sqlite.max_workspaces_per_row) {
+            allocator.free(decoded);
+            out.incomplete = true;
+            break;
+        }
         errdefer allocator.free(decoded);
-        try out.append(allocator, decoded);
+        try out.paths.append(allocator, decoded);
     }
     return out;
 }
@@ -219,18 +234,14 @@ fn containsSlice(items: []const []const u8, needle: []const u8) bool {
     return false;
 }
 
-fn computeSummaryRowDigest(
-    conv_id: []const u8,
-    paths: []const []const u8,
-    title: ?[]const u8,
-    preview: ?[]const u8,
-) [71]u8 {
+fn computeSummaryRowDigest(conv_id: []const u8, entry: *const SummaryEntry) [71]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update("\x00agy-summary-row/v1\x00");
     hashTagged(&hasher, 'I', conv_id);
-    for (paths) |p| hashTagged(&hasher, 'W', p);
-    if (title) |t| hashTagged(&hasher, 'T', t);
-    if (preview) |p| hashTagged(&hasher, 'P', p);
+    for (entry.workspace_paths) |p| hashTagged(&hasher, 'W', p);
+    if (entry.workspaces_incomplete) hashTagged(&hasher, 'L', "workspaces_incomplete");
+    if (entry.title) |t| hashTagged(&hasher, 'T', t);
+    if (entry.preview) |p| hashTagged(&hasher, 'P', p);
     const raw = hasher.finalResult();
     const hex = std.fmt.bytesToHex(raw, .lower);
     var out: [71]u8 = undefined;
@@ -356,6 +367,10 @@ pub fn readBrainArtifactsAlloc(
         if (entry.name.len <= 3 or entry.name[0] == '.') continue;
         if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
         if (entry.kind != .file and entry.kind != .unknown) continue;
+        if (!std.unicode.utf8ValidateSlice(entry.name)) {
+            result.artifacts_incomplete = true;
+            continue;
+        }
         const st = conv_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err|
             switch (err) {
                 error.Canceled => return err,
@@ -407,6 +422,7 @@ pub fn applySummaryDbInto(
     if (db.state != .parsed) return;
     const entry = db.entries.get(conv_id) orelse return;
     result.summary_db_row_digest = entry.row_digest;
+    result.workspaces_incomplete = entry.workspaces_incomplete;
     for (entry.workspace_paths) |p| {
         const copy = try allocator.dupe(u8, p);
         errdefer allocator.free(copy);
@@ -421,14 +437,64 @@ test "decodeWorkspaceUrisAlloc decodes and deduplicates file URIs" {
     const raw =
         "[\"file:///Users/tk/repo\",\"file:///Users/tk/repo\"," ++
         "\"https://example.com\",\"file:///Users/tk/other%20dir\"]";
-    var list = try decodeWorkspaceUrisAlloc(allocator, raw);
-    defer {
-        for (list.items) |p| allocator.free(p);
-        list.deinit(allocator);
+    var workspaces = try decodeWorkspaceUrisAlloc(allocator, raw);
+    defer workspaces.deinit(allocator);
+    try std.testing.expect(!workspaces.incomplete);
+    try std.testing.expectEqual(@as(usize, 2), workspaces.paths.items.len);
+    try std.testing.expectEqualStrings("/Users/tk/repo", workspaces.paths.items[0]);
+    try std.testing.expectEqualStrings("/Users/tk/other dir", workspaces.paths.items[1]);
+}
+
+fn workspaceUrisJsonAlloc(allocator: std.mem.Allocator, distinct: usize) ![]u8 {
+    var json: std.ArrayList(u8) = .empty;
+    errdefer json.deinit(allocator);
+    try json.append(allocator, '[');
+    for (0..distinct) |index| {
+        if (index > 0) try json.append(allocator, ',');
+        const uri = try std.fmt.allocPrint(allocator, "\"file:///repo/w{d}\"", .{index});
+        defer allocator.free(uri);
+        try json.appendSlice(allocator, uri);
     }
-    try std.testing.expectEqual(@as(usize, 2), list.items.len);
-    try std.testing.expectEqualStrings("/Users/tk/repo", list.items[0]);
-    try std.testing.expectEqualStrings("/Users/tk/other dir", list.items[1]);
+    try json.appendSlice(allocator, ",\"file:///repo/w0\"]");
+    return json.toOwnedSlice(allocator);
+}
+
+test "workspace URI decoding reports rows that exceed the per-row workspace limit" {
+    const allocator = std.testing.allocator;
+    const limit = sqlite.max_workspaces_per_row;
+    for ([_]usize{ limit - 1, limit, limit + 1 }) |distinct| {
+        const json = try workspaceUrisJsonAlloc(allocator, distinct);
+        defer allocator.free(json);
+        var workspaces = try decodeWorkspaceUrisAlloc(allocator, json);
+        defer workspaces.deinit(allocator);
+        const retained: usize = @min(distinct, limit);
+        try std.testing.expectEqual(distinct > limit, workspaces.incomplete);
+        try std.testing.expectEqual(retained, workspaces.paths.items.len);
+    }
+}
+
+test "summary rows with more workspaces than the limit surface workspaces_incomplete" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const conv_id = "11111111-2222-4333-8444-555555555555";
+    var digests: [2][71]u8 = undefined;
+    for ([_]usize{ 32, 33 }, &digests) |distinct, *digest| {
+        const json = try workspaceUrisJsonAlloc(allocator, distinct);
+        defer allocator.free(json);
+        const bytes = try sqlite.buildTestSummaryDbAlloc(allocator, conv_id, json, "t", "p");
+        defer allocator.free(bytes);
+        try tmp.dir.writeFile(io, .{ .sub_path = "conversation_summaries.db", .data = bytes });
+        var result = discovery.Discovery{};
+        defer result.deinit(allocator);
+        try applySummaryDbInto(io, tmp.dir, allocator, "brain", conv_id, null, &result);
+        try std.testing.expectEqual(SummaryDbState.parsed, result.summary_db_state);
+        try std.testing.expectEqual(distinct > 32, result.workspaces_incomplete);
+        try std.testing.expectEqual(@as(usize, 32), result.workspace_paths.items.len);
+        digest.* = result.summary_db_row_digest;
+    }
+    try std.testing.expect(!std.mem.eql(u8, &digests[0], &digests[1]));
 }
 
 test "Antigravity artifact scan reports both ceilings and preserves the discovery timestamp" {
@@ -610,5 +676,78 @@ test "Antigravity summary cache retains failed read costs without charging repea
         try std.testing.expectEqual(.unreadable, db.state);
         try std.testing.expectEqual(1, cache.total_opened);
         try std.testing.expectEqual(100, cache.total_bytes_read);
+    }
+}
+
+test "Antigravity artifact scan skips non-UTF-8 names and reports the scan incomplete" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "brain/id");
+    try tmp.dir.writeFile(io, .{ .sub_path = "brain/id/valid.md", .data = "" });
+    const Listing = struct {
+        const names = [_][]const u8{ "invalid\xff.md", "valid.md" };
+
+        fn read(
+            _: ?*anyopaque,
+            reader: *std.Io.Dir.Reader,
+            out: []std.Io.Dir.Entry,
+        ) std.Io.Dir.Reader.Error!usize {
+            if (reader.index == names.len) {
+                reader.state = .finished;
+                return 0;
+            }
+            out[0] = .{ .name = names[reader.index], .kind = .file, .inode = 0 };
+            reader.index += 1;
+            return 1;
+        }
+
+        fn stat(
+            ud: ?*anyopaque,
+            dir: std.Io.Dir,
+            name: []const u8,
+            options: std.Io.Dir.StatFileOptions,
+        ) std.Io.Dir.StatFileError!std.Io.File.Stat {
+            const existing = if (std.mem.eql(u8, name, names[0])) names[1] else name;
+            return std.testing.io.vtable.dirStatFile(ud, dir, existing, options);
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirRead = Listing.read;
+    vtable.dirStatFile = Listing.stat;
+    const listed = std.Io{ .userdata = io.userdata, .vtable = &vtable };
+    var facts = discovery.Discovery{};
+    defer facts.deinit(allocator);
+    try readBrainArtifactsAlloc(listed, tmp.dir, allocator, "brain", "id", &facts);
+    try std.testing.expect(facts.artifacts_incomplete);
+    try std.testing.expectEqual(1, facts.artifact_paths.items.len);
+    try std.testing.expectEqualStrings("brain/id/valid.md", facts.artifact_paths.items[0]);
+}
+
+test "Antigravity summary DB is unavailable while its rollback journal is hot" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "30000000-0000-4000-8000-000000000003";
+    const db_name = "conversation_summaries.db";
+    const bytes = try sqlite.buildTestSummaryDbAlloc(allocator, id, "[]", null, "preview");
+    defer allocator.free(bytes);
+    bytes[18] = sqlite.rollback_file_format;
+    bytes[19] = sqlite.rollback_file_format;
+    try tmp.dir.writeFile(io, .{ .sub_path = db_name, .data = bytes });
+    const journals = [_]struct { data: ?[]const u8, state: SummaryDbState }{
+        .{ .data = null, .state = .parsed },
+        .{ .data = "hot", .state = .unreadable },
+        .{ .data = "", .state = .parsed },
+    };
+    for (journals) |journal| {
+        if (journal.data) |data| {
+            try tmp.dir.writeFile(io, .{ .sub_path = db_name ++ "-journal", .data = data });
+        }
+        var db = try SummaryDb.load(io, tmp.dir, allocator, ".", null);
+        defer db.deinit(allocator);
+        try std.testing.expectEqual(journal.state, db.state);
     }
 }

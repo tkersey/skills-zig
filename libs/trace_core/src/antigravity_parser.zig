@@ -783,6 +783,7 @@ pub const AntigravityParser = struct {
         facts: discovery_mod.Discovery,
     ) !void {
         self.trace.antigravity_limitations.artifacts_incomplete = facts.artifacts_incomplete;
+        self.trace.antigravity_limitations.workspaces_incomplete = facts.workspaces_incomplete;
         if (facts.annotation_state == .unreadable) {
             self.trace.antigravity_limitations.annotation_unreadable = true;
         }
@@ -3745,4 +3746,82 @@ test "corrupt antigravity summary DB degrades softly with limitation" {
     defer trace.deinit(allocator);
     try std.testing.expect(trace.session.cwd == null);
     try std.testing.expect(trace.antigravity_limitations.summary_db_unavailable);
+}
+
+fn parseWithSummaryWorkspaces(
+    io: std.Io,
+    dir: std.Io.Dir,
+    workspace_uris_json: []const u8,
+) !core.CanonicalSessionTrace {
+    const allocator = std.testing.allocator;
+    const cid = "c3000000-0000-4000-8000-000000000003";
+    const log_dir = "app/brain/" ++ cid ++ "/.system_generated/logs";
+    try dir.createDirPath(io, log_dir);
+    try dir.writeFile(io, .{
+        .sub_path = log_dir ++ "/transcript_full.jsonl",
+        .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+            "\"status\":\"DONE\",\"content\":\"hi\"}\n",
+    });
+    try core.sqlite_readonly.writeTestSummaryDb(
+        io,
+        dir,
+        allocator,
+        "app/conversation_summaries.db",
+        cid,
+        workspace_uris_json,
+        null,
+        null,
+    );
+    return core.parseSessionSummaryTrace(
+        io,
+        dir,
+        allocator,
+        log_dir ++ "/transcript_full.jsonl",
+        .{},
+    );
+}
+
+test "summary workspace paths keep percent-encoded trailing spaces" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var trace = try parseWithSummaryWorkspaces(
+        io,
+        tmp.dir,
+        "[\"file:///repo%20\",\"file:///repo\"]",
+    );
+    defer trace.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("/repo ", trace.session.cwd.?);
+    try std.testing.expectEqualStrings(
+        "[\"/repo \",\"/repo\"]",
+        trace.session.workspace_paths_json.?,
+    );
+}
+
+test "summary rows over the workspace limit raise the workspaces_incomplete limitation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const limit = core.sqlite_readonly.max_workspaces_per_row;
+    for ([_]usize{ limit, limit + 1 }) |distinct| {
+        var uris: std.ArrayList(u8) = .empty;
+        defer uris.deinit(allocator);
+        for (0..distinct) |index| {
+            const separator: []const u8 = if (index == 0) "[" else ",";
+            const uri = try std.fmt.allocPrint(
+                allocator,
+                "{s}\"file:///repo/w{d}\"",
+                .{ separator, index },
+            );
+            defer allocator.free(uri);
+            try uris.appendSlice(allocator, uri);
+        }
+        try uris.append(allocator, ']');
+        var trace = try parseWithSummaryWorkspaces(io, tmp.dir, uris.items);
+        defer trace.deinit(allocator);
+        const limitations = trace.antigravity_limitations;
+        try std.testing.expectEqual(distinct > limit, limitations.workspaces_incomplete);
+        try std.testing.expectEqual(limit, trace.session.workspace_paths.items.len);
+    }
 }

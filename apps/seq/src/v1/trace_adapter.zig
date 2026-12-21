@@ -47,6 +47,40 @@ pub const SessionSelection = struct {
     until_ms: ?i64 = null,
     filter_time: bool = false,
     antigravity_only: bool = false,
+    exclude_current: bool = false,
+    current_path: ?[]const u8 = null,
+    current_ids: [4]?[]const u8 = @splat(null),
+
+    fn excludesPath(self: SessionSelection, path: []const u8) bool {
+        if (!self.exclude_current) return false;
+        return std.mem.eql(u8, path, self.current_path orelse return false);
+    }
+
+    fn excludesSessionId(self: SessionSelection, session_id: ?[]const u8) bool {
+        if (!self.exclude_current) return false;
+        const actual = session_id orelse return false;
+        for (self.current_ids) |current| {
+            if (std.mem.eql(u8, actual, current orelse continue)) return true;
+        }
+        return false;
+    }
+
+    fn excludesCanonicalRollout(self: SessionSelection, basename: []const u8) bool {
+        if (!self.exclude_current) return false;
+        for (self.current_ids) |current| {
+            const suffix = canonicalSessionFilenameSuffix(current orelse continue) orelse continue;
+            if (std.mem.endsWith(u8, basename, &suffix)) return true;
+        }
+        return false;
+    }
+
+    fn excludesSomeSessionId(self: SessionSelection) bool {
+        if (!self.exclude_current) return false;
+        for (self.current_ids) |current| {
+            if (current != null) return true;
+        }
+        return false;
+    }
 };
 
 pub const SelectedParse = struct {
@@ -456,7 +490,7 @@ fn parseAdmittedFile(
     var admitted_options = options;
     if (admitted_options.sidecar_dir == null) admitted_options.sidecar_dir = dir;
     if (selection) |selected| {
-        if (!canonicalPathPassesSessionSelection(path, selected)) {
+        if (selected.excludesPath(path) or !canonicalPathPassesSessionSelection(path, selected)) {
             return skippedSelection(false, 0);
         }
     }
@@ -1137,7 +1171,7 @@ fn canonicalPathPassesSessionSelection(
             if (std.mem.endsWith(u8, basename, &suffix)) return false;
         }
     }
-    return true;
+    return !selection.excludesCanonicalRollout(basename);
 }
 
 fn canonicalSessionFilenameSuffix(session_id: []const u8) ?[42]u8 {
@@ -1187,9 +1221,36 @@ test "canonical rollout paths preselect exact and excluded sessions" {
     ));
 }
 
+test "current-session exclusion rejects the current path, rollout name, and session id" {
+    const current = "019f9cf9-37b3-7692-9bd6-f479dc16e385";
+    const rollout = "/sessions/rollout-2026-07-25T22-50-06-" ++ current ++ ".jsonl";
+    var empty_path = [_]u8{};
+    var session_id = current.*;
+    const summary: trace_core.CanonicalSessionTrace = .{
+        .session = .{ .path = &empty_path, .session_id = &session_id },
+    };
+    var selection = SessionSelection{ .current_path = "/pi/current.jsonl" };
+    selection.current_ids[1] = current;
+    try std.testing.expect(!selection.excludesPath("/pi/current.jsonl"));
+    try std.testing.expect(canonicalPathPassesSessionSelection(rollout, selection));
+    try std.testing.expect(summaryPasses(summary, selection));
+    try std.testing.expect(!requiresSummaryPreselection(selection));
+
+    selection.exclude_current = true;
+    try std.testing.expect(selection.excludesPath("/pi/current.jsonl"));
+    try std.testing.expect(!selection.excludesPath("/pi/other.jsonl"));
+    try std.testing.expect(!canonicalPathPassesSessionSelection(rollout, selection));
+    try std.testing.expect(canonicalPathPassesSessionSelection("renamed.jsonl", selection));
+    try std.testing.expect(!summaryPasses(summary, selection));
+    try std.testing.expect(!selection.excludesSessionId("other"));
+    try std.testing.expect(!selection.excludesSessionId(null));
+    try std.testing.expect(requiresSummaryPreselection(selection));
+}
+
 fn requiresSummaryPreselection(selection: SessionSelection) bool {
     return selection.session_id != null or
         selection.exclude_session_id != null or
+        selection.excludesSomeSessionId() or
         selection.repo != null or
         selection.roots_only or
         selection.filter_time;
@@ -1289,6 +1350,7 @@ fn summaryPasses(summary: trace_core.CanonicalSessionTrace, selection: SessionSe
             }
         }
     }
+    if (selection.excludesSessionId(summary.session.session_id)) return false;
     if (selection.roots_only) {
         if (summary.session.is_external_worker or
             summary.session.parent_session_id != null or

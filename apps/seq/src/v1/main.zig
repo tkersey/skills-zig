@@ -1560,7 +1560,7 @@ fn graphSessionSelection(
     selection: GraphSelection,
     sessions_only: bool,
 ) seq.trace_adapter.SessionSelection {
-    return switch (selection) {
+    var scoped: seq.trace_adapter.SessionSelection = switch (selection) {
         .corpus => .{
             .repo = selectors.repo,
             .repo_matcher = selectors.repo_matcher,
@@ -1577,6 +1577,17 @@ fn graphSessionSelection(
             .antigravity_only = observesAntigravityDefaultRoot(selectors),
         },
     };
+    excludeCurrentSession(&scoped, selectors);
+    return scoped;
+}
+
+fn excludeCurrentSession(
+    selection: *seq.trace_adapter.SessionSelection,
+    selectors: seq.native.Options,
+) void {
+    selection.exclude_current = selectors.exclude_current;
+    selection.current_path = selectors.excluded_pi_path;
+    selection.current_ids = seq.native.currentSessionIds(selectors.environment);
 }
 
 fn materializedSessionRejected(
@@ -3136,7 +3147,7 @@ fn physicalSessionSelection(
     program: *const seq.execution.Program,
     relation: seq.physical.Relation,
 ) seq.trace_adapter.SessionSelection {
-    return .{
+    var scoped = seq.trace_adapter.SessionSelection{
         .session_id = args.selectors.session_id,
         .exclude_session_id = prunableExcludedSessionId(args, program),
         .repo = args.selectors.repo,
@@ -3147,6 +3158,8 @@ fn physicalSessionSelection(
         .filter_time = relation == .sessions,
         .antigravity_only = observesAntigravityDefaultRoot(args.selectors),
     };
+    excludeCurrentSession(&scoped, args.selectors);
+    return scoped;
 }
 
 fn feedTraceFile(
@@ -3851,7 +3864,7 @@ fn loadDefinition(
     path: []const u8,
     request: seq.compiled_plan.Request,
 ) !seq.compiled_plan.PlanSet {
-    const expanded = try expandHomePathAlloc(allocator, environment, path);
+    const expanded = try seq.cache_path.expandHomePathAlloc(allocator, environment, path);
     defer allocator.free(expanded);
     const cwd_for_rel = if (!std.fs.path.isAbsolute(expanded))
         try dir.realPathFileAlloc(io, ".", allocator)
@@ -3904,109 +3917,13 @@ fn loadDefinition(
     );
 }
 
-fn expandHomePathAlloc(
-    allocator: std.mem.Allocator,
-    environment: *const std.process.Environ.Map,
-    path: []const u8,
-) ![]u8 {
-    if (std.mem.eql(u8, path, "~")) {
-        const home = environmentValue(environment, "HOME") orelse
-            return error.EnvironmentVariableNotFound;
-        return allocator.dupe(u8, home);
-    }
-    if (std.mem.startsWith(u8, path, "~/")) {
-        const home = environmentValue(environment, "HOME") orelse
-            return error.EnvironmentVariableNotFound;
-        return std.fs.path.join(allocator, &.{ home, path[2..] });
-    }
-    return allocator.dupe(u8, path);
-}
-
-fn canonicalizeExistingAncestorAlloc(
-    io: std.Io,
-    dir: std.Io.Dir,
-    allocator: std.mem.Allocator,
-    path: []const u8,
-) ![]u8 {
-    var suffix: std.ArrayList([]const u8) = .empty;
-    defer suffix.deinit(allocator);
-    var current = path;
-    for (0..path.len + 1) |_| {
-        if (dir.realPathFileAlloc(io, current, allocator)) |real| {
-            defer allocator.free(real);
-            if (suffix.items.len == 0) return allocator.dupe(u8, real);
-            var parts: std.ArrayList([]const u8) = .empty;
-            defer parts.deinit(allocator);
-            try parts.ensureTotalCapacity(allocator, suffix.items.len + 1);
-            parts.appendAssumeCapacity(real);
-            var idx = suffix.items.len;
-            while (idx > 0) {
-                idx -= 1;
-                parts.appendAssumeCapacity(suffix.items[idx]);
-            }
-            return std.fs.path.join(allocator, parts.items);
-        } else |err| switch (err) {
-            error.OutOfMemory, error.Canceled => return err,
-            error.FileNotFound, error.NotDir => {
-                if (dir.statFile(io, current, .{ .follow_symlinks = false })) |_| {
-                    return allocator.dupe(u8, path);
-                } else |stat_err| switch (stat_err) {
-                    error.Canceled => return stat_err,
-                    error.FileNotFound, error.NotDir => {},
-                    else => return allocator.dupe(u8, path),
-                }
-                const parent = std.fs.path.dirname(current) orelse
-                    return allocator.dupe(u8, path);
-                if (std.mem.eql(u8, parent, current)) return allocator.dupe(u8, path);
-                try suffix.append(allocator, std.fs.path.basename(current));
-                current = parent;
-            },
-            else => return allocator.dupe(u8, path),
-        }
-    }
-    return allocator.dupe(u8, path);
-}
-
 fn seqCacheDirAlloc(
     io: std.Io,
     dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     environment: *const std.process.Environ.Map,
 ) !?[]u8 {
-    var base: []const u8 = undefined;
-    var suffix: []const u8 = undefined;
-    if (environmentValue(environment, "SEQ_CACHE_DIR")) |value| {
-        base = value;
-        suffix = "definitions";
-    } else if (environmentValue(environment, "XDG_CACHE_HOME")) |value| {
-        base = value;
-        suffix = "seq/definitions";
-    } else if (environmentValue(environment, "HOME")) |value| {
-        base = value;
-        suffix = ".cache/seq/definitions";
-    } else {
-        return null;
-    }
-    const expanded_base = expandHomePathAlloc(allocator, environment, base) catch |err|
-        switch (err) {
-            error.OutOfMemory => return err,
-            error.EnvironmentVariableNotFound => return null,
-        };
-    defer allocator.free(expanded_base);
-    const joined = try std.fs.path.join(allocator, &.{ expanded_base, suffix });
-    defer allocator.free(joined);
-    const resolved = if (std.fs.path.isAbsolute(joined))
-        try std.fs.path.resolve(allocator, &.{joined})
-    else blk: {
-        const cwd = dir.realPathFileAlloc(io, ".", allocator) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => return err,
-            else => return null,
-        };
-        defer allocator.free(cwd);
-        break :blk try std.fs.path.resolve(allocator, &.{ cwd, joined });
-    };
-    defer allocator.free(resolved);
-    return try canonicalizeExistingAncestorAlloc(io, dir, allocator, resolved);
+    return seq.cache_path.seqSubdirAlloc(io, dir, allocator, environment, "definitions");
 }
 
 fn loadExternalInput(
@@ -4234,14 +4151,6 @@ fn selectorAllowed(
 
 fn writeString(writer: *std.Io.Writer, value: []const u8) !void {
     try definition_core.canonical_json.writeCanonicalString(writer, value);
-}
-
-fn environmentValue(
-    environment: *const std.process.Environ.Map,
-    key: []const u8,
-) ?[]const u8 {
-    const value = environment.get(key) orelse return null;
-    return if (value.len == 0) null else value;
 }
 
 fn monotonicNanoseconds(io: std.Io) i128 {
@@ -4946,6 +4855,7 @@ const AntigravityLimitationCounts = struct {
     summary_db_unavailable: usize = 0,
     summary_db_schema_unsupported: usize = 0,
     artifacts_incomplete: usize = 0,
+    workspaces_incomplete: usize = 0,
 
     fn add(
         self: *AntigravityLimitationCounts,
@@ -4974,6 +4884,10 @@ const AntigravityLimitationCounts = struct {
             self.artifacts_incomplete = std.math.add(usize, self.artifacts_incomplete, 1) catch
                 return error.ObservationMetricOverflow;
         }
+        if (file.workspaces_incomplete) {
+            self.workspaces_incomplete = std.math.add(usize, self.workspaces_incomplete, 1) catch
+                return error.ObservationMetricOverflow;
+        }
         if (file.summary_db_unavailable) {
             self.summary_db_unavailable = std.math.add(usize, self.summary_db_unavailable, 1) catch
                 return error.ObservationMetricOverflow;
@@ -4998,6 +4912,7 @@ const AntigravityLimitationCounts = struct {
             .{ .name = "antigravity_root_cwd_unavailable", .count = self.root_cwd_unavailable },
             .{ .name = "antigravity_annotation_unreadable", .count = self.annotation_unreadable },
             .{ .name = "antigravity_artifacts_incomplete", .count = self.artifacts_incomplete },
+            .{ .name = "antigravity_workspaces_incomplete", .count = self.workspaces_incomplete },
             .{ .name = "antigravity_summary_db_unavailable", .count = self.summary_db_unavailable },
             .{
                 .name = "antigravity_summary_db_schema_unsupported",
@@ -5388,6 +5303,71 @@ test "filtered-out Pi sessions count toward input bytes without casting an adapt
     try std.testing.expectEqual(codex.size + pi.size, exec.bytes_read - exec.discovery_bytes_read);
     try std.testing.expectEqual(@as(usize, 1), exec.corpus_sessions);
     try std.testing.expectEqualStrings("codex-rollout-jsonl/v1", exec.corpus_adapter);
+}
+
+test "an excluded PI_SESSION_FILE is skipped before any of its bytes are read" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "corpus");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "corpus/codex.jsonl",
+        .data = "{\"type\":\"session_meta\",\"timestamp\":\"2026-11-01T10:00:00Z\"," ++
+            "\"payload\":{\"id\":\"c1\",\"cwd\":\"/repo-a\"}}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "corpus/pi.jsonl",
+        .data = "{\"type\":\"session\",\"id\":\"p1\",\"timestamp\":\"2026-11-01T10:00:00Z\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = phase0_sessions_def });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const corpus_root = try std.fs.path.join(allocator, &.{ root, "corpus" });
+    defer allocator.free(corpus_root);
+    const pi_path = try std.fs.path.join(allocator, &.{ corpus_root, "pi.jsonl" });
+    defer allocator.free(pi_path);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("PI_SESSION_FILE", pi_path);
+    var plans = try loadDefinition(io, tmp.dir, allocator, &env, "def.json", .{});
+    defer plans.deinit(allocator);
+    var selectors = seq.native.Options{
+        .root = corpus_root,
+        .environment = &env,
+        .exclude_current = true,
+    };
+    selectors.excluded_pi_path = try seq.native.excludedPiPathAlloc(
+        allocator,
+        selectors,
+        io,
+        tmp.dir,
+    );
+    defer allocator.free(selectors.excluded_pi_path.?);
+    var args = testObservation(selectors);
+    args.projection = "rows";
+    const bindings = definition_core.parameters.Bindings{
+        .items = &.{},
+        .values_digest = @splat('0'),
+    };
+    var program = try seq.execution.compile(
+        allocator,
+        &plans.definition_plan,
+        &plans.native_plan,
+        &bindings,
+        "rows",
+    );
+    defer program.deinit(allocator);
+    const out = try allocator.alloc(seq.execution.Value, 10);
+    defer allocator.free(out);
+    var exec = try executeObservation(io, tmp.dir, allocator, &args, &plans, &program, out);
+    defer exec.deinit(allocator);
+    const codex = try tmp.dir.statFile(io, "corpus/codex.jsonl", .{});
+    try std.testing.expectEqual(codex.size, exec.bytes_read - exec.discovery_bytes_read);
+    try std.testing.expectEqual(@as(usize, 0), exec.discovery_bytes_read);
+    try std.testing.expectEqual(@as(usize, 1), exec.files_opened);
+    try std.testing.expectEqual(@as(usize, 1), exec.corpus_sessions);
 }
 
 fn writeAntigravityRepoLineageFixture(

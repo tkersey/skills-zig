@@ -304,6 +304,13 @@ own records when the source supplies record ordinals. Matching ancestor metadata
 inside that prefix preserves primary session identity without a conflict warning;
 unrelated or out-of-boundary metadata still warns.
 
+Context that Codex injects as a user message never opens a turn or becomes a
+prompt excerpt. It is recognized only by its exact opening marker, such as
+`<environment_context>` or `<permissions instructions>`; a prompt that merely
+begins with similar XML, such as `<permissionsPolicy>`, stays a user prompt. A
+user message without text, such as an image-only message, still opens a turn
+with an empty `user_message`.
+
 `token_events.persisted_ordinal` preserves the source's nullable rollout ordinal;
 `source_ordinal` remains the parsed occurrence index. Token rows also expose the
 authoritative session's history parent and history-start boundary so passive
@@ -381,7 +388,8 @@ The generic `text-prefix` and `text-suffix` expressions return bounded UTF-8
 prefixes and suffixes:
 `{"op":"text-prefix","args":[text, byte_limit]}` and
 `{"op":"text-suffix","args":[text, byte_limit]}`. Both require a nonnegative
-integer byte limit, preserve null text, reject invalid UTF-8, and never split a
+integer byte limit, preserve null text, reject text that is invalid UTF-8
+anywhere (including bytes outside the requested bound), and never split a
 codepoint. Compare the excerpt with its input to detect truncation. Capabilities
 list `text-prefix`, `text-suffix`, and `text-len` in `expression_operators`
 for `derive` version 4 and `ordered-fold` version 3.
@@ -410,7 +418,22 @@ external workers and any child or forked session with a non-null
 session matching `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`,
 `ANTIGRAVITY_CONVERSATION_ID`, `PI_SESSION_ID`, or `PI_SESSION_FILE`).
 `--exclude-current` also applies to `turns` and `tool-lifecycle`.
+An observation drops an excluded session before reading its body. A
+`PI_SESSION_FILE` match and a canonical `rollout-*-<uuid>.jsonl` name carrying
+a current ID are never opened and add nothing to `corpus_bytes_read`; any
+other current-ID match is rejected at summary preselection and counted as
+discovery bytes.
 `find-session` accepts `--repo <dir>` alongside `--prompt` or `--session-id`.
+`--prompt` searches the first and last prompt excerpts and each turn's user
+message. Only turns whose `origin` is `system` or `peer` are skipped; turns
+with no recorded origin, or with a `user`, `human`, or `sdk` origin, are
+searched. Without `--path`, `sessions` and `find-session` populate the session
+index cache described below whenever a cache directory resolves.
+
+`--source all` and explicit source lists apply the same per-source window as a
+single-source command before parent admission is judged: a Claude worker whose
+parent transcript falls outside `--since` reports the same `lineage_conflict`
+either way.
 
 `--repo <dir>` resolves Git worktree families and normalized `origin` remote URLs
 in pure Zig (reading `.git` files, `commondir`, `worktrees/*/gitdir`, and
@@ -419,11 +442,21 @@ worktrees or same-origin checkouts match `--repo` without breaking non-Git
 prefix matching. Passing `--repo <subdir>` inside a checkout selects the
 enclosing Git worktree family. When a session lacks a recorded remote, Seq
 checks the checkout containing its working directory or any workspace path.
-Explicit URL ports remain part of the normalized origin.
+Explicit URL ports remain part of the normalized origin; URL credentials
+(`https://user:token@host/...`) never do. A local or relative `origin` path
+resolves against its own checkout and compares by canonical filesystem path, so
+equal relative strings in unrelated checkouts do not match; a session whose
+recorded remote is such a path is matched through its checkout instead.
+`config` values follow Git's quoting, backslash escapes, and inline `#`/`;`
+comments. Git metadata is read only from bounded regular files: FIFOs,
+symlinks, and oversized files count as absent.
 
 `sessions` exposes `first_user_prompt`, `last_user_prompt`,
 `workspace_paths_json`, and `artifact_paths_json` (Antigravity
-`brain/<uuid>/*.md` regular files). Both `tool_lifecycle` and `tool_results` expose
+`brain/<uuid>/*.md` regular files). `last_user_prompt` is the last prompt in
+file order, which on a branched transcript need not lie on the active branch.
+Recorded paths keep significant leading and trailing whitespace; only empty
+paths are dropped. Both `tool_lifecycle` and `tool_results` expose
 `file_op` (`read`, `edit`, `write`, `delete`) and `touched_paths_json` across
 Codex (`apply_patch`, `patch_apply_*`, file tools), Claude Code
 (`Read`/`Edit`/`MultiEdit`/`Write`/`NotebookEdit`), Antigravity
@@ -439,13 +472,23 @@ retain their positions, including for queries that select every field.
 
 `seq index [build|refresh|status]` maintains a verified per-source session summary
 cache under `${SEQ_CACHE_DIR:-$XDG_CACHE_HOME/seq}/index` (`0o700`/`0o600`,
-SHA-256 envelope, no symlinks). Every cache hit verifies exact `(file_size,
-mtime_ns)`, relevant sidecar/annotation/conversation-dir mtimes, and Antigravity
-summary-DB row digests; files with warnings, limitations, or currently open turns
-bypass the cache. Claude and Antigravity workers recheck live parent admission
+SHA-256 envelope, no symlinks). The directory resolves exactly like the
+definition cache: a leading `~` or `~/` expands to `HOME`, and symlinks in the
+existing ancestors are canonicalized before the no-symlink check. An entry
+records the `(file_size, mtime_ns)` of the file handle that was parsed. Every
+cache hit verifies that exact pair, relevant sidecar/annotation/conversation-dir
+mtimes, and Antigravity summary-DB row digests; files with warnings,
+limitations, or currently open turns
+bypass the cache. So does a canonical Antigravity transcript that names no
+parent and does not open with user input, because its root status rests on
+finding no sibling `subagents/<child>.json` sidecar, which no recorded mtime can
+revalidate. Claude and Antigravity workers recheck live parent admission
 and lineage on each read. Single-source and `--source all` commands share the same
 per-source index buckets. Build and refresh require a cache directory and
-report parse failures in `failed_files`.
+report parse failures in `failed_files`. A cache write that fails for an
+expected filesystem reason (permissions, read-only or full storage, a symlinked
+or contended cache path) leaves the command's result intact; cancellation and
+any other failure are reported.
 
 `union` (capability version 1) concatenates two to sixteen relations into one,
 keeping every row: it never removes duplicates. Its inputs must carry the same
@@ -686,7 +729,11 @@ the body read is a warning and appears on the row without moving the closure.
 Turns open at an input that got a reply (a model response, an API error or an
 interruption marker) or that carries a recorded `turnOrigin`, which `turns.origin`
 exposes. Orphaned responses form fallback turns anchored at their chain root,
-never presented as user prompts. Outcomes follow the recorded stop reason of a
+never presented as user prompts. Client command wrappers (`<command-name>`,
+`<command-message>`, `<local-command-stdout>` and `<local-command-caveat>`
+records) are not prompts either: they never populate `turns.user_message`,
+`turns.user_preview` or a session prompt excerpt. Outcomes follow the recorded
+stop reason of a
 response that calls no tool (`claude_end_turn`, `claude_max_tokens`, ...), a
 successful turn-ending tool result (`claude_tool_ended_turn`), an interruption
 (`claude_interrupted`), an API error (`claude_api_error`, status `error`) or the
@@ -792,10 +839,18 @@ deleted parent transcripts set `lineage_conflict` and emit
 `antigravity_worker_parent_unread` or `antigravity_worker_parent_missing`.
 Unreadable annotations or summary databases degrade cleanly and emit
 `antigravity_annotation_unreadable`, `antigravity_summary_db_unavailable`, or
-`antigravity_summary_db_schema_unsupported`. Artifact discovery sets
+`antigravity_summary_db_schema_unsupported`. A rollback-mode database beside a
+hot `-journal`, or a WAL holding more valid frames than the reader's bound, is
+unavailable rather than read in a possibly uncommitted or truncated state. A
+`conversation_summaries` table that declares generated columns is an
+unsupported schema, because stored records need not carry those columns. A summary
+row naming more than 32 distinct workspaces keeps the first 32, sets
+`workspaces_incomplete`, and reports `antigravity_workspaces_incomplete`.
+Artifact discovery sets
 `artifacts_incomplete` and reports `antigravity_artifacts_incomplete` when
-the scan reaches 1,024 directory entries or 64 artifacts, or cannot inspect
-the directory or a candidate file. A partial list is ineligible for cache reuse.
+the scan reaches 1,024 directory entries or 64 artifacts, skips a name that is
+not valid UTF-8, or cannot inspect the directory or a candidate file. A partial
+workspace or artifact list is ineligible for cache reuse.
 
 `token_events` emits per-request rows (`usage_model = "per-request"`,
 `request_key = "<session_id>:step-<step_index>"`, `request_record = "here"` or

@@ -715,16 +715,10 @@ fn textPrefix(text_value: Value, bound_value: Value) !Value {
         return error.InvalidObservationTextBound;
     if (text_value == .null) return .null;
     const text = valueText(text_value) orelse return error.ObservationExpressionTypeMismatch;
-    const limit = @min(bound, text.len);
-    var end: usize = 0;
-    while (end < limit) {
-        const width = std.unicode.utf8ByteSequenceLength(text[end]) catch
-            return error.InvalidObservationText;
-        if (width > limit - end) break;
-        _ = std.unicode.utf8Decode(text[end..][0..width]) catch
-            return error.InvalidObservationText;
-        end += width;
-    }
+    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidObservationText;
+    if (bound >= text.len) return .{ .string = text };
+    var end = bound;
+    while (end > 0 and (text[end] & 0xc0) == 0x80) : (end -= 1) {}
     return .{ .string = text[0..end] };
 }
 
@@ -1171,4 +1165,20 @@ test "text-suffix returns UTF-8-safe bounded suffixes and rejects invalid bounds
         64,
     );
     try std.testing.expectEqualStrings("llo", res.string);
+}
+
+test "text-prefix and text-suffix reject invalid UTF-8 outside the requested bound" {
+    const invalid = [_]u8{ 0x61, 0xff };
+    for ([_]i64{ 0, 1, 2, 3 }) |bound| {
+        try std.testing.expectError(
+            error.InvalidObservationText,
+            textPrefix(.{ .string = &invalid }, .{ .integer = bound }),
+        );
+        try std.testing.expectError(
+            error.InvalidObservationText,
+            textSuffix(.{ .string = &invalid }, .{ .integer = bound }),
+        );
+    }
+    const prefix = try textPrefix(.{ .string = "a\xe2\x82\xacb" }, .{ .integer = 3 });
+    try std.testing.expectEqualStrings("a", prefix.string);
 }

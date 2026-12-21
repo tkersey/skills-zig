@@ -268,21 +268,25 @@ pub fn recordPromptExcerpt(
     try replaceOpt(allocator, &session.last_user_prompt, bounded);
 }
 
+const codex_injected_user_prefixes = [_][]const u8{
+    "# AGENTS.md instructions",
+    "<environment_context>",
+    "<skill>",
+    "<user_instructions>",
+    "<INSTRUCTIONS>",
+    "<permissions instructions>",
+    "<subagent_notification>",
+    "<turn_aborted>",
+    "<collaboration_mode>",
+};
+
+fn isBlankText(text: []const u8) bool {
+    return std.mem.trim(u8, text, " \t\r\n").len == 0;
+}
+
 fn isCodexInjectedUserText(text: []const u8) bool {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    if (trimmed.len == 0) return true;
-    const prefixes = [_][]const u8{
-        "# AGENTS.md instructions",
-        "<environment_context>",
-        "<skill>",
-        "<user_instructions>",
-        "<INSTRUCTIONS>",
-        "<permissions",
-        "<subagent_notification>",
-        "<turn_aborted>",
-        "<collaboration_mode>",
-    };
-    for (prefixes) |prefix| {
+    for (codex_injected_user_prefixes) |prefix| {
         if (std.mem.startsWith(u8, trimmed, prefix)) return true;
     }
     return false;
@@ -312,12 +316,11 @@ pub fn appendUniquePath(
     list: *std.ArrayList([]u8),
     path: []const u8,
 ) !void {
-    const trimmed = std.mem.trim(u8, path, " \t\r\n");
-    if (trimmed.len == 0) return;
+    if (path.len == 0) return;
     for (list.items) |existing| {
-        if (std.mem.eql(u8, existing, trimmed)) return;
+        if (std.mem.eql(u8, existing, path)) return;
     }
-    const copy = try allocator.dupe(u8, trimmed);
+    const copy = try allocator.dupe(u8, path);
     errdefer allocator.free(copy);
     try list.append(allocator, copy);
 }
@@ -668,6 +671,7 @@ pub const CanonicalSessionTrace = struct {
     warnings: std.ArrayList([]u8) = .empty,
     source: TraceSource = .none,
     source_unparsed: bool = false,
+    parsed_file_stat: ?std.Io.File.Stat = null,
     claude_limitations: claude_parser.Limitations = .{},
     claude_discovery: ?claude_parser.Discovery = null,
     claude_discovery_bytes: usize = 0,
@@ -848,7 +852,7 @@ pub fn parseSessionTrace(
 
     const stat = try file.stat(io);
     var reader = file.reader(io, &.{});
-    return parseSessionSource(
+    var trace = try parseSessionSource(
         io,
         allocator,
         path,
@@ -857,6 +861,8 @@ pub fn parseSessionTrace(
         sidecar_options,
         false,
     );
+    trace.parsed_file_stat = stat;
+    return trace;
 }
 
 /// Parses the caller-owned immutable session bytes. The path selects compression
@@ -2602,7 +2608,7 @@ const TraceParser = struct {
                 const msg = stringField(payload, "message") orelse
                     stringField(payload, "text") orelse "";
                 if (kind == .user_message) {
-                    if (isCodexInjectedUserText(msg)) return;
+                    if (isBlankText(msg) or isCodexInjectedUserText(msg)) return;
                     try recordPromptExcerpt(self.allocator, &self.trace.session, msg);
                 }
                 const idx = try self.ensure(record, stringField(payload, "turn_id"));
@@ -2868,7 +2874,7 @@ pub fn parseSessionSummaryTrace(
 
     const stat = try file.stat(io);
     var reader = file.reader(io, &.{});
-    return parseSessionSource(
+    var trace = try parseSessionSource(
         io,
         allocator,
         path,
@@ -2877,6 +2883,8 @@ pub fn parseSessionSummaryTrace(
         sidecar_options,
         true,
     );
+    trace.parsed_file_stat = stat;
+    return trace;
 }
 
 pub fn parseSessionSummaryTraceReader(
@@ -8389,21 +8397,21 @@ fn extractApplyPatchPaths(
     rec: *ToolLifecycleRecord,
     patch: []const u8,
 ) !void {
+    const headers = [_]struct { marker: []const u8, op: FileOp }{
+        .{ .marker = "*** Add File: ", .op = .write },
+        .{ .marker = "*** Update File: ", .op = .edit },
+        .{ .marker = "*** Delete File: ", .op = .delete },
+        .{ .marker = "*** Move to: ", .op = .edit },
+    };
     var lines = std.mem.splitScalar(u8, patch, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
-        if (std.mem.startsWith(u8, line, "*** Add File: ")) {
-            try appendUniquePath(allocator, &rec.touched_paths, line["*** Add File: ".len..]);
-            mergePatchOp(rec, .write);
-        } else if (std.mem.startsWith(u8, line, "*** Update File: ")) {
-            try appendUniquePath(allocator, &rec.touched_paths, line["*** Update File: ".len..]);
-            mergePatchOp(rec, .edit);
-        } else if (std.mem.startsWith(u8, line, "*** Delete File: ")) {
-            try appendUniquePath(allocator, &rec.touched_paths, line["*** Delete File: ".len..]);
-            mergePatchOp(rec, .delete);
-        } else if (std.mem.startsWith(u8, line, "*** Move to: ")) {
-            try appendUniquePath(allocator, &rec.touched_paths, line["*** Move to: ".len..]);
-            mergePatchOp(rec, .edit);
+        for (headers) |header| {
+            if (!std.mem.startsWith(u8, line, header.marker)) continue;
+            const path = std.mem.trim(u8, line[header.marker.len..], " \t\r\n");
+            try appendUniquePath(allocator, &rec.touched_paths, path);
+            mergePatchOp(rec, header.op);
+            break;
         }
     }
 }
@@ -8467,6 +8475,94 @@ test "Codex injected messages cannot create turns or replace a human prompt" {
     try std.testing.expectEqual(true, trace.turns.items[0].is_active_branch);
     try std.testing.expect(!trace.session.has_non_linear_branches);
     try std.testing.expectEqual(7, trace.occurrences.items.len);
+}
+
+test "Codex prompts that open with unrelated XML stay visible to turns and excerpts" {
+    const raw =
+        \\{"type":"session_meta","payload":{"id":"cx"}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}
+        \\{"type":"event_msg","payload":{"type":"user_message","message":"<permissionsPolicy>strict</permissionsPolicy>\nPlease audit this XML"}}
+        \\{"type":"response_item","payload":{"type":"message","role":"user","content":"<permissions instructions>sandbox</permissions instructions>"}}
+    ;
+    const prompt = "<permissionsPolicy>strict</permissionsPolicy>\nPlease audit this XML";
+    const allocator = std.testing.allocator;
+    var trace = try parseSessionTraceBytes(std.testing.io, allocator, "cx.jsonl", raw, 0, .{});
+    defer trace.deinit(allocator);
+    try std.testing.expectEqual(1, trace.turns.items.len);
+    try std.testing.expectEqualStrings(prompt, trace.turns.items[0].user_message.?);
+    try std.testing.expectEqualStrings(prompt, trace.session.first_user_prompt.?);
+    try std.testing.expectEqualStrings(prompt, trace.session.last_user_prompt.?);
+    var reader: std.Io.Reader = .fixed(raw);
+    var summary = try parseSessionSummaryTraceReader(
+        std.testing.io,
+        allocator,
+        "cx.jsonl",
+        &reader,
+        0,
+        .{},
+    );
+    defer summary.deinit(allocator);
+    try std.testing.expectEqualStrings(prompt, summary.session.first_user_prompt.?);
+    try std.testing.expectEqualStrings(prompt, summary.session.last_user_prompt.?);
+}
+
+test "Codex image-only user messages open synthetic turns" {
+    const response_items =
+        \\{"type":"session_meta","payload":{"id":"cx"}}
+        \\{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]}}
+        \\{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"one"}]}}
+        \\{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}}
+        \\{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"two"}]}}
+    ;
+    const legacy =
+        \\{"type":"session_meta","payload":{"id":"cx"}}
+        \\{"role":"user","content":[{"type":"input_text","text":"first"}]}
+        \\{"role":"assistant","content":[{"type":"output_text","text":"one"}]}
+        \\{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}
+        \\{"role":"assistant","content":[{"type":"output_text","text":"two"}]}
+    ;
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ response_items, legacy }) |raw| {
+        var trace = try parseSessionTraceBytes(std.testing.io, allocator, "cx.jsonl", raw, 0, .{});
+        defer trace.deinit(allocator);
+        try std.testing.expectEqual(2, trace.turns.items.len);
+        try std.testing.expectEqualStrings("first", trace.turns.items[0].user_message.?);
+        try std.testing.expectEqualStrings("one", trace.turns.items[0].final_answer.?);
+        try std.testing.expectEqualStrings("", trace.turns.items[1].user_message.?);
+        try std.testing.expectEqualStrings("two", trace.turns.items[1].final_answer.?);
+        try std.testing.expectEqualStrings("first", trace.session.last_user_prompt.?);
+    }
+}
+
+test "touched paths keep significant whitespace and reject only empty paths" {
+    const allocator = std.testing.allocator;
+    var paths: std.ArrayList([]u8) = .empty;
+    defer {
+        for (paths.items) |path| allocator.free(path);
+        paths.deinit(allocator);
+    }
+    for ([_][]const u8{ "", "/repo ", "/repo", "/repo ", " lead/a.zig" }) |path| {
+        try appendUniquePath(allocator, &paths, path);
+    }
+    try std.testing.expectEqual(3, paths.items.len);
+    try std.testing.expectEqualStrings("/repo ", paths.items[0]);
+    try std.testing.expectEqualStrings("/repo", paths.items[1]);
+    try std.testing.expectEqualStrings(" lead/a.zig", paths.items[2]);
+}
+
+test "Codex structured paths keep trailing spaces while patch header framing is trimmed" {
+    const raw =
+        \\{"type":"session_meta","payload":{"id":"cx"}}
+        \\{"type":"event_msg","payload":{"type":"patch_apply_begin","call_id":"a","changes":{"dir /a.zig ":{"type":"add","content":"x"}}}}
+        \\{"type":"response_item","payload":{"type":"custom_tool_call","call_id":"b","name":"apply_patch","input":"*** Begin Patch\n*** Update File: src/b.zig \r\n*** End Patch"}}
+    ;
+    const allocator = std.testing.allocator;
+    var trace = try parseSessionTraceBytes(std.testing.io, allocator, "cx.jsonl", raw, 0, .{});
+    defer trace.deinit(allocator);
+    const tools = trace.tools.items;
+    try std.testing.expectEqual(2, tools.len);
+    try std.testing.expectEqualStrings("[\"dir /a.zig \"]", tools[0].touched_paths_json.?);
+    try std.testing.expectEqualStrings("[\"src/b.zig\"]", tools[1].touched_paths_json.?);
 }
 
 test "Codex patches retain structured begin evidence and ignore counters" {
