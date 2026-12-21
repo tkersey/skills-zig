@@ -285,13 +285,11 @@ pub const Options = struct {
         const repo = self.repo orelse return null;
         const absolute = try expandPathAlloc(allocator, self.environment, repo, io, dir, .join);
         defer allocator.free(absolute);
-        const matcher = try trace_core.git_repo.RepoMatcher.init(
-            io,
-            dir,
-            allocator,
-            absolute,
-            false,
-        );
+        const RepoMatcher = trace_core.git_repo.RepoMatcher;
+        const matcher = if (std.unicode.utf8ValidateSlice(absolute))
+            try RepoMatcher.init(io, dir, allocator, absolute, false)
+        else
+            try RepoMatcher.initVerbatim(allocator, absolute);
         self.repo = matcher.requested_root;
         return matcher;
     }
@@ -3907,15 +3905,12 @@ pub fn excludedPiPathAlloc(
 ) !?[]u8 {
     if (!options.exclude_current) return null;
     const path = environmentValue(options.environment, "PI_SESSION_FILE") orelse return null;
-    if (std.mem.indexOf(u8, path, "..") != null) {
-        const joined = try expandPathAlloc(allocator, options.environment, path, io, dir, .join);
-        defer allocator.free(joined);
-        if (!std.unicode.utf8ValidateSlice(joined)) return try allocator.dupe(u8, joined);
-        var exclusion = trace_adapter.PathExclusion{ .path = joined };
-        if (try exclusion.canonical(io, dir)) |real| return try allocator.dupe(u8, real);
-        return try std.fs.path.resolve(allocator, &.{joined});
-    }
-    return try absolutePathAlloc(allocator, options.environment, path, io, dir);
+    const joined = try expandPathAlloc(allocator, options.environment, path, io, dir, .join);
+    defer allocator.free(joined);
+    if (!std.unicode.utf8ValidateSlice(joined)) return try allocator.dupe(u8, joined);
+    var exclusion = trace_adapter.PathExclusion{ .path = joined };
+    if (try exclusion.canonical(io, dir)) |real| return try allocator.dupe(u8, real);
+    return try std.fs.path.resolve(allocator, &.{joined});
 }
 
 fn currentSessionId(
@@ -4733,6 +4728,44 @@ test "absolute repository selectors normalize lexical aliases" {
     );
     defer std.testing.allocator.free(normalized);
     try std.testing.expectEqualStrings("/repo/project", normalized);
+}
+
+test "repo matchers never canonicalize a selector that is not UTF-8" {
+    const allocator = std.testing.allocator;
+    const Probe = struct {
+        var calls: u32 = 0;
+
+        fn resolve(
+            _: ?*anyopaque,
+            _: std.Io.Dir,
+            _: []const u8,
+            buffer: []u8,
+        ) std.Io.Dir.RealPathFileError!usize {
+            calls += 1;
+            const real = "/canonical";
+            @memcpy(buffer[0..real.len], real);
+            return real.len;
+        }
+    };
+    var io = std.testing.io;
+    var vtable = io.vtable.*;
+    vtable.dirRealPathFile = Probe.resolve;
+    io.vtable = &vtable;
+    const raw = "/alias/caf\xe9/../repo";
+    var options = Options{ .repo = raw };
+    var matcher = (try options.initRepoMatcher(allocator, io, .cwd())).?;
+    defer matcher.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 0), Probe.calls);
+    try std.testing.expectEqualStrings(raw, options.repo.?);
+    try std.testing.expect(!std.unicode.utf8ValidateSlice(options.repo.?));
+    try std.testing.expect(matcher.exact_only and matcher.origin_cache == null);
+    try std.testing.expect(matcher.matchesPath(raw ++ "/pkg"));
+    try std.testing.expect(!matcher.matchesPath("/canonical"));
+    var valid = Options{ .repo = "/alias/repo" };
+    var canonical = (try valid.initRepoMatcher(allocator, io, .cwd())).?;
+    defer canonical.deinit(allocator);
+    try std.testing.expect(Probe.calls != 0);
+    try std.testing.expectEqualStrings("/canonical", valid.repo.?);
 }
 
 test "relative native paths and query specs use the supplied directory" {

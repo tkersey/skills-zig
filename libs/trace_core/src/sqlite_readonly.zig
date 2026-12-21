@@ -891,7 +891,9 @@ pub fn parseSummaryColumns(sql: []const u8) Error!ColumnLayout {
         start = i + 1;
         const ident = parseFirstSqlIdent(part) orelse return error.SqliteSchemaUnsupported;
         if (!ident.quoted and isTableConstraintKeyword(ident.name)) continue;
-        if (columnStorageUnsupported(part[ident.end..])) return error.SqliteSchemaUnsupported;
+        const definition = part[ident.end..];
+        const decoded = isDecodedSummaryColumn(ident.name);
+        if (columnStorageUnsupported(definition, decoded)) return error.SqliteSchemaUnsupported;
         if (std.ascii.eqlIgnoreCase(ident.name, "conversation_id")) conv_id = col_idx;
         if (std.ascii.eqlIgnoreCase(ident.name, "workspace_uris")) workspace_uris = col_idx;
         if (std.ascii.eqlIgnoreCase(ident.name, "title")) title = col_idx;
@@ -919,7 +921,15 @@ fn tableWithoutRowid(options: []const u8) bool {
     return false;
 }
 
-fn columnStorageUnsupported(definition: []const u8) bool {
+fn isDecodedSummaryColumn(name: []const u8) bool {
+    const names = [_][]const u8{ "conversation_id", "workspace_uris", "title", "preview" };
+    for (names) |decoded| {
+        if (std.ascii.eqlIgnoreCase(name, decoded)) return true;
+    }
+    return false;
+}
+
+fn columnStorageUnsupported(definition: []const u8, decoded: bool) bool {
     var depth: usize = 0;
     var i: usize = 0;
     while (i < definition.len) : (i += 1) {
@@ -936,12 +946,30 @@ fn columnStorageUnsupported(definition: []const u8) bool {
             if (!action.quoted and std.ascii.eqlIgnoreCase(action.name, "DEFAULT")) i += action.end;
             continue;
         }
-        if (std.ascii.eqlIgnoreCase(word, "DEFAULT")) {
-            const value = parseFirstSqlIdent(definition[i + 1 ..]) orelse return true;
-            if (value.quoted or !std.ascii.eqlIgnoreCase(value.name, "NULL")) return true;
-        }
+        if (!decoded or !std.ascii.eqlIgnoreCase(word, "DEFAULT")) continue;
+        if (!columnDefaultIsEmpty(definition[i + 1 ..])) return true;
     }
     return false;
+}
+
+fn columnDefaultIsEmpty(value_sql: []const u8) bool {
+    const value = parseFirstSqlIdent(value_sql) orelse return false;
+    if (!value.quoted) return std.ascii.eqlIgnoreCase(value.name, "NULL");
+    const quote = value_sql[value.end - 1];
+    if (value.name.len != 0 or (quote != '\'' and quote != '"')) return false;
+    const rest = value_sql[value.end..];
+    const next = parseFirstSqlIdent(rest) orelse return sqlBlank(rest);
+    return !next.quoted and std.ascii.isAlphabetic(next.name[0]);
+}
+
+fn sqlBlank(s: []const u8) bool {
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        if (std.ascii.isWhitespace(s[i])) continue;
+        if (s[i] != '-' and s[i] != '/') return false;
+        if (!skipSqlQuotedOrComment(s, &i)) return false;
+    }
+    return true;
 }
 
 fn sqlWord(s: []const u8, i: *usize) []const u8 {
@@ -1267,9 +1295,71 @@ test "parseSummaryColumns handles quoted identifiers and table constraints" {
     try std.testing.expectEqual(@as(usize, 3), cols.workspace_uris);
 }
 
-test "parseSummaryColumns accepts only unquoted NULL column defaults" {
+const decoded_default_accepts = [_][]const u8{
+    "NULL",
+    "null",
+    "''",
+    "\"\"",
+    "'' NOT NULL",
+    "\"\" COLLATE NOCASE",
+    "/* a */ ''-- b\n CHECK (1)",
+    "\"\"/* c */",
+    "'' DEFAULT NULL",
+};
+
+const decoded_default_rejects = [_][]const u8{
+    "'[\"file:///repo\"]'",
+    "'x'",
+    "\"x\"",
+    "' '",
+    "''''",
+    "\"\"\"\"",
+    "``",
+    "[]",
+    "0",
+    "-1",
+    "false",
+    "(1)",
+    "(CAST(1 AS TEXT))",
+    "CURRENT_TIMESTAMP",
+    "'WITHOUT ROWID'",
+    "'NULL'",
+    "\"NULL\"",
+    "NULLIFY",
+    "NULL DEFAULT 0",
+    "'' DEFAULT 0",
+    "'' || 'x'",
+    "'' ''",
+    "\"\" 0",
+    "",
+};
+
+const unread_default_accepts = [_][]const u8{
+    "0",
+    "-1",
+    "'x'",
+    "\"x\"",
+    "(1)",
+    "(CAST(1 AS TEXT))",
+    "false",
+    "CURRENT_TIMESTAMP",
+    "'[\"file:///repo\"]'",
+    "''''",
+    "'GENERATED ALWAYS AS (1)'",
+    "NULL DEFAULT 0",
+};
+
+const unread_generated_rejects = [_][]const u8{
+    "INT GENERATED ALWAYS AS (1) VIRTUAL",
+    "INT GENERATED ALWAYS AS (1) STORED",
+    "INT AS (1)",
+    "TEXT aS ('x') STORED",
+    "INT DEFAULT 0 GENERATED ALWAYS AS (1)",
+    "TEXT DEFAULT 'x' AS (1)",
+};
+
+test "parseSummaryColumns accepts only NULL and empty defaults on decoded columns" {
     const prefix = "CREATE TABLE t (conversation_id TEXT, workspace_uris TEXT ";
-    _ = try parseSummaryColumns(prefix ++ "DEFAULT NULL)");
     _ = try parseSummaryColumns(prefix ++ "dEfAuLt /* 'x' */ -- skip\n nUlL UNIQUE)");
     _ = try parseSummaryColumns(prefix ++ "CHECK (title != 'DEFAULT 1'), title \"DEFAULT\")");
     _ = try parseSummaryColumns(prefix ++ "/* DEFAULT 1 */ -- DEFAULT 2\n)");
@@ -1279,11 +1369,10 @@ test "parseSummaryColumns accepts only unquoted NULL column defaults" {
         error.SqliteSchemaUnsupported,
         parseSummaryColumns(foreign_key ++ " DEFAULT 0)"),
     );
-    inline for (.{
-        "'[\"file:///repo\"]'", "''",                "\"\"",            "0",
-        "(1)",                  "(CAST(1 AS TEXT))", "'WITHOUT ROWID'", "'NULL'",
-        "\"NULL\"",             "NULLIFY",           "NULL DEFAULT 0",  "",
-    }) |value| {
+    inline for (decoded_default_accepts) |value| {
+        _ = try parseSummaryColumns(prefix ++ "DEFAULT " ++ value ++ ")");
+    }
+    inline for (decoded_default_rejects) |value| {
         try std.testing.expectError(
             error.SqliteSchemaUnsupported,
             parseSummaryColumns(prefix ++ "DEFAULT " ++ value ++ ")"),
@@ -1291,7 +1380,137 @@ test "parseSummaryColumns accepts only unquoted NULL column defaults" {
     }
 }
 
-test "SummaryDb rejects a non-null default on a column missing from the stored row" {
+test "parseSummaryColumns checks defaults on each of the four decoded columns" {
+    const columns = "CREATE TABLE t (conversation_id TEXT{s}, workspace_uris TEXT{s}, " ++
+        "title TEXT{s}, preview TEXT{s})";
+    var buffer: [256]u8 = undefined;
+    for ([_][]const u8{ " DEFAULT ''", " DEFAULT \"\"", " DEFAULT NULL" }) |clause| {
+        const sql = try std.fmt.bufPrint(&buffer, columns, .{ clause, clause, clause, clause });
+        const cols = try parseSummaryColumns(sql);
+        try std.testing.expectEqual(0, cols.conversation_id);
+        try std.testing.expectEqual(1, cols.workspace_uris);
+        try std.testing.expectEqual(2, cols.title.?);
+        try std.testing.expectEqual(3, cols.preview.?);
+    }
+    for ([_][]const u8{ " DEFAULT 'x'", " DEFAULT 0", " DEFAULT (1)" }) |clause| {
+        for (0..4) |slot| {
+            var clauses: [4][]const u8 = @splat("");
+            clauses[slot] = clause;
+            const sql = try std.fmt.bufPrint(&buffer, columns, .{
+                clauses[0],
+                clauses[1],
+                clauses[2],
+                clauses[3],
+            });
+            try std.testing.expectError(error.SqliteSchemaUnsupported, parseSummaryColumns(sql));
+        }
+    }
+}
+
+test "parseSummaryColumns ignores unread column defaults but rejects generated columns" {
+    const head = "CREATE TABLE t (conversation_id TEXT, extra ";
+    const tail = ", workspace_uris TEXT, title TEXT)";
+    inline for (unread_default_accepts) |value| {
+        const cols = try parseSummaryColumns(head ++ "INT DEFAULT " ++ value ++ tail);
+        try std.testing.expectEqual(0, cols.conversation_id);
+        try std.testing.expectEqual(2, cols.workspace_uris);
+        try std.testing.expectEqual(3, cols.title.?);
+    }
+    inline for (unread_generated_rejects) |definition| {
+        try std.testing.expectError(
+            error.SqliteSchemaUnsupported,
+            parseSummaryColumns(head ++ definition ++ tail),
+        );
+    }
+    const decoded_generated = "CREATE TABLE t (conversation_id TEXT, " ++
+        "workspace_uris TEXT, title TEXT GENERATED ALWAYS AS ('x'))";
+    try std.testing.expectError(
+        error.SqliteSchemaUnsupported,
+        parseSummaryColumns(decoded_generated),
+    );
+}
+
+const production_summary_ddl =
+    "CREATE TABLE `conversation_summaries` (`conversation_id` text," ++
+    "`title` text NOT NULL DEFAULT \"\"," ++
+    "`preview` text NOT NULL DEFAULT \"\"," ++
+    "`step_count` integer NOT NULL DEFAULT 0," ++
+    "`last_modified_time` datetime NOT NULL," ++
+    "`workspace_uris` text NOT NULL," ++
+    "`status` text NOT NULL DEFAULT \"\"," ++
+    "`source` text NOT NULL DEFAULT \"\"," ++
+    "`project_id` text NOT NULL DEFAULT \"\"," ++
+    "`agent_name` text NOT NULL DEFAULT \"\"," ++
+    "`parent_conversation_id` text NOT NULL DEFAULT \"\"," ++
+    "`nesting_depth` integer NOT NULL DEFAULT 0," ++
+    "`battle_id` text NOT NULL DEFAULT \"\"," ++
+    "`winning_conversation_id` text NOT NULL DEFAULT \"\"," ++
+    "`not_fully_idle` numeric NOT NULL DEFAULT false," ++
+    "`killed` numeric NOT NULL DEFAULT false," ++
+    "`last_user_input_time` datetime NOT NULL," ++
+    "`last_user_input_step_index` integer NOT NULL DEFAULT -1," ++
+    "`app_data_dir` text NOT NULL DEFAULT \"\"," ++
+    "`raw_summary` blob," ++
+    "`group_id` text NOT NULL DEFAULT \"\"," ++
+    "PRIMARY KEY (`conversation_id`))";
+
+test "the production Antigravity schema parses and loads full and pre-ALTER rows" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cols = try parseSummaryColumns(production_summary_ddl);
+    try std.testing.expectEqual(0, cols.conversation_id);
+    try std.testing.expectEqual(1, cols.title.?);
+    try std.testing.expectEqual(2, cols.preview.?);
+    try std.testing.expectEqual(5, cols.workspace_uris);
+    const blank = FieldVal{ .text = "" };
+    var fields: [21]FieldVal = @splat(blank);
+    fields[1] = .{ .text = "Title" };
+    fields[2] = .{ .text = "Preview" };
+    fields[3] = .{ .int = 7 };
+    fields[4] = .{ .text = "2026-12-01 10:00:00+00:00" };
+    fields[5] = .{ .text = "[\"file:///repo\"]" };
+    for ([_]usize{ 11, 14, 15 }) |zeroed| fields[zeroed] = .{ .int = 0 };
+    fields[16] = fields[4];
+    fields[17] = .{ .int = -1 };
+    fields[19] = .null_val;
+    const ids = [_][]const u8{
+        boundary_row_id,
+        "22222222-2222-4222-8222-222222222222",
+        "33333333-3333-4333-8333-333333333333",
+    };
+    const widths = [_]usize{ fields.len, 6, 1 };
+    var rows: [ids.len][]const u8 = undefined;
+    var built: usize = 0;
+    defer for (rows[0..built]) |row| allocator.free(row);
+    for (ids, widths) |id, width| {
+        fields[0] = .{ .text = id };
+        rows[built] = try buildRecord(allocator, fields[0..width]);
+        built += 1;
+    }
+    const size = 4096;
+    var bytes: [size * 2]u8 = @splat(0);
+    try writeSchemaPage(allocator, bytes[0..size], 2, production_summary_ddl);
+    try writeLeafPage(allocator, bytes[size..], 0, &rows);
+    try tmp.dir.writeFile(io, .{ .sub_path = "conversation_summaries.db", .data = &bytes });
+    var db = try discovery.SummaryDb.load(io, tmp.dir, allocator, ".", null);
+    defer db.deinit(allocator);
+    try std.testing.expectEqual(discovery.SummaryDbState.parsed, db.state);
+    try std.testing.expectEqual(ids.len, db.entries.count());
+    for (ids[0..2]) |id| {
+        const entry = db.entries.get(id).?;
+        try std.testing.expectEqualStrings("Title", entry.title.?);
+        try std.testing.expectEqualStrings("Preview", entry.preview.?);
+        try std.testing.expectEqual(1, entry.workspace_paths.len);
+        try std.testing.expectEqualStrings("/repo", entry.workspace_paths[0]);
+    }
+    const bare = db.entries.get(ids[2]).?;
+    try std.testing.expect(bare.title == null and bare.preview == null);
+    try std.testing.expectEqual(0, bare.workspace_paths.len);
+}
+
+test "SummaryDb loads short rows only under NULL or empty defaults on decoded columns" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1301,16 +1520,35 @@ test "SummaryDb rejects a non-null default on a column missing from the stored r
     const size = page_size_bytes_min;
     var bytes: [size * 2]u8 = @splat(0);
     try writeLeafPage(allocator, bytes[size..], 0, &.{row});
-    const sql = "CREATE TABLE conversation_summaries (" ++
-        "conversation_id TEXT, workspace_uris TEXT DEFAULT ";
-    inline for (.{ "NULL", "'[\"file:///repo\"]'", "''", "(1)" }, 0..) |value, i| {
-        try writeSchemaPage(allocator, bytes[0..size], 2, sql ++ value ++ ")");
+    const head = "CREATE TABLE conversation_summaries (" ++
+        "conversation_id TEXT, extra INT DEFAULT 7, workspace_uris TEXT";
+    inline for (.{
+        "NULL",
+        "''",
+        "\"\"",
+        "'[\"file:///repo\"]'",
+        "'x'",
+        "\"x\"",
+        "''''",
+        "\"\"\"\"",
+        "0",
+        "(1)",
+        "CURRENT_TIMESTAMP",
+    }, 0..) |value, i| {
+        const clause = " DEFAULT " ++ value;
+        const sql = head ++ clause ++ ", title TEXT" ++ clause ++ ", preview TEXT" ++ clause;
+        try writeSchemaPage(allocator, bytes[0..size], 2, sql ++ ")");
         try tmp.dir.writeFile(io, .{ .sub_path = "conversation_summaries.db", .data = &bytes });
         var db = try discovery.SummaryDb.load(io, tmp.dir, allocator, ".", null);
         defer db.deinit(allocator);
-        const expected: discovery.SummaryDbState = if (i == 0) .parsed else .schema_unsupported;
+        const supported = i < 3;
+        const expected: discovery.SummaryDbState = if (supported) .parsed else .schema_unsupported;
         try std.testing.expectEqual(expected, db.state);
-        try std.testing.expectEqual(i == 0, db.entries.contains(boundary_row_id));
+        try std.testing.expectEqual(supported, db.entries.contains(boundary_row_id));
+        if (db.entries.get(boundary_row_id)) |entry| {
+            try std.testing.expectEqual(0, entry.workspace_paths.len);
+            try std.testing.expect(entry.title == null and entry.preview == null);
+        }
     }
 }
 

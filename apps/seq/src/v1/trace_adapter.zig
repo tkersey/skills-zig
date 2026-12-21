@@ -45,8 +45,8 @@ pub const PathExclusion = struct {
     fn resolve(io: std.Io, dir: std.Io.Dir, path: []const u8, buffer: []u8) !usize {
         const base = if (std.fs.path.isAbsolute(path)) std.Io.Dir.cwd() else dir;
         return base.realPathFile(io, path, buffer) catch |err| switch (err) {
-            error.FileNotFound, error.AccessDenied, error.NotDir => 0,
-            else => return err,
+            error.Canceled => return error.Canceled,
+            else => 0,
         };
     }
 
@@ -90,6 +90,45 @@ test "current path equality skips filesystem lookup and propagates canceled alia
     exclusion = .{ .path = "." };
     _ = try exclusion.canonical(std.testing.io, .cwd());
     try std.testing.expectError(error.Canceled, exclusion.matches(io, .cwd(), "other.jsonl"));
+}
+
+test "path exclusion keeps lexical equality when canonicalization fails uncanceled" {
+    const Probe = struct {
+        var failure: std.Io.Dir.RealPathFileError = error.Canceled;
+
+        fn resolve(
+            _: ?*anyopaque,
+            _: std.Io.Dir,
+            _: []const u8,
+            _: []u8,
+        ) std.Io.Dir.RealPathFileError!usize {
+            return failure;
+        }
+    };
+    var io = std.testing.io;
+    var vtable = io.vtable.*;
+    vtable.dirRealPathFile = Probe.resolve;
+    io.vtable = &vtable;
+    const failures = [_]std.Io.Dir.RealPathFileError{
+        error.PermissionDenied,
+        error.SymLinkLoop,
+        error.NameTooLong,
+    };
+    for (failures) |kind| {
+        Probe.failure = kind;
+        var exclusion = PathExclusion{ .path = "current.jsonl" };
+        try std.testing.expect(try exclusion.canonical(io, .cwd()) == null);
+        try std.testing.expect(try exclusion.matches(io, .cwd(), "current.jsonl"));
+        try std.testing.expect(!try exclusion.matches(io, .cwd(), "other.jsonl"));
+        var resolved = PathExclusion{ .path = "." };
+        const real = (try resolved.canonical(std.testing.io, .cwd())).?;
+        try std.testing.expect(try resolved.matches(io, .cwd(), real));
+        try std.testing.expect(!try resolved.matches(io, .cwd(), "other.jsonl"));
+    }
+    Probe.failure = error.Canceled;
+    var canceled = PathExclusion{ .path = "current.jsonl" };
+    try std.testing.expectError(error.Canceled, canceled.canonical(io, .cwd()));
+    try std.testing.expectError(error.Canceled, canceled.matches(io, .cwd(), "other.jsonl"));
 }
 
 pub const SessionSelection = struct {

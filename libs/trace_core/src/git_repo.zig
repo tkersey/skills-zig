@@ -85,8 +85,8 @@ pub fn resolveRepoPathAlloc(
 ) ![]u8 {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const len = dir.realPathFile(io, path, &buffer) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return std.fs.path.resolveAlloc(allocator, &.{path}),
-        else => return err,
+        error.Canceled => return error.Canceled,
+        else => return std.fs.path.resolveAlloc(allocator, &.{path}),
     };
     return allocator.dupe(u8, buffer[0..len]);
 }
@@ -115,6 +115,10 @@ pub const RepoMatcher = struct {
         try self.discoverGitFamily(io, dir, allocator, repo_path);
         self.origin_cache = try OriginCache.init(io, dir, allocator);
         return self;
+    }
+
+    pub fn initVerbatim(allocator: std.mem.Allocator, repo_path: []const u8) !RepoMatcher {
+        return .{ .requested_root = try allocator.dupe(u8, repo_path), .exact_only = true };
     }
 
     pub fn deinit(self: *RepoMatcher, allocator: std.mem.Allocator) void {
@@ -199,9 +203,11 @@ pub const RepoMatcher = struct {
         repo_path: []const u8,
     ) !void {
         const start = self.requested_root;
-        if (repo_path.len != 0 and !std.mem.eql(u8, repo_path, start)) {
-            try appendUniqueDup(allocator, &self.worktree_roots, repo_path);
-        }
+        const normalized = try std.fs.path.resolveAlloc(allocator, &.{repo_path});
+        defer allocator.free(normalized);
+        const aliased = repo_path.len != 0 and
+            try self.aliasesRequestedRoot(io, dir, allocator, normalized);
+        if (aliased) try appendUniqueDup(allocator, &self.worktree_roots, normalized);
         const checkout = try findCheckout(
             io,
             dir,
@@ -212,7 +218,7 @@ pub const RepoMatcher = struct {
         const common = checkout.common;
         self.git_common_dir = common;
         try appendUniqueDup(allocator, &self.worktree_roots, checkout.root);
-        try self.addCheckoutAlias(io, dir, allocator, repo_path, checkout.root);
+        if (aliased) try self.addCheckoutAlias(io, dir, allocator, normalized, checkout.root);
         if (try resolveRealPathOpt(io, dir, allocator, checkout.root)) |root| {
             try appendUniqueOwned(allocator, &self.worktree_roots, root);
         }
@@ -223,6 +229,19 @@ pub const RepoMatcher = struct {
         }
         try collectWorktrees(io, dir, allocator, common, &self.worktree_roots);
         self.origin_key = try readOriginKeyAlloc(io, dir, allocator, checkout);
+    }
+
+    fn aliasesRequestedRoot(
+        self: *const RepoMatcher,
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        normalized: []const u8,
+    ) !bool {
+        if (std.mem.eql(u8, normalized, self.requested_root)) return false;
+        const real = try resolveRealPathOpt(io, dir, allocator, normalized) orelse return false;
+        defer allocator.free(real);
+        return std.mem.eql(u8, real, self.requested_root);
     }
 
     fn addCheckoutAlias(
@@ -1505,6 +1524,10 @@ test "repo selectors traverse symlinks before parents and resolve missing paths 
         defer matcher.deinit(allocator);
         try std.testing.expect(matcher.matchesSession(tests, &.{}, null));
         try std.testing.expect(!matcher.matchesSession(outside, &.{}, null));
+        try std.testing.expect(!hasWorktreeRoot(&matcher, outside));
+        try std.testing.expect(!hasWorktreeRoot(&matcher, "outside"));
+        try std.testing.expect(!hasWorktreeRoot(&matcher, path));
+        try std.testing.expect(!matcher.matchesPath("outside"));
     }
     const missing = try resolveRepoPathAlloc(io, tmp.dir, allocator, "gone/../missing");
     defer allocator.free(missing);
@@ -1536,6 +1559,130 @@ test "repo selectors propagate cancellation and allocation failure" {
         error.Canceled,
         RepoMatcher.init(canceled, tmp.dir, std.testing.allocator, "shortcut/..", false),
     );
+}
+
+test "repo selectors fall back to lexical paths when canonicalization fails uncanceled" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.git");
+    const Probe = struct {
+        var failure: std.Io.Dir.RealPathFileError = error.Canceled;
+
+        fn fail(
+            _: ?*anyopaque,
+            _: std.Io.Dir,
+            _: []const u8,
+            _: []u8,
+        ) std.Io.Dir.RealPathFileError!usize {
+            return failure;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirRealPathFile = Probe.fail;
+    const failing = std.Io{ .userdata = io.userdata, .vtable = &vtable };
+    const failures = [_]std.Io.Dir.RealPathFileError{
+        error.PermissionDenied,
+        error.SymLinkLoop,
+        error.NameTooLong,
+    };
+    for (failures) |kind| {
+        Probe.failure = kind;
+        const lexical = try resolveRepoPathAlloc(failing, tmp.dir, allocator, "gone/../repo/.");
+        defer allocator.free(lexical);
+        try std.testing.expectEqualStrings("repo", lexical);
+        var matcher = try RepoMatcher.init(failing, tmp.dir, allocator, "repo/.", false);
+        defer matcher.deinit(allocator);
+        try std.testing.expectEqualStrings("repo", matcher.requested_root);
+        try std.testing.expect(matcher.matchesPath("repo/src"));
+        try std.testing.expect(!matcher.matchesPath("other"));
+    }
+    Probe.failure = error.Canceled;
+    try std.testing.expectError(
+        error.Canceled,
+        resolveRepoPathAlloc(failing, tmp.dir, allocator, "repo"),
+    );
+    try std.testing.expectError(
+        error.Canceled,
+        RepoMatcher.init(failing, tmp.dir, allocator, "repo", false),
+    );
+}
+
+test "verbatim repo matchers compare selector bytes without discovering a Git family" {
+    const allocator = std.testing.allocator;
+    const raw = "/alias/caf\xe9/../repo";
+    var matcher = try RepoMatcher.initVerbatim(allocator, raw);
+    defer matcher.deinit(allocator);
+    try std.testing.expectEqualStrings(raw, matcher.requested_root);
+    try std.testing.expect(matcher.exact_only and matcher.origin_cache == null);
+    try std.testing.expectEqual(0, matcher.worktree_roots.items.len);
+    try std.testing.expect(matcher.matchesSession(raw ++ "/pkg", &.{}, null));
+    try std.testing.expect(!matcher.matchesSession("/alias/repo", &.{}, null));
+}
+
+fn hasWorktreeRoot(matcher: *const RepoMatcher, path: []const u8) bool {
+    for (matcher.worktree_roots.items) |root| {
+        if (std.mem.eql(u8, root, path)) return true;
+    }
+    return false;
+}
+
+fn expectAliasRecorded(
+    dir: std.Io.Dir,
+    selector: []const u8,
+    alias: []const u8,
+    recorded: []const u8,
+) !void {
+    const allocator = std.testing.allocator;
+    var matcher = try RepoMatcher.init(std.testing.io, dir, allocator, selector, false);
+    defer matcher.deinit(allocator);
+    try std.testing.expect(hasWorktreeRoot(&matcher, alias));
+    try std.testing.expect(!hasWorktreeRoot(&matcher, selector));
+    try std.testing.expect(matcher.matchesPath(recorded));
+    try std.testing.expect(matcher.matchesSession(recorded, &.{}, null));
+}
+
+test "repo selectors normalize lexical aliases before recording symlinked roots" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real/workspace");
+    try tmp.dir.createDirPath(io, "real/git-repo/.git");
+    try tmp.dir.createDirPath(io, "real/git-repo/src");
+    try tmp.dir.createDirPath(io, "real/git-repo/tests");
+    try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const Case = struct { selector: []const u8, alias: []const u8, recorded: []const u8 };
+    const cases = [_]Case{
+        .{
+            .selector = "link/workspace/.",
+            .alias = "link/workspace",
+            .recorded = "link/workspace/sub",
+        },
+        .{
+            .selector = "link//workspace/./",
+            .alias = "link/workspace",
+            .recorded = "link/workspace/sub",
+        },
+        .{
+            .selector = "link/git-repo/src/.",
+            .alias = "link/git-repo",
+            .recorded = "link/git-repo/tests",
+        },
+    };
+    for (cases) |case| {
+        try expectAliasRecorded(tmp.dir, case.selector, case.alias, case.recorded);
+        const selector = try std.fs.path.join(allocator, &.{ base, case.selector });
+        defer allocator.free(selector);
+        const alias = try std.fs.path.join(allocator, &.{ base, case.alias });
+        defer allocator.free(alias);
+        const recorded = try std.fs.path.join(allocator, &.{ base, case.recorded });
+        defer allocator.free(recorded);
+        try expectAliasRecorded(tmp.dir, selector, alias, recorded);
+    }
 }
 
 test "Git pointer files honor the 4095, 4096 and 4097 byte boundaries independently" {

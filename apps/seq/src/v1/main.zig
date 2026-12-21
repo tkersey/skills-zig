@@ -84,6 +84,7 @@ const ObserveArgs = struct {
     resolved_archive_root: ?[]const u8 = null,
     multi_roots: [4]?[]const u8 = @splat(null),
     as_of_ms: i64 = 0,
+    repo_matcher_owned: ?seq.trace_core.git_repo.RepoMatcher = null,
 
     fn selection(self: *const ObserveArgs) seq.result.Selection {
         var result = seq.result.Selection{
@@ -128,6 +129,18 @@ const ObserveArgs = struct {
         var options = self.freshnessOptions();
         options.max_input_bytes = max_input_bytes;
         return options;
+    }
+
+    fn bindRepoMatcher(
+        self: *ObserveArgs,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        dir: std.Io.Dir,
+    ) !void {
+        try self.selection().validateText();
+        if (self.selectors.repo_matcher != null) return;
+        self.repo_matcher_owned = try self.selectors.initRepoMatcher(allocator, io, dir);
+        if (self.repo_matcher_owned) |*matcher| self.selectors.repo_matcher = matcher;
     }
 
     fn resolveRoots(
@@ -216,6 +229,7 @@ const ObserveArgs = struct {
             if (self.resolved_root) |root| allocator.free(root);
         }
         if (self.resolved_archive_root) |root| allocator.free(root);
+        if (self.repo_matcher_owned) |*matcher| matcher.deinit(allocator);
         allocator.free(self.input_specs);
         allocator.free(self.parameter_specs);
         self.* = undefined;
@@ -881,7 +895,6 @@ fn runObserve(
     };
     defer summary_cache.deinit(allocator);
     args.selectors.antigravity_summary_cache = &summary_cache;
-    if (normalized_paths.matcher) |*m| args.selectors.repo_matcher = m;
     if (args.format != .json) return error.UnsupportedObservationRenderer;
     const projection_names = [_][]const u8{args.projection};
     var context = try loadDefinition(
@@ -934,6 +947,7 @@ fn emitValidatedGraphObservation(
         bindings,
         args.projection,
     );
+    try args.bindRepoMatcher(allocator, io, dir);
     try args.resolveRoots(allocator, io, dir);
     return emitGraphObservation(io, dir, allocator, args, context, bindings);
 }
@@ -959,8 +973,7 @@ fn emitLinearObservation(
             return error.ExternalInputNotAcceptedForPhysicalObservation;
         }
         try validateSelectedSelectors(&context.definition_plan, args.selectors);
-    }
-    if (program.source == .physical) {
+        try args.bindRepoMatcher(allocator, io, dir);
         try args.resolveRoots(allocator, io, dir);
     } else try args.selection().validateText();
     return emitObservation(
@@ -977,7 +990,6 @@ fn emitLinearObservation(
 const ObservationPaths = struct {
     const fields = .{ "path", "root" };
     values: [fields.len]?[]u8 = @splat(null),
-    matcher: ?seq.trace_core.git_repo.RepoMatcher = null,
 
     fn init(
         allocator: std.mem.Allocator,
@@ -998,13 +1010,11 @@ const ObservationPaths = struct {
                 );
             }
         }
-        paths.matcher = try selectors.initRepoMatcher(allocator, io, dir);
         inline for (fields, 0..) |field, index| @field(selectors, field) = paths.values[index];
         return paths;
     }
 
     fn deinit(self: *ObservationPaths, allocator: std.mem.Allocator) void {
-        if (self.matcher) |*matcher| matcher.deinit(allocator);
         for (self.values) |value| if (value) |path| allocator.free(path);
         self.* = undefined;
     }
@@ -4402,6 +4412,11 @@ test "graph discovery normalizes selectors and unions an explicit file with line
     defer allocator.free(session_root);
     try std.testing.expectEqualStrings(selected, args.selectors.path.?);
     try std.testing.expectEqualStrings(session_root, args.selectors.root.?);
+    try std.testing.expectEqualStrings(".", args.selectors.repo.?);
+    try std.testing.expect(args.selectors.repo_matcher == null);
+    try args.bindRepoMatcher(allocator, io, tmp.dir);
+    defer args.deinit(allocator);
+    try std.testing.expect(args.selectors.repo_matcher != null);
     try std.testing.expectEqualStrings(root, args.selectors.repo.?);
     var paths = try testGraphPaths(allocator, io, tmp.dir, &args, false);
     defer seq.native.freePaths(allocator, &paths);
@@ -5364,7 +5379,9 @@ test "native and observation repo selectors traverse a symlink before its parent
     var args = testObservation(.{ .root = "logs", .repo = selector, .environment = &env });
     var normalized = try ObservationPaths.init(allocator, io, tmp.dir, &args.selectors);
     defer normalized.deinit(allocator);
-    args.selectors.repo_matcher = &normalized.matcher.?;
+    try args.bindRepoMatcher(allocator, io, tmp.dir);
+    defer args.deinit(allocator);
+    try std.testing.expect(args.selectors.repo_matcher != null);
     try tmp.dir.writeFile(io, .{ .sub_path = "def.json", .data = phase0_sessions_def });
     var plans = try loadDefinition(io, tmp.dir, allocator, &env, "def.json", .{});
     defer plans.deinit(allocator);
@@ -5446,6 +5463,47 @@ test "an excluded PI_SESSION_FILE is skipped before any of its bytes are read" {
     try std.testing.expectEqual(@as(usize, 0), exec.discovery_bytes_read);
     try std.testing.expectEqual(@as(usize, 1), exec.files_opened);
     try std.testing.expectEqual(@as(usize, 1), exec.corpus_sessions);
+}
+
+test "every spelling of one PI_SESSION_FILE yields identical exclusion bytes and digests" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real_dir/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real_dir/active.jsonl", .data = "{}\n" });
+    try tmp.dir.symLink(io, "real_dir", "link", .{ .is_directory = true });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const canonical = try std.fs.path.join(allocator, &.{ base, "real_dir/active.jsonl" });
+    defer allocator.free(canonical);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var expected = testObservation(.{ .environment = &env, .exclude_current = true });
+    expected.selectors.excluded_pi_path = canonical;
+    const spellings = [_][]const u8{
+        "link/active.jsonl",
+        "link/./active.jsonl",
+        "link/sub/../active.jsonl",
+        "real_dir/active.jsonl",
+    };
+    for (spellings) |spelling| {
+        const absolute = try std.fs.path.join(allocator, &.{ base, spelling });
+        defer allocator.free(absolute);
+        for ([_][]const u8{ spelling, absolute }) |value| {
+            try env.put("PI_SESSION_FILE", value);
+            var args = testObservation(.{ .environment = &env, .exclude_current = true });
+            const exclude = seq.native.excludedPiPathAlloc;
+            const excluded = (try exclude(allocator, args.selectors, io, tmp.dir)).?;
+            defer allocator.free(excluded);
+            args.selectors.excluded_pi_path = excluded;
+            try std.testing.expectEqualStrings(canonical, excluded);
+            const want = expected.selection();
+            const have = args.selection();
+            try std.testing.expectEqualStrings(&want.exclusionDigest(), &have.exclusionDigest());
+            try std.testing.expectEqualStrings(&want.digest(), &have.digest());
+        }
+    }
 }
 
 test "observation skips aliased Pi files before opening explicit paths or scanning a root" {
@@ -6339,6 +6397,164 @@ test "runObserve validates selectors, parameters, and UTF-8 before antigravity r
             "--definition", def_path, "--projection", "rows", "--source", "antigravity",
         }),
     );
+}
+
+const path_only_sessions_def =
+    \\{"schema":"seq-observation-definition/v1","id":"test/path-only-sessions",
+    \\ "requires":{"abi":"seq-observation-abi/v1","operators":["scan"]},
+    \\ "parameters":{},"selectors":["path"],"inputs":[],
+    \\ "relations":[{"name":"sessions","fields":["session_id"]}],
+    \\ "pipeline":[{"op":"scan","relation":"sessions","as":"s"}],
+    \\ "projections":{"rows":{"relation":"s","schema":"test-rows/v1",
+    \\   "fields":["session_id"],"renderers":["json"]}},
+    \\ "bounds":{"max_rows":10,"max_output_bytes":4096,"max_fold_states":4,"max_input_bytes":200}}
+;
+
+const external_only_def =
+    \\{"schema":"seq-observation-definition/v1","id":"test/external-only",
+    \\ "requires":{"abi":"seq-observation-abi/v1","operators":["limit","filter","project"]},
+    \\ "parameters":{},"selectors":[],"relations":[],
+    \\ "inputs":[{"name":"facts","schema":"example-facts/v1",
+    \\   "fields":[{"name":"id","type":"string","nullable":false},
+    \\     {"name":"score","type":"integer","nullable":false}],
+    \\   "max_rows":3,"max_bytes":4096}],
+    \\ "pipeline":[{"op":"limit","input":"facts","as":"first","limit":2},
+    \\   {"op":"filter","input":"first","as":"matched",
+    \\    "where":[{"field":"score","op":"exact","value":1}]},
+    \\   {"op":"project","input":"matched","as":"rows","fields":["id"]}],
+    \\ "projections":{"rows":{"relation":"rows","schema":"example-rows/v1",
+    \\   "fields":["id"],"renderers":["json"]}},
+    \\ "bounds":{"max_rows":3,"max_output_bytes":4096,"max_fold_states":2}}
+;
+
+const RepoProbe = struct {
+    var hits: u32 = 0;
+
+    fn resolve(
+        userdata: ?*anyopaque,
+        dir: std.Io.Dir,
+        path: []const u8,
+        buffer: []u8,
+    ) std.Io.Dir.RealPathFileError!usize {
+        const named = std.mem.indexOf(u8, path, "unprobed-") != null;
+        if (named or std.mem.indexOfScalar(u8, path, 0xff) != null) hits += 1;
+        return std.testing.io.vtable.dirRealPathFile(userdata, dir, path, buffer);
+    }
+};
+
+fn expectRepoUnprobed(
+    expected: anyerror,
+    io: std.Io,
+    dir: std.Io.Dir,
+    environment: *const std.process.Environ.Map,
+    definition_path: []const u8,
+    extra: [2][]const u8,
+    repo: []const u8,
+) !void {
+    const argv = [_][]const u8{
+        "--definition",
+        definition_path,
+        "--projection",
+        "rows",
+        extra[0],
+        extra[1],
+        "--repo",
+        repo,
+    };
+    try std.testing.expectError(
+        expected,
+        runObserve(io, dir, std.testing.allocator, environment, &argv),
+    );
+    try std.testing.expectEqual(@as(u32, 0), RepoProbe.hits);
+}
+
+test "runObserve rejects undeclared and external repo selectors without resolving the repo" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var vtable = std.testing.io.vtable.*;
+    vtable.dirRealPathFile = RepoProbe.resolve;
+    const io = std.Io{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    RepoProbe.hits = 0;
+    try tmp.dir.writeFile(io, .{ .sub_path = "path.json", .data = path_only_sessions_def });
+    try tmp.dir.writeFile(io, .{ .sub_path = "graph.json", .data = FamilySidecars.graph });
+    try tmp.dir.writeFile(io, .{ .sub_path = "external.json", .data = external_only_def });
+    try tmp.dir.writeFile(io, .{ .sub_path = "session.jsonl", .data = "{}\n" });
+    try tmp.dir.createDirPath(io, "unprobed-repo");
+    try tmp.dir.symLink(io, "unprobed-loop", "unprobed-loop", .{ .is_directory = true });
+    const abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(abs);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", abs);
+    const session = try std.fs.path.join(a, &.{ abs, "session.jsonl" });
+    defer a.free(session);
+    const repos = [_][]const u8{ "unprobed-loop", "unprobed-repo", "/bad/\xff" };
+    const by_path = [2][]const u8{ "--path", session };
+    const undeclared = error.ObservationSelectorNotDeclared;
+    for ([_][]const u8{ "path.json", "graph.json" }) |name| {
+        const def_path = try std.fs.path.join(a, &.{ abs, name });
+        defer a.free(def_path);
+        for (repos) |repo| {
+            try expectRepoUnprobed(undeclared, io, tmp.dir, &env, def_path, by_path, repo);
+        }
+    }
+    const external = try std.fs.path.join(a, &.{ abs, "external.json" });
+    defer a.free(external);
+    const as_json = [2][]const u8{ "--format", "json" };
+    const rejected = error.PhysicalSelectorNotAcceptedForExternalObservation;
+    for (repos[0..2]) |repo| {
+        try expectRepoUnprobed(rejected, io, tmp.dir, &env, external, as_json, repo);
+    }
+    const not_utf8 = error.ObservationSelectionNotUtf8;
+    try expectRepoUnprobed(not_utf8, io, tmp.dir, &env, external, as_json, repos[2]);
+    var args = testObservation(.{ .repo = repos[1], .environment = &env });
+    try args.bindRepoMatcher(a, io, tmp.dir);
+    defer args.deinit(a);
+    try std.testing.expect(RepoProbe.hits != 0);
+}
+
+test "observe builds no repo matcher until selectors and selection text are validated" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.symLink(io, "loop", "loop", .{ .is_directory = true });
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const undeclared = error.ObservationSelectorNotDeclared;
+    const rejected = error.PhysicalSelectorNotAcceptedForExternalObservation;
+    const not_utf8 = error.ObservationSelectionNotUtf8;
+    const bad = "/bad/\xff";
+    const Case = struct { file: []const u8, def: []const u8, repo: []const u8, err: anyerror };
+    const cases = [_]Case{
+        .{ .file = "a.json", .def = path_only_sessions_def, .repo = "loop", .err = undeclared },
+        .{ .file = "b.json", .def = path_only_sessions_def, .repo = bad, .err = undeclared },
+        .{ .file = "c.json", .def = FamilySidecars.graph, .repo = "loop", .err = undeclared },
+        .{ .file = "d.json", .def = external_only_def, .repo = "loop", .err = rejected },
+        .{ .file = "e.json", .def = external_only_def, .repo = bad, .err = not_utf8 },
+        .{ .file = "f.json", .def = tight_sessions_bound_def, .repo = bad, .err = not_utf8 },
+        .{ .file = "g.json", .def = phase0_lineage_repo_def, .repo = bad, .err = not_utf8 },
+    };
+    for (cases) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = case.file, .data = case.def });
+        var plans = try loadDefinition(io, tmp.dir, a, &env, case.file, .{});
+        defer plans.deinit(a);
+        const by_root = selectorAllowed(&plans.definition_plan, .root);
+        var args = testObservation(.{ .repo = case.repo, .environment = &env });
+        if (by_root) args.selectors.root = "/absent" else args.selectors.path = "/absent.jsonl";
+        const none = &empty_test_bindings;
+        if (usesRelationGraph(&plans.definition_plan)) {
+            const outcome = emitValidatedGraphObservation(io, tmp.dir, a, &args, &plans, none);
+            try std.testing.expectError(case.err, outcome);
+        } else {
+            const outcome = emitLinearObservation(io, tmp.dir, a, &args, &plans, none);
+            try std.testing.expectError(case.err, outcome);
+        }
+        try std.testing.expect(args.repo_matcher_owned == null);
+        try std.testing.expect(args.selectors.repo_matcher == null);
+        try std.testing.expectEqualStrings(case.repo, args.selectors.repo.?);
+    }
 }
 
 const empty_test_bindings: definition_core.parameters.Bindings = .{

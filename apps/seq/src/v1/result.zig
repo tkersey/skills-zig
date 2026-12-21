@@ -53,7 +53,7 @@ pub const Selection = struct {
         hasher.update(text);
     }
 
-    fn exclusionDigest(self: Selection) [71]u8 {
+    pub fn exclusionDigest(self: Selection) [71]u8 {
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         hasher.update("seq-exclude-current/v1\x00");
         for (self.excluded_ids) |id| hashText(&hasher, id);
