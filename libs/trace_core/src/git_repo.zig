@@ -393,8 +393,14 @@ fn findCheckout(
                 return .{ .root = cur, .common = common };
             }
             if (info.kind == .file) {
-                const common = try resolveLinkedGitCommonAlloc(io, dir, allocator, cur, dot_git);
-                return .{ .root = cur, .common = common orelse return null };
+                const common = (try resolveLinkedGitCommonAlloc(
+                    io,
+                    dir,
+                    allocator,
+                    cur,
+                    dot_git,
+                )) orelse return null;
+                return .{ .root = cur, .common = common };
             }
         }
         const parent = std.fs.path.dirname(cur) orelse break;

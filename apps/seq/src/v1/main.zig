@@ -111,7 +111,8 @@ const ObserveArgs = struct {
                 self.resolved_root
             else
                 null;
-            result.sources[index] = .{ .name = source.label(), .root = root orelse continue };
+            const resolved = root orelse continue;
+            result.sources[index] = .{ .name = source.label(), .root = resolved };
         }
         return result;
     }
