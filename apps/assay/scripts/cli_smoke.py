@@ -6,6 +6,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+from hoare_acceptance import check_compatibility, check_inquiry
+
 BINARY = str(Path(sys.argv[1]).resolve(strict=True))
 VERSION = Path(sys.argv[2]).read_text().strip()
 COMMANDS = ("capabilities", "assess", "compare", "explain")
@@ -387,6 +390,8 @@ def main():
         test_subject_root(workspace)
         test_bounds_and_output(workspace)
         test_receipt_and_output_bounds(workspace)
+        check_compatibility()
+        check_inquiry(workspace)
     print("Assay CLI smoke passed (local documents only; no evaluator execution).")
 
 
