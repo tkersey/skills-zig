@@ -219,34 +219,60 @@ pub const TurnIndex = struct {
 pub fn indexTurns(arena: std.mem.Allocator, graph: *const Graph) !TurnIndex {
     const turn_count = graph.turns.len;
     var owned_lists = try arena.alloc(std.ArrayList(u32), turn_count);
-    for (owned_lists) |*list| list.* = .empty;
+    var active_lists = try arena.alloc(std.ArrayList(u32), turn_count);
+    for (owned_lists, active_lists) |*olist, *alist| {
+        olist.* = .empty;
+        alist.* = .empty;
+    }
     for (graph.owner, 0..) |owner, index| {
         const turn = owner orelse continue;
         try owned_lists[turn].append(arena, @intCast(index));
+    }
+    for (graph.active_chain) |index| {
+        const turn = graph.owner[index] orelse continue;
+        try active_lists[turn].append(arena, index);
     }
     const owned = try arena.alloc([]u32, turn_count);
     for (owned_lists, 0..) |list, turn| owned[turn] = list.items;
     const paths = try arena.alloc([]u32, turn_count);
     for (graph.turns, 0..) |plan, turn| {
-        paths[turn] = try selectedPath(arena, graph, plan, @intCast(turn), owned[turn]);
+        paths[turn] = if (graph.on_active[plan.anchor])
+            active_lists[turn].items
+        else
+            try inactivePath(arena, graph, plan, owned[turn]);
     }
     return .{ .owned = owned, .paths = paths };
 }
 
-fn selectedPath(
+pub fn evaluateSingleSummaryTurn(
+    arena: std.mem.Allocator,
+    records: []const Record,
+    graph: *const Graph,
+    turn: u32,
+    freshness: Freshness,
+) !Outcome {
+    var owned: std.ArrayList(u32) = .empty;
+    for (graph.owner, 0..) |owner, index| {
+        if (owner == turn) try owned.append(arena, @intCast(index));
+    }
+    const plan = graph.turns[turn];
+    const path = if (graph.on_active[plan.anchor]) blk: {
+        var active: std.ArrayList(u32) = .empty;
+        for (graph.active_chain) |index| {
+            if (graph.owner[index] == turn) try active.append(arena, index);
+        }
+        break :blk active.items;
+    } else try inactivePath(arena, graph, plan, owned.items);
+    return evaluatePath(arena, records, graph, turn, path, owned.items, freshness, false);
+}
+
+fn inactivePath(
     arena: std.mem.Allocator,
     graph: *const Graph,
     plan: TurnPlan,
-    turn: u32,
     owned: []const u32,
 ) ![]u32 {
     var path: std.ArrayList(u32) = .empty;
-    if (graph.on_active[plan.anchor]) {
-        for (graph.active_chain) |index| {
-            if (graph.owner[index] == turn) try path.append(arena, index);
-        }
-        return path.items;
-    }
     var cursor: ?u32 = owned[owned.len - 1];
     while (cursor) |index| {
         try path.append(arena, index);
@@ -271,9 +297,30 @@ pub fn evaluate(
     index: *const TurnIndex,
     turn: u32,
     freshness: Freshness,
+    need_answer: bool,
 ) !Outcome {
-    const path = index.paths[turn];
-    const owned = index.owned[turn];
+    return evaluatePath(
+        arena,
+        records,
+        graph,
+        turn,
+        index.paths[turn],
+        index.owned[turn],
+        freshness,
+        need_answer,
+    );
+}
+
+fn evaluatePath(
+    arena: std.mem.Allocator,
+    records: []const Record,
+    graph: *const Graph,
+    turn: u32,
+    path: []const u32,
+    owned: []const u32,
+    freshness: Freshness,
+    need_answer: bool,
+) !Outcome {
     const active = graph.active_turn == turn;
     const in_flight = active and freshness.request_in_flight;
     const evidence = try gatherEvidence(arena, records, path, in_flight);
@@ -294,10 +341,12 @@ pub fn evaluate(
         outcome.completed_at = completedAt(records, owned, decided.record);
         outcome.error_text = decided.error_text;
         outcome.aborted_reason = decided.aborted_reason;
-        outcome.final_answer = try answerFor(arena, records, path, owned, evidence, decided);
+        if (need_answer) {
+            outcome.final_answer = try answerFor(arena, records, path, owned, evidence, decided);
+        }
         return outcome;
     }
-    outcome.final_answer = try lastTextAnswer(arena, records, path);
+    if (need_answer) outcome.final_answer = try lastTextAnswer(arena, records, path);
     const anchor = graph.turns[turn].anchor;
     if (active) {
         outcome.status = if (freshness.fresh) .ongoing else .aborted;

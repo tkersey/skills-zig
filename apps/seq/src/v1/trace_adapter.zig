@@ -193,6 +193,7 @@ pub const SelectedParse = struct {
     rejected_limitations: AntigravityLimitations = .{},
     discovery_bytes_read: usize,
     cached_discovery_bytes: usize = 0,
+    min_decoded_limit: usize = 0,
     file_opened: bool,
     ancestor_opened: usize = 0,
     deferred_antigravity_repo: bool = false,
@@ -637,6 +638,7 @@ fn parseAdmittedFile(
             try parsed.checkAncestorBudget(options.max_input_bytes);
         }
     }
+    result.min_decoded_limit = input.minimumDecodedLimit();
     result.ancestor_opened = opened.* - before;
     return result;
 }
@@ -718,17 +720,32 @@ fn parseSelectedRelations(
 ) !ParsedTrace {
     var metrics = trace_core.StreamMetrics{};
     var corpus_hasher = CorpusHasher{};
-    var trace = trace_core.parseSessionTraceReaderWithVisitorMetrics(
-        io,
-        allocator,
-        path,
-        reader,
-        modified_at,
-        relationParseOptions(relations, options),
-        &corpus_hasher,
-        CorpusHasher.visit,
-        &metrics,
-    ) catch |err| return switch (err) {
+    const parse_options = relationParseOptions(relations, options);
+    const sessions_only = relations.len == 1 and relations[0] == .sessions;
+    var trace = (if (sessions_only)
+        trace_core.parseSessionSummaryTraceReaderWithVisitorMetrics(
+            io,
+            allocator,
+            path,
+            reader,
+            modified_at,
+            parse_options,
+            &corpus_hasher,
+            CorpusHasher.visit,
+            &metrics,
+        )
+    else
+        trace_core.parseSessionTraceReaderWithVisitorMetrics(
+            io,
+            allocator,
+            path,
+            reader,
+            modified_at,
+            parse_options,
+            &corpus_hasher,
+            CorpusHasher.visit,
+            &metrics,
+        )) catch |err| return switch (err) {
         error.SessionInputByteBoundExceeded => error.ObservationInputByteBoundExceeded,
         else => err,
     };
@@ -1130,7 +1147,10 @@ pub fn relationParseOptions(
             relation == .session_edges;
     }
     result.include_occurrence_payloads = for (relations) |relation| {
-        if (relation != .token_events) break true;
+        if (relation == .source_events or
+            relation == .messages or
+            relation == .structured_documents or
+            relation == .structured_values) break true;
     } else false;
     return result;
 }

@@ -5,6 +5,7 @@ const antigravity_native = @import("antigravity_native.zig");
 const execution = @import("execution.zig");
 const native_plan = @import("plan.zig");
 const opencode_adapter = @import("opencode_adapter.zig");
+const parallel = @import("parallel.zig");
 const physical = @import("physical.zig");
 const seq_time = @import("seq_time");
 const session_index = @import("session_index.zig");
@@ -849,9 +850,79 @@ fn runRelation(
     var remaining = options.limit;
     const selection = relationRowSelection(options, relation, &remaining);
     const trace_options = traceOptions(relation, &admitted, target_options);
-    for (paths.items) |path| {
-        if (selection.remaining != null and remaining == 0) break;
-        try emitRelationPath(
+    const idx_ptr: ?*SessionIndexContext = if (idx_ctx) |*ctx| ctx else null;
+    try emitRelationPaths(
+        io,
+        dir,
+        allocator,
+        writer,
+        relation,
+        options,
+        trace_options,
+        paths.items,
+        idx_ptr,
+        &first,
+        &remaining,
+        selection,
+    );
+    try writer.writeAll("]\n");
+    if (idx_ctx) |*ctx| try ctx.saveDirtyBuckets(io, dir, allocator);
+}
+
+const native_parallel_batch_max: usize = 64;
+
+fn batchHasOpenCodePaths(paths: []const []const u8) bool {
+    for (paths) |path| if (opencode_adapter.recognizes(path)) return true;
+    return false;
+}
+
+const RelationSlot = struct {
+    trace: ?trace_core.CanonicalSessionTrace = null,
+    from_cache: bool = false,
+    err: ?anyerror = null,
+    is_source_err: bool = false,
+};
+
+fn emitRelationPaths(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    relation: physical.Relation,
+    options: Options,
+    trace_options: trace_core.TraceParseOptions,
+    paths: []const []const u8,
+    idx_ctx: ?*SessionIndexContext,
+    first: *bool,
+    remaining: *usize,
+    selection: trace_adapter.RowSelection,
+) !void {
+    var batch_cap: usize = 16;
+    var pos: usize = 0;
+    while (pos < paths.len) {
+        if (selection.remaining != null and remaining.* == 0) break;
+        const left = paths.len - pos;
+        const batch_len = @min(left, batch_cap);
+        const batch = paths[pos .. pos + batch_len];
+        if (!parallel.canParallelize(io, allocator, batch_len) or batchHasOpenCodePaths(batch)) {
+            try emitRelationPath(
+                io,
+                dir,
+                allocator,
+                writer,
+                relation,
+                options,
+                trace_options,
+                paths[pos],
+                idx_ctx,
+                first,
+                remaining,
+                selection,
+            );
+            pos += 1;
+            continue;
+        }
+        try emitRelationBatch(
             io,
             dir,
             allocator,
@@ -859,15 +930,151 @@ fn runRelation(
             relation,
             options,
             trace_options,
+            batch,
+            idx_ctx,
+            first,
+            remaining,
+            selection,
+        );
+        pos += batch_len;
+        batch_cap = @min(native_parallel_batch_max, batch_cap * 2);
+    }
+}
+
+fn loadRelationSlotWorker(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    relation: physical.Relation,
+    path: []const u8,
+    trace_options: trace_core.TraceParseOptions,
+    options: Options,
+    idx_ctx: ?*const SessionIndexContext,
+    slot: *RelationSlot,
+) void {
+    if (relation != .sessions) {
+        slot.trace = trace_core.parseSessionTrace(
+            io,
+            dir,
+            allocator,
             path,
-            if (idx_ctx) |*ctx| ctx else null,
-            &first,
-            &remaining,
+            trace_options,
+        ) catch |e| {
+            slot.err = e;
+            slot.is_source_err = true;
+            return;
+        };
+        return;
+    }
+    if (idx_ctx) |ctx| {
+        const stat_opt = optionalFileStat(io, dir, path) catch |e| {
+            slot.err = e;
+            return;
+        };
+        if (stat_opt) |stat| {
+            const entry = ctx.freshEntry(io, dir, allocator, path, stat, options) catch |e| {
+                slot.err = e;
+                return;
+            };
+            if (entry) |hit| {
+                slot.trace = hit.toTrace(allocator) catch |e| {
+                    slot.err = e;
+                    return;
+                };
+                slot.from_cache = true;
+                return;
+            }
+        }
+    }
+    slot.trace = trace_core.parseSessionSummaryTrace(
+        io,
+        dir,
+        allocator,
+        path,
+        trace_options,
+    ) catch |e| {
+        slot.err = e;
+        slot.is_source_err = true;
+        return;
+    };
+}
+
+fn emitRelationBatch(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    relation: physical.Relation,
+    options: Options,
+    trace_options: trace_core.TraceParseOptions,
+    batch: []const []const u8,
+    idx_ctx: ?*SessionIndexContext,
+    first: *bool,
+    remaining: *usize,
+    selection: trace_adapter.RowSelection,
+) !void {
+    const work_alloc = parallel.workerAllocator(allocator);
+    var slots: [native_parallel_batch_max]RelationSlot = @splat(.{});
+    defer for (slots[0..batch.len]) |*slot| {
+        if (slot.trace) |*t| t.deinit(work_alloc);
+    };
+    const Ctx = struct {
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        relation: physical.Relation,
+        batch: []const []const u8,
+        trace_options: trace_core.TraceParseOptions,
+        options: Options,
+        idx_ctx: ?*const SessionIndexContext,
+        slots: []RelationSlot,
+
+        fn work(self: @This(), idx: usize) void {
+            loadRelationSlotWorker(
+                self.io,
+                self.dir,
+                self.allocator,
+                self.relation,
+                self.batch[idx],
+                self.trace_options,
+                self.options,
+                self.idx_ctx,
+                &self.slots[idx],
+            );
+        }
+    };
+    parallel.runIndexed(io, allocator, batch.len, Ctx{
+        .io = io,
+        .dir = dir,
+        .allocator = work_alloc,
+        .relation = relation,
+        .batch = batch,
+        .trace_options = trace_options,
+        .options = options,
+        .idx_ctx = idx_ctx,
+        .slots = slots[0..batch.len],
+    }, Ctx.work);
+    for (batch, slots[0..batch.len]) |path, *slot| {
+        if (selection.remaining != null and remaining.* == 0) break;
+        if (slot.err) |err| {
+            return if (slot.is_source_err) sourceFailure(options, path, err) else err;
+        }
+        const trace = &slot.trace.?;
+        if (relation == .sessions and !slot.from_cache) {
+            if (idx_ctx) |ctx| _ = try ctx.recordTrace(allocator, path, trace);
+        }
+        try rejectTraceWarnings(trace, options);
+        if (relation == .sessions and !sessionPasses(trace.session, options)) continue;
+        if (relation != .sessions and options.exclude_current and
+            matchesCurrentEnvSession(trace.session, options)) continue;
+        _ = try trace_adapter.writeRelationRowsJsonSelected(
+            writer,
+            trace,
+            relation,
+            first,
             selection,
         );
     }
-    try writer.writeAll("]\n");
-    if (idx_ctx) |*ctx| try ctx.saveDirtyBuckets(io, dir, allocator);
 }
 
 fn emitRelationPath(
@@ -959,15 +1166,22 @@ fn runSessionDetail(
     if (opencode_adapter.recognizes(paths.items[0])) {
         return error.OpenCodeSessionDetailUnavailable;
     }
+    const detail_relations = [_]physical.Relation{
+        .sessions,
+        .turns,
+        .tool_lifecycle,
+        .session_edges,
+    };
+    const detail_options = trace_adapter.relationParseOptions(&detail_relations, .{
+        .admission = &admitted,
+        .antigravity_summary_cache = options.antigravity_summary_cache,
+    });
     var trace = trace_core.parseSessionTrace(
         io,
         dir,
         allocator,
         paths.items[0],
-        .{
-            .admission = &admitted,
-            .antigravity_summary_cache = options.antigravity_summary_cache,
-        },
+        detail_options,
     ) catch |err| return sourceFailure(options, paths.items[0], err);
     defer trace.deinit(allocator);
     try trace_adapter.writeTraceDetailJson(writer, &trace);
@@ -1272,24 +1486,253 @@ fn runFindSession(
     const selection = trace_adapter.RowSelection{
         .remaining = &remaining,
     };
-    for (paths.items) |path| {
-        if (selection.remaining != null and remaining == 0) break;
-        try emitFindSessionPath(
+    try emitFindSessionPaths(
+        io,
+        dir,
+        allocator,
+        writer,
+        options,
+        &admitted,
+        &idx_ctx,
+        paths.items,
+        &first,
+        &remaining,
+        selection,
+    );
+    try writer.writeAll("]\n");
+    try idx_ctx.saveDirtyBuckets(io, dir, allocator);
+}
+
+const FindSessionSlot = struct {
+    trace: ?trace_core.CanonicalSessionTrace = null,
+    summary: ?trace_core.CanonicalSessionTrace = null,
+    err: ?anyerror = null,
+    is_source_err: bool = false,
+    skipped: bool = false,
+};
+
+fn emitFindSessionPaths(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    options: Options,
+    admitted: *const trace_core.Admission,
+    idx_ctx: *SessionIndexContext,
+    paths: []const []const u8,
+    first: *bool,
+    remaining: *usize,
+    selection: trace_adapter.RowSelection,
+) !void {
+    const msg_options = traceOptions(.turns, admitted, options);
+    const summary_options = traceOptions(.sessions, admitted, options);
+    var batch_cap: usize = 16;
+    var pos: usize = 0;
+    while (pos < paths.len) {
+        if (selection.remaining != null and remaining.* == 0) break;
+        const batch_len = @min(paths.len - pos, batch_cap);
+        const batch = paths[pos .. pos + batch_len];
+        if (!parallel.canParallelize(io, allocator, batch_len) or batchHasOpenCodePaths(batch)) {
+            try emitFindSessionPath(
+                io,
+                dir,
+                allocator,
+                writer,
+                options,
+                admitted,
+                idx_ctx,
+                paths[pos],
+                first,
+                remaining,
+                selection,
+            );
+            pos += 1;
+            continue;
+        }
+        try emitFindSessionBatch(
             io,
             dir,
             allocator,
             writer,
             options,
-            &admitted,
-            &idx_ctx,
+            msg_options,
+            summary_options,
+            idx_ctx,
+            batch,
+            first,
+            remaining,
+            selection,
+        );
+        pos += batch_len;
+        batch_cap = @min(native_parallel_batch_max, batch_cap * 2);
+    }
+}
+
+fn loadFindSessionSlotWorker(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    options: Options,
+    msg_options: trace_core.TraceParseOptions,
+    summary_options: trace_core.TraceParseOptions,
+    idx_ctx: *const SessionIndexContext,
+    path: []const u8,
+    slot: *FindSessionSlot,
+) void {
+    const skip = idx_ctx.canSkipFindPath(io, dir, allocator, path, options) catch |e| {
+        slot.err = e;
+        return;
+    };
+    if (skip) {
+        slot.skipped = true;
+        return;
+    }
+    const trace = trace_core.parseSessionTrace(io, dir, allocator, path, msg_options) catch |e| {
+        slot.err = e;
+        slot.is_source_err = true;
+        return;
+    };
+    slot.trace = trace;
+    if (trace.warnings.items.len != 0) return;
+    const full_stat = trace.parsed_file_stat orelse return;
+    const bucket = idx_ctx.bucketForPathConst(path) orelse return;
+    const fresh = bucket.index.isFresh(
+        io,
+        dir,
+        allocator,
+        path,
+        full_stat,
+        options.antigravity_summary_cache,
+    ) catch |e| {
+        slot.err = e;
+        return;
+    };
+    if (fresh != null) return;
+    slot.summary = trace_core.parseSessionSummaryTrace(
+        io,
+        dir,
+        allocator,
+        path,
+        summary_options,
+    ) catch |e| switch (e) {
+        error.Canceled, error.OutOfMemory => {
+            slot.err = e;
+            return;
+        },
+        else => return,
+    };
+}
+
+fn dispatchFindSessionBatch(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    work_alloc: std.mem.Allocator,
+    options: Options,
+    msg_options: trace_core.TraceParseOptions,
+    summary_options: trace_core.TraceParseOptions,
+    idx_ctx: *const SessionIndexContext,
+    batch: []const []const u8,
+    slots: []FindSessionSlot,
+) void {
+    const Ctx = struct {
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        options: Options,
+        msg_options: trace_core.TraceParseOptions,
+        summary_options: trace_core.TraceParseOptions,
+        idx_ctx: *const SessionIndexContext,
+        batch: []const []const u8,
+        slots: []FindSessionSlot,
+
+        fn work(self: @This(), idx: usize) void {
+            loadFindSessionSlotWorker(
+                self.io,
+                self.dir,
+                self.allocator,
+                self.options,
+                self.msg_options,
+                self.summary_options,
+                self.idx_ctx,
+                self.batch[idx],
+                &self.slots[idx],
+            );
+        }
+    };
+    parallel.runIndexed(io, allocator, batch.len, Ctx{
+        .io = io,
+        .dir = dir,
+        .allocator = work_alloc,
+        .options = options,
+        .msg_options = msg_options,
+        .summary_options = summary_options,
+        .idx_ctx = idx_ctx,
+        .batch = batch,
+        .slots = slots,
+    }, Ctx.work);
+}
+
+fn emitFindSessionBatch(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    options: Options,
+    msg_options: trace_core.TraceParseOptions,
+    summary_options: trace_core.TraceParseOptions,
+    idx_ctx: *SessionIndexContext,
+    batch: []const []const u8,
+    first: *bool,
+    remaining: *usize,
+    selection: trace_adapter.RowSelection,
+) !void {
+    const work_alloc = parallel.workerAllocator(allocator);
+    var slots: [native_parallel_batch_max]FindSessionSlot = @splat(.{});
+    defer for (slots[0..batch.len]) |*slot| {
+        if (slot.trace) |*t| t.deinit(work_alloc);
+        if (slot.summary) |*s| s.deinit(work_alloc);
+    };
+    dispatchFindSessionBatch(
+        io,
+        dir,
+        allocator,
+        work_alloc,
+        options,
+        msg_options,
+        summary_options,
+        idx_ctx,
+        batch,
+        slots[0..batch.len],
+    );
+    for (batch, slots[0..batch.len]) |path, *slot| {
+        if (selection.remaining != null and remaining.* == 0) break;
+        if (slot.err) |err| {
+            return if (slot.is_source_err) sourceFailure(options, path, err) else err;
+        }
+        if (slot.skipped) continue;
+        const trace = &slot.trace.?;
+        try rejectTraceWarnings(trace, options);
+        const summary_ptr: ?*const trace_core.CanonicalSessionTrace =
+            if (slot.summary) |*s| s else null;
+        try idx_ctx.recordCleanFullParseWithPrefetched(
+            io,
+            dir,
+            allocator,
             path,
-            &first,
-            &remaining,
+            trace,
+            summary_ptr,
+            options,
+        );
+        if (!findSessionMatches(trace, options)) continue;
+        _ = try trace_adapter.writeRelationRowsJsonSelected(
+            writer,
+            trace,
+            .sessions,
+            first,
             selection,
         );
     }
-    try writer.writeAll("]\n");
-    try idx_ctx.saveDirtyBuckets(io, dir, allocator);
 }
 
 fn emitFindSessionPath(
@@ -1326,7 +1769,7 @@ fn emitFindSessionPath(
         dir,
         allocator,
         path,
-        traceOptions(.messages, admitted, options),
+        traceOptions(.turns, admitted, options),
     ) catch |err| return sourceFailure(options, path, err);
     defer trace.deinit(allocator);
     try rejectTraceWarnings(&trace, options);
@@ -1518,19 +1961,16 @@ fn runQueryObject(
         &admitted,
     );
     defer freePaths(allocator, &paths);
-    for (paths.items) |path| {
-        const feed_result = try feedQueryPath(
-            io,
-            dir,
-            allocator,
-            path,
-            query_options,
-            &compilation,
-            &runner,
-            &admitted,
-        );
-        if (feed_result == .stop) break;
-    }
+    try feedQueryPaths(
+        io,
+        dir,
+        allocator,
+        paths.items,
+        query_options,
+        &compilation,
+        &runner,
+        &admitted,
+    );
     const result = try runner.finish();
     try writeQueryRows(
         writer,
@@ -1538,6 +1978,138 @@ fn runQueryObject(
         compilation.output_names,
         compilation.format,
     );
+}
+
+const QuerySlot = struct {
+    trace: ?trace_core.CanonicalSessionTrace = null,
+    err: ?anyerror = null,
+};
+
+fn feedQueryPaths(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    paths: []const []const u8,
+    options: Options,
+    compilation: *const QueryCompilation,
+    runner: *execution.Runner,
+    admission: *const trace_core.Admission,
+) !void {
+    var trace_options = trace_adapter.traceParseOptions(
+        compilation.relation,
+        compilation.program.source_field_indices,
+        .{
+            .admission = admission,
+            .antigravity_summary_cache = options.antigravity_summary_cache,
+            .repo_matcher = options.repo_matcher,
+        },
+    );
+    trace_options.implicit_raw = !compilation.explicit_raw;
+    var batch_cap: usize = 16;
+    var pos: usize = 0;
+    while (pos < paths.len) {
+        const batch_len = @min(paths.len - pos, batch_cap);
+        const batch = paths[pos .. pos + batch_len];
+        if (!parallel.canParallelize(io, allocator, batch_len) or batchHasOpenCodePaths(batch)) {
+            const feed_result = try feedQueryPath(
+                io,
+                dir,
+                allocator,
+                paths[pos],
+                options,
+                compilation,
+                runner,
+                admission,
+            );
+            if (feed_result == .stop) break;
+            pos += 1;
+            continue;
+        }
+        const feed_result = try feedQueryBatch(
+            io,
+            dir,
+            allocator,
+            batch,
+            options,
+            compilation,
+            trace_options,
+            runner,
+        );
+        if (feed_result == .stop) break;
+        pos += batch_len;
+        batch_cap = @min(native_parallel_batch_max, batch_cap * 2);
+    }
+}
+
+fn feedQueryBatch(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    batch: []const []const u8,
+    options: Options,
+    compilation: *const QueryCompilation,
+    trace_options: trace_core.TraceParseOptions,
+    runner: *execution.Runner,
+) !execution.Feed {
+    const work_alloc = parallel.workerAllocator(allocator);
+    var slots: [native_parallel_batch_max]QuerySlot = @splat(.{});
+    defer for (slots[0..batch.len]) |*slot| {
+        if (slot.trace) |*t| t.deinit(work_alloc);
+    };
+    const Ctx = struct {
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        batch: []const []const u8,
+        summary: bool,
+        trace_options: trace_core.TraceParseOptions,
+        slots: []QuerySlot,
+
+        fn work(self: @This(), idx: usize) void {
+            const parsed = if (self.summary)
+                trace_core.parseSessionSummaryTrace(
+                    self.io,
+                    self.dir,
+                    self.allocator,
+                    self.batch[idx],
+                    self.trace_options,
+                )
+            else
+                trace_core.parseSessionTrace(
+                    self.io,
+                    self.dir,
+                    self.allocator,
+                    self.batch[idx],
+                    self.trace_options,
+                );
+            self.slots[idx].trace = parsed catch |e| {
+                self.slots[idx].err = e;
+                return;
+            };
+        }
+    };
+    parallel.runIndexed(io, allocator, batch.len, Ctx{
+        .io = io,
+        .dir = dir,
+        .allocator = work_alloc,
+        .batch = batch,
+        .summary = compilation.relation == .sessions,
+        .trace_options = trace_options,
+        .slots = slots[0..batch.len],
+    }, Ctx.work);
+    for (batch, slots[0..batch.len]) |path, *slot| {
+        if (slot.err) |err| return sourceFailure(options, path, err);
+        const trace = &slot.trace.?;
+        try rejectTraceWarnings(trace, options);
+        if (compilation.relation == .sessions) {
+            if (!sessionPasses(trace.session, options)) continue;
+        } else if (!sessionMetadataPasses(trace.session, options)) {
+            continue;
+        }
+        const feed = try feedParsedQueryTrace(allocator, options, compilation, runner, trace);
+        if (feed == .stop) return .stop;
+    }
+    return .continue_scanning;
 }
 
 fn feedQueryPath(
@@ -2508,22 +3080,196 @@ fn executeIndexAction(
     defer freePaths(allocator, &paths);
     var out = IndexStats{ .root = root_buf.root, .archive_root = root_buf.archive_root };
     const summary_opts = traceOptions(.sessions, &admitted, target_options);
-    for (paths.items) |path| {
-        try out.indexFile(
-            io,
-            dir,
-            allocator,
-            &idx_ctx,
-            path,
-            target_options,
-            summary_opts,
-            status_only,
-        );
-    }
+    try indexAllPaths(
+        &out,
+        io,
+        dir,
+        allocator,
+        &idx_ctx,
+        paths.items,
+        target_options,
+        summary_opts,
+        status_only,
+    );
     if (!status_only) {
         try idx_ctx.pruneAndSave(io, dir, allocator, paths.items);
     }
     return out;
+}
+
+const IndexSlot = struct {
+    stat: ?std.Io.File.Stat = null,
+    reused: bool = false,
+    failed: bool = false,
+    trace: ?trace_core.CanonicalSessionTrace = null,
+    err: ?anyerror = null,
+};
+
+fn indexAllPaths(
+    out: *IndexStats,
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    idx_ctx: *SessionIndexContext,
+    paths: []const []const u8,
+    options: Options,
+    summary_opts: trace_core.TraceParseOptions,
+    status_only: bool,
+) !void {
+    if (!parallel.canParallelize(io, allocator, paths.len)) {
+        for (paths) |path| {
+            try out.indexFile(
+                io,
+                dir,
+                allocator,
+                idx_ctx,
+                path,
+                options,
+                summary_opts,
+                status_only,
+            );
+        }
+        return;
+    }
+    var pos: usize = 0;
+    while (pos < paths.len) {
+        const batch_len = @min(paths.len - pos, native_parallel_batch_max);
+        try indexPathBatch(
+            out,
+            io,
+            dir,
+            allocator,
+            idx_ctx,
+            paths[pos .. pos + batch_len],
+            options,
+            summary_opts,
+            status_only,
+        );
+        pos += batch_len;
+    }
+}
+
+fn loadIndexSlotWorker(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    idx_ctx: *const SessionIndexContext,
+    path: []const u8,
+    options: Options,
+    summary_opts: trace_core.TraceParseOptions,
+    status_only: bool,
+    slot: *IndexSlot,
+) void {
+    const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => {
+            slot.err = err;
+            return;
+        },
+    };
+    if (stat.kind != .file) return;
+    slot.stat = stat;
+    if (opencode_adapter.recognizes(path)) return;
+    const fresh = idx_ctx.freshEntry(io, dir, allocator, path, stat, options) catch |err| {
+        slot.err = err;
+        return;
+    };
+    if (fresh != null) {
+        slot.reused = true;
+        return;
+    }
+    if (status_only) return;
+    slot.trace = trace_core.parseSessionSummaryTrace(
+        io,
+        dir,
+        allocator,
+        path,
+        summary_opts,
+    ) catch |e| switch (e) {
+        error.Canceled, error.OutOfMemory => {
+            slot.err = e;
+            return;
+        },
+        else => {
+            slot.failed = true;
+            return;
+        },
+    };
+}
+
+fn indexPathBatch(
+    out: *IndexStats,
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    idx_ctx: *SessionIndexContext,
+    batch: []const []const u8,
+    options: Options,
+    summary_opts: trace_core.TraceParseOptions,
+    status_only: bool,
+) !void {
+    const work_alloc = parallel.workerAllocator(allocator);
+    var slots: [native_parallel_batch_max]IndexSlot = @splat(.{});
+    defer for (slots[0..batch.len]) |*slot| {
+        if (slot.trace) |*t| t.deinit(work_alloc);
+    };
+    const Ctx = struct {
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        idx_ctx: *const SessionIndexContext,
+        batch: []const []const u8,
+        options: Options,
+        summary_opts: trace_core.TraceParseOptions,
+        status_only: bool,
+        slots: []IndexSlot,
+
+        fn work(self: @This(), idx: usize) void {
+            loadIndexSlotWorker(
+                self.io,
+                self.dir,
+                self.allocator,
+                self.idx_ctx,
+                self.batch[idx],
+                self.options,
+                self.summary_opts,
+                self.status_only,
+                &self.slots[idx],
+            );
+        }
+    };
+    parallel.runIndexed(io, allocator, batch.len, Ctx{
+        .io = io,
+        .dir = dir,
+        .allocator = work_alloc,
+        .idx_ctx = idx_ctx,
+        .batch = batch,
+        .options = options,
+        .summary_opts = summary_opts,
+        .status_only = status_only,
+        .slots = slots[0..batch.len],
+    }, Ctx.work);
+    for (batch, slots[0..batch.len]) |path, *slot| {
+        if (slot.err) |err| return err;
+        const stat = slot.stat orelse continue;
+        out.total_bytes = std.math.add(u64, out.total_bytes, stat.size) catch
+            return error.SessionCorpusByteCountOverflow;
+        out.newest_mtime_ns = @max(out.newest_mtime_ns, stat.mtime.nanoseconds);
+        out.files += 1;
+        if (slot.reused) {
+            out.reused += 1;
+            out.indexed += 1;
+            continue;
+        }
+        if (slot.failed) {
+            out.failed_files += 1;
+            continue;
+        }
+        if (slot.trace) |*trace| {
+            out.parsed += 1;
+            if (try idx_ctx.recordTrace(allocator, path, trace)) out.indexed += 1;
+        }
+    }
 }
 
 const DisplayRoot = struct { root: []u8, archive_root: ?[]u8 = null };
@@ -3085,6 +3831,56 @@ fn appendArchivedPaths(
     std.mem.sort([]u8, paths.items, {}, lessThanPath);
 }
 
+const WindowSlot = struct {
+    keep: bool = false,
+    reads: DiscoveryReads = .{},
+    err: ?anyerror = null,
+};
+
+fn initWorkerDiscoveryReads(src_opt: ?*const DiscoveryReads) DiscoveryReads {
+    const src = src_opt orelse return .{};
+    return .{
+        .excluded_pi_path = src.excluded_pi_path,
+        .summary_cache = src.summary_cache,
+    };
+}
+
+fn mergeDiscoveryReads(dst_opt: ?*DiscoveryReads, src: DiscoveryReads) !void {
+    const dst = dst_opt orelse return;
+    try dst.chargeBytes(src.bytes);
+    dst.opened = std.math.add(usize, dst.opened, src.opened) catch
+        return error.ObservationMetricOverflow;
+    dst.ancestor_opened = std.math.add(usize, dst.ancestor_opened, src.ancestor_opened) catch
+        return error.ObservationMetricOverflow;
+    dst.workflow_journals_excluded = std.math.add(
+        usize,
+        dst.workflow_journals_excluded,
+        src.workflow_journals_excluded,
+    ) catch return error.ObservationMetricOverflow;
+}
+
+fn compactRetainedPaths(
+    allocator: std.mem.Allocator,
+    paths: *std.ArrayList([]u8),
+    slots: []const WindowSlot,
+    reads_dst: ?*DiscoveryReads,
+) !void {
+    for (slots) |slot| {
+        try mergeDiscoveryReads(reads_dst, slot.reads);
+        if (slot.err) |err| return err;
+    }
+    var write_index: usize = 0;
+    for (paths.items, slots) |path, slot| {
+        if (slot.keep) {
+            paths.items[write_index] = path;
+            write_index += 1;
+        } else {
+            allocator.free(path);
+        }
+    }
+    paths.items.len = write_index;
+}
+
 fn retainCanonicalRolloutWindow(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -3095,29 +3891,64 @@ fn retainCanonicalRolloutWindow(
     archive: ?[]const u8,
 ) !void {
     if (options.since_ms == null and options.until_ms == null) return;
-    const keep = try allocator.alloc(bool, paths.items.len);
-    defer allocator.free(keep);
-    for (paths.items, keep) |path, *kept| {
-        const modified_ms: ?i64 = if (facts.live_codex_root and
-            options.since_ms != null)
-            try modifiedMillis(io, dir, path)
-        else
-            null;
-        const archived = archive != null and
-            std.mem.eql(u8, std.fs.path.dirname(path) orelse "", archive.?);
-        kept.* = canonicalRolloutPathPassesWindow(path, options, modified_ms, archived) and
-            try claudePathPassesWindow(allocator, io, dir, path, options, facts);
-    }
-    var write_index: usize = 0;
-    for (paths.items, keep) |path, kept| {
-        if (kept) {
-            paths.items[write_index] = path;
-            write_index += 1;
-        } else {
-            allocator.free(path);
+    const slots = try allocator.alloc(WindowSlot, paths.items.len);
+    defer allocator.free(slots);
+    @memset(slots, .{});
+    const Ctx = struct {
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        paths: []const []const u8,
+        options: Options,
+        facts: RootFacts,
+        archive: ?[]const u8,
+        slots: []WindowSlot,
+
+        fn work(self: @This(), idx: usize) void {
+            const path = self.paths[idx];
+            var local_opts = self.options;
+            if (self.options.discovery_reads) |src_reads| {
+                self.slots[idx].reads = initWorkerDiscoveryReads(src_reads);
+                local_opts.discovery_reads = &self.slots[idx].reads;
+            } else {
+                local_opts.discovery_reads = null;
+            }
+            const modified_ms: ?i64 = if (self.facts.live_codex_root and
+                local_opts.since_ms != null)
+                modifiedMillis(self.io, self.dir, path) catch |e| {
+                    self.slots[idx].err = e;
+                    return;
+                }
+            else
+                null;
+            const archived = self.archive != null and
+                std.mem.eql(u8, std.fs.path.dirname(path) orelse "", self.archive.?);
+            const ok = canonicalRolloutPathPassesWindow(path, local_opts, modified_ms, archived) and
+                (claudePathPassesWindow(
+                    self.allocator,
+                    self.io,
+                    self.dir,
+                    path,
+                    local_opts,
+                    self.facts,
+                ) catch |e| {
+                    self.slots[idx].err = e;
+                    return;
+                });
+            self.slots[idx].keep = ok;
         }
-    }
-    paths.items.len = write_index;
+    };
+    parallel.runIndexed(io, allocator, paths.items.len, Ctx{
+        .io = io,
+        .dir = dir,
+        .allocator = parallel.workerAllocator(allocator),
+        .paths = paths.items,
+        .options = options,
+        .facts = facts,
+        .archive = archive,
+        .slots = slots,
+    }, Ctx.work);
+    try compactRetainedPaths(allocator, paths, slots, options.discovery_reads);
 }
 
 fn retainAntigravityRolloutWindow(
@@ -3130,21 +3961,49 @@ fn retainAntigravityRolloutWindow(
 ) !void {
     if (options.since_ms == null and options.until_ms == null) return;
     if (!facts.antigravity_candidates or options.row_time_filter) return;
-    const keep = try allocator.alloc(bool, paths.items.len);
-    defer allocator.free(keep);
-    for (paths.items, keep) |path, *kept| {
-        kept.* = try antigravityPathPassesWindow(allocator, io, dir, path, options, facts);
-    }
-    var write_index: usize = 0;
-    for (paths.items, keep) |path, kept| {
-        if (kept) {
-            paths.items[write_index] = path;
-            write_index += 1;
-        } else {
-            allocator.free(path);
+    const slots = try allocator.alloc(WindowSlot, paths.items.len);
+    defer allocator.free(slots);
+    @memset(slots, .{});
+    const Ctx = struct {
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        paths: []const []const u8,
+        options: Options,
+        facts: RootFacts,
+        slots: []WindowSlot,
+
+        fn work(self: @This(), idx: usize) void {
+            var local_opts = self.options;
+            if (self.options.discovery_reads) |src_reads| {
+                self.slots[idx].reads = initWorkerDiscoveryReads(src_reads);
+                local_opts.discovery_reads = &self.slots[idx].reads;
+            } else {
+                local_opts.discovery_reads = null;
+            }
+            self.slots[idx].keep = antigravityPathPassesWindow(
+                self.allocator,
+                self.io,
+                self.dir,
+                self.paths[idx],
+                local_opts,
+                self.facts,
+            ) catch |e| {
+                self.slots[idx].err = e;
+                return;
+            };
         }
-    }
-    paths.items.len = write_index;
+    };
+    parallel.runIndexed(io, allocator, paths.items.len, Ctx{
+        .io = io,
+        .dir = dir,
+        .allocator = parallel.workerAllocator(allocator),
+        .paths = paths.items,
+        .options = options,
+        .facts = facts,
+        .slots = slots,
+    }, Ctx.work);
+    try compactRetainedPaths(allocator, paths, slots, options.discovery_reads);
 }
 
 const claude_window_margin_ms: i64 = 2 * std.time.ms_per_day;
@@ -5428,6 +6287,119 @@ pub fn rejectSourceConflict(options: Options) !void {
 
 const all_sources = std.enums.values(Source);
 
+const MultiSourceSlot = struct {
+    active: bool = false,
+    missing_root: bool = false,
+    excluded: bool = false,
+    reads: DiscoveryReads = .{},
+    err: ?anyerror = null,
+};
+
+fn resolveMultiSourceWorker(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    options: Options,
+    src: Source,
+    corpus: *std.ArrayList([]u8),
+    slot: *MultiSourceSlot,
+) void {
+    var sub = options;
+    sub.source = src;
+    sub.session_id = null;
+    sub.since_ms = null;
+    sub.until_ms = null;
+    if (options.discovery_reads) |src_reads| {
+        slot.reads = initWorkerDiscoveryReads(src_reads);
+        sub.discovery_reads = &slot.reads;
+    } else {
+        sub.discovery_reads = null;
+    }
+    corpus.* = resolveSingleSourceTargets(
+        allocator,
+        io,
+        dir,
+        sub,
+        false,
+        null,
+        &slot.excluded,
+    ) catch |err| switch (err) {
+        error.SessionRootUnavailable, error.EnvironmentVariableNotFound => {
+            slot.missing_root = true;
+            return;
+        },
+        else => {
+            slot.err = err;
+            return;
+        },
+    };
+}
+
+fn dispatchMultiSourceResolve(
+    allocator: std.mem.Allocator,
+    work_alloc: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    options: Options,
+    corpora: *[all_sources.len]std.ArrayList([]u8),
+    slots: *[all_sources.len]MultiSourceSlot,
+) void {
+    var active_indices: [all_sources.len]usize = undefined;
+    var active_count: usize = 0;
+    for (all_sources, 0..) |src, idx| {
+        if (!options.sources.contains(src)) continue;
+        slots[idx].active = true;
+        active_indices[active_count] = idx;
+        active_count += 1;
+    }
+    const Ctx = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        dir: std.Io.Dir,
+        options: Options,
+        active: []const usize,
+        corpora: *[all_sources.len]std.ArrayList([]u8),
+        slots: *[all_sources.len]MultiSourceSlot,
+
+        fn work(self: @This(), pos: usize) void {
+            const idx = self.active[pos];
+            resolveMultiSourceWorker(
+                self.allocator,
+                self.io,
+                self.dir,
+                self.options,
+                all_sources[idx],
+                &self.corpora[idx],
+                &self.slots[idx],
+            );
+        }
+    };
+    parallel.runIndexed(io, allocator, active_count, Ctx{
+        .allocator = work_alloc,
+        .io = io,
+        .dir = dir,
+        .options = options,
+        .active = active_indices[0..active_count],
+        .corpora = corpora,
+        .slots = slots,
+    }, Ctx.work);
+}
+
+fn adoptWorkerPaths(
+    allocator: std.mem.Allocator,
+    work_alloc: std.mem.Allocator,
+    src: *std.ArrayList([]u8),
+    dst: *std.ArrayList([]u8),
+) !void {
+    if (parallel.sameAllocator(work_alloc, allocator)) {
+        dst.* = src.*;
+        src.* = .empty;
+        return;
+    }
+    try dst.ensureTotalCapacity(allocator, src.items.len);
+    for (src.items) |p| dst.appendAssumeCapacity(try allocator.dupe(u8, p));
+}
+
 fn resolveMultiSourceTargets(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -5436,41 +6408,33 @@ fn resolveMultiSourceTargets(
     require_single: bool,
     admitted: ?*trace_core.Admission,
 ) !std.ArrayList([]u8) {
+    const work_alloc = parallel.workerAllocator(allocator);
+    var work_corpora: [all_sources.len]std.ArrayList([]u8) = @splat(.empty);
+    defer for (&work_corpora) |*corpus| freePaths(work_alloc, corpus);
     var corpora: [all_sources.len]std.ArrayList([]u8) = @splat(.empty);
     defer for (&corpora) |*corpus| freePaths(allocator, corpus);
+    var slots: [all_sources.len]MultiSourceSlot = @splat(.{});
+    dispatchMultiSourceResolve(allocator, work_alloc, io, dir, options, &work_corpora, &slots);
     var combined: std.ArrayList([]u8) = .empty;
     errdefer combined.deinit(allocator);
     var any_root_found = false;
     var candidate_count: usize = 0;
     var excluded = false;
-    for (all_sources, &corpora) |src, *corpus| {
-        if (!options.sources.contains(src)) continue;
-        var sub = options;
-        sub.source = src;
-        sub.session_id = null;
-        sub.since_ms = null;
-        sub.until_ms = null;
-        corpus.* = resolveSingleSourceTargets(
-            allocator,
-            io,
-            dir,
-            sub,
-            false,
-            null,
-            &excluded,
-        ) catch |err|
-            switch (err) {
-                error.SessionRootUnavailable, error.EnvironmentVariableNotFound => {
-                    if (options.sources.explicit_all) continue;
-                    return error.SessionRootUnavailable;
-                },
-                else => return err,
-            };
+    for (all_sources, &work_corpora, &corpora, &slots) |src, *work_corpus, *corpus, *slot| {
+        if (!slot.active) continue;
+        try mergeDiscoveryReads(options.discovery_reads, slot.reads);
+        if (slot.missing_root) {
+            if (options.sources.explicit_all) continue;
+            return error.SessionRootUnavailable;
+        }
+        if (slot.err) |err| return err;
+        if (slot.excluded) excluded = true;
         any_root_found = true;
-        if (corpus.items.len > session_candidate_max -| candidate_count) {
+        if (work_corpus.items.len > session_candidate_max -| candidate_count) {
             return error.SessionCandidateBoundExceeded;
         }
-        candidate_count += corpus.items.len;
+        candidate_count += work_corpus.items.len;
+        try adoptWorkerPaths(allocator, work_alloc, work_corpus, corpus);
         if (options.session_id == null) {
             try retainSourceCanonicalWindow(allocator, io, dir, src, corpus, options);
         }
@@ -5789,6 +6753,34 @@ const SessionIndexContext = struct {
         const parsed_stat = trace.parsed_file_stat orelse return false;
         const b = self.bucketForPath(path) orelse return false;
         return b.index.putFromTrace(allocator, path, parsed_stat, trace, false);
+    }
+
+    fn recordCleanFullParseWithPrefetched(
+        self: *SessionIndexContext,
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        full: *const trace_core.CanonicalSessionTrace,
+        summary_opt: ?*const trace_core.CanonicalSessionTrace,
+        options: Options,
+    ) !void {
+        std.debug.assert(full.warnings.items.len == 0);
+        const full_stat = full.parsed_file_stat orelse return;
+        const b = self.bucketForPath(path) orelse return;
+        if (try b.index.confirmFullParseIfFresh(
+            io,
+            dir,
+            allocator,
+            path,
+            full_stat,
+            options.antigravity_summary_cache,
+        )) return;
+        const summary = summary_opt orelse return;
+        const summary_stat = summary.parsed_file_stat orelse return;
+        if (summary_stat.size != full_stat.size) return;
+        if (summary_stat.mtime.nanoseconds != full_stat.mtime.nanoseconds) return;
+        _ = try b.index.putFromTrace(allocator, path, summary_stat, summary, true);
     }
 
     fn recordCleanFullParse(
@@ -7646,4 +8638,69 @@ test "Antigravity direct worker targets never open an excluded parent ancestor" 
         try std.testing.expect(trace.antigravity_limitations.worker_parent_missing);
         try std.testing.expectEqual(@as(usize, 0), trace.antigravity_discovery.?.ancestry_bytes);
     }
+}
+
+test "parallel DiscoveryReads worker init preserves excluded_pi_path and summary_cache" {
+    var cache = trace_core.antigravity_discovery.SummaryDbCache{};
+    const src = DiscoveryReads{
+        .excluded_pi_path = "/tmp/active.jsonl",
+        .summary_cache = &cache,
+        .bytes = 123,
+        .opened = 4,
+    };
+    const worker = initWorkerDiscoveryReads(&src);
+    try std.testing.expectEqualStrings("/tmp/active.jsonl", worker.excluded_pi_path.?);
+    try std.testing.expect(worker.summary_cache == &cache);
+    try std.testing.expectEqual(@as(usize, 0), worker.bytes);
+    try std.testing.expectEqual(@as(usize, 0), worker.opened);
+}
+
+test "resolveMultiSourceTargets enforces missing root before merging later source reads" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const cl_id = "91000000-0000-4000-8000-000000000002";
+    try tmp.dir.createDirPath(io, "claude/projects/-r");
+    const claude_line =
+        "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"" ++ cl_id ++
+        "\",\"cwd\":\"/r\",\"timestamp\":\"2026-12-19T10:00:00Z\"," ++
+        "\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "claude/projects/-r/" ++ cl_id ++ ".jsonl",
+        .data = claude_line,
+    });
+    const codex_missing = try std.fs.path.join(allocator, &.{ base, "no-codex" });
+    defer allocator.free(codex_missing);
+    const claude_dir = try std.fs.path.join(allocator, &.{ base, "claude" });
+    defer allocator.free(claude_dir);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", base);
+    try env.put("CODEX_HOME", codex_missing);
+    try env.put("CLAUDE_CONFIG_DIR", claude_dir);
+    var sources = SourceSet{};
+    try sources.add("codex", error.DuplicateSourceOption);
+    try sources.add("claude-code", error.DuplicateSourceOption);
+    var reads = DiscoveryReads{};
+    try std.testing.expectError(
+        error.SessionRootUnavailable,
+        resolveMultiSourceTargets(
+            allocator,
+            io,
+            tmp.dir,
+            .{
+                .sources = sources,
+                .environment = &env,
+                .since_ms = 1_766_000_000_000,
+                .discovery_reads = &reads,
+            },
+            false,
+            null,
+        ),
+    );
+    try std.testing.expectEqual(@as(usize, 0), reads.opened);
+    try std.testing.expectEqual(@as(usize, 0), reads.bytes);
 }

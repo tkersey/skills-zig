@@ -5,6 +5,7 @@ pub const SessionInput = @import("session_input.zig").SessionInput;
 pub const antigravity_discovery = @import("antigravity_discovery.zig");
 pub const antigravity_parser = @import("antigravity_parser.zig");
 pub const claude_parser = @import("claude_parser.zig");
+pub const fast_json = @import("fast_json.zig");
 pub const iso_time = @import("iso_time.zig");
 pub const git_repo = @import("git_repo.zig");
 pub const sqlite_readonly = @import("sqlite_readonly.zig");
@@ -1179,12 +1180,7 @@ const ParseScratch = struct {
     }
 
     fn parse(self: *ParseScratch, line: []const u8) !?std.json.ObjectMap {
-        const value = try std.json.parseFromSliceLeaky(
-            std.json.Value,
-            self.arena.allocator(),
-            line,
-            .{},
-        );
+        const value = try fast_json.parseValueLeaky(self.arena.allocator(), line);
         return valueObject(value);
     }
 };
@@ -2605,12 +2601,45 @@ const TraceParser = struct {
     }
 
     fn skipsLine(
-        _: *TraceParser,
-        _: std.mem.Allocator,
-        _: []const u8,
-        _: *const WorkerGraphParser,
+        self: *TraceParser,
+        scratch: std.mem.Allocator,
+        line: []const u8,
+        workers: *const WorkerGraphParser,
     ) !bool {
-        return false;
+        if (self.options.include_occurrences) return false;
+        const filter: fast_json.SummaryScanFilter = if (workers.pending.count() > 0)
+            .codex_trace_no_occ_need_item
+        else
+            .codex_trace_no_occ;
+        const scanned = fast_json.scanSummaryObject(
+            scratch,
+            line,
+            filter,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        } orelse return false;
+        const entry_type = scanned.root_type orelse return false;
+        const kind = scanned.payload.kind orelse return false;
+        const is_item_done = std.mem.eql(u8, entry_type, "event_msg") and
+            std.mem.eql(u8, kind, "item_completed");
+        const is_reasoning = std.mem.eql(u8, entry_type, "response_item") and
+            workers.pending.count() == 0 and std.mem.eql(u8, kind, "reasoning");
+        if (!is_item_done and !is_reasoning) return false;
+        const ts = scanned.timestamp orelse scanned.payload.timestamp;
+        try applySessionTimestamp(self.allocator, &self.trace.session, ts);
+        if (is_reasoning) {
+            _ = try ensureTurn(
+                self.allocator,
+                self.trace,
+                self.trace.session.path,
+                &self.current_turn_index,
+                &self.synthetic_turns,
+                ts,
+                scanned.payload.turn_id,
+            );
+        }
+        return true;
     }
 
     fn ensure(self: *TraceParser, record: ParsedRecord, turn_id: ?[]const u8) !usize {
@@ -3166,11 +3195,8 @@ const SummaryParser = struct {
         line: []const u8,
         workers: *const WorkerGraphParser,
     ) !bool {
-        if (mayContainStepIndex(line)) return false;
-        var scanner = std.json.Scanner.initCompleteInput(scratch, line);
-        defer scanner.deinit();
         const need_item = workers.pending.count() > 0;
-        const decision = scanSummaryLine(&scanner, scratch, need_item) catch |err| switch (err) {
+        const decision = scanSummaryLine(scratch, line, need_item) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return false,
         };
@@ -3576,6 +3602,8 @@ fn oneOfString(value: []const u8, allowed: []const []const u8) bool {
 }
 
 fn mayContainStepIndex(line: []const u8) bool {
+    if (std.mem.indexOf(u8, line, "step_index\"") != null) return true;
+    if (std.mem.indexOf(u8, line, "\\u") == null) return false;
     const key = "step_index\"";
     var offset: usize = 0;
     while (std.mem.findScalarPos(u8, line, offset, '"')) |quote| {
@@ -3589,51 +3617,28 @@ fn mayContainStepIndex(line: []const u8) bool {
     return false;
 }
 
-const LinePayload = struct {
-    kind: ?[]const u8 = null,
-    name: ?[]const u8 = null,
-    role: ?[]const u8 = null,
-    timestamp: ?[]const u8 = null,
-    turn_id: ?[]const u8 = null,
-};
-
 const SkippedLine = struct {
     timestamp: ?[]const u8,
     ensure_turn: bool,
     turn_id: ?[]const u8,
 };
 
-const summary_json_depth_max: usize = 64;
-
 fn scanSummaryLine(
-    scanner: *std.json.Scanner,
     allocator: std.mem.Allocator,
+    line: []const u8,
     need_item: bool,
 ) !?SkippedLine {
-    if (try scanner.next() != .object_begin) return null;
-    var root_type: ?[]const u8 = null;
-    var timestamp: ?[]const u8 = null;
-    var payload: LinePayload = .{};
-    var has_record_type = false;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    while (try nextObjectKey(scanner, allocator)) |key| {
-        if ((try seen.getOrPut(allocator, key)).found_existing) return error.DuplicateField;
-        if (std.mem.eql(u8, key, "type")) {
-            root_type = try nextStringValueStrict(scanner, allocator);
-        } else if (std.mem.eql(u8, key, "timestamp")) {
-            timestamp = try nextStringValueStrict(scanner, allocator);
-        } else if (std.mem.eql(u8, key, "payload")) {
-            payload = try scanLinePayload(scanner, allocator);
-        } else {
-            if (std.mem.eql(u8, key, "record_type")) has_record_type = true;
-            try skipJsonValueStrict(scanner, allocator);
-        }
-    }
-    if (try scanner.next() != .end_of_document or has_record_type) return null;
-    const entry_type = root_type orelse return null;
+    const filter: fast_json.SummaryScanFilter = if (need_item)
+        .codex_summary_need_item
+    else
+        .codex_summary;
+    const scanned = (try fast_json.scanSummaryObject(allocator, line, filter)) orelse return null;
+    if (scanned.has_record_type) return null;
+    const entry_type = scanned.root_type orelse return null;
     const response = std.mem.eql(u8, entry_type, "response_item");
     if (!response and !std.mem.eql(u8, entry_type, "event_msg")) return null;
     if (response and need_item) return null;
+    const payload = scanned.payload;
     const kind = payload.kind orelse return null;
     const agent = std.mem.eql(u8, kind, "agent_message");
     if (response) {
@@ -3644,114 +3649,10 @@ fn scanSummaryLine(
     } else if (!agent and (std.meta.stringToEnum(CodexEvent, kind) != null or
         std.meta.stringToEnum(WorkerEvent, kind) != null)) return null;
     return .{
-        .timestamp = timestamp orelse payload.timestamp,
+        .timestamp = scanned.timestamp orelse payload.timestamp,
         .ensure_turn = response or agent or isToolEvent(kind),
         .turn_id = payload.turn_id,
     };
-}
-
-fn scanLinePayload(scanner: *std.json.Scanner, allocator: std.mem.Allocator) !LinePayload {
-    if (try scanner.peekNextTokenType() != .object_begin) {
-        try skipJsonValueStrict(scanner, allocator);
-        return .{};
-    }
-    _ = try scanner.next();
-    var payload: LinePayload = .{};
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    while (try nextObjectKey(scanner, allocator)) |key| {
-        if ((try seen.getOrPut(allocator, key)).found_existing) return error.DuplicateField;
-        if (std.mem.eql(u8, key, "type")) {
-            payload.kind = try nextStringValueStrict(scanner, allocator);
-        } else if (std.mem.eql(u8, key, "name")) {
-            payload.name = try nextStringValueStrict(scanner, allocator);
-        } else if (std.mem.eql(u8, key, "role")) {
-            payload.role = try nextStringValueStrict(scanner, allocator);
-        } else if (std.mem.eql(u8, key, "timestamp")) {
-            payload.timestamp = try nextStringValueStrict(scanner, allocator);
-        } else if (std.mem.eql(u8, key, "turn_id")) {
-            payload.turn_id = try nextStringValueStrict(scanner, allocator);
-        } else {
-            try skipJsonValueStrict(scanner, allocator);
-        }
-    }
-    return payload;
-}
-
-fn nextObjectKey(scanner: *std.json.Scanner, allocator: std.mem.Allocator) !?[]const u8 {
-    return switch (try scanner.nextAlloc(allocator, .alloc_if_needed)) {
-        .string => |key| key,
-        .allocated_string => |key| key,
-        .object_end => null,
-        else => error.UnexpectedToken,
-    };
-}
-
-fn nextStringValueStrict(scanner: *std.json.Scanner, allocator: std.mem.Allocator) !?[]const u8 {
-    if (try scanner.peekNextTokenType() != .string) {
-        try skipJsonValueStrict(scanner, allocator);
-        return null;
-    }
-    return switch (try scanner.nextAlloc(allocator, .alloc_if_needed)) {
-        .string => |value| value,
-        .allocated_string => |value| value,
-        else => error.UnexpectedToken,
-    };
-}
-
-const SkipFrame = union(enum) {
-    array,
-    object: std.StringHashMapUnmanaged(void),
-};
-
-const summary_json_steps_max: usize = 65536;
-
-fn skipJsonValueStrict(scanner: *std.json.Scanner, allocator: std.mem.Allocator) !void {
-    var stack: [summary_json_depth_max]SkipFrame = undefined;
-    var depth: usize = 0;
-    var steps: usize = 0;
-    while (steps < summary_json_steps_max) : (steps += 1) {
-        if (depth > 0) {
-            switch (stack[depth - 1]) {
-                .array => {
-                    if (try scanner.peekNextTokenType() == .array_end) {
-                        _ = try scanner.next();
-                        depth -= 1;
-                        if (depth == 0) return;
-                        continue;
-                    }
-                },
-                .object => |*seen| {
-                    const key = (try nextObjectKey(scanner, allocator)) orelse {
-                        depth -= 1;
-                        if (depth == 0) return;
-                        continue;
-                    };
-                    if ((try seen.getOrPut(allocator, key)).found_existing) {
-                        return error.DuplicateField;
-                    }
-                },
-            }
-        }
-        switch (try scanner.peekNextTokenType()) {
-            .object_begin => {
-                if (depth >= summary_json_depth_max) return error.DuplicateField;
-                _ = try scanner.next();
-                stack[depth] = .{ .object = .empty };
-                depth += 1;
-            },
-            .array_begin => {
-                if (depth >= summary_json_depth_max) return error.DuplicateField;
-                _ = try scanner.next();
-                stack[depth] = .array;
-                depth += 1;
-            },
-            else => {
-                try scanner.skipValue();
-                if (depth == 0) return;
-            },
-        }
-    }
-    return error.DuplicateField;
 }
 
 fn applySessionContextFields(
@@ -5409,16 +5310,15 @@ fn appendToolOutputPart(
         &.{};
     const code = if (block) |obj| exactIntegerField(obj, "exit_code") else null;
     const failed = if (block) |obj| boolField(obj, "is_error") else null;
-    const json = try std.json.Stringify.valueAlloc(allocator, .{
-        .source_event_id = source.source_event_id,
-        .line_number = source.line_number,
-        .timestamp = source.timestamp,
-        .payload_pointer = pointer,
-        .text = text,
-        .process_results = results,
-        .exit_code = code,
-        .is_error = failed,
-    }, .{});
+    const json = try serializeToolOutputPartAlloc(
+        allocator,
+        source,
+        pointer,
+        text,
+        results,
+        code,
+        failed,
+    );
     errdefer allocator.free(json);
     try rec.output_parts.append(allocator, json);
     if ((code orelse 0) != 0 or failed == true) rec.failed_part_seen = true;
@@ -5435,9 +5335,7 @@ fn reportedProcessResults(
 ) ![]const ReportedProcessResult {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0 or (trimmed[0] != '{' and trimmed[0] != '[')) return &.{};
-    const value = std.json.parseFromSliceLeaky(std.json.Value, temporary, trimmed, .{
-        .duplicate_field_behavior = .@"error",
-    }) catch |err| switch (err) {
+    const value = fast_json.parseValueLeaky(temporary, trimmed) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return &.{},
     };
@@ -5782,12 +5680,13 @@ fn parseExecArgsIntoRecord(
     record: *ToolLifecycleRecord,
     args: []const u8,
 ) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, args, .{}) catch |err| {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const parsed = fast_json.parseValueLeaky(arena.allocator(), args) catch |err| {
         if (err == error.OutOfMemory) return err;
         return;
     };
-    defer parsed.deinit();
-    const obj = valueObject(parsed.value) orelse return;
+    const obj = valueObject(parsed) orelse return;
     if (stringField(obj, "cmd")) |v| try replaceOpt(allocator, &record.command_text, v);
     if (stringField(obj, "command")) |v| try replaceOpt(allocator, &record.command_text, v);
     if (stringField(obj, "cwd")) |v| try replaceOpt(allocator, &record.cwd, v);
@@ -5887,12 +5786,13 @@ const WorkerGraphParser = struct {
         record: ParsedRecord,
         turn_index: ?usize,
     ) !void {
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, output, .{}) catch |err| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const parsed = fast_json.parseValueLeaky(arena.allocator(), output) catch |err| {
             if (err == error.OutOfMemory) return err;
             return;
         };
-        defer parsed.deinit();
-        const payload = valueObject(parsed.value) orelse return;
+        const payload = valueObject(parsed) orelse return;
         if (payload.contains("error") or boolField(payload, "success") == false) return;
         if (stringField(payload, "agent_id") == null and
             stringField(payload, "task_name") == null) return;
@@ -6079,8 +5979,56 @@ fn bestTimestamp(root: std.json.ObjectMap) ?[]const u8 {
     return null;
 }
 
+fn serializeToolOutputPartAlloc(
+    allocator: std.mem.Allocator,
+    source: ToolOutputSource,
+    pointer: []const u8,
+    text: []const u8,
+    results: []const ReportedProcessResult,
+    code: ?i64,
+    failed: ?bool,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, text.len + 256);
+    try out.appendSlice(allocator, "{\"source_event_id\":");
+    if (source.source_event_id) |id|
+        try fast_json.appendJsonString(&out, allocator, id)
+    else
+        try out.appendSlice(allocator, "null");
+    try out.appendSlice(allocator, ",\"line_number\":");
+    try fast_json.appendDecimalInt(&out, allocator, source.line_number);
+    try out.appendSlice(allocator, ",\"timestamp\":");
+    if (source.timestamp) |ts|
+        try fast_json.appendJsonString(&out, allocator, ts)
+    else
+        try out.appendSlice(allocator, "null");
+    try out.appendSlice(allocator, ",\"payload_pointer\":");
+    try fast_json.appendJsonString(&out, allocator, pointer);
+    try out.appendSlice(allocator, ",\"text\":");
+    try fast_json.appendJsonString(&out, allocator, text);
+    try out.appendSlice(allocator, ",\"process_results\":");
+    if (results.len == 0) {
+        try out.appendSlice(allocator, "[]");
+    } else {
+        const encoded = try std.json.Stringify.valueAlloc(allocator, results, .{});
+        defer allocator.free(encoded);
+        try out.appendSlice(allocator, encoded);
+    }
+    try out.appendSlice(allocator, ",\"exit_code\":");
+    if (code) |c| {
+        try fast_json.appendDecimalInt(&out, allocator, c);
+    } else try out.appendSlice(allocator, "null");
+    try out.appendSlice(allocator, ",\"is_error\":");
+    if (failed) |f|
+        try out.appendSlice(allocator, if (f) "true}" else "false}")
+    else
+        try out.appendSlice(allocator, "null}");
+    return out.toOwnedSlice(allocator);
+}
+
 fn stringifyJsonValue(allocator: std.mem.Allocator, value: std.json.Value) ![]u8 {
-    return std.json.Stringify.valueAlloc(allocator, value, .{});
+    return fast_json.stringifyValueAlloc(allocator, value);
 }
 
 const pi_test_trace =
@@ -8430,6 +8378,7 @@ test "session identity comes only from the first line" {
     }
 }
 test {
+    _ = fast_json;
     _ = claude_parser;
     _ = @import("claude_usage.zig");
     _ = @import("claude_turns.zig");

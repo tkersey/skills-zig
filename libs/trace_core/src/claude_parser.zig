@@ -201,7 +201,7 @@ pub const BlockKind = enum { text, tool_use, other };
 
 pub const Block = struct {
     kind: BlockKind,
-    identity: [32]u8 = @splat(0),
+    identity: [16]u8 = @splat(0),
     text: []const u8 = "",
     call_id: ?[]const u8 = null,
     name: ?[]const u8 = null,
@@ -226,6 +226,7 @@ pub const ResultBlock = struct {
     text: []const u8,
     first_text: ?[]const u8,
     parts: []const OutputPart,
+    has_parts: bool = false,
     ends_turn: bool,
     spawned_agent: ?[]const u8 = null,
     worker_status: ?[]const u8 = null,
@@ -235,7 +236,7 @@ pub const ResultBlock = struct {
 pub const Record = struct {
     line: usize,
     end_offset: usize,
-    content_digest: [32]u8 = @splat(0),
+    content_digest: [16]u8 = @splat(0),
     occurrence: ?usize = null,
     kind: Kind,
     timestamp: ?[]const u8 = null,
@@ -347,6 +348,9 @@ fn isCommandWrapperText(text: []const u8) bool {
 
 pub const Extractor = struct {
     arena: std.mem.Allocator,
+    summary: bool = false,
+    include_tool_output_parts: bool = true,
+    include_message_bodies: bool = true,
 
     pub fn record(
         self: Extractor,
@@ -424,14 +428,29 @@ pub const Extractor = struct {
         const is_error = boolField(block, "is_error") orelse false;
         const mcp_end = mcpEndsTurn(root);
         const flagged = boolField(root, "toolEndsTurn") orelse false;
+        if (self.summary) {
+            return .{
+                .call_id = try self.arena.dupe(u8, call_id),
+                .is_error = is_error,
+                .text = "",
+                .first_text = null,
+                .parts = &.{},
+                .has_parts = false,
+                .ends_turn = !is_error and (flagged or mcp_end),
+            };
+        }
         var parts: std.ArrayList(OutputPart) = .empty;
         var text: std.ArrayList(u8) = .empty;
         var first_text: ?[]const u8 = null;
+        var has_parts = false;
         if (block.get("content")) |content| switch (content) {
             .string => |value| {
                 try text.appendSlice(self.arena, value);
                 first_text = value;
-                try parts.append(self.arena, try self.pointer(index, null, value));
+                has_parts = true;
+                if (self.include_tool_output_parts) {
+                    try parts.append(self.arena, try self.pointer(index, null, value));
+                }
             },
             .array => |items| {
                 var published: usize = 0;
@@ -446,7 +465,10 @@ pub const Extractor = struct {
                         try text.append(self.arena, '\n');
                     }
                     try text.appendSlice(self.arena, value);
-                    try parts.append(self.arena, try self.pointer(index, published, value));
+                    has_parts = true;
+                    if (self.include_tool_output_parts) {
+                        try parts.append(self.arena, try self.pointer(index, published, value));
+                    }
                 }
             },
             else => {},
@@ -457,6 +479,7 @@ pub const Extractor = struct {
             .text = text.items,
             .first_text = try self.dup(first_text),
             .parts = parts.items,
+            .has_parts = has_parts,
             .ends_turn = !is_error and (flagged or mcp_end),
         };
     }
@@ -499,24 +522,38 @@ pub const Extractor = struct {
             result.service_tier = try self.dup(stringField(raw_usage, "service_tier"));
         }
         result.quantity = usage.read(message);
-        result.text = try self.messageText(message);
-        result.blocks = try self.blocks(message);
+        if (!self.summary or result.api_error) {
+            result.text = try self.messageText(message);
+        }
+        const need_identity = !self.summary and self.include_message_bodies and
+            result.block_index != null;
+        result.blocks = try self.blocks(message, need_identity);
     }
 
-    fn blocks(self: Extractor, message: std.json.ObjectMap) ![]const Block {
+    fn blocks(
+        self: Extractor,
+        message: std.json.ObjectMap,
+        need_identity: bool,
+    ) ![]const Block {
         const content = valueArray(message.get("content") orelse return &.{}) orelse return &.{};
         var result: std.ArrayList(Block) = .empty;
+        try result.ensureTotalCapacity(self.arena, content.items.len);
         for (content.items) |item| {
-            const identity = try blockIdentity(item);
+            const identity = if (need_identity)
+                try blockIdentity(self.arena, item)
+            else
+                @as([16]u8, @splat(0));
             const block = valueObject(item) orelse {
-                try result.append(self.arena, .{ .kind = .other, .identity = identity });
+                result.appendAssumeCapacity(.{ .kind = .other, .identity = identity });
                 continue;
             };
             const block_type = stringField(block, "type") orelse "";
             if (std.mem.eql(u8, block_type, "text")) {
-                const text = stringField(block, "text") orelse "";
-                const owned = try self.arena.dupe(u8, text);
-                try result.append(self.arena, .{
+                const owned = if (self.summary or !self.include_message_bodies)
+                    ""
+                else
+                    try self.arena.dupe(u8, stringField(block, "text") orelse "");
+                result.appendAssumeCapacity(.{
                     .kind = .text,
                     .text = owned,
                     .identity = identity,
@@ -524,9 +561,9 @@ pub const Extractor = struct {
             } else if (std.mem.eql(u8, block_type, "tool_use")) {
                 var tool = try self.toolUse(block);
                 tool.identity = identity;
-                try result.append(self.arena, tool);
+                result.appendAssumeCapacity(tool);
             } else {
-                try result.append(self.arena, .{ .kind = .other, .identity = identity });
+                result.appendAssumeCapacity(.{ .kind = .other, .identity = identity });
             }
         }
         return result.items;
@@ -539,12 +576,16 @@ pub const Extractor = struct {
             .name = try self.dup(stringField(block, "name")),
         };
         const input = block.get("input") orelse return result;
-        result.input_json = try std.json.Stringify.valueAlloc(self.arena, input, .{});
+        if (!self.summary) {
+            result.input_json = try std.json.Stringify.valueAlloc(self.arena, input, .{});
+        }
         const object = valueObject(input) orelse return result;
-        result.command = try self.dup(stringField(object, "command"));
-        result.agent_role = try self.dup(stringField(object, "subagent_type"));
-        result.agent_nickname = try self.dup(stringField(object, "description"));
-        result.model = try self.dup(stringField(object, "model"));
+        if (!self.summary) {
+            result.command = try self.dup(stringField(object, "command"));
+            result.agent_role = try self.dup(stringField(object, "subagent_type"));
+            result.agent_nickname = try self.dup(stringField(object, "description"));
+            result.model = try self.dup(stringField(object, "model"));
+        }
         return result;
     }
 
@@ -1083,6 +1124,7 @@ pub const ClaudeParser = struct {
     records: std.ArrayList(Record) = .empty,
     prefix: Prefix = .{},
     declared: ?Declarations = null,
+    tool_indices: std.StringHashMapUnmanaged(usize) = .empty,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1114,10 +1156,14 @@ pub const ClaudeParser = struct {
         end_offset: usize,
         line: []const u8,
     ) !void {
-        const extractor = Extractor{ .arena = self.arena() };
+        const extractor = Extractor{
+            .arena = self.arena(),
+            .summary = self.summary,
+            .include_tool_output_parts = self.options.include_tool_output_parts,
+            .include_message_bodies = self.options.include_message_bodies,
+        };
         var record = try extractor.record(root, line_number, end_offset);
-        const Sha256 = std.crypto.hash.sha2.Sha256;
-        if (record.uuid != null) Sha256.hash(line, &record.content_digest, .{});
+        if (record.uuid != null) record.content_digest = fastContentDigest(line);
         if (!self.summary and self.options.include_occurrences) {
             record.occurrence = try self.appendOccurrence(root, record, line);
         }
@@ -1194,6 +1240,10 @@ pub const ClaudeParser = struct {
             .fresh = age_secs <= self.options.ongoing_threshold_secs,
             .request_in_flight = accounting.request_in_flight,
         };
+        if (self.summary) {
+            try self.finishSummary(&graph, accounting, freshness);
+            return;
+        }
         const index = try turns_mod.indexTurns(self.arena(), &graph);
         const outcomes = try self.arena().alloc(turns_mod.Outcome, graph.turns.len);
         for (outcomes, 0..) |*outcome, turn| {
@@ -1204,17 +1254,42 @@ pub const ClaudeParser = struct {
                 &index,
                 @intCast(turn),
                 freshness,
+                self.options.include_message_bodies,
             );
         }
-        try self.applySessionFields(&graph, outcomes, accounting);
-        if (!self.summary) {
-            try self.emitTurns(&graph, outcomes, accounting);
-            try self.emitTools(&graph, accounting, identity);
-            try self.updateOccurrences(&graph);
-            if (self.options.include_token_events) try self.emitTokenEvents(&graph, accounting);
-        } else {
-            try self.countSpawnEdges(&graph, accounting);
-        }
+        const last_turn = if (graph.turns.len > 0) graph.turns.len - 1 else null;
+        const active = graph.active_turn orelse last_turn;
+        const active_outcome = if (active) |turn| outcomes[turn] else null;
+        try self.applySessionFields(&graph, active_outcome, accounting);
+        try self.emitTurns(&graph, outcomes, accounting);
+        try self.emitTools(&graph, accounting, identity);
+        try self.updateOccurrences(&graph);
+        if (self.options.include_token_events) try self.emitTokenEvents(&graph, accounting);
+    }
+
+    fn finishSummary(
+        self: *ClaudeParser,
+        graph: *const turns_mod.Graph,
+        accounting: tokens_mod.Accounting,
+        freshness: turns_mod.Freshness,
+    ) !void {
+        const last_turn: ?u32 = if (graph.turns.len > 0)
+            @intCast(graph.turns.len - 1)
+        else
+            null;
+        const active = graph.active_turn orelse last_turn;
+        const active_outcome = if (active) |turn|
+            try turns_mod.evaluateSingleSummaryTurn(
+                self.arena(),
+                self.records.items,
+                graph,
+                turn,
+                freshness,
+            )
+        else
+            null;
+        try self.applySessionFields(graph, active_outcome, accounting);
+        try self.countSpawnEdges(graph, accounting);
     }
 
     const Identity = struct {
@@ -1431,7 +1506,7 @@ pub const ClaudeParser = struct {
     fn applySessionFields(
         self: *ClaudeParser,
         graph: *const turns_mod.Graph,
-        outcomes: []const turns_mod.Outcome,
+        active_outcome: ?turns_mod.Outcome,
         accounting: tokens_mod.Accounting,
     ) !void {
         const session = &self.trace.session;
@@ -1464,12 +1539,10 @@ pub const ClaudeParser = struct {
         }
         applyTotals(session, summer.totals());
         session.token_usage_observation_count = observations;
-        const last_turn = if (graph.turns.len > 0) graph.turns.len - 1 else null;
-        const active = graph.active_turn orelse last_turn;
-        const reason = if (active) |turn| outcomes[turn].reason else "no_turns";
+        const reason = if (active_outcome) |outcome| outcome.reason else "no_turns";
         try replaceOpt(self.allocator, &session.status_reason, reason);
-        session.is_ongoing = if (graph.active_turn) |turn|
-            outcomes[turn].status == .ongoing
+        session.is_ongoing = if (graph.active_turn != null and active_outcome != null)
+            active_outcome.?.status == .ongoing
         else
             false;
         session.has_non_linear_branches = graph.hasNonLinearBranches();
@@ -1814,11 +1887,17 @@ pub const ClaudeParser = struct {
         tool.declared_line = @intCast(record.line);
         try self.trace.tools.append(self.allocator, tool);
         owned = false;
+        const inserted = self.trace.tools.items.len - 1;
+        if (self.options.max_tools == null) {
+            const key = self.trace.tools.items[inserted].call_id.?;
+            try self.tool_indices.put(self.arena(), key, inserted);
+        }
         if (turn) |position| self.trace.turns.items[position].tool_count += 1;
         try core.retainNewestTools(self.allocator, self.trace, self.options.max_tools);
     }
 
     fn findTool(self: *ClaudeParser, call_id: []const u8) ?usize {
+        if (self.options.max_tools == null) return self.tool_indices.get(call_id);
         var position = self.trace.tools.items.len;
         while (position > 0) {
             position -= 1;
@@ -1837,6 +1916,14 @@ pub const ClaudeParser = struct {
             tool.lifecycle_status = .inferred;
             try self.trace.tools.append(self.allocator, tool);
             owned = false;
+            const inserted = self.trace.tools.items.len - 1;
+            if (self.options.max_tools == null) {
+                try self.tool_indices.put(
+                    self.arena(),
+                    self.trace.tools.items[inserted].call_id.?,
+                    inserted,
+                );
+            }
             try core.retainNewestTools(self.allocator, self.trace, self.options.max_tools);
             break :blk self.findTool(result.call_id) orelse return;
         };
@@ -1848,7 +1935,7 @@ pub const ClaudeParser = struct {
             tool.exit_code = reportedExitCode(result.first_text);
         }
         tool.lifecycle_status = if (result.is_error) .failed else .completed;
-        tool.failed_part_seen = result.is_error and result.parts.len != 0;
+        tool.failed_part_seen = result.is_error and result.has_parts;
         if (!self.options.include_tool_output_parts) return;
         const source_event_id = if (record.occurrence) |occurrence|
             self.trace.occurrences.items[occurrence].sourceEventId()
@@ -2258,12 +2345,247 @@ pub fn isPrefixSeed(root: std.json.ObjectMap) bool {
         stringField(root, "cwd") != null and stringField(root, "timestamp") != null;
 }
 
-fn blockIdentity(item: std.json.Value) ![32]u8 {
-    var buffer: [256]u8 = undefined;
-    var hashing = std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256).init(&buffer);
-    try std.json.Stringify.value(item, .{}, &hashing.writer);
-    try hashing.writer.flush();
-    var digest: [32]u8 = undefined;
-    hashing.hasher.final(&digest);
-    return digest;
+fn fastContentDigest(bytes: []const u8) [16]u8 {
+    var out: [16]u8 = undefined;
+    std.mem.writeInt(u64, out[0..8], std.hash.Wyhash.hash(0, bytes), .little);
+    std.mem.writeInt(u64, out[8..16], std.hash.Wyhash.hash(0x9e3779b97f4a7c15, bytes), .little);
+    return out;
+}
+
+const HashFrame = union(enum) {
+    array: struct {
+        items: []const std.json.Value,
+        idx: usize,
+    },
+    object: struct {
+        keys: []const []const u8,
+        vals: []const std.json.Value,
+        idx: usize,
+    },
+};
+
+const block_hash_inline_depth: usize = 256;
+
+const HashStack = struct {
+    inline_frames: [block_hash_inline_depth]HashFrame = undefined,
+    overflow: std.ArrayList(HashFrame) = .empty,
+    len: usize = 0,
+
+    fn deinit(self: *HashStack, allocator: std.mem.Allocator) void {
+        self.overflow.deinit(allocator);
+    }
+
+    fn push(self: *HashStack, allocator: std.mem.Allocator, frame: HashFrame) !void {
+        if (self.len < block_hash_inline_depth) {
+            self.inline_frames[self.len] = frame;
+        } else {
+            try self.overflow.append(allocator, frame);
+        }
+        self.len += 1;
+    }
+
+    fn top(self: *HashStack) *HashFrame {
+        std.debug.assert(self.len > 0);
+        const idx = self.len - 1;
+        return if (idx < block_hash_inline_depth)
+            &self.inline_frames[idx]
+        else
+            &self.overflow.items[idx - block_hash_inline_depth];
+    }
+
+    fn pop(self: *HashStack) void {
+        std.debug.assert(self.len > 0);
+        if (self.len > block_hash_inline_depth) _ = self.overflow.pop();
+        self.len -= 1;
+    }
+};
+
+fn updateHashLen(h1: *std.hash.Wyhash, h2: *std.hash.Wyhash, tag: u8, bytes: []const u8) void {
+    var header: [9]u8 = undefined;
+    header[0] = tag;
+    std.mem.writeInt(u64, header[1..9], @intCast(bytes.len), .little);
+    h1.update(&header);
+    h1.update(bytes);
+    h2.update(&header);
+    h2.update(bytes);
+}
+
+fn updateHashTag(h1: *std.hash.Wyhash, h2: *std.hash.Wyhash, tag: u8, payload: []const u8) void {
+    h1.update(&.{tag});
+    h1.update(payload);
+    h2.update(&.{tag});
+    h2.update(payload);
+}
+
+fn blockIdentity(allocator: std.mem.Allocator, item: std.json.Value) ![16]u8 {
+    var h1 = std.hash.Wyhash.init(0);
+    var h2 = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
+    var stack = HashStack{};
+    defer stack.deinit(allocator);
+    var cur_opt: ?std.json.Value = item;
+    while (cur_opt) |cur| {
+        if (try hashJsonValueOrEnter(allocator, &h1, &h2, &stack, cur)) |child| {
+            cur_opt = child;
+            continue;
+        }
+        cur_opt = advanceHashStack(&h1, &h2, &stack);
+    }
+    var out: [16]u8 = undefined;
+    std.mem.writeInt(u64, out[0..8], h1.final(), .little);
+    std.mem.writeInt(u64, out[8..16], h2.final(), .little);
+    return out;
+}
+
+fn hashJsonValueOrEnter(
+    allocator: std.mem.Allocator,
+    h1: *std.hash.Wyhash,
+    h2: *std.hash.Wyhash,
+    stack: *HashStack,
+    val: std.json.Value,
+) !?std.json.Value {
+    switch (val) {
+        .null => updateHashTag(h1, h2, 'N', &.{}),
+        .bool => |b| updateHashTag(h1, h2, if (b) 'T' else 'F', &.{}),
+        .integer => |n| {
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(i64, &buf, n, .little);
+            updateHashTag(h1, h2, 'I', &buf);
+        },
+        .float => |f| {
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &buf, @bitCast(f), .little);
+            updateHashTag(h1, h2, 'D', &buf);
+        },
+        .number_string => |s| updateHashLen(h1, h2, 'R', s),
+        .string => |s| updateHashLen(h1, h2, 'S', s),
+        .array => |arr| {
+            updateHashTag(h1, h2, '[', &.{});
+            if (arr.items.len == 0) {
+                updateHashTag(h1, h2, ']', &.{});
+                return null;
+            }
+            try stack.push(allocator, .{ .array = .{ .items = arr.items, .idx = 1 } });
+            return arr.items[0];
+        },
+        .object => |obj| {
+            updateHashTag(h1, h2, '{', &.{});
+            const keys = obj.keys();
+            const vals = obj.values();
+            if (keys.len == 0) {
+                updateHashTag(h1, h2, '}', &.{});
+                return null;
+            }
+            updateHashLen(h1, h2, 'K', keys[0]);
+            try stack.push(allocator, .{ .object = .{ .keys = keys, .vals = vals, .idx = 1 } });
+            return vals[0];
+        },
+    }
+    return null;
+}
+
+fn advanceHashStack(
+    h1: *std.hash.Wyhash,
+    h2: *std.hash.Wyhash,
+    stack: *HashStack,
+) ?std.json.Value {
+    while (stack.len > 0) {
+        switch (stack.top().*) {
+            .array => |*arr| {
+                if (arr.idx < arr.items.len) {
+                    const next = arr.items[arr.idx];
+                    arr.idx += 1;
+                    return next;
+                }
+                updateHashTag(h1, h2, ']', &.{});
+                stack.pop();
+            },
+            .object => |*obj| {
+                if (obj.idx < obj.keys.len) {
+                    updateHashLen(h1, h2, 'K', obj.keys[obj.idx]);
+                    const next = obj.vals[obj.idx];
+                    obj.idx += 1;
+                    return next;
+                }
+                updateHashTag(h1, h2, '}', &.{});
+                stack.pop();
+            },
+        }
+    }
+    return null;
+}
+
+fn makeWideArrayValue(allocator: std.mem.Allocator, len: usize, tail: i64) !std.json.Value {
+    var arr = std.json.Array.init(allocator);
+    try arr.ensureTotalCapacity(len);
+    for (0..len - 1) |i| arr.appendAssumeCapacity(.{ .integer = @intCast(i) });
+    arr.appendAssumeCapacity(.{ .integer = tail });
+    return .{ .array = arr };
+}
+
+fn makeWideObjectValue(allocator: std.mem.Allocator, len: usize, tail: i64) !std.json.Value {
+    var obj = std.json.ObjectMap.empty;
+    try obj.ensureTotalCapacity(allocator, len);
+    for (0..len) |i| {
+        const key = try std.fmt.allocPrint(allocator, "k{d}", .{i});
+        const v: i64 = if (i + 1 == len) tail else @intCast(i);
+        obj.putAssumeCapacity(key, .{ .integer = v });
+    }
+    return .{ .object = obj };
+}
+
+fn makeDeepNestedValue(allocator: std.mem.Allocator, depth: usize, leaf: i64) !std.json.Value {
+    var cur: std.json.Value = .{ .integer = leaf };
+    for (0..depth) |_| {
+        var arr = std.json.Array.init(allocator);
+        try arr.append(cur);
+        cur = .{ .array = arr };
+    }
+    return cur;
+}
+
+test "blockIdentity hashes complete wide arrays, wide objects, and deep nesting" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const arr_a = try makeWideArrayValue(a, 4100, 1);
+    const arr_b = try makeWideArrayValue(a, 4100, 2);
+    const arr_a2 = try makeWideArrayValue(a, 4100, 1);
+    const arr_id_a = try blockIdentity(a, arr_a);
+    const arr_id_b = try blockIdentity(a, arr_b);
+    const arr_id_a2 = try blockIdentity(a, arr_a2);
+    try std.testing.expectEqualSlices(u8, &arr_id_a, &arr_id_a2);
+    try std.testing.expect(!std.mem.eql(u8, &arr_id_a, &arr_id_b));
+
+    const obj_a = try makeWideObjectValue(a, 2100, 10);
+    const obj_b = try makeWideObjectValue(a, 2100, 20);
+    const obj_a2 = try makeWideObjectValue(a, 2100, 10);
+    const obj_id_a = try blockIdentity(a, obj_a);
+    const obj_id_b = try blockIdentity(a, obj_b);
+    const obj_id_a2 = try blockIdentity(a, obj_a2);
+    try std.testing.expectEqualSlices(u8, &obj_id_a, &obj_id_a2);
+    try std.testing.expect(!std.mem.eql(u8, &obj_id_a, &obj_id_b));
+
+    const deep_a = try makeDeepNestedValue(a, 300, 1);
+    const deep_b = try makeDeepNestedValue(a, 300, 2);
+    const deep_a2 = try makeDeepNestedValue(a, 300, 1);
+    const deep_id_a = try blockIdentity(a, deep_a);
+    const deep_id_b = try blockIdentity(a, deep_b);
+    const deep_id_a2 = try blockIdentity(a, deep_a2);
+    try std.testing.expectEqualSlices(u8, &deep_id_a, &deep_id_a2);
+    try std.testing.expect(!std.mem.eql(u8, &deep_id_a, &deep_id_b));
+
+    const blocks_a = [_]Block{.{ .kind = .text, .text = "ok", .identity = arr_id_a }};
+    const blocks_b = [_]Block{.{ .kind = .text, .text = "ok", .identity = arr_id_b }};
+    const recs_conflict = [_]Record{
+        .{ .line = 1, .end_offset = 10, .kind = .assistant, .block_index = 0, .blocks = &blocks_a },
+        .{ .line = 2, .end_offset = 20, .kind = .assistant, .block_index = 0, .blocks = &blocks_b },
+    };
+    const recs_same = [_]Record{
+        .{ .line = 1, .end_offset = 10, .kind = .assistant, .block_index = 0, .blocks = &blocks_a },
+        .{ .line = 2, .end_offset = 20, .kind = .assistant, .block_index = 0, .blocks = &blocks_a },
+    };
+    const lines = [_]u32{ 0, 1 };
+    try std.testing.expect((try turns_mod.assemble(a, &recs_conflict, &lines)) == null);
+    try std.testing.expectEqualStrings("ok", (try turns_mod.assemble(a, &recs_same, &lines)).?);
 }

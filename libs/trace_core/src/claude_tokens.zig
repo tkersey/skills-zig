@@ -50,6 +50,52 @@ const Tables = struct {
     ref_messages: std.StringHashMapUnmanaged(RefEntry) = .empty,
 };
 
+const CompactIndex = struct {
+    latest_wildcard: ?u32 = null,
+    preserved_latest: std.StringHashMapUnmanaged(u32) = .empty,
+
+    fn build(arena: std.mem.Allocator, records: []const Record) !CompactIndex {
+        var idx = CompactIndex{};
+        for (records, 0..) |record, i| {
+            if (!record.isCompactBoundary()) continue;
+            const pos: u32 = @intCast(i);
+            const preserved = record.preserved orelse {
+                if (parser.recordsRequests(record.version)) idx.latest_wildcard = pos;
+                continue;
+            };
+            for (preserved) |uuid| try idx.preserved_latest.put(arena, uuid, pos);
+        }
+        return idx;
+    }
+
+    fn preservedLater(
+        self: *const CompactIndex,
+        records: []const Record,
+        message: *const Message,
+    ) bool {
+        const first = message.lines.items[0];
+        if (self.latest_wildcard) |w| if (w > first) return true;
+        if (self.preserved_latest.count() == 0) return false;
+        for (message.lines.items) |line| {
+            const uuid = records[line].uuid orelse continue;
+            if (self.preserved_latest.get(uuid)) |pos| if (pos > first) return true;
+        }
+        return false;
+    }
+};
+
+fn buildAuthorshipBounds(messages: []const Message) struct { min_here: ?u32, max_here: ?u32 } {
+    var min_here: ?u32 = null;
+    var max_here: ?u32 = null;
+    for (messages) |other| {
+        if (other.link != .here) continue;
+        const pos = other.lines.items[0];
+        min_here = if (min_here) |m| @min(m, pos) else pos;
+        max_here = if (max_here) |m| @max(m, pos) else pos;
+    }
+    return .{ .min_here = min_here, .max_here = max_here };
+}
+
 pub fn account(
     arena: std.mem.Allocator,
     records: []const Record,
@@ -58,34 +104,29 @@ pub fn account(
 ) !Accounting {
     var tables = Tables{};
     var messages: std.ArrayList(Message) = .empty;
-    var by_key: std.StringHashMapUnmanaged(u32) = .empty;
     var rows: std.ArrayList(Row) = .empty;
-    var last_conversation: ?u32 = null;
-    for (records, 0..) |record, index| {
-        const position: u32 = @intCast(index);
-        if (record.kind.isConversation() and modeled[index]) last_conversation = position;
-        if (record.kind == .api_request) try noteRequest(arena, &tables, record, position);
-        if (!record.isModelResponse()) continue;
-        if (record.request_ref.present()) |ref| try tables.named.put(arena, ref, {});
-        const key = record.message_id.present() orelse {
-            var invalid = Message{ .key = "", .invalid_id = true };
-            try invalid.lines.append(arena, position);
-            try messages.append(arena, invalid);
-            continue;
-        };
-        const entry = try by_key.getOrPut(arena, key);
-        if (!entry.found_existing) {
-            entry.value_ptr.* = @intCast(messages.items.len);
-            try messages.append(arena, .{ .key = key });
-        }
-        try messages.items[entry.value_ptr.*].lines.append(arena, position);
-    }
+    const last_conversation = try collectAccountingMessages(
+        arena,
+        records,
+        modeled,
+        &tables,
+        &messages,
+    );
     for (messages.items, 0..) |*message, ordinal| {
         try noteMessageRefs(arena, &tables, records, message, @intCast(ordinal));
     }
     for (messages.items) |*message| classifyLink(&tables, records, message);
+    const compacts = try CompactIndex.build(arena, records);
+    const bounds = buildAuthorshipBounds(messages.items);
     for (messages.items) |*message| {
-        message.authorship = authorship(records, messages.items, message, &tables);
+        message.authorship = authorship(
+            records,
+            message,
+            &tables,
+            &compacts,
+            bounds.min_here,
+            bounds.max_here,
+        );
     }
     var in_flight = false;
     for (records, 0..) |record, index| {
@@ -112,6 +153,37 @@ pub fn account(
     }
     std.mem.sort(Row, rows.items, {}, rowLess);
     return .{ .rows = rows.items, .here_records = here_records, .request_in_flight = in_flight };
+}
+
+fn collectAccountingMessages(
+    arena: std.mem.Allocator,
+    records: []const Record,
+    modeled: []const bool,
+    tables: *Tables,
+    messages: *std.ArrayList(Message),
+) !?u32 {
+    var by_key: std.StringHashMapUnmanaged(u32) = .empty;
+    var last_conversation: ?u32 = null;
+    for (records, 0..) |record, index| {
+        const position: u32 = @intCast(index);
+        if (record.kind.isConversation() and modeled[index]) last_conversation = position;
+        if (record.kind == .api_request) try noteRequest(arena, tables, record, position);
+        if (!record.isModelResponse()) continue;
+        if (record.request_ref.present()) |ref| try tables.named.put(arena, ref, {});
+        const key = record.message_id.present() orelse {
+            var invalid = Message{ .key = "", .invalid_id = true };
+            try invalid.lines.append(arena, position);
+            try messages.append(arena, invalid);
+            continue;
+        };
+        const entry = try by_key.getOrPut(arena, key);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = @intCast(messages.items.len);
+            try messages.append(arena, .{ .key = key });
+        }
+        try messages.items[entry.value_ptr.*].lines.append(arena, position);
+    }
+    return last_conversation;
 }
 
 fn rowLess(_: void, left: Row, right: Row) bool {
@@ -206,9 +278,11 @@ fn classifyLink(tables: *const Tables, records: []const Record, message: *Messag
 
 fn authorship(
     records: []const Record,
-    messages: []const Message,
     message: *const Message,
     tables: *const Tables,
+    compacts: *const CompactIndex,
+    min_here: ?u32,
+    max_here: ?u32,
 ) ?Authorship {
     switch (message.link) {
         .absent => return null,
@@ -216,33 +290,13 @@ fn authorship(
         .here => return .here,
         .unmatched => {},
     }
-    if (preservedLater(records, message)) return .unplaced;
+    if (compacts.preservedLater(records, message)) return .unplaced;
     if (tables.unreadable_request) return .unplaced;
     const first = message.lines.items[0];
     if (!parser.recordsRequests(records[first].version)) return .unplaced;
-    var later_here = false;
-    for (messages) |other| {
-        if (other.link != .here) continue;
-        if (other.lines.items[0] < first) return .unplaced;
-        later_here = true;
-    }
-    return if (later_here) .elsewhere else .unplaced;
-}
-
-fn preservedLater(records: []const Record, message: *const Message) bool {
-    const first = message.lines.items[0];
-    for (records[first + 1 ..]) |record| {
-        if (!record.isCompactBoundary()) continue;
-        const preserved = record.preserved orelse {
-            if (parser.recordsRequests(record.version)) return true;
-            continue;
-        };
-        for (message.lines.items) |line| {
-            const uuid = records[line].uuid orelse continue;
-            for (preserved) |kept| if (std.mem.eql(u8, kept, uuid)) return true;
-        }
-    }
-    return false;
+    const earliest = min_here orelse return .unplaced;
+    if (earliest < first) return .unplaced;
+    return if (max_here != null) .elsewhere else .unplaced;
 }
 
 fn answeredRow(records: []const Record, message: Message) Row {

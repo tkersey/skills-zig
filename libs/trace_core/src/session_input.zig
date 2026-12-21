@@ -158,7 +158,7 @@ const Compressed = struct {
             else => |failure| return failure,
         };
         const decoded = &self.decoder.reader;
-        self.hasher.update(decoded.buffer[decoded.seek..decoded.end]);
+        if (self.has_checksum) self.hasher.update(decoded.buffer[decoded.seek..decoded.end]);
         if (self.decoder.state == .new_frame and self.has_checksum) {
             std.debug.assert(self.input.seek >= @sizeOf(u32));
             const checksum_bytes = self.input.buffer[self.input.seek - @sizeOf(u32) ..][0..4];

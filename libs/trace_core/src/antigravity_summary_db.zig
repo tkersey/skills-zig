@@ -305,6 +305,8 @@ pub const SummaryDbCache = struct {
     allocator: ?std.mem.Allocator = null,
     mutex: std.Io.Mutex = .init,
     by_app_dir: std.StringHashMapUnmanaged(*SummaryDb) = .empty,
+    by_brain_dir: std.StringHashMapUnmanaged(*discovery.SiblingBrainIndex) = .empty,
+    retired_siblings: std.ArrayListUnmanaged(*discovery.SiblingBrainIndex) = .empty,
     total_opened: usize = 0,
     total_bytes_read: usize = 0,
 
@@ -317,7 +319,54 @@ pub const SummaryDbCache = struct {
             owner.destroy(kv.value_ptr.*);
         }
         self.by_app_dir.deinit(owner);
+        var sib_it = self.by_brain_dir.iterator();
+        while (sib_it.next()) |kv| {
+            owner.free(kv.key_ptr.*);
+            kv.value_ptr.*.deinit(owner);
+            owner.destroy(kv.value_ptr.*);
+        }
+        self.by_brain_dir.deinit(owner);
+        for (self.retired_siblings.items) |old| {
+            old.deinit(owner);
+            owner.destroy(old);
+        }
+        self.retired_siblings.deinit(owner);
         self.* = undefined;
+    }
+
+    pub fn getOrLoadSiblings(
+        self: *SummaryDbCache,
+        io: std.Io,
+        dir: std.Io.Dir,
+        fallback: std.mem.Allocator,
+        brain_base: []const u8,
+    ) !*const discovery.SiblingBrainIndex {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        const owner = self.allocator orelse fallback;
+        self.allocator = owner;
+        const key = try canonicalCacheKeyAlloc(io, dir, owner, brain_base);
+        errdefer owner.free(key);
+        if (self.by_brain_dir.getPtr(key)) |slot| {
+            if (try slot.*.isValid(io, dir, brain_base)) {
+                owner.free(key);
+                return slot.*;
+            }
+            const loaded = try owner.create(discovery.SiblingBrainIndex);
+            errdefer owner.destroy(loaded);
+            loaded.* = try discovery.SiblingBrainIndex.build(io, dir, owner, brain_base);
+            errdefer loaded.deinit(owner);
+            try self.retired_siblings.append(owner, slot.*);
+            slot.* = loaded;
+            owner.free(key);
+            return loaded;
+        }
+        const loaded = try owner.create(discovery.SiblingBrainIndex);
+        errdefer owner.destroy(loaded);
+        loaded.* = try discovery.SiblingBrainIndex.build(io, dir, owner, brain_base);
+        errdefer loaded.deinit(owner);
+        try self.by_brain_dir.putNoClobber(owner, key, loaded);
+        return loaded;
     }
 
     pub fn getOrLoad(

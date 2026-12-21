@@ -326,10 +326,11 @@ fn runSubcommand(
             try writeStdout(io, seq.native.help(command));
             return 0;
         }
-        var stdout_writer = std.Io.File.stdout().writer(io, &.{});
+        var stdout_buf: [64 * 1024]u8 = undefined;
+        var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);
         var diagnostic: seq.native.SourceDiagnostic = .{ .allocator = allocator };
         defer diagnostic.deinit();
-        return seq.native.runWithVersion(
+        const code = seq.native.runWithVersion(
             allocator,
             environment,
             command,
@@ -340,12 +341,23 @@ fn runSubcommand(
             &diagnostic,
             Version,
         ) catch |err| {
+            flushIgnoringWriteError(&stdout_writer.interface);
             if (diagnostic.path == null) return err;
             try emitSourceError(io, allocator, err, &diagnostic);
             return 2;
         };
+        stdout_writer.interface.flush() catch |write_err| {
+            return stdout_writer.err orelse write_err;
+        };
+        return code;
     }
     return error.UnknownCommand;
+}
+
+fn flushIgnoringWriteError(writer: *std.Io.Writer) void {
+    writer.flush() catch |flush_err| switch (flush_err) {
+        error.WriteFailed => return,
+    };
 }
 
 fn runDefinitionCommand(
@@ -1659,6 +1671,21 @@ fn recordRejectedTrace(
     }
 }
 
+const parallel_budget_floor_bytes: usize = 64 * 1024 * 1024;
+const parallel_batch_max: usize = 64;
+
+const GraphParseSlot = struct {
+    selected: ?seq.trace_adapter.SelectedParse = null,
+    failure: ?anyerror = null,
+
+    fn deinit(self: *GraphParseSlot, allocator: std.mem.Allocator) void {
+        if (self.selected) |*sel| {
+            if (sel.parsed) |*parsed| parsed.deinit(allocator);
+        }
+        self.selected = null;
+    }
+};
+
 fn readMaterializedGraphPaths(
     graph: *const GraphObservationContext,
     rows: *MaterializedGraphScans,
@@ -1676,53 +1703,258 @@ fn readMaterializedGraphPaths(
         .physical => .{ .since_ms = selectors.since_ms, .until_ms = selectors.until_ms },
     };
     const session_selection = graphSessionSelection(selectors, selection, sessions_only);
-    for (paths) |path| {
-        if (seq.opencode_adapter.recognizes(path)) {
-            if (try seq.native.excludesCurrentOpenCode(graph.io, graph.dir, selectors, path)) {
-                continue;
-            }
-            return error.GraphObservationOpenCodeUnsupported;
-        }
-        const input_bound = graph.plans.definition_plan.bounds.max_input_bytes;
-        var options = graph.traceOptions(input_bound -| metrics.corpus_bytes);
-        if (selectors.repo != null) options.repo_probe_max_input_bytes = input_bound;
-        var selected = try seq.trace_adapter.parseRelationsFileSelected(
-            graph.io,
-            graph.dir,
-            graph.allocator,
-            rows.relations.items,
-            path,
-            options,
-            session_selection,
-        );
-        defer if (selected.parsed) |*parsed| parsed.deinit(graph.allocator);
-        try recordTraceRead(metrics, selected);
-        const parsed = if (selected.parsed) |*value| value else continue;
-        if (materializedSessionRejected(
-            selection,
-            sessions_only,
-            selectors,
-            &parsed.trace,
-        )) {
-            try recordRejectedTrace(metrics, selected, selectors, parsed, input_bound);
+    const input_bound = graph.plans.definition_plan.bounds.max_input_bytes;
+    var offset: usize = 0;
+    while (offset < paths.len) {
+        const remaining = paths.len - offset;
+        const can_batch = seq.parallel.canParallelize(graph.io, graph.allocator, remaining) and
+            (input_bound -| metrics.corpus_bytes) >= parallel_budget_floor_bytes and
+            !batchHasOpenCode(paths[offset..@min(paths.len, offset + parallel_batch_max)]);
+        if (!can_batch) {
+            try readOneMaterializedGraphPath(
+                graph,
+                rows,
+                &interner,
+                paths[offset],
+                metrics,
+                digest_set,
+                selection,
+                sessions_only,
+                row_selection,
+                session_selection,
+            );
+            offset += 1;
             continue;
         }
-        try metrics.admitTrace(&parsed.trace);
-        try recordCorpusBytes(metrics, parsed.metrics.bytes_read, input_bound);
-        try admitTraceSession(metrics, parsed);
-        digest_set.add(path, &parsed.corpus_digest);
-        for (rows.rows) |*scan| {
-            _ = try seq.trace_adapter.appendRelationRowsAlloc(
-                graph.table_allocator,
-                graph.arena.allocator(),
-                &interner,
-                &scan.values,
-                &parsed.trace,
-                scan.relation,
-                scan.field_indices,
-                row_selection,
-            );
+        const batch_len = @min(remaining, parallel_batch_max);
+        try readMaterializedGraphBatch(
+            graph,
+            rows,
+            &interner,
+            paths[offset .. offset + batch_len],
+            metrics,
+            digest_set,
+            selection,
+            sessions_only,
+            row_selection,
+            session_selection,
+        );
+        offset += batch_len;
+    }
+}
+
+fn batchHasOpenCode(paths: []const []const u8) bool {
+    for (paths) |path| if (seq.opencode_adapter.recognizes(path)) return true;
+    return false;
+}
+
+fn dispatchMaterializedGraphBatch(
+    graph: *const GraphObservationContext,
+    relations: []const seq.physical.Relation,
+    batch: []const []const u8,
+    worker_alloc: std.mem.Allocator,
+    options: seq.trace_adapter.Options,
+    session_selection: seq.trace_adapter.SessionSelection,
+    slots: []GraphParseSlot,
+) void {
+    const Ctx = struct {
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        relations: []const seq.physical.Relation,
+        batch: []const []const u8,
+        options: seq.trace_adapter.Options,
+        selection: seq.trace_adapter.SessionSelection,
+        slots: []GraphParseSlot,
+
+        fn work(self: @This(), idx: usize) void {
+            self.slots[idx].selected = seq.trace_adapter.parseRelationsFileSelected(
+                self.io,
+                self.dir,
+                self.allocator,
+                self.relations,
+                self.batch[idx],
+                self.options,
+                self.selection,
+            ) catch |err| {
+                self.slots[idx].failure = err;
+                return;
+            };
         }
+    };
+    seq.parallel.runIndexed(graph.io, graph.allocator, batch.len, Ctx{
+        .io = graph.io,
+        .dir = graph.dir,
+        .allocator = worker_alloc,
+        .relations = relations,
+        .batch = batch,
+        .options = options,
+        .selection = session_selection,
+        .slots = slots,
+    }, Ctx.work);
+}
+
+fn readMaterializedGraphBatch(
+    graph: *const GraphObservationContext,
+    rows: *MaterializedGraphScans,
+    interner: *seq.trace_adapter.ValueInterner,
+    batch: []const []const u8,
+    metrics: *PhysicalMetrics,
+    digest_set: *CorpusSetHasher,
+    selection: GraphSelection,
+    sessions_only: bool,
+    row_selection: seq.trace_adapter.RowSelection,
+    session_selection: seq.trace_adapter.SessionSelection,
+) !void {
+    const input_bound = graph.plans.definition_plan.bounds.max_input_bytes;
+    const worker_alloc = seq.parallel.workerAllocator(graph.allocator);
+    var slots: [parallel_batch_max]GraphParseSlot = @splat(.{});
+    defer for (slots[0..batch.len]) |*slot| slot.deinit(worker_alloc);
+    var options = graph.traceOptions(input_bound -| metrics.corpus_bytes);
+    if (graph.args.selectors.repo != null) options.repo_probe_max_input_bytes = input_bound;
+    dispatchMaterializedGraphBatch(
+        graph,
+        rows.relations.items,
+        batch,
+        worker_alloc,
+        options,
+        session_selection,
+        slots[0..batch.len],
+    );
+    const initial_corpus_bytes = metrics.corpus_bytes;
+    for (batch, slots[0..batch.len]) |path, *slot| {
+        const needs_replay = slot.failure != null or slotExceedsBudget(
+            slot.selected,
+            input_bound -| metrics.corpus_bytes,
+        );
+        if (needs_replay and metrics.corpus_bytes > initial_corpus_bytes) {
+            slot.deinit(worker_alloc);
+            try readOneMaterializedGraphPath(
+                graph,
+                rows,
+                interner,
+                path,
+                metrics,
+                digest_set,
+                selection,
+                sessions_only,
+                row_selection,
+                session_selection,
+            );
+            continue;
+        }
+        if (slot.failure) |err| return err;
+        const selected = slot.selected orelse continue;
+        defer slot.deinit(worker_alloc);
+        try foldMaterializedGraphTrace(
+            graph,
+            rows,
+            interner,
+            path,
+            selected,
+            metrics,
+            digest_set,
+            selection,
+            sessions_only,
+            row_selection,
+        );
+    }
+}
+
+fn slotExceedsBudget(
+    selected_opt: ?seq.trace_adapter.SelectedParse,
+    remaining_budget: usize,
+) bool {
+    const selected = selected_opt orelse return false;
+    if (selected.deferred_antigravity_repo) return true;
+    if (selected.min_decoded_limit > remaining_budget) return true;
+    const parsed = selected.parsed orelse return selected.discovery_bytes_read > remaining_budget;
+    if (parsed.metrics.bytes_read > remaining_budget) return true;
+    parsed.checkAncestorBudget(remaining_budget) catch return true;
+    return false;
+}
+
+fn readOneMaterializedGraphPath(
+    graph: *const GraphObservationContext,
+    rows: *MaterializedGraphScans,
+    interner: *seq.trace_adapter.ValueInterner,
+    path: []const u8,
+    metrics: *PhysicalMetrics,
+    digest_set: *CorpusSetHasher,
+    selection: GraphSelection,
+    sessions_only: bool,
+    row_selection: seq.trace_adapter.RowSelection,
+    session_selection: seq.trace_adapter.SessionSelection,
+) !void {
+    const selectors = graph.args.selectors;
+    if (seq.opencode_adapter.recognizes(path)) {
+        if (try seq.native.excludesCurrentOpenCode(graph.io, graph.dir, selectors, path)) {
+            return;
+        }
+        return error.GraphObservationOpenCodeUnsupported;
+    }
+    const input_bound = graph.plans.definition_plan.bounds.max_input_bytes;
+    var options = graph.traceOptions(input_bound -| metrics.corpus_bytes);
+    if (selectors.repo != null) options.repo_probe_max_input_bytes = input_bound;
+    var selected = try seq.trace_adapter.parseRelationsFileSelected(
+        graph.io,
+        graph.dir,
+        graph.allocator,
+        rows.relations.items,
+        path,
+        options,
+        session_selection,
+    );
+    defer if (selected.parsed) |*parsed| parsed.deinit(graph.allocator);
+    try foldMaterializedGraphTrace(
+        graph,
+        rows,
+        interner,
+        path,
+        selected,
+        metrics,
+        digest_set,
+        selection,
+        sessions_only,
+        row_selection,
+    );
+}
+
+fn foldMaterializedGraphTrace(
+    graph: *const GraphObservationContext,
+    rows: *MaterializedGraphScans,
+    interner: *seq.trace_adapter.ValueInterner,
+    path: []const u8,
+    selected: seq.trace_adapter.SelectedParse,
+    metrics: *PhysicalMetrics,
+    digest_set: *CorpusSetHasher,
+    selection: GraphSelection,
+    sessions_only: bool,
+    row_selection: seq.trace_adapter.RowSelection,
+) !void {
+    const selectors = graph.args.selectors;
+    const input_bound = graph.plans.definition_plan.bounds.max_input_bytes;
+    try recordTraceRead(metrics, selected);
+    const parsed = if (selected.parsed) |*value| value else return;
+    if (materializedSessionRejected(selection, sessions_only, selectors, &parsed.trace)) {
+        try recordRejectedTrace(metrics, selected, selectors, parsed, input_bound);
+        return;
+    }
+    try metrics.admitTrace(&parsed.trace);
+    try recordCorpusBytes(metrics, parsed.metrics.bytes_read, input_bound);
+    try admitTraceSession(metrics, parsed);
+    digest_set.add(path, &parsed.corpus_digest);
+    for (rows.rows) |*scan| {
+        _ = try seq.trace_adapter.appendRelationRowsAlloc(
+            graph.table_allocator,
+            graph.arena.allocator(),
+            interner,
+            &scan.values,
+            &parsed.trace,
+            scan.relation,
+            scan.field_indices,
+            row_selection,
+        );
     }
 }
 
@@ -2015,6 +2247,7 @@ const streaming_retained_byte_bound: usize = 1536 * 1024 * 1024;
 
 const DiscoveredSessions = struct {
     items: []DiscoveredSession,
+    identity_allocator: std.mem.Allocator,
     admission: seq.trace_adapter.Admission = .{},
     initialized_count: usize = 0,
     indices: std.StringHashMap(usize),
@@ -2048,11 +2281,16 @@ const DiscoveredSessions = struct {
             args.selectors.session_id != null;
         var result: DiscoveredSessions = .{
             .items = try allocator.alloc(DiscoveredSession, paths.items.len),
+            .identity_allocator = allocator,
             .indices = .init(allocator),
         };
         errdefer result.deinit(allocator);
         result.admission = try seq.trace_adapter.Admission.initAlloc(allocator, paths.items);
         options.admission = &result.admission;
+        if (seq.parallel.canParallelize(io, allocator, paths.items.len)) {
+            try discoverSessionsParallel(io, dir, allocator, paths.items, options, args, &result);
+            return result;
+        }
         options.antigravity_ancestor_opened = &result.extra_opened;
         for (paths.items, result.items, 0..) |path, *item, index| {
             item.* = .{
@@ -2076,6 +2314,90 @@ const DiscoveredSessions = struct {
             if (!item.excluded) try indexDiscoveredSession(&result.indices, item.*, index);
         }
         return result;
+    }
+
+    fn discoverSessionsParallel(
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        paths: []const []const u8,
+        options: seq.trace_adapter.Options,
+        args: *const ObserveArgs,
+        result: *DiscoveredSessions,
+    ) !void {
+        const work_alloc = seq.parallel.workerAllocator(allocator);
+        result.identity_allocator = work_alloc;
+        const Slot = struct {
+            identity: ?seq.trace_adapter.SessionIdentity = null,
+            extra_opened: usize = 0,
+            failure: ?anyerror = null,
+        };
+        const slots = try allocator.alloc(Slot, paths.len);
+        defer {
+            for (slots) |*slot| {
+                if (slot.identity) |*id| id.deinit(work_alloc);
+            }
+            allocator.free(slots);
+        }
+        @memset(slots, .{});
+        const Ctx = struct {
+            io: std.Io,
+            dir: std.Io.Dir,
+            allocator: std.mem.Allocator,
+            paths: []const []const u8,
+            options: seq.trace_adapter.Options,
+            repo: ?[]const u8,
+            slots: []Slot,
+
+            fn work(self: @This(), idx: usize) void {
+                var opts = self.options;
+                opts.antigravity_ancestor_opened = &self.slots[idx].extra_opened;
+                self.slots[idx].identity = seq.trace_adapter.discoverSessionIdentity(
+                    self.io,
+                    self.dir,
+                    self.allocator,
+                    self.paths[idx],
+                    opts,
+                    self.repo,
+                ) catch |err| {
+                    self.slots[idx].failure = err;
+                    return;
+                };
+            }
+        };
+        seq.parallel.runIndexed(io, allocator, paths.len, Ctx{
+            .io = io,
+            .dir = dir,
+            .allocator = work_alloc,
+            .paths = paths,
+            .options = options,
+            .repo = args.selectors.repo,
+            .slots = slots,
+        }, Ctx.work);
+        for (paths, slots, 0..) |path, *slot, index| {
+            if (slot.failure) |err| return err;
+            const id = slot.identity orelse return error.ObservationPhysicalParseMissing;
+            slot.identity = null;
+            result.items[index] = .{ .path_index = index, .identity = id };
+            result.initialized_count += 1;
+            result.extra_opened = std.math.add(
+                usize,
+                result.extra_opened,
+                slot.extra_opened,
+            ) catch return error.ObservationMetricOverflow;
+            result.identity_bytes = try std.math.add(
+                usize,
+                result.identity_bytes,
+                id.bytes_read,
+            );
+            result.items[index].excluded = result.items[index].excludedByScope(
+                path,
+                args.selectors,
+            );
+            if (!result.items[index].excluded) {
+                try indexDiscoveredSession(&result.indices, result.items[index], index);
+            }
+        }
     }
 
     fn resolveUnknownRepoMatches(
@@ -2122,7 +2444,9 @@ const DiscoveredSessions = struct {
     fn deinit(self: *DiscoveredSessions, allocator: std.mem.Allocator) void {
         self.admission.deinit(allocator);
         self.indices.deinit();
-        for (self.items[0..self.initialized_count]) |*item| item.identity.deinit(allocator);
+        for (self.items[0..self.initialized_count]) |*item| {
+            item.identity.deinit(self.identity_allocator);
+        }
         allocator.free(self.items);
         self.* = undefined;
     }
@@ -2210,6 +2534,7 @@ fn createStreamingParseTasks(
         try tasks.append(graph.allocator, .{
             .io = graph.io,
             .dir = graph.dir,
+            .allocator = seq.parallel.workerAllocator(graph.allocator),
             .path = path,
             .relation = graph.plans.native_plan.stages[schedule.scan_stage].operation.scan.relation,
             .options = graph.traceOptions(if (compressed)
@@ -2513,46 +2838,98 @@ const StreamingGraphState = struct {
     }
 };
 
+fn runStreamingParseBatch(
+    state: *StreamingGraphState,
+    batch: []StreamingParseTask,
+    has_compressed: bool,
+    reducer: *seq.relation_graph.StreamingLineageReducer,
+) !void {
+    if (has_compressed) {
+        for (batch) |*t| {
+            t.options.max_input_bytes = state.reservations.readLimit(
+                &state.metrics,
+                t.reserved_bytes,
+            );
+        }
+    }
+    const Ctx = struct {
+        slice: []StreamingParseTask,
+        fn work(self: @This(), idx: usize) void {
+            self.slice[idx].run();
+        }
+    };
+    seq.parallel.runIndexed(
+        batch[0].io,
+        batch[0].allocator,
+        batch.len,
+        Ctx{ .slice = batch },
+        Ctx.work,
+    );
+    for (batch) |*task| {
+        if (has_compressed) {
+            const exact_limit = state.reservations.readLimit(&state.metrics, task.reserved_bytes);
+            if (exact_limit != task.options.max_input_bytes and
+                (task.failure != null or slotExceedsBudget(task.selected, exact_limit)))
+            {
+                task.deinit();
+                task.failure = null;
+                task.options.max_input_bytes = exact_limit;
+                task.run();
+            }
+        }
+        if (task.failure) |failure| return failure;
+        try state.consume(task, reducer);
+    }
+}
+
 fn runStreamingParseTasks(
     state: *StreamingGraphState,
     tasks: []StreamingParseTask,
     reducer: *seq.relation_graph.StreamingLineageReducer,
 ) !void {
-    const prefetch = 3;
     defer for (tasks) |*task| task.deinit();
-    for (tasks) |task| if (task.compressed) {
-        for (tasks) |*sequential| {
-            sequential.options.max_input_bytes = state.reservations.readLimit(
-                &state.metrics,
-                sequential.reserved_bytes,
-            );
+    var has_compressed = false;
+    for (tasks) |task| {
+        if (task.compressed) {
+            has_compressed = true;
+            break;
+        }
+    }
+    const batch_size: usize = 32;
+    var offset: usize = 0;
+    while (offset < tasks.len) {
+        const remaining = tasks.len - offset;
+        const spare_avail: usize = if (has_compressed)
+            state.reservations.readLimit(&state.metrics, 0)
+        else
+            0;
+        const allow_par = seq.parallel.canParallelize(
+            tasks[offset].io,
+            tasks[offset].allocator,
+            remaining,
+        ) and (!has_compressed or spare_avail >= parallel_budget_floor_bytes);
+        if (!allow_par) {
+            const sequential = &tasks[offset];
+            if (has_compressed) {
+                sequential.options.max_input_bytes = state.reservations.readLimit(
+                    &state.metrics,
+                    sequential.reserved_bytes,
+                );
+            }
             sequential.run();
             if (sequential.failure) |failure| return failure;
             try state.consume(sequential, reducer);
+            offset += 1;
+            continue;
         }
-        return;
-    };
-    var threads = @as([prefetch]?std.Thread, @splat(null));
-    // Parsed results may be released only after this barrier, including spawn/parse failures.
-    defer for (&threads) |*thread| if (thread.*) |running| running.join();
-    for (0..@min(prefetch, tasks.len)) |index| {
-        threads[index] = try std.Thread.spawn(.{}, StreamingParseTask.run, .{&tasks[index]});
-    }
-    for (tasks, 0..) |*task, index| {
-        const slot = index % prefetch;
-        const running = threads[slot] orelse unreachable;
-        running.join();
-        threads[slot] = null;
-        if (task.failure) |failure| return failure;
-        const next_index = index + prefetch;
-        if (next_index < tasks.len) {
-            threads[slot] = try std.Thread.spawn(
-                .{},
-                StreamingParseTask.run,
-                .{&tasks[next_index]},
-            );
-        }
-        try state.consume(task, reducer);
+        const batch_len = @min(remaining, batch_size);
+        try runStreamingParseBatch(
+            state,
+            tasks[offset .. offset + batch_len],
+            has_compressed,
+            reducer,
+        );
+        offset += batch_len;
     }
 }
 
@@ -2910,29 +3287,91 @@ fn executePhysicalObservation(
     );
     defer admission.deinit(allocator);
     try seq.native.applyAdmissionExclusions(allocator, io, dir, &admission, args.selectors);
-    for (paths.items) |path| {
-        const feed = try feedPhysicalFile(
-            io,
-            dir,
-            allocator,
-            args,
-            program,
-            relation,
-            path,
-            context.definition_plan.bounds,
-            &runner,
-            &digest_set,
-            &metrics,
-            &admission,
-        );
-        if (feed == .stop and args.selectors.session_id == null) break;
-    }
+    try feedAllPhysicalPaths(
+        io,
+        dir,
+        allocator,
+        args,
+        program,
+        relation,
+        paths.items,
+        context.definition_plan.bounds,
+        &runner,
+        &digest_set,
+        &metrics,
+        &admission,
+    );
     if (args.selectors.session_id != null) {
         if (metrics.sessions == 0) return error.SessionNotFound;
         if (metrics.sessions != 1) return error.AmbiguousSessionTarget;
     }
     try metrics.recordSummaryReads(args);
     return physicalExecution(&runner, &metrics, digest_set);
+}
+
+fn feedAllPhysicalPaths(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    args: *const ObserveArgs,
+    program: *const seq.execution.Program,
+    relation: seq.physical.Relation,
+    paths: []const []const u8,
+    bounds: seq.definition.Bounds,
+    runner: *seq.execution.Runner,
+    digest_set: *CorpusSetHasher,
+    metrics: *PhysicalMetrics,
+    admission: *const seq.trace_adapter.Admission,
+) !void {
+    const early_stop = programCanStopEarly(program) and args.selectors.session_id == null;
+    var batch_cap: usize = if (early_stop) 8 else parallel_batch_max;
+    var offset: usize = 0;
+    while (offset < paths.len) {
+        const remaining = paths.len - offset;
+        const avail = bounds.max_input_bytes -| metrics.corpus_bytes;
+        const batch_len = @min(remaining, batch_cap);
+        const slice = paths[offset .. offset + batch_len];
+        const allow_par = seq.parallel.canParallelize(io, allocator, batch_len) and
+            avail >= parallel_budget_floor_bytes and
+            !batchHasOpenCode(slice) and
+            (!early_stop or !batchHasAntigravity(slice));
+        if (!allow_par) {
+            const feed = try feedPhysicalFile(
+                io,
+                dir,
+                allocator,
+                args,
+                program,
+                relation,
+                paths[offset],
+                bounds,
+                runner,
+                digest_set,
+                metrics,
+                admission,
+            );
+            if (feed == .stop and args.selectors.session_id == null) break;
+            offset += 1;
+            continue;
+        }
+        const feed = try feedPhysicalBatch(
+            io,
+            dir,
+            allocator,
+            args,
+            program,
+            relation,
+            paths[offset .. offset + batch_len],
+            bounds,
+            runner,
+            digest_set,
+            metrics,
+            admission,
+        );
+        if (feed == .stop and args.selectors.session_id == null) break;
+        offset += batch_len;
+        batch_cap = @min(parallel_batch_max, batch_cap * 2);
+    }
 }
 
 fn physicalExecution(
@@ -3200,6 +3639,220 @@ fn physicalSessionSelection(
     };
     excludeCurrentSession(&scoped, args.selectors);
     return scoped;
+}
+
+fn batchHasAntigravity(paths: []const []const u8) bool {
+    for (paths) |path| {
+        if (seq.trace_core.antigravity_discovery.PathIdentity.read(path).canonical_layout) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn programCanStopEarly(program: *const seq.execution.Program) bool {
+    for (program.operations) |op| {
+        switch (op) {
+            .limit => return true,
+            .sort, .top_k, .aggregate => return false,
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn dispatchPhysicalBatch(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    worker_alloc: std.mem.Allocator,
+    program: *const seq.execution.Program,
+    batch: []const []const u8,
+    options: seq.trace_adapter.Options,
+    selection: seq.trace_adapter.SessionSelection,
+    slots: []GraphParseSlot,
+) void {
+    const Ctx = struct {
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        program: *const seq.execution.Program,
+        batch: []const []const u8,
+        options: seq.trace_adapter.Options,
+        selection: seq.trace_adapter.SessionSelection,
+        slots: []GraphParseSlot,
+
+        fn work(self: @This(), idx: usize) void {
+            self.slots[idx].selected = seq.trace_adapter.parseFileSelected(
+                self.io,
+                self.dir,
+                self.allocator,
+                self.program,
+                self.batch[idx],
+                self.options,
+                self.selection,
+            ) catch |err| {
+                self.slots[idx].failure = err;
+                return;
+            };
+        }
+    };
+    seq.parallel.runIndexed(io, allocator, batch.len, Ctx{
+        .io = io,
+        .dir = dir,
+        .allocator = worker_alloc,
+        .program = program,
+        .batch = batch,
+        .options = options,
+        .selection = selection,
+        .slots = slots,
+    }, Ctx.work);
+}
+
+fn feedPhysicalBatch(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    args: *const ObserveArgs,
+    program: *const seq.execution.Program,
+    relation: seq.physical.Relation,
+    batch: []const []const u8,
+    bounds: seq.definition.Bounds,
+    runner: *seq.execution.Runner,
+    digest_set: *CorpusSetHasher,
+    metrics: *PhysicalMetrics,
+    admission: *const seq.trace_adapter.Admission,
+) !seq.execution.Feed {
+    const worker_alloc = seq.parallel.workerAllocator(allocator);
+    var slots: [parallel_batch_max]GraphParseSlot = @splat(.{});
+    defer for (slots[0..batch.len]) |*slot| slot.deinit(worker_alloc);
+    var options = args.traceOptions(bounds.max_input_bytes -| metrics.corpus_bytes);
+    if (args.selectors.repo != null) options.repo_probe_max_input_bytes = bounds.max_input_bytes;
+    options.admission = admission;
+    const selection = physicalSessionSelection(args, program, relation);
+    dispatchPhysicalBatch(
+        io,
+        dir,
+        allocator,
+        worker_alloc,
+        program,
+        batch,
+        options,
+        selection,
+        slots[0..batch.len],
+    );
+    const initial_corpus_bytes = metrics.corpus_bytes;
+    return foldPhysicalBatch(
+        io,
+        dir,
+        allocator,
+        worker_alloc,
+        args,
+        program,
+        relation,
+        batch,
+        slots[0..batch.len],
+        bounds,
+        initial_corpus_bytes,
+        runner,
+        digest_set,
+        metrics,
+        admission,
+    );
+}
+
+fn foldPhysicalBatch(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    worker_alloc: std.mem.Allocator,
+    args: *const ObserveArgs,
+    program: *const seq.execution.Program,
+    relation: seq.physical.Relation,
+    batch: []const []const u8,
+    slots: []GraphParseSlot,
+    bounds: seq.definition.Bounds,
+    initial_corpus_bytes: usize,
+    runner: *seq.execution.Runner,
+    digest_set: *CorpusSetHasher,
+    metrics: *PhysicalMetrics,
+    admission: *const seq.trace_adapter.Admission,
+) !seq.execution.Feed {
+    for (batch, slots) |path, *slot| {
+        const needs_replay = slot.failure != null or slotExceedsBudget(
+            slot.selected,
+            bounds.max_input_bytes -| metrics.corpus_bytes,
+        );
+        if (needs_replay and metrics.corpus_bytes > initial_corpus_bytes) {
+            slot.deinit(worker_alloc);
+            const feed = try feedPhysicalFile(
+                io,
+                dir,
+                allocator,
+                args,
+                program,
+                relation,
+                path,
+                bounds,
+                runner,
+                digest_set,
+                metrics,
+                admission,
+            );
+            if (feed == .stop and args.selectors.session_id == null) return .stop;
+            continue;
+        }
+        if (slot.failure) |err| return err;
+        const selected = slot.selected orelse continue;
+        defer slot.deinit(worker_alloc);
+        const feed = try foldPhysicalTrace(
+            allocator,
+            args,
+            program,
+            relation,
+            path,
+            selected,
+            bounds,
+            runner,
+            digest_set,
+            metrics,
+        );
+        if (feed == .stop and args.selectors.session_id == null) return .stop;
+    }
+    return .continue_scanning;
+}
+
+fn foldPhysicalTrace(
+    allocator: std.mem.Allocator,
+    args: *const ObserveArgs,
+    program: *const seq.execution.Program,
+    relation: seq.physical.Relation,
+    path: []const u8,
+    selected: seq.trace_adapter.SelectedParse,
+    bounds: seq.definition.Bounds,
+    runner: *seq.execution.Runner,
+    digest_set: *CorpusSetHasher,
+    metrics: *PhysicalMetrics,
+) !seq.execution.Feed {
+    try recordTraceRead(metrics, selected);
+    var parsed = selected.parsed orelse return .continue_scanning;
+    const id_ok = if (args.selectors.session_id) |wanted|
+        parsed.trace.matchesSessionId(wanted, observesAntigravityDefaultRoot(args.selectors))
+    else
+        true;
+    const passes = id_ok and if (relation == .sessions)
+        seq.native.sessionPasses(parsed.trace.session, args.selectors)
+    else
+        seq.native.sessionMetadataPasses(parsed.trace.session, args.selectors);
+    if (!passes) {
+        try recordRejectedTrace(metrics, selected, args.selectors, &parsed, bounds.max_input_bytes);
+        return .continue_scanning;
+    }
+    try metrics.admitTrace(&parsed.trace);
+    try recordCorpusBytes(metrics, parsed.metrics.bytes_read, bounds.max_input_bytes);
+    try admitTraceSession(metrics, &parsed);
+    digest_set.add(path, &parsed.corpus_digest);
+    return feedTraceRows(allocator, args, program, relation, bounds, runner, &parsed);
 }
 
 fn feedTraceFile(
@@ -8066,5 +8719,312 @@ test "observe --source all emits seq-multi-source/v1 while mixed --root stays st
     try std.testing.expectError(
         error.MixedPhysicalSourceAdapters,
         executeObservation(io, tmp.dir, allocator, &mixed_args, &loaded, &prog, out),
+    );
+}
+
+test "slotExceedsBudget flags deferred Antigravity repo and rejected discovery overflows" {
+    const allocator = std.testing.allocator;
+    try std.testing.expect(slotExceedsBudget(.{
+        .parsed = null,
+        .file_opened = true,
+        .discovery_bytes_read = 0,
+        .deferred_antigravity_repo = true,
+    }, 1024));
+    try std.testing.expect(slotExceedsBudget(.{
+        .parsed = null,
+        .file_opened = true,
+        .discovery_bytes_read = 200,
+        .deferred_antigravity_repo = false,
+    }, 100));
+    try std.testing.expect(!slotExceedsBudget(.{
+        .parsed = null,
+        .file_opened = true,
+        .discovery_bytes_read = 100,
+        .deferred_antigravity_repo = false,
+    }, 100));
+    try std.testing.expect(slotExceedsBudget(.{
+        .parsed = null,
+        .file_opened = true,
+        .discovery_bytes_read = 0,
+        .min_decoded_limit = 500,
+    }, 499));
+    try std.testing.expect(!slotExceedsBudget(.{
+        .parsed = null,
+        .file_opened = true,
+        .discovery_bytes_read = 0,
+        .min_decoded_limit = 500,
+    }, 500));
+
+    var trace = seq.trace_core.CanonicalSessionTrace{
+        .session = try seq.trace_core.SessionRecord.init(allocator, "worker.jsonl"),
+        .antigravity_discovery = .{
+            .ancestry_bytes = 50,
+            .ancestor_min_budget = 400,
+        },
+    };
+    defer trace.deinit(allocator);
+    const agy_parsed = seq.trace_adapter.ParsedTrace{
+        .trace = trace,
+        .metrics = .{ .bytes_read = 150, .lines_seen = 1 },
+        .corpus_digest = @splat('0'),
+        .source_mtime_ns = 0,
+    };
+    try std.testing.expect(slotExceedsBudget(.{
+        .parsed = agy_parsed,
+        .file_opened = true,
+        .discovery_bytes_read = 0,
+    }, 499));
+    try std.testing.expect(!slotExceedsBudget(.{
+        .parsed = agy_parsed,
+        .file_opened = true,
+        .discovery_bytes_read = 0,
+    }, 500));
+}
+
+fn writeLimitAntigravityFixture(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+) !void {
+    const id1 = "92000000-0000-4000-8000-000000000001";
+    const id2 = "92000000-0000-4000-8000-000000000002";
+    const rec =
+        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+        "\"status\":\"DONE\",\"created_at\":\"2026-12-19T10:00:00Z\",\"content\":\"hi\"}\n";
+    try dir.createDirPath(io, "apps/a/brain/" ++ id1 ++ "/.system_generated/logs");
+    try dir.createDirPath(io, "apps/b/brain/" ++ id2 ++ "/.system_generated/logs");
+    try dir.writeFile(io, .{
+        .sub_path = "apps/a/brain/" ++ id1 ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = rec,
+    });
+    try dir.writeFile(io, .{
+        .sub_path = "apps/b/brain/" ++ id2 ++ "/.system_generated/logs/transcript_full.jsonl",
+        .data = rec,
+    });
+    try seq.trace_core.sqlite_readonly.writeTestSummaryDb(
+        io,
+        dir,
+        allocator,
+        "apps/a/conversation_summaries.db",
+        id1,
+        "[]",
+        "t1",
+        "p1",
+    );
+    try seq.trace_core.sqlite_readonly.writeTestSummaryDb(
+        io,
+        dir,
+        allocator,
+        "apps/b/conversation_summaries.db",
+        id2,
+        "[]",
+        "t2",
+        "p2",
+    );
+    const def_json =
+        "{\"schema\":\"seq-observation-definition/v1\",\"id\":\"example/limit-agy\"," ++
+        "\"requires\":{\"abi\":\"seq-observation-abi/v1\"," ++
+        "\"operators\":[\"scan\",\"limit\",\"project\"]}," ++
+        "\"parameters\":{},\"selectors\":[\"root\"],\"inputs\":[]," ++
+        "\"relations\":[{\"name\":\"sessions\",\"fields\":[\"session_id\"]}]," ++
+        "\"pipeline\":[{\"op\":\"scan\",\"relation\":\"sessions\",\"as\":\"s\"}," ++
+        "{\"op\":\"limit\",\"input\":\"s\",\"as\":\"l\",\"limit\":1}," ++
+        "{\"op\":\"project\",\"input\":\"l\",\"as\":\"rows\",\"fields\":[\"session_id\"]}]," ++
+        "\"projections\":{\"rows\":{\"relation\":\"rows\",\"schema\":\"example/limit/v1\"," ++
+        "\"fields\":[\"session_id\"],\"renderers\":[\"json\"]}}," ++
+        "\"bounds\":{\"max_rows\":8,\"max_output_bytes\":65536,\"max_fold_states\":4}}";
+    try dir.writeFile(io, .{ .sub_path = "limit_def.json", .data = def_json });
+}
+
+fn runLimitObservation(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    loaded: *const seq.compiled_plan.PlanSet,
+    prog: *const seq.execution.Program,
+    cache: *seq.trace_core.antigravity_discovery.SummaryDbCache,
+    out: []seq.execution.Value,
+) !ObservationExecution {
+    var args = testObservation(.{
+        .root = "apps",
+        .environment = env,
+        .antigravity_summary_cache = cache,
+    });
+    args.projection = "rows";
+    return executeObservation(io, dir, allocator, &args, loaded, prog, out);
+}
+
+test "physical observation with limit does not charge later Antigravity app SummaryDb" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeLimitAntigravityFixture(io, tmp.dir, allocator);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var loaded = try loadDefinition(io, tmp.dir, allocator, &env, "limit_def.json", .{});
+    defer loaded.deinit(allocator);
+    var prog = try seq.execution.compile(
+        allocator,
+        &loaded.definition_plan,
+        &loaded.native_plan,
+        &empty_test_bindings,
+        "rows",
+    );
+    defer prog.deinit(allocator);
+    const out_par = try allocator.alloc(seq.execution.Value, 16);
+    defer allocator.free(out_par);
+    const out_seq = try allocator.alloc(seq.execution.Value, 16);
+    defer allocator.free(out_seq);
+
+    var par_cache = seq.trace_core.antigravity_discovery.SummaryDbCache{ .allocator = allocator };
+    defer par_cache.deinit(allocator);
+    var par_res = try runLimitObservation(
+        io,
+        tmp.dir,
+        allocator,
+        &env,
+        &loaded,
+        &prog,
+        &par_cache,
+        out_par,
+    );
+    defer par_res.deinit(allocator);
+
+    const SeqIo = struct {
+        fn open(
+            ud: ?*anyopaque,
+            dir: std.Io.Dir,
+            sub_path: []const u8,
+            flags: std.Io.Dir.OpenFileOptions,
+        ) std.Io.File.OpenError!std.Io.File {
+            return std.testing.io.vtable.dirOpenFile(ud, dir, sub_path, flags);
+        }
+    };
+    var seq_vtable = io.vtable.*;
+    seq_vtable.dirOpenFile = SeqIo.open;
+    const seq_io = std.Io{ .userdata = io.userdata, .vtable = &seq_vtable };
+    var seq_cache = seq.trace_core.antigravity_discovery.SummaryDbCache{ .allocator = allocator };
+    defer seq_cache.deinit(allocator);
+    var seq_res = try runLimitObservation(
+        seq_io,
+        tmp.dir,
+        allocator,
+        &env,
+        &loaded,
+        &prog,
+        &seq_cache,
+        out_seq,
+    );
+    defer seq_res.deinit(allocator);
+
+    try std.testing.expectEqual(seq_cache.total_opened, par_cache.total_opened);
+    try std.testing.expectEqual(seq_cache.total_bytes_read, par_cache.total_bytes_read);
+    try std.testing.expectEqual(seq_res.files_opened, par_res.files_opened);
+    try std.testing.expectEqual(seq_res.bytes_read, par_res.bytes_read);
+    try std.testing.expectEqual(seq_res.discovery_files_opened, par_res.discovery_files_opened);
+    try std.testing.expectEqual(seq_res.discovery_bytes_read, par_res.discovery_bytes_read);
+}
+
+test "streaming compressed batch replays when reservation limit expands or shrinks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s1 = "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-19T10:00:00Z\"," ++
+        "\"payload\":{\"id\":\"st-1\"}}\n";
+    const s2 = "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-19T10:01:00Z\"," ++
+        "\"payload\":{\"id\":\"st-2\"}}\n";
+    const block: u24 = s2.len * 8 + 1;
+    const zst_frame = "\x28\xb5\x2f\xfd" ++ [_]u8{ 0x20, s2.len } ++
+        [_]u8{ @truncate(block), @truncate(block >> 8), @truncate(block >> 16) } ++ s2;
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.jsonl", .data = s1 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.jsonl.zst", .data = zst_frame });
+
+    var tasks = [_]StreamingParseTask{
+        .{
+            .io = io,
+            .dir = tmp.dir,
+            .allocator = allocator,
+            .path = "a.jsonl",
+            .relation = .sessions,
+            .options = .{ .max_input_bytes = 200, .as_of_ns = 0 },
+            .reserved_bytes = 200,
+            .compressed = false,
+            .repo = null,
+        },
+        .{
+            .io = io,
+            .dir = tmp.dir,
+            .allocator = allocator,
+            .path = "b.jsonl.zst",
+            .relation = .sessions,
+            .options = .{ .max_input_bytes = 200, .as_of_ns = 0 },
+            .reserved_bytes = 0,
+            .compressed = true,
+            .repo = null,
+        },
+    };
+    var res = StreamingReservations{ .bound = 220, .unconsumed = 200 };
+    var metrics = PhysicalMetrics{};
+    try std.testing.expectEqual(@as(usize, 20), res.readLimit(&metrics, 0));
+    try std.testing.expectEqual(@as(usize, 220), res.readLimit(&metrics, tasks[0].reserved_bytes));
+    try res.admit(&metrics, tasks[0].reserved_bytes, s1.len);
+    const expanded = res.readLimit(&metrics, tasks[1].reserved_bytes);
+    try std.testing.expect(expanded > 20 and expanded >= s2.len);
+    tasks[1].options.max_input_bytes = 20;
+    tasks[1].run();
+    try std.testing.expectEqual(error.ObservationInputByteBoundExceeded, tasks[1].failure.?);
+    tasks[1].deinit();
+    tasks[1].failure = null;
+    tasks[1].options.max_input_bytes = expanded;
+    tasks[1].run();
+    defer tasks[1].deinit();
+    try std.testing.expect(tasks[1].failure == null);
+    try std.testing.expect(tasks[1].selected != null);
+    try std.testing.expect(tasks[1].selected.?.parsed != null);
+}
+
+test "streaming mixed tasks update uncompressed read limits after compressed consumption" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pi_line = "{\"type\":\"session\",\"id\":\"pi-1\",\"version\":1," ++
+        "\"timestamp\":\"2026-12-19T10:00:00Z\",\"cwd\":\"/workspace/project\"}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "grow.jsonl", .data = pi_line });
+
+    var tasks = [_]StreamingParseTask{
+        .{
+            .io = io,
+            .dir = tmp.dir,
+            .allocator = allocator,
+            .path = "grow.jsonl",
+            .relation = .token_events,
+            .options = .{ .max_input_bytes = 200, .as_of_ns = 0 },
+            .reserved_bytes = 20,
+            .compressed = false,
+            .repo = null,
+        },
+        .{
+            .io = io,
+            .dir = tmp.dir,
+            .allocator = allocator,
+            .path = "other.jsonl.zst",
+            .relation = .token_events,
+            .options = .{ .max_input_bytes = 200, .as_of_ns = 0 },
+            .reserved_bytes = 0,
+            .compressed = true,
+            .repo = null,
+        },
+    };
+    var state: StreamingGraphState = undefined;
+    state.metrics = .{ .corpus_bytes = 100 };
+    state.reservations = .{ .bound = 150, .unconsumed = 20 };
+    var reducer: seq.relation_graph.StreamingLineageReducer = undefined;
+    try std.testing.expectError(
+        error.ObservationInputByteBoundExceeded,
+        runStreamingParseTasks(&state, &tasks, &reducer),
     );
 }

@@ -1289,7 +1289,7 @@ pub fn readDiscoveryTrackedWithSummary(
             &result,
         );
     } else if (!first_line_is_user_input) {
-        try probeSiblingParents(io, dir, allocator, brain_base, conv_id, &budget, &result);
+        try probeSiblingParents(io, dir, allocator, brain_base, conv_id, cache, &budget, &result);
     }
     if (result.parent_id) |parent_id| {
         try resolveRootSession(
@@ -1300,6 +1300,7 @@ pub fn readDiscoveryTrackedWithSummary(
             conv_id,
             parent_id,
             admission,
+            cache,
             &budget,
             &result,
         );
@@ -1415,6 +1416,476 @@ fn unreadableSiblingMatch(tag: []const u8, child_id: []const u8) SiblingMatch {
 
 fn lessThanSlice(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
+}
+
+pub const DirStamp = struct {
+    inode: std.Io.File.INode,
+    nlink: std.Io.File.NLink,
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    kind: std.Io.File.Kind,
+    permissions: std.Io.File.Permissions,
+};
+
+const StampState = union(enum) {
+    absent,
+    unreadable,
+    present: DirStamp,
+};
+
+const CandidateStamp = struct {
+    cand: StampState = .absent,
+    sysgen: StampState = .absent,
+    subagents: StampState = .absent,
+};
+
+fn dirStampFromStat(stat: std.Io.File.Stat) DirStamp {
+    return .{
+        .inode = stat.inode,
+        .nlink = stat.nlink,
+        .size = stat.size,
+        .mtime_ns = stat.mtime.nanoseconds,
+        .ctime_ns = stat.ctime.nanoseconds,
+        .kind = stat.kind,
+        .permissions = stat.permissions,
+    };
+}
+
+fn statPathStamp(
+    io: std.Io,
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+    follow_symlinks: bool,
+) !StampState {
+    const stat = (if (std.fs.path.isAbsolute(sub_path))
+        std.Io.Dir.cwd().statFile(io, sub_path, .{ .follow_symlinks = follow_symlinks })
+    else
+        dir.statFile(io, sub_path, .{ .follow_symlinks = follow_symlinks })) catch |err|
+        switch (err) {
+            error.FileNotFound, error.NotDir => return .absent,
+            error.Canceled => return err,
+            else => return .unreadable,
+        };
+    return .{ .present = dirStampFromStat(stat) };
+}
+
+fn statCandidateStamp(
+    io: std.Io,
+    brain_dir: std.Io.Dir,
+    cand: []const u8,
+) !CandidateStamp {
+    var out = CandidateStamp{};
+    out.cand = try statPathStamp(io, brain_dir, cand, false);
+    if (out.cand != .present or out.cand.present.kind != .directory) return out;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const sysgen_path = std.fmt.bufPrint(&path_buf, "{s}/.system_generated", .{cand}) catch
+        return .{ .cand = out.cand, .sysgen = .unreadable };
+    out.sysgen = try statPathStamp(io, brain_dir, sysgen_path, false);
+    if (out.sysgen != .present or out.sysgen.present.kind != .directory) return out;
+    const sub_path = std.fmt.bufPrint(&path_buf, "{s}/.system_generated/subagents", .{cand}) catch
+        return .{ .cand = out.cand, .sysgen = out.sysgen, .subagents = .unreadable };
+    out.subagents = try statPathStamp(io, brain_dir, sub_path, false);
+    return out;
+}
+
+pub const SiblingBrainIndex = struct {
+    state: enum(u8) { absent, unreadable, indexed } = .absent,
+    brain_stamp: StampState = .absent,
+    global_error_tag: []const u8 = "",
+    candidates: [][]u8 = &.{},
+    cand_stamps: []CandidateStamp = &.{},
+    unreadable_dirs: []u32 = &.{},
+    fallback_dirs: []u32 = &.{},
+    by_lower_name: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+
+    pub fn deinit(self: *SiblingBrainIndex, allocator: std.mem.Allocator) void {
+        for (self.candidates) |c| allocator.free(c);
+        if (self.candidates.len > 0) allocator.free(self.candidates);
+        if (self.cand_stamps.len > 0) allocator.free(self.cand_stamps);
+        if (self.unreadable_dirs.len > 0) allocator.free(self.unreadable_dirs);
+        if (self.fallback_dirs.len > 0) allocator.free(self.fallback_dirs);
+        var it = self.by_lower_name.iterator();
+        while (it.next()) |kv| {
+            allocator.free(kv.key_ptr.*);
+            kv.value_ptr.deinit(allocator);
+        }
+        self.by_lower_name.deinit(allocator);
+        self.* = undefined;
+    }
+
+    pub fn isValid(
+        self: *const SiblingBrainIndex,
+        io: std.Io,
+        dir: std.Io.Dir,
+        brain_base: []const u8,
+    ) !bool {
+        const current_brain = try statPathStamp(io, dir, brain_base, true);
+        if (!std.meta.eql(self.brain_stamp, current_brain)) return false;
+        if (self.state == .absent) return true;
+        if (self.state == .unreadable) return self.brain_stamp == .present;
+        var brain_dir = openBrainDir(io, dir, brain_base) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => return false,
+        };
+        defer brain_dir.close(io);
+        for (self.candidates, self.cand_stamps) |cand, expected| {
+            const actual = try statCandidateStamp(io, brain_dir, cand);
+            if (!std.meta.eql(actual, expected)) return false;
+        }
+        return true;
+    }
+
+    pub fn build(
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        brain_base: []const u8,
+    ) !SiblingBrainIndex {
+        const stamp = try statPathStamp(io, dir, brain_base, true);
+        var brain_dir = openBrainDir(io, dir, brain_base) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return .{
+                .state = .absent,
+                .brain_stamp = stamp,
+            },
+            error.Canceled => return err,
+            else => return .{
+                .state = .unreadable,
+                .brain_stamp = stamp,
+                .global_error_tag = "\x00sibling-brain-open\x00",
+            },
+        };
+        defer brain_dir.close(io);
+        var candidates: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (candidates.items) |item| allocator.free(item);
+            candidates.deinit(allocator);
+        }
+        if (try collectBrainCandidates(
+            io,
+            brain_dir,
+            allocator,
+            &candidates,
+            parent_probe_entries_max,
+        )) |err_tag| {
+            for (candidates.items) |item| allocator.free(item);
+            candidates.deinit(allocator);
+            return .{
+                .state = .unreadable,
+                .brain_stamp = stamp,
+                .global_error_tag = err_tag,
+            };
+        }
+        std.mem.sort([]u8, candidates.items, {}, lessThanSlice);
+        var indexed = try indexBrainSubagents(io, brain_dir, allocator, &candidates);
+        indexed.brain_stamp = stamp;
+        return indexed;
+    }
+
+    fn query(
+        self: *const SiblingBrainIndex,
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        brain_base: []const u8,
+        child_id: []const u8,
+    ) !SiblingMatch {
+        if (self.state == .absent) return .{ .kind = .absent };
+        if (self.state == .unreadable) {
+            return unreadableSiblingMatch(self.global_error_tag, child_id);
+        }
+        var name_buf: [256]u8 = undefined;
+        var lower_buf: [256]u8 = undefined;
+        const owned_name = if (child_id.len + 5 > name_buf.len)
+            try std.fmt.allocPrint(allocator, "{s}.json", .{child_id})
+        else
+            null;
+        defer if (owned_name) |n| allocator.free(n);
+        const file_name: []const u8 = owned_name orelse blk: {
+            @memcpy(name_buf[0..child_id.len], child_id);
+            @memcpy(name_buf[child_id.len..][0..5], ".json");
+            break :blk name_buf[0 .. child_id.len + 5];
+        };
+        const owned_lower = if (file_name.len > lower_buf.len)
+            try asciiLowerAlloc(allocator, file_name)
+        else
+            null;
+        defer if (owned_lower) |l| allocator.free(l);
+        const lower_name: []const u8 = owned_lower orelse asciiLowerSlice(&lower_buf, file_name);
+        const hits: []const u32 = if (self.by_lower_name.get(lower_name)) |list|
+            list.items
+        else
+            &.{};
+        if (self.unreadable_dirs.len == 0 and self.fallback_dirs.len == 0 and hits.len == 0) {
+            return .{ .kind = .absent };
+        }
+        return self.replayQuery(io, dir, allocator, brain_base, file_name, hits);
+    }
+
+    fn replayQuery(
+        self: *const SiblingBrainIndex,
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        brain_base: []const u8,
+        file_name: []const u8,
+        hits: []const u32,
+    ) !SiblingMatch {
+        var scan = SiblingScan{};
+        var brain_opt: ?std.Io.Dir = null;
+        defer if (brain_opt) |d| d.close(io);
+        var u_idx: usize = 0;
+        var f_idx: usize = 0;
+        var h_idx: usize = 0;
+        const max_steps = self.unreadable_dirs.len + self.fallback_dirs.len + hits.len;
+        for (0..max_steps) |_| {
+            const u_c = if (u_idx < self.unreadable_dirs.len)
+                self.unreadable_dirs[u_idx]
+            else
+                std.math.maxInt(u32);
+            const f_c = if (f_idx < self.fallback_dirs.len)
+                self.fallback_dirs[f_idx]
+            else
+                std.math.maxInt(u32);
+            const h_c = if (h_idx < hits.len) hits[h_idx] else std.math.maxInt(u32);
+            const next_c = @min(u_c, @min(f_c, h_c));
+            if (next_c == std.math.maxInt(u32)) break;
+            if (u_c == next_c) {
+                scan.noteUnreadable(
+                    "\x00sibling-dir-unreadable\x00",
+                    self.candidates[next_c],
+                    null,
+                    false,
+                );
+                u_idx += 1;
+            } else {
+                try self.probeLive(
+                    io,
+                    dir,
+                    allocator,
+                    brain_base,
+                    &brain_opt,
+                    &scan,
+                    next_c,
+                    file_name,
+                );
+                if (f_c == next_c) f_idx += 1;
+                if (h_c == next_c) h_idx += 1;
+            }
+        }
+        return scan.finish(allocator);
+    }
+
+    fn probeLive(
+        self: *const SiblingBrainIndex,
+        io: std.Io,
+        dir: std.Io.Dir,
+        allocator: std.mem.Allocator,
+        brain_base: []const u8,
+        brain_opt: *?std.Io.Dir,
+        scan: *SiblingScan,
+        cand_index: u32,
+        file_name: []const u8,
+    ) !void {
+        if (brain_opt.* == null) {
+            brain_opt.* = openBrainDir(io, dir, brain_base) catch |err| switch (err) {
+                error.Canceled => return err,
+                else => {
+                    scan.noteUnreadable(
+                        "\x00sibling-dir-unreadable\x00",
+                        self.candidates[cand_index],
+                        null,
+                        false,
+                    );
+                    return;
+                },
+            };
+        }
+        try scan.probeCandidate(
+            io,
+            brain_opt.*.?,
+            allocator,
+            self.candidates[cand_index],
+            file_name,
+        );
+    }
+};
+
+fn openBrainDir(io: std.Io, dir: std.Io.Dir, brain_base: []const u8) !std.Io.Dir {
+    return if (std.fs.path.isAbsolute(brain_base))
+        std.Io.Dir.openDirAbsolute(io, brain_base, .{ .iterate = true })
+    else
+        dir.openDir(io, brain_base, .{ .iterate = true });
+}
+
+fn asciiLowerSlice(buf: []u8, text: []const u8) []const u8 {
+    for (text, 0..) |b, i| buf[i] = std.ascii.toLower(b);
+    return buf[0..text.len];
+}
+
+fn asciiLowerAlloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    const out = try allocator.alloc(u8, text.len);
+    for (text, 0..) |b, i| out[i] = std.ascii.toLower(b);
+    return out;
+}
+
+fn collectBrainCandidates(
+    io: std.Io,
+    brain_dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    candidates: *std.ArrayList([]u8),
+    entries_max: usize,
+) !?[]const u8 {
+    const overflow_tag = "\x00sibling-probe-cap\x00";
+    var entries_seen: usize = 0;
+    var iter = brain_dir.iterate();
+    while (iter.next(io) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return "\x00sibling-brain-iter\x00",
+    }) |entry| {
+        entries_seen += 1;
+        if (entries_seen > entries_max) return overflow_tag;
+        if (!claude_parser.isUuid(entry.name)) continue;
+        const kind = if (entry.kind == .unknown)
+            (statPathKindNoSymlink(io, brain_dir, entry.name) catch |err| switch (err) {
+                error.Canceled => return err,
+                else => return "\x00sibling-entry-stat\x00",
+            }) orelse continue
+        else
+            entry.kind;
+        if (kind != .directory and kind != .sym_link) continue;
+        if (candidates.items.len >= parent_probe_max) return overflow_tag;
+        try candidates.ensureUnusedCapacity(allocator, 1);
+        candidates.appendAssumeCapacity(try allocator.dupe(u8, entry.name));
+    }
+    return null;
+}
+
+fn indexBrainSubagents(
+    io: std.Io,
+    brain_dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    candidates: *std.ArrayList([]u8),
+) !SiblingBrainIndex {
+    var out = SiblingBrainIndex{ .state = .indexed };
+    errdefer out.deinit(allocator);
+    out.candidates = try candidates.toOwnedSlice(allocator);
+    out.cand_stamps = try allocator.alloc(CandidateStamp, out.candidates.len);
+    @memset(out.cand_stamps, .{});
+    var unreadable: std.ArrayList(u32) = .empty;
+    defer unreadable.deinit(allocator);
+    var fallback: std.ArrayList(u32) = .empty;
+    defer fallback.deinit(allocator);
+    for (out.candidates, 0..) |cand, i| {
+        const cand_idx: u32 = @intCast(i);
+        out.cand_stamps[i] = try statCandidateStamp(io, brain_dir, cand);
+        try indexOneSubagentsDir(
+            io,
+            brain_dir,
+            allocator,
+            cand,
+            cand_idx,
+            &unreadable,
+            &fallback,
+            &out.by_lower_name,
+        );
+    }
+    out.unreadable_dirs = try unreadable.toOwnedSlice(allocator);
+    out.fallback_dirs = try fallback.toOwnedSlice(allocator);
+    return out;
+}
+
+fn indexOneSubagentsDir(
+    io: std.Io,
+    brain_dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    cand: []const u8,
+    cand_idx: u32,
+    unreadable: *std.ArrayList(u32),
+    fallback: *std.ArrayList(u32),
+    by_lower: *std.StringHashMapUnmanaged(std.ArrayList(u32)),
+) !void {
+    const segs = [_][]const u8{ cand, ".system_generated", "subagents" };
+    var subagents_dir = switch (try openSubdirChainFromDir(io, brain_dir, &segs, true)) {
+        .absent => return,
+        .non_canonical => return try unreadable.append(allocator, cand_idx),
+        .unreadable => |err| {
+            if (err == error.AccessDenied or err == error.PermissionDenied) {
+                switch (try openSubdirChainFromDir(io, brain_dir, &segs, false)) {
+                    .opened => |d| {
+                        d.close(io);
+                        return try fallback.append(allocator, cand_idx);
+                    },
+                    .absent => return,
+                    .non_canonical, .unreadable => {},
+                }
+            }
+            return try unreadable.append(allocator, cand_idx);
+        },
+        .opened => |d| d,
+    };
+    defer subagents_dir.close(io);
+    if (!try scanSubagentsEntries(io, subagents_dir, allocator, cand_idx, by_lower)) {
+        try fallback.append(allocator, cand_idx);
+    }
+}
+
+fn scanSubagentsEntries(
+    io: std.Io,
+    subagents_dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    cand_idx: u32,
+    by_lower: *std.StringHashMapUnmanaged(std.ArrayList(u32)),
+) !bool {
+    var iter = subagents_dir.iterate();
+    var seen: usize = 0;
+    while (iter.next(io) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return false,
+    }) |entry| {
+        seen += 1;
+        if (seen > parent_probe_entries_max) return false;
+        if (entry.name.len <= 5) continue;
+        if (!std.ascii.eqlIgnoreCase(entry.name[entry.name.len - 5 ..], ".json")) continue;
+        try recordSubagentEntry(allocator, cand_idx, entry.name, by_lower);
+    }
+    return true;
+}
+
+fn recordSubagentEntry(
+    allocator: std.mem.Allocator,
+    cand_idx: u32,
+    name: []const u8,
+    by_lower: *std.StringHashMapUnmanaged(std.ArrayList(u32)),
+) !void {
+    const lower = try asciiLowerAlloc(allocator, name);
+    const gop = by_lower.getOrPut(allocator, lower) catch |err| {
+        allocator.free(lower);
+        return err;
+    };
+    if (gop.found_existing) {
+        allocator.free(lower);
+    } else {
+        gop.value_ptr.* = .empty;
+    }
+    const items = gop.value_ptr.items;
+    if (items.len > 0 and items[items.len - 1] == cand_idx) return;
+    try gop.value_ptr.append(allocator, cand_idx);
+}
+
+fn findSiblingParentCachedAlloc(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    brain_base: []const u8,
+    child_id: []const u8,
+    cache: ?*SummaryDbCache,
+) !SiblingMatch {
+    if (cache) |c| {
+        const index = try c.getOrLoadSiblings(io, dir, allocator, brain_base);
+        return index.query(io, dir, allocator, brain_base, child_id);
+    }
+    return findSiblingParentAlloc(io, dir, allocator, brain_base, child_id);
 }
 
 fn findSiblingParentAlloc(
@@ -1664,10 +2135,11 @@ fn probeSiblingParents(
     allocator: std.mem.Allocator,
     brain_base: []const u8,
     child_id: []const u8,
+    cache: ?*SummaryDbCache,
     budget: *ByteBudget,
     result: *Discovery,
 ) !void {
-    var match = try findSiblingParentAlloc(io, dir, allocator, brain_base, child_id);
+    var match = try findSiblingParentCachedAlloc(io, dir, allocator, brain_base, child_id, cache);
     defer match.deinit(allocator);
     switch (match.kind) {
         .absent => {},
@@ -1830,6 +2302,7 @@ fn resolveRootSession(
     child_id: []const u8,
     parent_id: []const u8,
     admission: ?*const core.Admission,
+    cache: ?*SummaryDbCache,
     budget: *ByteBudget,
     result: *Discovery,
 ) !void {
@@ -1852,33 +2325,28 @@ fn resolveRootSession(
         visited.appendAssumeCapacity(try allocator.dupe(u8, current));
         const variants = try admittedVariants(io, dir, allocator, layout, current, admission);
         result.queried_variants[depth] = variants;
-        var next_step = try resolveNextAncestorHop(
+        const step = try advanceRootHop(
             io,
             dir,
             allocator,
             layout.brain_base.?,
-            current,
+            &current,
             variants,
+            cache,
             budget,
             &hashers,
             result,
         );
-        defer next_step.deinit(allocator);
-        if (next_step.transcript_absent) result.parent_transcript_absent = true;
-        switch (next_step.action) {
+        switch (step) {
             .reached_root => break,
-            .conflict => return finishUnresolvedRoot(
+            .ascend => {},
+            .conflict => |unreadable| return finishUnresolvedRoot(
                 allocator,
                 &hashers,
                 visited.items[1..],
-                next_step.unreadable,
+                unreadable,
                 result,
             ),
-            .ascend => {
-                const next_copy = try allocator.dupe(u8, next_step.next_parent.?);
-                allocator.free(current);
-                current = next_copy;
-            },
         }
     } else {
         hashers.noteTag("\x00hop-depth-limit\x00", current);
@@ -1891,6 +2359,50 @@ fn resolveRootSession(
     hashers.apply(result);
     try copyAncestors(allocator, &result.ancestor_ids, visited.items[1..]);
     result.root_session_id = try allocator.dupe(u8, current);
+}
+
+const RootHopOutcome = union(enum) {
+    reached_root,
+    ascend,
+    conflict: bool,
+};
+
+fn advanceRootHop(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    brain_base: []const u8,
+    current: *[]u8,
+    variants: VariantSet,
+    cache: ?*SummaryDbCache,
+    budget: *ByteBudget,
+    hashers: *AncestryHashers,
+    result: *Discovery,
+) !RootHopOutcome {
+    var next_step = try resolveNextAncestorHop(
+        io,
+        dir,
+        allocator,
+        brain_base,
+        current.*,
+        variants,
+        cache,
+        budget,
+        hashers,
+        result,
+    );
+    defer next_step.deinit(allocator);
+    if (next_step.transcript_absent) result.parent_transcript_absent = true;
+    return switch (next_step.action) {
+        .reached_root => .reached_root,
+        .conflict => .{ .conflict = next_step.unreadable },
+        .ascend => blk: {
+            const next_copy = try allocator.dupe(u8, next_step.next_parent.?);
+            allocator.free(current.*);
+            current.* = next_copy;
+            break :blk .ascend;
+        },
+    };
 }
 
 const HopResolution = struct {
@@ -1911,11 +2423,12 @@ fn resolveSiblingHop(
     allocator: std.mem.Allocator,
     brain_base: []const u8,
     current: []const u8,
+    cache: ?*SummaryDbCache,
     transcript_absent: bool,
     hashers: *AncestryHashers,
     next_parent: *?[]u8,
 ) !?HopResolution {
-    var sib = try findSiblingParentAlloc(io, dir, allocator, brain_base, current);
+    var sib = try findSiblingParentCachedAlloc(io, dir, allocator, brain_base, current, cache);
     defer sib.deinit(allocator);
     switch (sib.kind) {
         .absent => {
@@ -1958,6 +2471,7 @@ fn resolveNextAncestorHop(
     brain_base: []const u8,
     current: []const u8,
     variants: VariantSet,
+    cache: ?*SummaryDbCache,
     budget: *ByteBudget,
     hashers: *AncestryHashers,
     result: *Discovery,
@@ -1984,6 +2498,7 @@ fn resolveNextAncestorHop(
                 allocator,
                 brain_base,
                 current,
+                cache,
                 transcript_absent,
                 hashers,
                 &next_parent,
@@ -2052,6 +2567,7 @@ pub fn resolveVerifiedParentStepAlloc(
         brain_base,
         conv_id,
         .full,
+        null,
         &budget,
         &hashers,
         &scratch,
@@ -4837,4 +5353,243 @@ test "unreadable sibling-discovered sidecar binds probed parent identity and sta
     try std.testing.expect(
         !std.mem.eql(u8, &d1.ancestry_mtime_digest.?, &d2.ancestry_mtime_digest.?),
     );
+}
+
+test "cached SiblingBrainIndex matches uncached findSiblingParentAlloc across states" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p1 = "66000000-0000-4000-8000-000000000061";
+    const p2 = "66000000-0000-4000-8000-000000000062";
+    const c_absent = "66000000-0000-4000-8000-000000000063";
+    const c_found = "66000000-0000-4000-8000-000000000064";
+    const c_ambig = "66000000-0000-4000-8000-000000000065";
+    const c_dir = "66000000-0000-4000-8000-000000000066";
+    try tmp.dir.createDirPath(io, "brain/" ++ p1 ++ "/.system_generated/subagents");
+    try tmp.dir.createDirPath(io, "brain/" ++ p2 ++ "/.system_generated/subagents");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p1 ++ "/.system_generated/subagents/" ++ c_found ++ ".json",
+        .data = "{}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p1 ++ "/.system_generated/subagents/" ++ c_ambig ++ ".json",
+        .data = "{}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p2 ++ "/.system_generated/subagents/" ++ c_ambig ++ ".json",
+        .data = "{}",
+    });
+    try tmp.dir.createDirPath(
+        io,
+        "brain/" ++ p1 ++ "/.system_generated/subagents/" ++ c_dir ++ ".json",
+    );
+    var cache = SummaryDbCache{ .allocator = allocator };
+    defer cache.deinit(allocator);
+    for ([_][]const u8{ c_absent, c_found, c_ambig, c_dir }) |cid| {
+        var raw = try findSiblingParentAlloc(io, tmp.dir, allocator, "brain", cid);
+        defer raw.deinit(allocator);
+        var cached = try findSiblingParentCachedAlloc(io, tmp.dir, allocator, "brain", cid, &cache);
+        defer cached.deinit(allocator);
+        try std.testing.expectEqual(raw.kind, cached.kind);
+        try std.testing.expectEqual(raw.parent_id != null, cached.parent_id != null);
+        if (raw.parent_id) |p| try std.testing.expectEqualStrings(p, cached.parent_id.?);
+        try std.testing.expectEqual(raw.conflict_digest, cached.conflict_digest);
+        try std.testing.expectEqual(raw.conflict_mtime_digest, cached.conflict_mtime_digest);
+    }
+}
+
+fn expectSiblingParity(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    cache: *SummaryDbCache,
+    children: []const []const u8,
+) !void {
+    for (children) |cid| {
+        var raw = try findSiblingParentAlloc(io, dir, allocator, "brain", cid);
+        defer raw.deinit(allocator);
+        var cached = try findSiblingParentCachedAlloc(io, dir, allocator, "brain", cid, cache);
+        defer cached.deinit(allocator);
+        try std.testing.expectEqual(raw.kind, cached.kind);
+        try std.testing.expectEqual(raw.parent_mtime_ns, cached.parent_mtime_ns);
+        try std.testing.expectEqual(raw.parent_id != null, cached.parent_id != null);
+        if (raw.parent_id) |p| try std.testing.expectEqualStrings(p, cached.parent_id.?);
+        try std.testing.expectEqual(raw.conflict_digest, cached.conflict_digest);
+        try std.testing.expectEqual(raw.conflict_mtime_digest, cached.conflict_mtime_digest);
+    }
+}
+
+fn setPathMtimeNs(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, ns: i96) !void {
+    var f = try dir.openFile(io, sub_path, .{ .mode = .read_write });
+    defer f.close(io);
+    try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = ns } } });
+}
+
+fn removeEntryAny(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) !void {
+    dir.deleteFile(io, sub_path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        error.IsDir => try dir.deleteTree(io, sub_path),
+        else => return err,
+    };
+}
+
+test "cached SiblingBrainIndex revalidates nested sidecar creates, edits, deletes, and chmods" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p1 = "77000000-0000-4000-8000-000000000001";
+    const p2 = "77000000-0000-4000-8000-000000000002";
+    const c1 = "77000000-0000-4000-8000-000000000011";
+    const c2 = "77000000-0000-4000-8000-000000000012";
+    const kids = [_][]const u8{ c1, c2 };
+    const sub1 = "brain/" ++ p1 ++ "/.system_generated/subagents";
+    const sub2 = "brain/" ++ p2 ++ "/.system_generated/subagents";
+    try tmp.dir.createDirPath(io, sub1);
+    try tmp.dir.createDirPath(io, "brain/" ++ p2);
+    var cache = SummaryDbCache{ .allocator = allocator };
+    defer cache.deinit(allocator);
+    try expectSiblingParity(io, tmp.dir, allocator, &cache, &kids);
+
+    const s1 = sub1 ++ "/" ++ c1 ++ ".json";
+    try tmp.dir.writeFile(io, .{ .sub_path = s1, .data = "{}" });
+    try setPathMtimeNs(io, tmp.dir, s1, 1_700_000_001 * std.time.ns_per_s);
+    try expectSiblingParity(io, tmp.dir, allocator, &cache, &kids);
+
+    try setPathMtimeNs(io, tmp.dir, s1, 1_700_000_099 * std.time.ns_per_s);
+    try expectSiblingParity(io, tmp.dir, allocator, &cache, &kids);
+
+    try tmp.dir.createDirPath(io, sub2);
+    const s2 = sub2 ++ "/" ++ c1 ++ ".json";
+    try tmp.dir.writeFile(io, .{ .sub_path = s2, .data = "{}" });
+    try expectSiblingParity(io, tmp.dir, allocator, &cache, &kids);
+
+    try tmp.dir.deleteFile(io, s1);
+    try expectSiblingParity(io, tmp.dir, allocator, &cache, &kids);
+
+    try tmp.dir.deleteFile(io, s2);
+    try tmp.dir.createDirPath(io, s2);
+    try expectSiblingParity(io, tmp.dir, allocator, &cache, &kids);
+    try tmp.dir.deleteTree(io, s2);
+    try expectSiblingParity(io, tmp.dir, allocator, &cache, &kids);
+
+    if (builtin.os.tag != .windows) {
+        var d1 = try tmp.dir.openDir(io, sub1, .{ .iterate = true });
+        defer {
+            d1.setPermissions(io, .fromMode(0o755)) catch |err| {
+                std.debug.panic("restore permissions: {t}", .{err});
+            };
+            d1.close(io);
+        }
+        try d1.setPermissions(io, .fromMode(0o000));
+        try expectSiblingParity(io, tmp.dir, allocator, &cache, &kids);
+        try d1.setPermissions(io, .fromMode(0o111));
+        try expectSiblingParity(io, tmp.dir, allocator, &cache, &kids);
+        try d1.setPermissions(io, .fromMode(0o755));
+        try expectSiblingParity(io, tmp.dir, allocator, &cache, &kids);
+    }
+}
+
+test "seeded SiblingBrainIndex filesystem mutation simulator matches uncached oracle" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const parents = [_][]const u8{
+        "88000000-0000-4000-8000-000000000001",
+        "88000000-0000-4000-8000-000000000002",
+        "88000000-0000-4000-8000-000000000003",
+    };
+    const kids = [_][]const u8{
+        "88000000-0000-4000-8000-000000000011",
+        "88000000-0000-4000-8000-000000000012",
+        "88000000-0000-4000-8000-000000000013",
+    };
+    const seeds = [_]u64{ 0x51b1_0001, 0x51b1_0002, 0x51b1_0003, 0x51b1_0004 };
+    for (seeds) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "brain");
+        for (parents) |p| {
+            const p_dir = try std.fmt.allocPrint(
+                allocator,
+                "brain/{s}/.system_generated/subagents",
+                .{p},
+            );
+            defer allocator.free(p_dir);
+            try tmp.dir.createDirPath(io, p_dir);
+        }
+        var cache = SummaryDbCache{ .allocator = allocator };
+        defer cache.deinit(allocator);
+        for (0..12) |step| {
+            const p = parents[rng.intRangeLessThan(usize, 0, parents.len)];
+            const c = kids[rng.intRangeLessThan(usize, 0, kids.len)];
+            const sidecar = try std.fmt.allocPrint(
+                allocator,
+                "brain/{s}/.system_generated/subagents/{s}.json",
+                .{ p, c },
+            );
+            defer allocator.free(sidecar);
+            const op = rng.intRangeLessThan(u8, 0, 4);
+            switch (op) {
+                0 => {
+                    try removeEntryAny(io, tmp.dir, sidecar);
+                    try tmp.dir.writeFile(io, .{ .sub_path = sidecar, .data = "{}" });
+                    const ns = (@as(i96, 1_700_000_000) + @as(i96, @intCast(step + 1))) *
+                        std.time.ns_per_s;
+                    try setPathMtimeNs(io, tmp.dir, sidecar, ns);
+                },
+                1 => {
+                    if (tmp.dir.statFile(io, sidecar, .{ .follow_symlinks = false })) |st| {
+                        if (st.kind == .file) {
+                            const ns = (@as(i96, 1_700_001_000) + @as(i96, @intCast(step * 7))) *
+                                std.time.ns_per_s;
+                            try setPathMtimeNs(io, tmp.dir, sidecar, ns);
+                        }
+                    } else |_| {}
+                },
+                2 => try removeEntryAny(io, tmp.dir, sidecar),
+                else => {
+                    try removeEntryAny(io, tmp.dir, sidecar);
+                    try tmp.dir.createDirPath(io, sidecar);
+                },
+            }
+            try expectSiblingParity(io, tmp.dir, allocator, &cache, &kids);
+        }
+    }
+}
+
+test "SiblingBrainIndex.build cleans up without double-free or leak on every OOM point" {
+    const base_alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p1 = "99000000-0000-4000-8000-000000000001";
+    const p2 = "99000000-0000-4000-8000-000000000002";
+    const c1 = "99000000-0000-4000-8000-000000000011";
+    try tmp.dir.createDirPath(io, "brain/" ++ p1 ++ "/.system_generated/subagents");
+    try tmp.dir.createDirPath(io, "brain/" ++ p2 ++ "/.system_generated/subagents");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p1 ++ "/.system_generated/subagents/" ++ c1 ++ ".json",
+        .data = "{}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "brain/" ++ p2 ++ "/.system_generated/subagents/" ++ c1 ++ ".json",
+        .data = "{}",
+    });
+    var saw_oom = false;
+    for (0..128) |fail_idx| {
+        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_idx });
+        const res = SiblingBrainIndex.build(io, tmp.dir, failing.allocator(), "brain");
+        if (res) |idx_val| {
+            var owned = idx_val;
+            owned.deinit(failing.allocator());
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
 }

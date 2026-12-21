@@ -6,6 +6,7 @@ pub const execution = @import("execution.zig");
 pub const external_input = @import("external_input.zig");
 pub const native = @import("native.zig");
 pub const opencode_adapter = @import("opencode_adapter.zig");
+pub const parallel = @import("parallel.zig");
 pub const plan = @import("plan.zig");
 pub const physical = @import("physical.zig");
 pub const result = @import("result.zig");
@@ -24,6 +25,7 @@ test {
     _ = external_input;
     _ = native;
     _ = opencode_adapter;
+    _ = parallel;
     _ = plan;
     _ = physical;
     _ = result;
