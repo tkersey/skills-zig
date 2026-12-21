@@ -5,7 +5,6 @@ This monorepo uses independent GitHub Actions release workflows per CLI:
 - `seq`: `.github/workflows/release-seq.yml` on tag `seq-v*`
 - `ledger`: `.github/workflows/release-ledger.yml` on tag `ledger-v*`
 - `siwc`: `.github/workflows/release-siwc.yml` on tag `siwc-v*`
-- `assay`: `.github/workflows/release-assay.yml` on tag `assay-v*`
 
 See [retirement migration](#cli-retirement-migration) for existing installations
 of Lift, `memory-note`, CAS, and TypeSafe.
@@ -15,7 +14,6 @@ Per-app VERSION files:
 - `apps/seq/VERSION`
 - `apps/ledger/VERSION`
 - `apps/siwc/VERSION`
-- `apps/assay/VERSION`
 
 Release contract:
 
@@ -26,7 +24,7 @@ Release contract:
    - Root `build.zig`, `build.zig.zon`, shared `build/support.zig`, and unknown `build/**` or `libs/**` paths count for every shipped CLI. Classification uses both sides of renamed or moved paths; root-build diff text is never interpreted as ownership.
    - broad shared shipped surfaces (`libs/core/**`) count for every shipped CLI.
    - shared install admission (`apps/seq/build_support.zig` and `tools/install_guard.zig`) counts for every shipped CLI, regardless of its source directory.
-   - `libs/definition_core/**` counts for its shipped consumers: `seq`, `ledger`, and `assay` (Assay imports only its exact-number module).
+   - `libs/definition_core/**` counts for its shipped consumers: `seq` and `ledger`.
    - `libs/definition_compat/**` counts for its shipped consumers: `seq` and `ledger`.
    - `libs/durable_store/**` and `libs/jsonl_core/**` count for their shipped consumers: `seq`, `ledger`, and `siwc`.
    - `libs/trace_core/**` counts for its shipped consumers: `seq`.
@@ -55,7 +53,6 @@ Release tags must match file versions:
 - `seq-v<version>` where `<version>` equals `apps/seq/VERSION`
 - `ledger-v<version>` where `<version>` equals `apps/ledger/VERSION`
 - `siwc-v<version>` where `<version>` equals `apps/siwc/VERSION`
-- `assay-v<version>` where `<version>` equals `apps/assay/VERSION`
 
 Each workflow publishes two release archives for its independently versioned CLI.
 
@@ -70,22 +67,12 @@ Examples:
 - `ledger-v1.2.3-darwin-arm64.tar.gz`
 - `siwc-v1.2.3-linux-x86_64.tar.gz`
 - `siwc-v1.2.3-darwin-arm64.tar.gz`
-- `assay-v1.2.3-linux-x86_64.tar.gz`
-- `assay-v1.2.3-darwin-arm64.tar.gz`
 
 SIWC qualifies its offline authentication and command tests in Debug and
 ReleaseSafe on both platforms before producing release archives. Its Linux
 target is `x86_64-linux-musl`; macOS uses `aarch64-macos.15.0`. Each archive
 contains only `siwc`, and qualification verifies its version and help surface.
 No release or CI job uses a real ChatGPT account or performs paid inference.
-Its formula update flows through the automated tap handoff below.
-
-Assay qualifies `test-assay` in Debug and ReleaseSafe and its retained codec
-acceptance controls (`test-assay-acceptance`, which needs `python3` and `node`) on
-both platforms before producing release archives, with the same Linux and macOS targets as SIWC. Each
-archive contains only `assay`, and qualification verifies its version, help, and
-`assay capabilities` output. Registering Assay in the root build is a shared
-root-build change, so all five existing CLIs received VERSION bumps with it.
 Its formula update flows through the automated tap handoff below.
 
 ## Hosted macOS runner capacity
@@ -120,8 +107,8 @@ This repo does not support installing its CLIs into user-global paths from sourc
 Build artifacts are only allowed under repo-local `zig-out/bin`; shipped installs must flow through a tagged release plus the tap formula update.
 
 Every shipped CLI has an automated tap handoff through one reusable workflow,
-`.github/workflows/tap-handoff.yml` ("Update tap"). It covers `seq`, `ledger`,
-`siwc`, and `assay`. `.github/homebrew-tap/apps.cjs` lists
+`.github/workflows/tap-handoff.yml` ("Update tap"). It covers `seq`, `ledger`, and
+`siwc`. `.github/homebrew-tap/apps.cjs` lists
 those products, and a test keeps that list equal to the release classifier's
 apps.
 
@@ -233,8 +220,7 @@ propagation is not blocked:
 ### Lift and memory-note
 
 Lift (`bench_stats`) and `memory-note` are retired. Their build steps, performance
-cases, and release workflows have been removed. The root build change requires
-patch releases for Seq, Ledger, SIWC, and Assay. Removing the two formulas from
+cases, and release workflows have been removed. Removing the two formulas from
 `tkersey/homebrew-tap` is a separate change. Existing installations and historical
 releases remain available to their owners.
 
@@ -290,7 +276,7 @@ Upgrade only installed surviving formulas, without automatically unpinning any:
 
 ```bash
 brew update
-brew upgrade --formula tkersey/tap/seq tkersey/tap/ledger tkersey/tap/siwc tkersey/tap/assay
+brew upgrade --formula tkersey/tap/seq tkersey/tap/ledger tkersey/tap/siwc
 # Only if the owned TypeSafe package is installed:
 brew uninstall --formula tkersey/tap/typesafe
 ```

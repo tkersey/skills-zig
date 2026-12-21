@@ -88,7 +88,7 @@ test('CLI merges only the revalidated head and requires terminal merged readback
   const { join, resolve } = require('node:path');
   const { spawnSync } = require('node:child_process');
   for (const [app, scenario] of [['ledger', 'success'], ['seq', 'success'], ['ledger', 'head-drift'],
-    ['seq', 'unmerged'], ['ledger', 'no-checks'], ['seq', 'no-required-checks'], ['assay', 'success'],
+    ['seq', 'unmerged'], ['ledger', 'no-checks'], ['seq', 'no-required-checks'],
     ['siwc', 'success'], ['cas', 'unsupported'], ['lift', 'unsupported'], ['memory-note', 'unsupported']]) {
     const dir = mkdtempSync(join(tmpdir(), 'tap-merge-test-'));
     try {
