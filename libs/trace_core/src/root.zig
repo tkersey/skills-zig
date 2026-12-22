@@ -965,7 +965,7 @@ pub fn parseSessionTrace(
 
     const stat = try file.stat(io);
     var reader = file.reader(io, &.{});
-    var trace = try parseSessionSource(
+    var trace = parseSessionSource(
         io,
         allocator,
         path,
@@ -973,7 +973,7 @@ pub fn parseSessionTrace(
         stat.mtime.nanoseconds,
         sidecar_options,
         false,
-    );
+    ) catch |err| return SessionInput.preserveCancel(&reader, err);
     trace.parsed_file_stat = stat;
     return trace;
 }
@@ -2611,7 +2611,7 @@ const TraceParser = struct {
             .codex_trace_no_occ_need_item
         else
             .codex_trace_no_occ;
-        const scanned = fast_json.scanSummaryObject(
+        const scanned = fast_json.scanSummaryObjectLeaky(
             scratch,
             line,
             filter,
@@ -3014,7 +3014,7 @@ pub fn parseSessionSummaryTrace(
 
     const stat = try file.stat(io);
     var reader = file.reader(io, &.{});
-    var trace = try parseSessionSource(
+    var trace = parseSessionSource(
         io,
         allocator,
         path,
@@ -3022,7 +3022,7 @@ pub fn parseSessionSummaryTrace(
         stat.mtime.nanoseconds,
         sidecar_options,
         true,
-    );
+    ) catch |err| return SessionInput.preserveCancel(&reader, err);
     trace.parsed_file_stat = stat;
     return trace;
 }
@@ -3632,7 +3632,8 @@ fn scanSummaryLine(
         .codex_summary_need_item
     else
         .codex_summary;
-    const scanned = (try fast_json.scanSummaryObject(allocator, line, filter)) orelse return null;
+    const scanned = try fast_json.scanSummaryObjectLeaky(allocator, line, filter) orelse
+        return null;
     if (scanned.has_record_type) return null;
     const entry_type = scanned.root_type orelse return null;
     const response = std.mem.eql(u8, entry_type, "response_item");

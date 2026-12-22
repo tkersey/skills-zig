@@ -26,6 +26,7 @@ test {
     _ = native;
     _ = opencode_adapter;
     _ = parallel;
+    _ = parallel.simulation;
     _ = plan;
     _ = physical;
     _ = result;

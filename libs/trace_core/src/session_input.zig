@@ -70,6 +70,11 @@ pub const SessionInput = struct {
         }
     }
 
+    pub fn preserveCancel(raw: *const std.Io.File.Reader, err: anyerror) anyerror {
+        const cause = raw.err orelse return err;
+        return if (cause == error.Canceled) error.Canceled else err;
+    }
+
     pub fn sourceError(self: *const SessionInput, err: anyerror) anyerror {
         const compressed = self.compressed orelse return err;
         if (err != error.ReadFailed) return err;

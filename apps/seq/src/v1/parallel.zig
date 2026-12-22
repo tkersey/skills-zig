@@ -1,16 +1,21 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const trace_core = @import("trace_core");
+const opencode_adapter = @import("opencode_adapter.zig");
+pub const simulation = @import("parallel_simulation.zig");
 
-pub const max_workers: usize = 8;
+pub const workers_max: usize = 8;
+
+pub const Feed = enum { next, stop };
+pub const Adoption = enum { next, stop, replay };
 
 pub fn canParallelize(io: std.Io, allocator: std.mem.Allocator, count: usize) bool {
     if (count < 2) return false;
-    const threaded_open = comptime std.Io.Threaded.io(undefined).vtable.dirOpenFile;
-    if (io.vtable.dirOpenFile != threaded_open) return false;
     if (comptime builtin.is_test) {
         if (allocator.vtable != std.testing.allocator.vtable) return false;
+        if (simulation.owns(io)) return true;
     }
-    return true;
+    return io.vtable == comptime std.Io.Threaded.io(undefined).vtable;
 }
 
 pub fn workerAllocator(fallback: std.mem.Allocator) std.mem.Allocator {
@@ -21,73 +26,210 @@ pub fn sameAllocator(a: std.mem.Allocator, b: std.mem.Allocator) bool {
     return a.vtable == b.vtable and a.ptr == b.ptr;
 }
 
-pub fn workerCount(io: std.Io, allocator: std.mem.Allocator, count: usize) usize {
-    if (!canParallelize(io, allocator, count)) return 1;
-    const cpus = std.Thread.getCpuCount() catch 1;
-    const capped = @min(cpus, max_workers);
-    return @max(@as(usize, 1), @min(count, capped));
+fn workerCount(count: usize) usize {
+    const cpus = std.Thread.getCpuCount() catch return @min(count, 1);
+    return @min(count, @max(2, @min(cpus, workers_max)));
 }
 
-pub fn runIndexed(
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    count: usize,
-    ctx: anytype,
-    comptime workFn: fn (@TypeOf(ctx), usize) void,
-) void {
-    const workers = workerCount(io, allocator, count);
-    if (workers <= 1) {
-        for (0..count) |index| workFn(ctx, index);
-        return;
-    }
-    const Shared = struct {
-        next: std.atomic.Value(usize),
-        limit: usize,
-        context: @TypeOf(ctx),
+pub fn Slot(comptime Result: type) type {
+    return union(enum) { abstained, exhausted, ready: Result };
+}
 
-        fn run(self: *@This()) void {
-            for (0..self.limit) |_| {
-                const idx = self.next.fetchAdd(1, .monotonic);
-                if (idx >= self.limit) return;
-                workFn(self.context, idx);
+fn failedSlot(comptime Result: type, err: anyerror) Slot(Result) {
+    return switch (err) {
+        error.OutOfMemory,
+        error.SystemResources,
+        error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded,
+        => .exhausted,
+        else => .abstained,
+    };
+}
+
+pub fn speculate(
+    comptime Result: type,
+    io: std.Io,
+    slots: []Slot(Result),
+    context: anytype,
+    comptime work: fn (@TypeOf(context), usize) anyerror!Result,
+) std.Io.Cancelable!usize {
+    const Shared = struct {
+        next: std.atomic.Value(usize) = .init(0),
+        slots: []Slot(Result),
+        context: @TypeOf(context),
+
+        fn run(self: *@This()) std.Io.Cancelable!void {
+            for (0..self.slots.len) |_| {
+                const index = self.next.fetchAdd(1, .monotonic);
+                if (index >= self.slots.len) return;
+                self.slots[index] = if (work(self.context, index)) |result|
+                    .{ .ready = result }
+                else |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    else => failedSlot(Result, err),
+                };
             }
         }
     };
-    var shared = Shared{
-        .next = std.atomic.Value(usize).init(0),
-        .limit = count,
-        .context = ctx,
-    };
-    var threads: [max_workers - 1]?std.Thread = @splat(null);
-    defer for (&threads) |*slot| {
-        if (slot.*) |thread| thread.join();
-    };
-    const spawn_count = workers - 1;
-    for (0..spawn_count) |slot| {
-        threads[slot] = std.Thread.spawn(.{}, Shared.run, .{&shared}) catch break;
+    var shared = Shared{ .slots = slots, .context = context };
+    var group: std.Io.Group = .init;
+    var started: usize = 0;
+    for (0..workerCount(slots.len)) |_| {
+        group.concurrent(io, Shared.run, .{&shared}) catch break;
+        started += 1;
     }
-    shared.run();
+    try group.await(io);
+    return started;
 }
 
-test "runIndexed executes every index exactly once in parallel" {
-    const count: usize = 64;
-    var results: [count]usize = @splat(0);
-    const Ctx = struct {
-        out: []usize,
-        fn work(self: @This(), idx: usize) void {
-            self.out[idx] = idx * 3 + 1;
+pub fn ordered(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    count: usize,
+    window_first: usize,
+    step: anytype,
+) !void {
+    const Step = @typeInfo(@TypeOf(step)).pointer.child;
+    var window_cap = @min(window_first, Step.window_max);
+    var speculating = canParallelize(io, allocator, count);
+    var index: usize = 0;
+    while (index < count) {
+        const offered = @min(count - index, window_cap);
+        const width = if (speculating) try step.window(index, offered) else 0;
+        std.debug.assert(width <= offered);
+        if (width < 2) {
+            if (try step.direct(index) == .stop) return;
+            index += 1;
+            continue;
+        }
+        const progress = try runWindow(Step, io, allocator, index, width, step);
+        std.debug.assert(progress.consumed > 0);
+        if (progress.stopped) return;
+        index += progress.consumed;
+        speculating = progress.workers != 0;
+        window_cap = @min(Step.window_max, window_cap *| 2);
+    }
+}
+
+const WindowProgress = struct { consumed: usize, workers: usize, stopped: bool };
+
+fn runWindow(
+    comptime Step: type,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    first: usize,
+    width: usize,
+    step: *Step,
+) !WindowProgress {
+    const Context = struct {
+        step: *const Step,
+        allocator: std.mem.Allocator,
+        first: usize,
+
+        fn work(self: @This(), offset: usize) anyerror!Step.Result {
+            return self.step.speculate(self.allocator, self.first + offset);
         }
     };
-    runIndexed(std.testing.io, std.testing.allocator, count, Ctx{ .out = &results }, Ctx.work);
-    for (results, 0..) |val, idx| {
-        try std.testing.expectEqual(idx * 3 + 1, val);
+    const work_allocator = workerAllocator(allocator);
+    var storage: [Step.window_max]Slot(Step.Result) = @splat(.abstained);
+    const slots = storage[0..width];
+    defer releaseSlots(Step, work_allocator, slots);
+    const workers = try speculate(Step.Result, io, slots, Context{
+        .step = step,
+        .allocator = work_allocator,
+        .first = first,
+    }, Context.work);
+    for (slots, 0..) |*slot, offset| {
+        const index = first + offset;
+        const exhausted = slot.* == .exhausted;
+        if (exhausted) releaseSlots(Step, work_allocator, slots);
+        const adoption: Adoption = switch (slot.*) {
+            .ready => |*result| try step.adopt(index, result),
+            .abstained, .exhausted => .replay,
+        };
+        releaseSlots(Step, work_allocator, slots[offset..][0..1]);
+        const feed: Feed = switch (adoption) {
+            .next => .next,
+            .stop => .stop,
+            .replay => try step.direct(index),
+        };
+        if (feed == .stop or exhausted) return .{
+            .consumed = offset + 1,
+            .workers = workers,
+            .stopped = feed == .stop,
+        };
+    }
+    return .{ .consumed = width, .workers = workers, .stopped = false };
+}
+
+fn releaseSlots(
+    comptime Step: type,
+    allocator: std.mem.Allocator,
+    slots: []Slot(Step.Result),
+) void {
+    for (slots) |*slot| {
+        switch (slot.*) {
+            .ready => |*result| Step.discard(allocator, result),
+            .abstained, .exhausted => {},
+        }
+        slot.* = .abstained;
     }
 }
 
-test "canParallelize guards small counts and non-testing allocators" {
-    try std.testing.expect(!canParallelize(std.testing.io, std.testing.allocator, 0));
-    try std.testing.expect(!canParallelize(std.testing.io, std.testing.allocator, 1));
-    try std.testing.expect(canParallelize(std.testing.io, std.testing.allocator, 2));
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    try std.testing.expect(!canParallelize(std.testing.io, failing.allocator(), 8));
-}
+const window_bytes_max: usize = 512 * 1024 * 1024;
+const decoded_estimate_ratio: usize = 8;
+const decoded_estimate_min: usize = 4 * 1024 * 1024;
+
+pub const TranscriptWindow = struct {
+    pub const max: usize = 64;
+
+    first: usize = 0,
+    count: usize = 0,
+    unreserved: usize = 0,
+    limits: [max]usize = undefined,
+
+    pub fn begin(first: usize, budget: usize) TranscriptWindow {
+        return .{ .first = first, .unreserved = @min(budget, window_bytes_max) };
+    }
+
+    pub fn plan(
+        self: *TranscriptWindow,
+        io: std.Io,
+        dir: std.Io.Dir,
+        paths: []const []const u8,
+        first: usize,
+        budget: usize,
+    ) !usize {
+        self.* = begin(first, budget);
+        for (paths) |path| if (!try self.admit(io, dir, path, budget)) break;
+        return self.count;
+    }
+
+    pub fn admit(
+        self: *TranscriptWindow,
+        io: std.Io,
+        dir: std.Io.Dir,
+        path: []const u8,
+        plain_limit: usize,
+    ) !bool {
+        if (opencode_adapter.recognizes(path)) return false;
+        const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err|
+            return if (err == error.Canceled) error.Canceled else false;
+        const size = std.math.cast(usize, stat.size) orelse return false;
+        const compressed = trace_core.SessionInput.isCompressed(path);
+        const reserved = if (compressed)
+            @max(decoded_estimate_min, size *| decoded_estimate_ratio)
+        else
+            size;
+        if (reserved > self.unreserved) return false;
+        self.unreserved -= reserved;
+        self.limits[self.count] = if (compressed) reserved else plain_limit;
+        self.count += 1;
+        return true;
+    }
+
+    pub fn limit(self: *const TranscriptWindow, index: usize) usize {
+        std.debug.assert(index - self.first < self.count);
+        return self.limits[index - self.first];
+    }
+};

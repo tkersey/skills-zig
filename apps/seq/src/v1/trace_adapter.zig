@@ -608,12 +608,12 @@ fn parseAdmittedFile(
         options.discovery_prefix_limit,
     ) else options.max_input_bytes;
     var raw = file.reader(io, &.{});
-    var input = try SessionInput.init(
+    var input = SessionInput.init(
         allocator,
         path,
         &raw.interface,
         max_read,
-    );
+    ) catch |err| return SessionInput.preserveCancel(&raw, err);
     defer input.deinit(allocator);
     var local: usize = 0;
     const opened = options.antigravity_ancestor_opened orelse &local;
@@ -628,7 +628,7 @@ fn parseAdmittedFile(
         admitted_options,
         filter,
         parser,
-    ) catch |err| return input.sourceError(err);
+    ) catch |err| return SessionInput.preserveCancel(&raw, input.sourceError(err));
     if (result.deferred_antigravity_repo) {
         const parsed = &result.parsed.?;
         errdefer parsed.deinit(allocator);

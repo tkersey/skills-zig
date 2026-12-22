@@ -771,7 +771,7 @@ fn payloadKindCanSkip(
     }
 }
 
-pub fn scanSummaryObject(
+pub fn scanSummaryObjectLeaky(
     allocator: std.mem.Allocator,
     line: []const u8,
     filter: SummaryScanFilter,
@@ -1030,10 +1030,11 @@ pub fn appendDecimalInt(
     allocator: std.mem.Allocator,
     value: anytype,
 ) error{OutOfMemory}!void {
-    var buf: [32]u8 = undefined;
+    comptime std.debug.assert(@bitSizeOf(@TypeOf(value)) <= 128);
+    var buf: [40]u8 = undefined;
     var pos: usize = buf.len;
     const is_neg = value < 0;
-    var mag: u64 = if (is_neg) @intCast(-@as(i128, value)) else @intCast(value);
+    var mag: u128 = @abs(value);
     if (mag == 0) {
         pos -= 1;
         buf[pos] = '0';
@@ -1049,6 +1050,19 @@ pub fn appendDecimalInt(
         buf[pos] = '-';
     }
     try out.appendSlice(allocator, buf[pos..]);
+}
+
+fn appendByteArray(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+) error{OutOfMemory}!void {
+    std.debug.assert(bytes.len > 0);
+    for (bytes, 0..) |byte, index| {
+        try out.append(allocator, if (index == 0) '[' else ',');
+        try appendDecimalInt(out, allocator, byte);
+    }
+    try out.append(allocator, ']');
 }
 
 fn appendJsonFloat(
@@ -1079,7 +1093,10 @@ fn emitOrPushValue(
         .integer => |n| try appendDecimalInt(out, allocator, n),
         .float => |f| try appendJsonFloat(out, allocator, f),
         .number_string => |s| try out.appendSlice(allocator, s),
-        .string => |s| try appendJsonString(out, allocator, s),
+        .string => |s| if (std.unicode.utf8ValidateSlice(s))
+            try appendJsonString(out, allocator, s)
+        else
+            try appendByteArray(out, allocator, s),
         .array => |arr| {
             if (arr.items.len == 0) {
                 try out.appendSlice(allocator, "[]");
@@ -1235,7 +1252,7 @@ test "fast_json stringifyValueAlloc matches std.json.Stringify across values" {
     }
 }
 
-test "fast_json scanSummaryObject enforces filters and strict nested checks" {
+test "fast_json scanSummaryObjectLeaky enforces filters and strict nested checks" {
     const allocator = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -1250,25 +1267,25 @@ test "fast_json scanSummaryObject enforces filters and strict nested checks" {
         "{\"type\":\"item_completed\",\"d\":{\"a\":1,\"a\":2}}}";
     const with_step =
         "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\"},\"step_index\":0}";
-    try std.testing.expect((try scanSummaryObject(a, item_done, .codex_trace_no_occ)) != null);
-    try std.testing.expect((try scanSummaryObject(a, reasoning, .codex_trace_no_occ)) != null);
+    try std.testing.expect((try scanSummaryObjectLeaky(a, item_done, .codex_trace_no_occ)) != null);
+    try std.testing.expect((try scanSummaryObjectLeaky(a, reasoning, .codex_trace_no_occ)) != null);
     try std.testing.expect(
-        (try scanSummaryObject(a, reasoning, .codex_trace_no_occ_need_item)) == null,
+        (try scanSummaryObjectLeaky(a, reasoning, .codex_trace_no_occ_need_item)) == null,
     );
-    try std.testing.expect((try scanSummaryObject(a, with_step, .codex_summary)) == null);
+    try std.testing.expect((try scanSummaryObjectLeaky(a, with_step, .codex_summary)) == null);
     try std.testing.expectError(
         error.DuplicateField,
-        scanSummaryObject(a, dup_nested, .codex_summary),
+        scanSummaryObjectLeaky(a, dup_nested, .codex_summary),
     );
     const payload_before_type =
         "{\"payload\":{\"type\":\"user_message\"},\"type\":\"event_msg\"}";
     try std.testing.expect(
-        (try scanSummaryObject(a, payload_before_type, .codex_summary)) == null,
+        (try scanSummaryObjectLeaky(a, payload_before_type, .codex_summary)) == null,
     );
     const role_before_type =
         "{\"type\":\"response_item\",\"payload\":{\"role\":\"user\",\"type\":\"message\"}}";
     try std.testing.expect(
-        (try scanSummaryObject(a, role_before_type, .codex_summary)) == null,
+        (try scanSummaryObjectLeaky(a, role_before_type, .codex_summary)) == null,
     );
     var deep_buf: std.ArrayList(u8) = .empty;
     const prefix = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"d\":";
@@ -1278,7 +1295,7 @@ test "fast_json scanSummaryObject enforces filters and strict nested checks" {
     for (0..70) |_| try deep_buf.append(a, ']');
     try deep_buf.appendSlice(a, "}}");
     try std.testing.expect(
-        (try scanSummaryObject(a, deep_buf.items, .codex_summary)) == null,
+        (try scanSummaryObjectLeaky(a, deep_buf.items, .codex_summary)) == null,
     );
 }
 
@@ -1460,6 +1477,44 @@ test "seeded fast_json property sweep matches std.json on valid and truncated pr
                 const cut = rng.intRangeLessThan(usize, 1, buf.items.len);
                 try expectExactJsonOutcome(std.testing.allocator, buf.items[0..cut]);
             }
+        }
+    }
+}
+
+test "fast_json stringify matches std for invalid UTF-8 values and keys under a seeded sweep" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7f8_2026);
+    const rng = prng.random();
+    const alphabet = "a\"\\\n\x01\x7f\x80\xc3\xa9\xe2\x82\xac\xff";
+    var invalid_seen: usize = 0;
+    for (0..2000) |_| {
+        var bytes: [40]u8 = undefined;
+        const text = bytes[0..rng.uintAtMost(usize, bytes.len)];
+        for (text) |*byte| byte.* = alphabet[rng.uintLessThan(usize, alphabet.len)];
+        if (!std.unicode.utf8ValidateSlice(text)) invalid_seen += 1;
+        var object: std.json.ObjectMap = .empty;
+        defer object.deinit(allocator);
+        try object.put(allocator, text, .{ .string = text });
+        const value = std.json.Value{ .object = object };
+        const want = try std.json.Stringify.valueAlloc(allocator, value, .{});
+        defer allocator.free(want);
+        const got = try stringifyValueAlloc(allocator, value);
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(want, got);
+    }
+    try std.testing.expect(invalid_seen > 100);
+}
+
+test "fast_json decimal integers cover the extremes of every supported width" {
+    const allocator = std.testing.allocator;
+    inline for (.{ u8, i64, u64, u65, i128, u128 }) |T| {
+        for ([_]T{ std.math.minInt(T), 0, std.math.maxInt(T) }) |value| {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(allocator);
+            try appendDecimalInt(&out, allocator, value);
+            var buffer: [48]u8 = undefined;
+            const want = try std.fmt.bufPrint(&buffer, "{d}", .{value});
+            try std.testing.expectEqualStrings(want, out.items);
         }
     }
 }
