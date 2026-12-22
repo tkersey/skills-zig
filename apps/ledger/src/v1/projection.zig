@@ -3,6 +3,7 @@ const core_selection = @import("core_selection");
 const definition_core = @import("definition_core");
 const custody = @import("custody.zig");
 const definition = @import("definition.zig");
+const fast_json = @import("fast_json.zig");
 const projection_value = @import("projection_value.zig");
 const protocol = @import("protocol.zig");
 const ranked_relevance = @import("ranked_relevance.zig");
@@ -873,6 +874,140 @@ const SortedAccumulator = struct {
         return self.observeRaw(value, raw);
     }
 
+    pub fn precomputeReplay(
+        self: *const SortedAccumulator,
+        scratch: std.mem.Allocator,
+        value: std.json.Value,
+        raw: []const u8,
+    ) !replay.PrecomputedObservation {
+        const filter_matches = matches(self.projection, value, self.parameters);
+        if (!filter_matches) {
+            return .{ .valid = true, .filter_matches = false };
+        }
+        const maybe_score = self.scoreWithScratch(scratch, value) catch |err| {
+            return .{
+                .valid = true,
+                .filter_matches = true,
+                .score_err = err,
+            };
+        };
+        const relevance_score = maybe_score orelse {
+            return .{
+                .valid = true,
+                .filter_matches = true,
+                .has_score = false,
+            };
+        };
+        var payload_err: ?anyerror = null;
+        self.validatePayloadWithAllocator(scratch, value, raw) catch |err| {
+            payload_err = err;
+        };
+        var theme: ?[]const u8 = null;
+        var theme_err: ?anyerror = null;
+        if (self.projection.relevance) |relevance| {
+            if (relevance.ranked_plan) |ranked| {
+                theme = ranked_relevance.themeAllocWithScratchLeaky(
+                    scratch,
+                    ranked,
+                    value,
+                ) catch |err| blk: {
+                    theme_err = err;
+                    break :blk null;
+                };
+            }
+        }
+        return .{
+            .valid = true,
+            .filter_matches = true,
+            .has_score = true,
+            .relevance_score = relevance_score,
+            .payload_ok = payload_err == null,
+            .payload_err = payload_err,
+            .theme = theme,
+            .theme_err = theme_err,
+        };
+    }
+
+    pub fn observeReplayPrecomputed(
+        self: *SortedAccumulator,
+        value: std.json.Value,
+        raw: []const u8,
+        _: ?*const protocol.ReplayState,
+        _: ?*const protocol.Plan,
+        pre: replay.PrecomputedObservation,
+    ) !void {
+        if (!pre.valid) return self.observeRaw(value, raw);
+        const next_seen = std.math.add(usize, self.records_seen, 1) catch
+            return error.ProjectionRecordBoundsExceeded;
+        const reference = try self.prepareReference(value);
+        errdefer if (reference) |bytes| self.allocator.free(bytes);
+        const matched = pre.filter_matches and
+            try self.observeMatchedPrecomputed(value, raw, self.records_seen, pre);
+        if (reference) |bytes| self.referenced_ids.putAssumeCapacityNoClobber(bytes, {});
+        self.records_seen = next_seen;
+        if (matched) self.records_matched += 1;
+    }
+
+    fn observeMatchedPrecomputed(
+        self: *SortedAccumulator,
+        value: std.json.Value,
+        raw: []const u8,
+        record_index: usize,
+        pre: replay.PrecomputedObservation,
+    ) !bool {
+        if (pre.score_err) |err| return err;
+        if (!pre.has_score) return false;
+        defer @memset(self.sort_key_scratch, .null);
+        const keys = try self.sortKeys(value, record_index, pre.relevance_score);
+        if (!self.admits(keys, record_index)) {
+            if (pre.payload_err) |err| return err;
+            if (!pre.payload_ok) try self.validatePayload(value, raw);
+            if (pre.theme_err) |err| return err;
+            return true;
+        }
+        const owned_keys = try self.ownSortKeys(keys);
+        errdefer self.freeKeys(owned_keys);
+        const rendered_payload = try self.renderPayload(
+            value,
+            raw,
+            pre.relevance_score,
+        );
+        errdefer self.allocator.free(rendered_payload);
+        var metadata = try self.rowMetadataFromPrecomputed(value, pre);
+        errdefer metadata.deinit(self.allocator);
+        try self.retain(.{
+            .payload = rendered_payload,
+            .keys = owned_keys,
+            .record_index = record_index,
+            .row_id = metadata.row_id,
+            .theme = metadata.theme,
+        });
+        metadata.row_id = null;
+        metadata.theme = null;
+        return true;
+    }
+
+    fn rowMetadataFromPrecomputed(
+        self: *SortedAccumulator,
+        value: std.json.Value,
+        pre: replay.PrecomputedObservation,
+    ) !RowMetadata {
+        const relevance = self.projection.relevance orelse return .{};
+        const ranked = relevance.ranked_plan orelse return .{};
+        if (pre.theme_err) |err| return err;
+        var result: RowMetadata = .{};
+        errdefer result.deinit(self.allocator);
+        if (self.prepared_relevance.?.ranked.exclude_referenced) {
+            if (ranked_relevance.rowId(ranked, value)) |id| {
+                result.row_id = try self.allocator.dupe(u8, id);
+            }
+        }
+        if (pre.theme) |theme| {
+            result.theme = try self.allocator.dupe(u8, theme);
+        }
+        return result;
+    }
+
     fn observeRaw(
         self: *SortedAccumulator,
         value: std.json.Value,
@@ -1043,13 +1178,28 @@ const SortedAccumulator = struct {
         value: std.json.Value,
         raw: ?[]const u8,
     ) !void {
+        return self.validatePayloadWithAllocator(self.allocator, value, raw);
+    }
+
+    fn validatePayloadWithAllocator(
+        self: *const SortedAccumulator,
+        allocator: std.mem.Allocator,
+        value: std.json.Value,
+        raw: ?[]const u8,
+    ) !void {
         if (self.projection.raw) {
             if (raw == null) return error.FusedRawProjectionUnsupported;
             return;
         }
+        if (self.projection.constructed_value == null and
+            self.projection.value_path == null and
+            self.projection.fields.len != 0)
+        {
+            if (try validateProjectedFieldsFast(self.projection, value)) return;
+        }
         var buffer: [256]u8 = undefined;
         var validator = PayloadValidator.init(&buffer);
-        try writeProjectedValue(self.allocator, &validator.writer, self.projection, value);
+        try writeProjectedValue(allocator, &validator.writer, self.projection, value);
         try validator.writer.flush();
         const relevance = self.projection.relevance orelse return;
         if (relevance.score_field != null and
@@ -1066,6 +1216,29 @@ const SortedAccumulator = struct {
         const relevance = self.projection.relevance orelse return 0.0;
         return relevanceScoreAlloc(
             self.allocator,
+            relevance,
+            &self.prepared_relevance.?,
+            value,
+        );
+    }
+
+    fn scoreWithScratch(
+        self: *const SortedAccumulator,
+        scratch: std.mem.Allocator,
+        value: std.json.Value,
+    ) !?f64 {
+        const relevance = self.projection.relevance orelse return 0.0;
+        if (relevance.ranked_plan) |ranked| {
+            return ranked_relevance.scoreWithScratchLeaky(
+                scratch,
+                ranked,
+                &self.prepared_relevance.?.ranked,
+                relevance.paths,
+                value,
+            );
+        }
+        return relevanceScoreAlloc(
+            scratch,
             relevance,
             &self.prepared_relevance.?,
             value,
@@ -4871,6 +5044,7 @@ fn executeResolvedProjection(
         scope,
         allocator,
         definition_plan,
+        storage_plan,
         event_protocol,
         plan,
         compiled,
@@ -4885,6 +5059,7 @@ fn executeResolvedSlotProjection(
     scope: *storage_root.Scope,
     allocator: std.mem.Allocator,
     definition_plan: *const definition.Plan,
+    storage_plan: *const storage.Plan,
     event_protocol: ?*const protocol.Plan,
     plan: *const Plan,
     compiled: *const Projection,
@@ -4916,6 +5091,7 @@ fn executeResolvedSlotProjection(
             scope,
             allocator,
             definition_plan,
+            storage_plan,
             event_protocol,
             plan,
             compiled,
@@ -4935,6 +5111,7 @@ fn executeResolvedSlotProjection(
         scope,
         allocator,
         definition_plan,
+        storage_plan,
         event_protocol,
         plan,
         compiled,
@@ -5157,6 +5334,8 @@ fn executeSegmentedJsonlHistory(
     defer if (latest_value) |value| allocator.free(value);
     var latest_key: ?Scalar = null;
     defer if (latest_key) |*key| key.deinit(allocator);
+    var scratch_arena = std.heap.ArenaAllocator.init(allocator);
+    defer scratch_arena.deinit();
     if (!compiled.single) try output.writer.writeByte('[');
     var history: segmented_event_log.EventHistoryIterator = .{
         .allocator = allocator,
@@ -5176,8 +5355,10 @@ fn executeSegmentedJsonlHistory(
                 stats.records_scanned,
                 1,
             ) catch return error.ProjectionRecordBoundsExceeded;
+            _ = scratch_arena.reset(.retain_capacity);
             const flow = try observeJsonlLine(
                 allocator,
+                scratch_arena.allocator(),
                 line,
                 compiled,
                 parameters,
@@ -5307,6 +5488,7 @@ fn executeMaterializedProjection(
     scope: *storage_root.Scope,
     allocator: std.mem.Allocator,
     definition_plan: *const definition.Plan,
+    storage_plan: *const storage.Plan,
     event_protocol: ?*const protocol.Plan,
     plan: *const Plan,
     compiled: *const Projection,
@@ -5330,6 +5512,7 @@ fn executeMaterializedProjection(
         scope,
         allocator,
         definition_plan,
+        storage_plan,
         event_protocol,
         compiled,
         repo_root,
@@ -5361,6 +5544,7 @@ fn executeResolvedStreamProjection(
     scope: *storage_root.Scope,
     allocator: std.mem.Allocator,
     definition_plan: *const definition.Plan,
+    storage_plan: *const storage.Plan,
     event_protocol: ?*const protocol.Plan,
     plan: *const Plan,
     compiled: *const Projection,
@@ -5382,10 +5566,16 @@ fn executeResolvedStreamProjection(
     if (!snapshot.exists) return null;
     const protocol_required = event_protocol != null and
         event_protocol.?.target_slot_index == compiled.slot_index;
+    const current_plans: replay.CurrentPlans = .{
+        .definition_plan = definition_plan,
+        .storage_plan = storage_plan,
+        .protocol_plan = event_protocol,
+    };
     var replay_stats = try validateStreamProjectionReplay(
         scope,
         allocator,
         definition_plan,
+        current_plans,
         repo_root,
         slot,
         &snapshot,
@@ -5468,6 +5658,7 @@ fn validateStreamProjectionReplay(
     scope: *storage_root.Scope,
     allocator: std.mem.Allocator,
     definition_plan: *const definition.Plan,
+    current_plans: replay.CurrentPlans,
     repo_root: []const u8,
     slot: *const storage.ResolvedSlot,
     snapshot: *const custody.ReplaySlot,
@@ -5477,7 +5668,7 @@ fn validateStreamProjectionReplay(
     fused_sorted: *?SortedAccumulator,
 ) !replay.Stats {
     return if (fold_history.*) |*accumulator|
-        try replay.validateReplaySlotObserved(
+        try replay.validateReplaySlotObservedWithPlans(
             scope,
             allocator,
             repo_root,
@@ -5487,10 +5678,11 @@ fn validateStreamProjectionReplay(
             parameters,
             definition_plan.bounds.max_records,
             protocol_required,
+            current_plans,
             accumulator,
         )
     else if (fused_sorted.*) |*accumulator|
-        try replay.validateReplaySlotObserved(
+        try replay.validateReplaySlotObservedWithPlans(
             scope,
             allocator,
             repo_root,
@@ -5500,6 +5692,7 @@ fn validateStreamProjectionReplay(
             parameters,
             definition_plan.bounds.max_records,
             protocol_required,
+            current_plans,
             accumulator,
         )
     else
@@ -5669,6 +5862,7 @@ fn validateProjectionReplay(
     scope: *storage_root.Scope,
     allocator: std.mem.Allocator,
     definition_plan: *const definition.Plan,
+    storage_plan: *const storage.Plan,
     event_protocol: ?*const protocol.Plan,
     compiled: *const Projection,
     repo_root: []const u8,
@@ -5691,44 +5885,76 @@ fn validateProjectionReplay(
                 null,
         };
     }
-    if (fold_history) |accumulator| {
-        return replay.validateSlotObserved(
-            scope,
-            allocator,
-            repo_root,
-            definition_plan.id,
-            slot.*,
-            snapshot,
-            parameters,
-            definition_plan.bounds.max_records,
-            protocol_required,
-            accumulator,
-        );
-    }
-    if (fused_sorted) |accumulator| {
-        return replay.validateSlotObserved(
-            scope,
-            allocator,
-            repo_root,
-            definition_plan.id,
-            slot.*,
-            snapshot,
-            parameters,
-            definition_plan.bounds.max_records,
-            protocol_required,
-            accumulator,
-        );
-    }
-    return replay.validateSlot(
+    const current_plans: replay.CurrentPlans = .{
+        .definition_plan = definition_plan,
+        .storage_plan = storage_plan,
+        .protocol_plan = event_protocol,
+    };
+    return validateExistingProjectionReplay(
+        scope,
+        allocator,
+        definition_plan,
+        current_plans,
+        repo_root,
+        slot.*,
+        snapshot,
+        parameters,
+        protocol_required,
+        fold_history,
+        fused_sorted,
+    );
+}
+
+fn validateExistingProjectionReplay(
+    scope: *storage_root.Scope,
+    allocator: std.mem.Allocator,
+    definition_plan: *const definition.Plan,
+    current_plans: replay.CurrentPlans,
+    repo_root: []const u8,
+    slot: storage.ResolvedSlot,
+    snapshot: *const custody.SlotSnapshot,
+    parameters: *const definition_core.parameters.Bindings,
+    protocol_required: bool,
+    fold_history: ?*FoldHistoryAccumulator,
+    fused_sorted: ?*SortedAccumulator,
+) !replay.Stats {
+    if (fold_history) |acc| return replay.validateSlotObservedWithPlans(
         scope,
         allocator,
         repo_root,
         definition_plan.id,
-        slot.*,
+        slot,
         snapshot,
         parameters,
         definition_plan.bounds.max_records,
         protocol_required,
+        current_plans,
+        acc,
+    );
+    if (fused_sorted) |acc| return replay.validateSlotObservedWithPlans(
+        scope,
+        allocator,
+        repo_root,
+        definition_plan.id,
+        slot,
+        snapshot,
+        parameters,
+        definition_plan.bounds.max_records,
+        protocol_required,
+        current_plans,
+        acc,
+    );
+    return replay.validateSlotWithPlans(
+        scope,
+        allocator,
+        repo_root,
+        definition_plan.id,
+        slot,
+        snapshot,
+        parameters,
+        definition_plan.bounds.max_records,
+        protocol_required,
+        current_plans,
     );
 }
 
@@ -7391,6 +7617,8 @@ fn executeJsonl(
     defer if (latest_value) |value| allocator.free(value);
     var latest_key: ?Scalar = null;
     defer if (latest_key) |*key| key.deinit(allocator);
+    var scratch_arena = std.heap.ArenaAllocator.init(allocator);
+    defer scratch_arena.deinit();
     if (!projection.single) try writer.writeByte('[');
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |line_with_cr| {
@@ -7400,8 +7628,10 @@ fn executeJsonl(
         if (stats.records_scanned > max_records) {
             return error.ProjectionRecordBoundsExceeded;
         }
+        _ = scratch_arena.reset(.retain_capacity);
         const flow = try observeJsonlLine(
             allocator,
+            scratch_arena.allocator(),
             line,
             projection,
             parameters,
@@ -7433,6 +7663,7 @@ const JsonlFlow = enum {
 
 fn observeJsonlLine(
     allocator: std.mem.Allocator,
+    scratch: std.mem.Allocator,
     line: []const u8,
     projection: *const Projection,
     parameters: *const definition_core.parameters.Bindings,
@@ -7442,24 +7673,20 @@ fn observeJsonlLine(
     latest_value: *?[]u8,
     latest_key: *?Scalar,
 ) !JsonlFlow {
-    var parsed = try std.json.parseFromSlice(
-        std.json.Value,
-        allocator,
+    const parsed_value = try fast_json.parseValueLeaky(
+        scratch,
         line,
-        .{
-            .duplicate_field_behavior = .@"error",
-            .parse_numbers = false,
-        },
+        .{ .parse_numbers = false },
     );
-    defer parsed.deinit();
-    if (!matches(projection, parsed.value, parameters)) return .next;
+    if (!matches(projection, parsed_value, parameters)) return .next;
     stats.records_matched += 1;
     if (projection.latest) |pointer| {
         try updateLatestJsonl(
             allocator,
+            scratch,
             projection,
             pointer,
-            parsed.value,
+            parsed_value,
             line,
             latest_value,
             latest_key,
@@ -7471,7 +7698,7 @@ fn observeJsonlLine(
             allocator,
             writer,
             projection,
-            parsed.value,
+            parsed_value,
             line,
         );
         stats.records_emitted = 1;
@@ -7483,7 +7710,7 @@ fn observeJsonlLine(
         allocator,
         writer,
         projection,
-        parsed.value,
+        parsed_value,
         line,
     );
     stats.records_emitted += 1;
@@ -7492,6 +7719,7 @@ fn observeJsonlLine(
 
 fn updateLatestJsonl(
     allocator: std.mem.Allocator,
+    scratch: std.mem.Allocator,
     projection: *const Projection,
     pointer: definition_core.json_pointer.Pointer,
     value: std.json.Value,
@@ -7501,23 +7729,23 @@ fn updateLatestJsonl(
 ) !void {
     const raw_key =
         definition_core.json_pointer.lookup(value, pointer) orelse return;
-    var key = try scalarFromJsonAlloc(allocator, raw_key);
-    var key_owned = true;
-    defer if (key_owned) key.deinit(allocator);
+    var candidate = try scalarFromJsonAlloc(scratch, raw_key);
+    defer candidate.deinit(scratch);
     if (latest_key.* != null and
-        (try compareScalars(key, latest_key.*.?)) != .gt)
+        (try compareScalars(candidate, latest_key.*.?)) != .gt)
     {
         return;
     }
+    var owned_key = try scalarFromJsonAlloc(allocator, raw_key);
+    errdefer owned_key.deinit(allocator);
     const rendered = if (projection.raw)
         try allocator.dupe(u8, line)
     else
         try projectedValueAlloc(allocator, projection, value);
     if (latest_key.*) |*prior| prior.deinit(allocator);
     if (latest_value.*) |prior| allocator.free(prior);
-    latest_key.* = key;
+    latest_key.* = owned_key;
     latest_value.* = rendered;
-    key_owned = false;
 }
 
 fn writeJsonlValue(
@@ -7567,6 +7795,8 @@ fn executeSortedJsonl(
         limit,
     );
     defer accumulator.deinit();
+    var scratch_arena = std.heap.ArenaAllocator.init(allocator);
+    defer scratch_arena.deinit();
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |line_with_cr| {
         const line = std.mem.trim(u8, line_with_cr, " \t\r");
@@ -7575,17 +7805,13 @@ fn executeSortedJsonl(
         if (stats.records_scanned > max_records) {
             return error.ProjectionRecordBoundsExceeded;
         }
-        var parsed = try std.json.parseFromSlice(
-            std.json.Value,
-            allocator,
+        _ = scratch_arena.reset(.retain_capacity);
+        const parsed_value = try fast_json.parseValueLeaky(
+            scratch_arena.allocator(),
             line,
-            .{
-                .duplicate_field_behavior = .@"error",
-                .parse_numbers = false,
-            },
+            .{ .parse_numbers = false },
         );
-        defer parsed.deinit();
-        try accumulator.observeRaw(parsed.value, line);
+        try accumulator.observeRaw(parsed_value, line);
     }
     try accumulator.write(writer, limit, stats);
 }
@@ -7679,6 +7905,50 @@ fn predicateMatches(
             return false,
     };
     return scalarEqualsJson(expected, actual);
+}
+
+fn validateProjectedFieldsFast(
+    projection: *const Projection,
+    value: std.json.Value,
+) !bool {
+    const check_utf8 = !projection.preserve_field_order;
+    for (projection.fields) |field| {
+        if (check_utf8 and !std.unicode.utf8ValidateSlice(field.name)) {
+            return error.InvalidUtf8;
+        }
+        const selected = definition_core.json_pointer.lookup(
+            value,
+            field.pointer,
+        ) orelse return error.ProjectionFieldMissing;
+        switch (selected) {
+            .null, .bool, .integer => {},
+            .float => |num| if (!std.math.isFinite(num)) {
+                if (!check_utf8) return false;
+                return error.NonFiniteNumber;
+            },
+            .string => |text| if (check_utf8 and !isValidUtf8Fast(text)) {
+                return error.InvalidUtf8;
+            },
+            .array, .object, .number_string => return false,
+        }
+    }
+    return true;
+}
+
+fn isValidUtf8Fast(text: []const u8) bool {
+    const Vec16 = @Vector(16, u8);
+    const high: Vec16 = @splat(0x80);
+    var pos: usize = 0;
+    while (text.len - pos >= 16) : (pos += 16) {
+        const chunk: Vec16 = text[pos..][0..16].*;
+        if (@reduce(.Or, chunk >= high)) {
+            return std.unicode.utf8ValidateSlice(text[pos..]);
+        }
+    }
+    while (pos < text.len) : (pos += 1) {
+        if (text[pos] >= 0x80) return std.unicode.utf8ValidateSlice(text[pos..]);
+    }
+    return true;
 }
 
 fn writeProjectedValue(
@@ -9757,6 +10027,7 @@ fn topkLatestFailureAt(projection: *const Projection, offset: usize) !bool {
     defer parsed.deinit();
     failing.fail_index = failing.alloc_index + offset;
     updateLatestJsonl(
+        allocator,
         allocator,
         projection,
         projection.sort_keys[0].source.pointer,

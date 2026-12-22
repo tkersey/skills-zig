@@ -1828,6 +1828,8 @@ fn emitMaterialization(
         .json => {
             var output: std.Io.Writer.Allocating = .init(allocator);
             defer output.deinit();
+            const content_len = if (result.canonical_content) |c| c.len else 0;
+            try output.ensureTotalCapacity(content_len + (content_len / 8) + 1024);
             try ledger.envelope.writeMaterializationJson(
                 &output.writer,
                 result,

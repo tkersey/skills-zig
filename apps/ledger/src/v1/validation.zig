@@ -1,6 +1,7 @@
 const std = @import("std");
 const definition_core = @import("definition_core");
 const definition = @import("definition.zig");
+const fast_json = @import("fast_json.zig");
 
 const max_regex_patterns: usize = 32;
 const max_regex_atoms_per_pattern: usize = 255;
@@ -499,7 +500,7 @@ const Builder = struct {
     }
 
     fn compileRawRule(self: *Builder, value: std.json.Value) anyerror!void {
-        var compiler = Compiler{ .allocator = self.allocator };
+        var compiler = Compiler.init(self.allocator);
         defer compiler.deinit();
         var rule = self.initRule(.required_field, 0, null);
         errdefer rule.deinit(self.allocator);
@@ -515,7 +516,7 @@ const Builder = struct {
 
     fn compileRule(self: *Builder, source: definition.Rule) anyerror!void {
         if (!isValidationOperator(source.operator)) return;
-        var compiler = Compiler{ .allocator = self.allocator };
+        var compiler = Compiler.init(self.allocator);
         defer compiler.deinit();
         var rule = self.initRule(.required_field, 0, null);
         errdefer rule.deinit(self.allocator);
@@ -1707,7 +1708,6 @@ const Builder = struct {
     const CompilerTask = union(enum) {
         root: RuleWork,
         item: RuleWork,
-        release_parsed: std.json.Parsed(std.json.Value),
         group: RuleGroup,
         sequence: RuleSequence,
         optional_finish: RuleWork,
@@ -1726,20 +1726,25 @@ const Builder = struct {
 
     const Compiler = struct {
         allocator: std.mem.Allocator,
+        parse_arena: std.heap.ArenaAllocator,
         tasks: std.ArrayList(CompilerTask) = .empty,
 
-        // At most 33 import levels, each with 17 conditional and 17 item
-        // levels. Each level retains at most six continuations; siblings
-        // occupy one sequence frame regardless of their admitted count.
         const max_tasks = 33 * (17 + 17) * 6;
+
+        fn init(allocator: std.mem.Allocator) Compiler {
+            return .{
+                .allocator = allocator,
+                .parse_arena = std.heap.ArenaAllocator.init(allocator),
+            };
+        }
 
         fn deinit(self: *Compiler) void {
             while (self.tasks.pop()) |task| switch (task) {
-                .release_parsed => |parsed| parsed.deinit(),
                 .import_finish => |work| self.destroyImport(work),
                 else => {},
             };
             self.tasks.deinit(self.allocator);
+            self.parse_arena.deinit();
         }
 
         fn destroyImport(self: *Compiler, work: ImportWork) void {
@@ -1769,7 +1774,6 @@ const Builder = struct {
             switch (task) {
                 .root => |work| try self.root(work),
                 .item => |work| try self.item(work),
-                .release_parsed => |parsed| parsed.deinit(),
                 .group => |group| try self.ruleGroup(group),
                 .sequence => |value| try self.sequence(value),
                 .optional_finish => |work| {
@@ -1803,19 +1807,13 @@ const Builder = struct {
             source_rule: definition.Rule,
             inherited_input: ?u8,
         ) !void {
-            try self.reserve(2);
-            const parsed = try std.json.parseFromSlice(
-                std.json.Value,
-                self.allocator,
+            try self.reserve(1);
+            const parsed = try fast_json.parseValueLeaky(
+                self.parse_arena.allocator(),
                 source_rule.canonical_config,
-                .{
-                    .allocate = .alloc_always,
-                    .duplicate_field_behavior = .@"error",
-                    .parse_numbers = false,
-                },
+                .{ .parse_numbers = false, .copy_strings = true },
             );
-            errdefer parsed.deinit();
-            const object = try definition_core.json.object(parsed.value);
+            const object = try definition_core.json.object(parsed);
             const input_index = if (object.get("input")) |raw|
                 try work.builder.inputIndex(try definition_core.json.string(raw))
             else if (inherited_input) |index|
@@ -1834,7 +1832,6 @@ const Builder = struct {
             next.object = object;
             next.input_index = input_index;
             next.item_mode = false;
-            self.tasks.appendAssumeCapacity(.{ .release_parsed = parsed });
             self.tasks.appendAssumeCapacity(.{ .root = next });
         }
 
@@ -4916,25 +4913,31 @@ fn readOptionalEnumScalar(
 
 const LoadedInput = struct {
     bytes: ?[]const u8 = null,
-    parsed_json: ?std.json.Parsed(std.json.Value) = null,
+    fast_arena: ?std.heap.ArenaAllocator = null,
     borrowed_json: ?std.json.Value = null,
+    has_number_string: bool = false,
 
     fn deinit(self: *LoadedInput) void {
-        if (self.parsed_json) |*parsed| parsed.deinit();
+        if (self.fast_arena) |*arena| arena.deinit();
         self.* = undefined;
     }
 
     fn json(self: *const LoadedInput) ?std.json.Value {
-        if (self.parsed_json) |parsed| return parsed.value;
         return self.borrowed_json;
     }
 
     fn jsonPtr(self: *LoadedInput) ?*std.json.Value {
-        if (self.parsed_json) |*parsed| return &parsed.value;
         if (self.borrowed_json != null) return &self.borrowed_json.?;
         return null;
     }
 };
+
+pub fn normalizeValueNumbers(
+    backing_allocator: std.mem.Allocator,
+    root: *std.json.Value,
+) !void {
+    return normalizeParsedNumbers(backing_allocator, root);
+}
 
 fn normalizeParsedNumbers(
     backing_allocator: std.mem.Allocator,
@@ -5160,10 +5163,10 @@ fn normalizeLoadedNumbers(
     loaded: []LoadedInput,
 ) !void {
     for (loaded) |*input| {
-        if (input.parsed_json) |*parsed| {
+        if (input.fast_arena != null and input.has_number_string) {
             try normalizeParsedNumbers(
                 allocator,
-                &parsed.value,
+                &input.borrowed_json.?,
             );
         }
     }
@@ -5236,22 +5239,25 @@ fn parseLoadedInput(
     diagnostics: *definition_core.diagnostics.Collector,
 ) !void {
     switch (validation_plan.inputs[input_index].codec) {
-        .json => loaded[input_index].parsed_json = std.json.parseFromSlice(
-            std.json.Value,
-            allocator,
-            document.bytes,
-            .{
-                .allocate = .alloc_if_needed,
-                .duplicate_field_behavior = .@"error",
-                .parse_numbers = false,
-            },
-        ) catch {
-            try diagnostics.add(
-                "artifact.invalid-json",
-                document.name,
-                "input is not duplicate-free JSON",
-            );
-            return;
+        .json => {
+            loaded[input_index].fast_arena = std.heap.ArenaAllocator.init(allocator);
+            const parsed = fast_json.parseValueWithMetaLeaky(
+                loaded[input_index].fast_arena.?.allocator(),
+                document.bytes,
+                .{ .parse_numbers = false },
+            ) catch |err| {
+                if (loaded[input_index].fast_arena) |*arena| arena.deinit();
+                loaded[input_index].fast_arena = null;
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                try diagnostics.add(
+                    "artifact.invalid-json",
+                    document.name,
+                    "input is not duplicate-free JSON",
+                );
+                return;
+            };
+            loaded[input_index].borrowed_json = parsed.value;
+            loaded[input_index].has_number_string = parsed.meta.has_number_string;
         },
         .jsonl => try validateJsonl(
             allocator,
@@ -5333,13 +5339,55 @@ pub fn executeValues(
     };
 }
 
+pub fn executeReplayParsed(
+    allocator: std.mem.Allocator,
+    validation_plan: *const Plan,
+    input_index: usize,
+    bytes_len: usize,
+    value: std.json.Value,
+) !bool {
+    const oversize = bytes_len > validation_plan.inputs[input_index].max_bytes or
+        bytes_len > validation_plan.max_input_bytes;
+    var missing_required = false;
+    for (validation_plan.inputs, 0..) |input, index| {
+        if (index != input_index and input.required) {
+            missing_required = true;
+            break;
+        }
+    }
+    if (validation_plan.rules.len == 0) return !oversize and !missing_required;
+    var stack_loaded: [16]LoadedInput = undefined;
+    const use_stack = validation_plan.inputs.len <= stack_loaded.len;
+    const loaded = if (use_stack)
+        stack_loaded[0..validation_plan.inputs.len]
+    else
+        try allocator.alloc(LoadedInput, validation_plan.inputs.len);
+    defer if (!use_stack) allocator.free(loaded);
+    @memset(loaded, .{});
+    if (!oversize) loaded[input_index].borrowed_json = value;
+    var diagnostics = definition_core.diagnostics.Collector.init(allocator, .{
+        .max_count = validation_plan.max_diagnostics,
+        .max_total_bytes = 64 * 1024,
+        .max_message_bytes = 2048,
+    });
+    defer diagnostics.deinit();
+    try applyRules(
+        allocator,
+        validation_plan,
+        loaded,
+        validation_plan.rules,
+        &diagnostics,
+    );
+    return !oversize and !missing_required and diagnostics.items.items.len == 0;
+}
+
 pub fn validate(
     allocator: std.mem.Allocator,
     definition_plan: *const definition.Plan,
     validation_plan: *const Plan,
     documents: []const InputDocument,
 ) !Result {
-    var execution = try execute(allocator, validation_plan, documents);
+    var execution = try executeValidationOnly(allocator, validation_plan, documents);
     defer execution.deinit();
     return execution.takeResult(allocator, definition_plan);
 }
@@ -5351,6 +5399,7 @@ fn applyRules(
     rules: []const CompiledRule,
     diagnostics: *definition_core.diagnostics.Collector,
 ) !void {
+    if (rules.len == 0) return;
     const RuleFrame = struct {
         rules: []const CompiledRule,
         next_index: usize = 0,
@@ -6512,7 +6561,7 @@ inline fn evaluateBoundedPrimitiveRule(context: RuleEvaluationContext) anyerror!
             try forbiddenObjectKeysHold(context.allocator, value, rule)
         else
             false,
-        .unique => if (target) |value| arrayUnique(value) else false,
+        .unique => if (target) |value| arrayUnique(context.allocator, value) else false,
         .sorted => if (target) |value|
             arraySorted(value, if (rule.other_pointer_id) |pointer_id|
                 context.plan.pointers[pointer_id]
@@ -7886,13 +7935,36 @@ fn safeRelativePath(value: std.json.Value, rule: *const CompiledRule) bool {
     return true;
 }
 
-fn arrayUnique(value: std.json.Value) bool {
+fn arrayUnique(allocator: std.mem.Allocator, value: std.json.Value) bool {
     const items = switch (value) {
         .array => |array| array.items,
         else => return false,
     };
+    if (items.len >= 16) {
+        if (allStringsUniqueFast(allocator, items)) |unique| return unique;
+    }
     for (items, 0..) |left, index| {
         for (items[index + 1 ..]) |right| if (valuesEqual(left, right)) return false;
+    }
+    return true;
+}
+
+fn allStringsUniqueFast(
+    backing_allocator: std.mem.Allocator,
+    items: []const std.json.Value,
+) ?bool {
+    for (items) |item| {
+        if (item != .string) return null;
+    }
+    var scratch_buffer: [4096]u8 = undefined;
+    var fallback: std.heap.BufferFirstAllocator = .init(&scratch_buffer, backing_allocator);
+    const alloc = fallback.allocator();
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(alloc);
+    seen.ensureTotalCapacity(alloc, @intCast(items.len)) catch return null;
+    for (items) |item| {
+        const gop = seen.getOrPutAssumeCapacity(item.string);
+        if (gop.found_existing) return false;
     }
     return true;
 }
@@ -8839,6 +8911,13 @@ const ValuePair = struct {
 };
 
 pub fn valuesEqual(left: std.json.Value, right: std.json.Value) bool {
+    switch (left) {
+        .null => return right == .null,
+        .bool => |v| return right == .bool and v == right.bool,
+        .string => |v| return right == .string and std.mem.eql(u8, v, right.string),
+        .integer => |v| if (right == .integer) return v == right.integer,
+        else => {},
+    }
     var scratch_buffer: [4096]u8 align(@alignOf(ValuePair)) = undefined;
     var stack: std.heap.BufferFirstAllocator = .init(&scratch_buffer, std.heap.page_allocator);
     const allocator = stack.allocator();

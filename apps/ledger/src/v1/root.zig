@@ -26,6 +26,8 @@ pub const preparation = @import("preparation.zig");
 pub const maintenance = @import("maintenance.zig");
 pub const envelope = @import("envelope.zig");
 pub const checkpoint = @import("checkpoint.zig");
+pub const fast_json = @import("fast_json.zig");
+pub const parallel = @import("parallel.zig");
 
 test {
     _ = definition;
@@ -51,6 +53,9 @@ test {
     _ = maintenance;
     _ = envelope;
     _ = checkpoint;
+    _ = fast_json;
+    _ = parallel;
+    _ = @import("replay_simulator_test.zig");
 }
 
 test "segmented custody upgrade exposes distinct legacy tombstones" {

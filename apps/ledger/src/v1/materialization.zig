@@ -1,6 +1,7 @@
 const std = @import("std");
 const definition_core = @import("definition_core");
 const definition = @import("definition.zig");
+const fast_json = @import("fast_json.zig");
 const validation = @import("validation.zig");
 
 const Identity = union(enum) {
@@ -1096,14 +1097,36 @@ pub fn canonicalizeInputAlloc(
     const bytes = execution.inputBytes(input_index) orelse
         return error.MaterializationInputMissing;
     return switch (codec) {
-        .json => definition_core.canonical_json.canonicalJsonAlloc(
+        .json => canonicalizeJsonFastAlloc(
             allocator,
             execution.inputJson(input_index) orelse
                 return error.MaterializationInputInvalid,
+            bytes.len,
         ),
         .jsonl => canonicalizeJsonl(allocator, bytes),
         .text => allocator.dupe(u8, bytes),
     };
+}
+
+fn canonicalizeJsonFastAlloc(
+    allocator: std.mem.Allocator,
+    value: std.json.Value,
+    hint_bytes: usize,
+) ![]u8 {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    errdefer output.deinit();
+    try output.ensureTotalCapacity(hint_bytes);
+    var scratch_arena = std.heap.ArenaAllocator.init(allocator);
+    defer scratch_arena.deinit();
+    fast_json.writeCanonicalJsonFast(
+        scratch_arena.allocator(),
+        &output.writer,
+        value,
+    ) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => return err,
+    };
+    return output.toOwnedSlice();
 }
 
 fn canonicalizeJsonl(

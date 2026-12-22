@@ -5,6 +5,7 @@ const reducer = @import("reducer.zig");
 const state_reducer = @import("state_reducer.zig");
 const storage = @import("storage.zig");
 const checkpoint = @import("checkpoint.zig");
+const fast_json = @import("fast_json.zig");
 const segmented_event_log = @import("segmented_event_log.zig");
 
 const max_event_kinds: usize = 256;
@@ -1872,6 +1873,126 @@ pub fn storedPlainDerivedValue(
     );
 }
 
+pub fn plainRecordIsStateless(
+    materialization: *const storage.EventMaterialization,
+) bool {
+    if (!plainBodyAndFieldsAreStateless(materialization)) return false;
+    for (materialization.derive) |item| {
+        if (item.source == .monotonic_identity) return false;
+    }
+    return true;
+}
+
+pub fn plainBodyAndFieldsAreStateless(
+    materialization: *const storage.EventMaterialization,
+) bool {
+    if (materialization.mode != .plain) return false;
+    for (materialization.fields) |field| {
+        if (field.source == .sequence_text_prefix) return false;
+    }
+    for (materialization.body_fields) |field| switch (field.source) {
+        .parameter_sha256, .state_value => return false,
+        else => {},
+    };
+    return true;
+}
+
+fn addEscapedKeyOverhead(extra: *usize, key: []const u8) bool {
+    const escaped = std.math.mul(usize, key.len, 6) catch return false;
+    const with_punct = std.math.add(usize, escaped, 4) catch return false;
+    extra.* = std.math.add(usize, extra.*, with_punct) catch return false;
+    return true;
+}
+
+fn literalIsSafeForPlainFastPath(raw: []const u8) bool {
+    if (raw.len == 0) return false;
+    return switch (raw[0]) {
+        '"', 't', 'f', 'n' => true,
+        '-', '0'...'9' => blk: {
+            if (std.mem.eql(u8, raw, "-0")) break :blk false;
+            break :blk std.json.Value.parseFromNumberSlice(raw) == .integer;
+        },
+        else => false,
+    };
+}
+
+pub fn plainFastReconstructSafe(
+    materialization: *const storage.EventMaterialization,
+    bytes_len: usize,
+    max_bytes: usize,
+    require_canonical: bool,
+) bool {
+    if (materialization.mode != .plain) return false;
+    var extra_bytes: usize = 64;
+    if (!addEscapedKeyOverhead(&extra_bytes, materialization.body_input_field)) {
+        return false;
+    }
+    for (materialization.fields) |field| switch (field.source) {
+        .input_field => |input_field| {
+            if (!addEscapedKeyOverhead(&extra_bytes, input_field)) return false;
+        },
+        else => {},
+    };
+    for (materialization.request_literals) |literal| {
+        if (!literalIsSafeForPlainFastPath(literal.literal)) return false;
+        if (!addEscapedKeyOverhead(&extra_bytes, literal.field)) return false;
+        const expanded = std.math.mul(usize, literal.literal.len, 6) catch return false;
+        extra_bytes = std.math.add(usize, extra_bytes, expanded) catch return false;
+    }
+    var request_input_copies: usize = 0;
+    for (materialization.body_fields) |field| switch (field.source) {
+        .request_input => {
+            request_input_copies = std.math.add(usize, request_input_copies, 1) catch return false;
+            if (!addEscapedKeyOverhead(&extra_bytes, field.field)) return false;
+        },
+        .literal_mapping => |mapping| {
+            if (!literalIsSafeForPlainFastPath(mapping.request_literal)) return false;
+            if (!addEscapedKeyOverhead(&extra_bytes, field.field)) return false;
+            const expanded = std.math.mul(
+                usize,
+                mapping.request_literal.len,
+                6,
+            ) catch return false;
+            extra_bytes = std.math.add(usize, extra_bytes, expanded) catch return false;
+        },
+        else => {},
+    };
+    const input_factor = std.math.add(usize, 1, request_input_copies) catch return false;
+    const escape_factor: usize = if (!require_canonical or materialization.escape_non_ascii)
+        6
+    else
+        1;
+    const total_factor = std.math.mul(usize, input_factor, escape_factor) catch return false;
+    const scaled = std.math.mul(usize, bytes_len, total_factor) catch return false;
+    const bound = std.math.add(usize, scaled, extra_bytes) catch return false;
+    return bound <= max_bytes;
+}
+
+pub fn verifyCanonicalPlainStoredEvent(
+    allocator: std.mem.Allocator,
+    materialization: *const storage.EventMaterialization,
+    event: std.json.Value,
+    raw_bytes: []const u8,
+    require_canonical: bool,
+) !void {
+    if (materialization.mode != .plain) {
+        return error.EventMaterializationModeMismatch;
+    }
+    const object = try definition_core.json.object(event);
+    if (object.count() != materialization.field_order.len) {
+        return error.EventMaterializationFieldCoverageMismatch;
+    }
+    var buffer: [512]u8 = undefined;
+    var cmp = fast_json.ComparingWriter.init(
+        if (require_canonical) raw_bytes else &.{},
+        &buffer,
+    );
+    try writeCanonicalPlainStoredEvent(allocator, &cmp.writer, materialization, object);
+    if (require_canonical and !try cmp.matches()) {
+        return error.HistoricalArtifactNotCanonical;
+    }
+}
+
 pub fn canonicalPlainStoredEventAlloc(
     allocator: std.mem.Allocator,
     materialization: *const storage.EventMaterialization,
@@ -1886,42 +2007,920 @@ pub fn canonicalPlainStoredEventAlloc(
     }
     var output: std.Io.Writer.Allocating = .init(allocator);
     errdefer output.deinit();
-    try output.writer.writeByte('{');
+    writeCanonicalPlainStoredEvent(allocator, &output.writer, materialization, object) catch |err|
+        return switch (err) {
+            error.WriteFailed => error.OutOfMemory,
+            else => err,
+        };
+    return output.toOwnedSlice();
+}
+
+fn writeCanonicalPlainStoredEvent(
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    materialization: *const storage.EventMaterialization,
+    object: std.json.ObjectMap,
+) !void {
+    try writer.writeByte('{');
     for (materialization.field_order, 0..) |key, index| {
         const value = object.get(key) orelse
             return error.EventEnvelopeFieldMissing;
-        if (index != 0) try output.writer.writeByte(',');
-        try definition_core.canonical_json.writeCanonicalString(
-            &output.writer,
-            key,
-        );
-        try output.writer.writeByte(':');
-        if (std.mem.eql(
-            u8,
-            key,
-            materialization.body_input_field,
-        )) {
-            const body = try canonicalPlainStoredBodyAlloc(
-                allocator,
-                materialization,
-                value,
-            );
-            defer allocator.free(body);
-            try output.writer.writeAll(body);
+        if (index != 0) try writer.writeByte(',');
+        try definition_core.canonical_json.writeCanonicalString(writer, key);
+        try writer.writeByte(':');
+        if (std.mem.eql(u8, key, materialization.body_input_field)) {
+            try writeCanonicalPlainStoredBody(allocator, writer, materialization, value);
         } else {
             var path = EventJsonPath{};
             try path.push(key);
-            try writeEventJsonValue(
-                allocator,
-                &output.writer,
-                materialization,
-                value,
-                &path,
-            );
+            try writeEventJsonValue(allocator, writer, materialization, value, &path);
         }
     }
-    try output.writer.writeByte('}');
-    return output.toOwnedSlice();
+    try writer.writeByte('}');
+}
+
+pub const PlainUncheckedReconstruction = struct {
+    reconstructed: std.json.Value,
+    event_object: std.json.ObjectMap,
+    mappings: [129]ReconstructedMapping,
+    mapping_count: usize,
+    reference_bytes: ?[]u8 = null,
+};
+
+pub fn reconstructPlainInputUncheckedLeaky(
+    scratch: std.mem.Allocator,
+    materialization: *const storage.EventMaterialization,
+    event: std.json.Value,
+) !PlainUncheckedReconstruction {
+    return buildPlainReconstructedInputLeaky(scratch, materialization, event);
+}
+
+fn plainLiteralsAreFastSafe(
+    materialization: *const storage.EventMaterialization,
+) bool {
+    for (materialization.request_literals) |literal| {
+        if (!literalIsSafeForPlainFastPath(literal.literal)) return false;
+    }
+    for (materialization.body_fields) |field| switch (field.source) {
+        .literal_mapping => |mapping| {
+            if (!literalIsSafeForPlainFastPath(mapping.request_literal)) return false;
+        },
+        else => {},
+    };
+    return true;
+}
+
+const FastSafeFrame = union(enum) {
+    array: struct { items: []const std.json.Value, index: usize = 0 },
+    object: struct {
+        keys: []const []const u8,
+        values: []const std.json.Value,
+        index: usize = 0,
+    },
+};
+
+fn plainLeafIsFastSafe(value: std.json.Value) bool {
+    return switch (value) {
+        .null, .bool, .integer => true,
+        .string => |text| std.unicode.utf8ValidateSlice(text),
+        .float => |num| std.math.isFinite(num) and @trunc(num) != num and @abs(num) >= 1e-80,
+        .number_string => false,
+        .array, .object => unreachable,
+    };
+}
+
+fn pushFastSafeValue(
+    value: std.json.Value,
+    frames: *[max_event_json_frames]FastSafeFrame,
+    depth: *usize,
+) bool {
+    switch (value) {
+        .array => |arr| {
+            if (depth.* >= frames.len) return false;
+            frames[depth.*] = .{ .array = .{ .items = arr.items } };
+            depth.* += 1;
+            return true;
+        },
+        .object => |obj| {
+            if (depth.* >= frames.len) return false;
+            frames[depth.*] = .{ .object = .{ .keys = obj.keys(), .values = obj.values() } };
+            depth.* += 1;
+            return true;
+        },
+        else => return plainLeafIsFastSafe(value),
+    }
+}
+
+fn plainEventIsFastSafe(root: std.json.Value) bool {
+    var frames: [max_event_json_frames]FastSafeFrame = undefined;
+    var depth: usize = 0;
+    if (!pushFastSafeValue(root, &frames, &depth)) return false;
+    while (depth > 0) {
+        switch (frames[depth - 1]) {
+            .array => |*arr| {
+                if (arr.index == arr.items.len) {
+                    depth -= 1;
+                    continue;
+                }
+                const child = arr.items[arr.index];
+                arr.index += 1;
+                if (!pushFastSafeValue(child, &frames, &depth)) return false;
+            },
+            .object => |*obj| {
+                if (obj.index == obj.keys.len) {
+                    depth -= 1;
+                    continue;
+                }
+                const key = obj.keys[obj.index];
+                const child = obj.values[obj.index];
+                obj.index += 1;
+                if (!std.unicode.utf8ValidateSlice(key)) return false;
+                if (!pushFastSafeValue(child, &frames, &depth)) return false;
+            },
+        }
+    }
+    return true;
+}
+
+fn buildPlainReferenceInputLeaky(
+    scratch: std.mem.Allocator,
+    materialization: *const storage.EventMaterialization,
+    event_object: std.json.ObjectMap,
+) !PlainUncheckedReconstruction {
+    const raw_bytes = try reconstructInputWithLayoutAlloc(
+        scratch,
+        null,
+        null,
+        materialization,
+        event_object,
+        materialization.body_input_field,
+    );
+    const parsed = try fast_json.parseValueLeaky(
+        scratch,
+        raw_bytes,
+        .{ .parse_numbers = false },
+    );
+    return .{
+        .reconstructed = parsed,
+        .event_object = event_object,
+        .mappings = undefined,
+        .mapping_count = 0,
+        .reference_bytes = raw_bytes,
+    };
+}
+
+fn buildPlainReconstructedInputLeaky(
+    scratch: std.mem.Allocator,
+    materialization: *const storage.EventMaterialization,
+    event: std.json.Value,
+) !PlainUncheckedReconstruction {
+    if (materialization.mode != .plain) {
+        return error.EventMaterializationModeMismatch;
+    }
+    const event_object = try definition_core.json.object(event);
+    if (!plainLiteralsAreFastSafe(materialization) or !plainEventIsFastSafe(event)) {
+        return buildPlainReferenceInputLeaky(scratch, materialization, event_object);
+    }
+    const body_value = event_object.get(materialization.body_input_field) orelse
+        return error.EventEnvelopeFieldMissing;
+    const reconstructed_body = try reconstructBodyPhase1Leaky(
+        scratch,
+        materialization,
+        event_object,
+        body_value,
+    );
+    var result: PlainUncheckedReconstruction = .{
+        .reconstructed = .null,
+        .event_object = event_object,
+        .mappings = undefined,
+        .mapping_count = 0,
+    };
+    result.mapping_count = try collectReconstructedMappings(
+        scratch,
+        null,
+        materialization,
+        event_object,
+        reconstructed_body,
+        &result.mappings,
+    );
+    sortReconstructedMappings(result.mappings[0..result.mapping_count]);
+    try validateReconstructedMappings(result.mappings[0..result.mapping_count]);
+    var root_map: std.json.ObjectMap = .empty;
+    try root_map.ensureTotalCapacity(scratch, result.mapping_count);
+    for (result.mappings[0..result.mapping_count]) |mapping| {
+        const entry_value = switch (mapping.value) {
+            .json => |value| blk: {
+                var path = EventJsonPath{};
+                break :blk try normalizeEventJsonValueLeaky(
+                    scratch,
+                    materialization,
+                    value,
+                    &path,
+                );
+            },
+            .literal => |literal| try fast_json.parseValueLeaky(scratch, literal, .{}),
+        };
+        root_map.putAssumeCapacityNoClobber(mapping.key, entry_value);
+    }
+    result.reconstructed = .{ .object = root_map };
+    return result;
+}
+
+pub fn validatePlainDerivationsLeaky(
+    scratch: std.mem.Allocator,
+    state: ?*const ReplayState,
+    materialization: *const storage.EventMaterialization,
+    built: *const PlainUncheckedReconstruction,
+) !?std.json.Value {
+    if (built.reference_bytes) |raw_bytes| {
+        const copy = try scratch.dupe(u8, raw_bytes);
+        const validated = try validateReconstructedInputAlloc(
+            scratch,
+            state,
+            materialization,
+            built.event_object,
+            materialization.body_input_field,
+            copy,
+        );
+        if (!std.mem.eql(u8, validated, raw_bytes)) {
+            return try fast_json.parseValueLeaky(
+                scratch,
+                validated,
+                .{ .parse_numbers = false },
+            );
+        }
+        return null;
+    }
+    validateStoredEventDerivationsValue(
+        scratch,
+        state,
+        materialization,
+        built.event_object,
+        materialization.body_input_field,
+        built.reconstructed,
+    ) catch |err| switch (err) {
+        error.EventDerivedValueMismatch => return try recoverCanonicalPlainInputValue(
+            scratch,
+            state,
+            materialization,
+            built.event_object,
+            built.mappings[0..built.mapping_count],
+            built.reconstructed,
+            err,
+        ),
+        else => return err,
+    };
+    return null;
+}
+
+pub fn reconstructPlainInputValueLeaky(
+    scratch: std.mem.Allocator,
+    state: ?*const ReplayState,
+    materialization: *const storage.EventMaterialization,
+    event: std.json.Value,
+) !std.json.Value {
+    const built = try buildPlainReconstructedInputLeaky(
+        scratch,
+        materialization,
+        event,
+    );
+    if (try validatePlainDerivationsLeaky(scratch, state, materialization, &built)) |recovered| {
+        return recovered;
+    }
+    return built.reconstructed;
+}
+
+fn reconstructBodyPhase1Leaky(
+    scratch: std.mem.Allocator,
+    materialization: *const storage.EventMaterialization,
+    event: std.json.ObjectMap,
+    body: std.json.Value,
+) !std.json.Value {
+    if (materialization.body_fields.len == 0) {
+        return canonicalizePlainValueLeaky(scratch, body);
+    }
+    const object = try definition_core.json.object(body);
+    try validateReconstructedBodyFields(scratch, null, null, materialization, object);
+    const resolved_inputs = try scratch.alloc(?std.json.Value, materialization.body_fields.len);
+    for (materialization.body_fields, 0..) |field, idx| {
+        resolved_inputs[idx] = switch (field.source) {
+            .request_input => |input_name| try eventValueForRequestInput(
+                materialization,
+                event,
+                input_name,
+            ),
+            else => null,
+        };
+    }
+    var out: std.json.ObjectMap = .empty;
+    for (object.keys(), object.values()) |key, val| {
+        if (findEventBodyField(materialization.body_fields, key) == null) {
+            var path = EventJsonPath{};
+            try path.push(key);
+            const normalized = try normalizeEventJsonValueLeaky(
+                scratch,
+                materialization,
+                val,
+                &path,
+            );
+            try out.putNoClobber(scratch, key, normalized);
+        }
+    }
+    for (materialization.body_fields, 0..) |field, idx| {
+        const raw_val = resolved_inputs[idx] orelse continue;
+        var path = EventJsonPath{};
+        try path.push(field.field);
+        const normalized = try normalizeEventJsonValueLeaky(
+            scratch,
+            materialization,
+            raw_val,
+            &path,
+        );
+        resolved_inputs[idx] = try cloneJsonValueLeaky(scratch, normalized);
+    }
+    for (materialization.body_fields, 0..) |field, idx| switch (field.source) {
+        .request_input => {
+            const gop = try out.getOrPut(scratch, field.field);
+            if (gop.found_existing) return error.DuplicateField;
+            gop.value_ptr.* = resolved_inputs[idx].?;
+        },
+        .literal_mapping => |mapping| {
+            const val = try fast_json.parseValueLeaky(scratch, mapping.request_literal, .{});
+            const gop = try out.getOrPut(scratch, field.field);
+            if (gop.found_existing) return error.DuplicateField;
+            gop.value_ptr.* = val;
+        },
+        .generated_sha256, .parameter_sha256, .state_value, .derived => {},
+    };
+    return .{ .object = out };
+}
+
+const max_plain_canonical_frames: usize = 257;
+
+const NormalizeArrayFrame = struct {
+    source: std.json.Array,
+    items: ?[]std.json.Value = null,
+    index: usize = 0,
+};
+
+const NormalizeObjectFrame = struct {
+    source: std.json.ObjectMap,
+    keys: []const []const u8,
+    reordered: bool,
+    values: ?[]std.json.Value = null,
+    index: usize = 0,
+};
+
+const NormalizeFrame = union(enum) {
+    array: NormalizeArrayFrame,
+    object: NormalizeObjectFrame,
+};
+
+const NormalizedResult = struct {
+    value: std.json.Value,
+    changed: bool,
+};
+
+fn canonicalizePlainValueLeaky(
+    scratch: std.mem.Allocator,
+    root: std.json.Value,
+) !std.json.Value {
+    var frames: [max_plain_canonical_frames]NormalizeFrame = undefined;
+    var depth: usize = 0;
+    if (try openCanonicalFrame(scratch, root, &frames, &depth)) |immediate| return immediate;
+    var result: std.json.Value = root;
+    while (depth > 0) {
+        const done = try stepCanonicalFrame(scratch, &frames, &depth);
+        if (done) |finished| {
+            result = finished.value;
+            if (depth > 0) {
+                try deliverCanonicalChild(
+                    scratch,
+                    &frames[depth - 1],
+                    finished.value,
+                    finished.changed,
+                );
+            }
+        }
+    }
+    return result;
+}
+
+fn openCanonicalFrame(
+    scratch: std.mem.Allocator,
+    value: std.json.Value,
+    frames: *[max_plain_canonical_frames]NormalizeFrame,
+    depth: *usize,
+) !?std.json.Value {
+    switch (value) {
+        .array => |arr| {
+            frames[depth.*] = .{ .array = .{ .source = arr } };
+            depth.* += 1;
+            return null;
+        },
+        .object => |obj| {
+            const raw_keys = obj.keys();
+            if (!fast_json.keysAreSorted(raw_keys)) {
+                const sorted = try scratch.dupe([]const u8, raw_keys);
+                sortStrings(sorted);
+                frames[depth.*] = .{ .object = .{
+                    .source = obj,
+                    .keys = sorted,
+                    .reordered = true,
+                } };
+            } else {
+                frames[depth.*] = .{ .object = .{
+                    .source = obj,
+                    .keys = raw_keys,
+                    .reordered = false,
+                } };
+            }
+            depth.* += 1;
+            return null;
+        },
+        else => return value,
+    }
+}
+
+fn stepCanonicalFrame(
+    scratch: std.mem.Allocator,
+    frames: *[max_plain_canonical_frames]NormalizeFrame,
+    depth: *usize,
+) !?NormalizedResult {
+    switch (frames[depth.* - 1]) {
+        .array => |*arr| {
+            if (arr.index < arr.source.items.len) {
+                if (depth.* == max_plain_canonical_frames) return error.JsonNestingExceeded;
+                const child = arr.source.items[arr.index];
+                if (try openCanonicalFrame(scratch, child, frames, depth) != null) {
+                    arr.index += 1;
+                }
+                return null;
+            }
+            const finished = finishNormalizeArray(scratch, arr);
+            depth.* -= 1;
+            return finished;
+        },
+        .object => |*obj| {
+            if (obj.index < obj.keys.len) {
+                if (depth.* == max_plain_canonical_frames) return error.JsonNestingExceeded;
+                const key = obj.keys[obj.index];
+                const child = if (obj.reordered)
+                    obj.source.get(key).?
+                else
+                    obj.source.values()[obj.index];
+                if (try openCanonicalFrame(scratch, child, frames, depth) != null) {
+                    obj.index += 1;
+                }
+                return null;
+            }
+            const finished = try finishNormalizeObject(scratch, obj);
+            depth.* -= 1;
+            return finished;
+        },
+    }
+}
+
+fn deliverCanonicalChild(
+    scratch: std.mem.Allocator,
+    parent: *NormalizeFrame,
+    child_value: std.json.Value,
+    changed: bool,
+) !void {
+    switch (parent.*) {
+        .array => |*arr| {
+            if (changed) {
+                if (arr.items == null) {
+                    arr.items = try scratch.dupe(std.json.Value, arr.source.items);
+                }
+                arr.items.?[arr.index] = child_value;
+            }
+            arr.index += 1;
+        },
+        .object => |*obj| {
+            if (changed) {
+                if (obj.values == null) {
+                    const vals = try scratch.alloc(std.json.Value, obj.keys.len);
+                    for (obj.keys, 0..) |key, idx| {
+                        vals[idx] = if (obj.reordered)
+                            obj.source.get(key).?
+                        else
+                            obj.source.values()[idx];
+                    }
+                    obj.values = vals;
+                }
+                obj.values.?[obj.index] = child_value;
+            }
+            obj.index += 1;
+        },
+    }
+}
+
+fn normalizeEventJsonValueLeaky(
+    scratch: std.mem.Allocator,
+    materialization: *const storage.EventMaterialization,
+    root: std.json.Value,
+    path: *EventJsonPath,
+) !std.json.Value {
+    var frames: [max_event_json_frames]NormalizeFrame = undefined;
+    var depth: usize = 0;
+    var simulated_frames: usize = 1;
+    if (try openEventNormalizeFrame(
+        scratch,
+        materialization,
+        root,
+        path,
+        &frames,
+        &depth,
+    )) |immediate| return immediate;
+    var result: std.json.Value = root;
+    while (depth > 0) {
+        const done = try stepNormalizeFrame(
+            scratch,
+            materialization,
+            path,
+            &frames,
+            &depth,
+            &simulated_frames,
+        );
+        if (done) |finished| {
+            result = finished.value;
+            if (depth > 0) {
+                try deliverNormalizedChild(
+                    scratch,
+                    &frames[depth - 1],
+                    path,
+                    &simulated_frames,
+                    finished.value,
+                    finished.changed,
+                );
+            }
+        }
+    }
+    return result;
+}
+
+fn openEventNormalizeFrame(
+    scratch: std.mem.Allocator,
+    materialization: *const storage.EventMaterialization,
+    value: std.json.Value,
+    path: *const EventJsonPath,
+    frames: *[max_event_json_frames]NormalizeFrame,
+    depth: *usize,
+) !?std.json.Value {
+    switch (value) {
+        .array => |arr| {
+            frames[depth.*] = .{ .array = .{ .source = arr } };
+            depth.* += 1;
+            return null;
+        },
+        .object => |obj| {
+            const ordered = try prepareNormalizedObjectKeys(
+                scratch,
+                materialization,
+                obj,
+                path,
+            );
+            frames[depth.*] = .{ .object = .{
+                .source = obj,
+                .keys = ordered.keys,
+                .reordered = ordered.reordered,
+            } };
+            depth.* += 1;
+            return null;
+        },
+        else => return value,
+    }
+}
+
+const PreparedObjectKeys = struct {
+    keys: []const []const u8,
+    reordered: bool,
+};
+
+fn prepareNormalizedObjectKeys(
+    scratch: std.mem.Allocator,
+    materialization: *const storage.EventMaterialization,
+    object: std.json.ObjectMap,
+    path: *const EventJsonPath,
+) !PreparedObjectKeys {
+    const raw_keys = object.keys();
+    if (findEventObjectOrder(materialization.object_orders, path.slice())) |order| {
+        if (keysMatchDeclaredOrder(raw_keys, order.fields)) {
+            return .{ .keys = raw_keys, .reordered = false };
+        }
+        return .{
+            .keys = try orderedEventObjectKeysAlloc(scratch, object, order),
+            .reordered = true,
+        };
+    }
+    return .{ .keys = raw_keys, .reordered = false };
+}
+
+fn keysMatchDeclaredOrder(
+    keys: []const []const u8,
+    declared: []const []u8,
+) bool {
+    var declared_index: usize = 0;
+    for (keys) |key| {
+        while (declared_index < declared.len and
+            !std.mem.eql(u8, declared[declared_index], key))
+        {
+            declared_index += 1;
+        }
+        if (declared_index == declared.len) return false;
+        declared_index += 1;
+    }
+    return true;
+}
+
+fn stepNormalizeFrame(
+    scratch: std.mem.Allocator,
+    materialization: *const storage.EventMaterialization,
+    path: *EventJsonPath,
+    frames: *[max_event_json_frames]NormalizeFrame,
+    depth: *usize,
+    simulated_frames: *usize,
+) !?NormalizedResult {
+    switch (frames[depth.* - 1]) {
+        .array => |*arr| {
+            if (arr.index < arr.source.items.len) {
+                try ensureEventJsonFrameCapacity(simulated_frames.*, 1);
+                const child = arr.source.items[arr.index];
+                if (try openEventNormalizeFrame(
+                    scratch,
+                    materialization,
+                    child,
+                    path,
+                    frames,
+                    depth,
+                ) != null) {
+                    arr.index += 1;
+                } else {
+                    simulated_frames.* += 1;
+                }
+                return null;
+            }
+            const finished = finishNormalizeArray(scratch, arr);
+            depth.* -= 1;
+            return finished;
+        },
+        .object => |*obj| {
+            if (obj.index < obj.keys.len) {
+                try ensureEventJsonFrameCapacity(simulated_frames.*, 2);
+                const key = obj.keys[obj.index];
+                try path.push(key);
+                const child = if (obj.reordered)
+                    obj.source.get(key).?
+                else
+                    obj.source.values()[obj.index];
+                if (try openEventNormalizeFrame(
+                    scratch,
+                    materialization,
+                    child,
+                    path,
+                    frames,
+                    depth,
+                ) != null) {
+                    path.pop();
+                    obj.index += 1;
+                } else {
+                    simulated_frames.* += 2;
+                }
+                return null;
+            }
+            const finished = try finishNormalizeObject(scratch, obj);
+            depth.* -= 1;
+            return finished;
+        },
+    }
+}
+
+fn finishNormalizeArray(
+    scratch: std.mem.Allocator,
+    arr: *const NormalizeArrayFrame,
+) NormalizedResult {
+    if (arr.items) |items| {
+        return .{
+            .value = .{ .array = std.json.Array.fromOwnedSlice(scratch, items) },
+            .changed = true,
+        };
+    }
+    return .{ .value = .{ .array = arr.source }, .changed = false };
+}
+
+fn finishNormalizeObject(
+    scratch: std.mem.Allocator,
+    obj: *const NormalizeObjectFrame,
+) !NormalizedResult {
+    if (!obj.reordered and obj.values == null) {
+        return .{ .value = .{ .object = obj.source }, .changed = false };
+    }
+    var rebuilt: std.json.ObjectMap = .empty;
+    try rebuilt.ensureTotalCapacity(scratch, obj.keys.len);
+    for (obj.keys, 0..) |key, idx| {
+        const val = if (obj.values) |vals|
+            vals[idx]
+        else if (obj.reordered)
+            obj.source.get(key).?
+        else
+            obj.source.values()[idx];
+        rebuilt.putAssumeCapacityNoClobber(key, val);
+    }
+    return .{ .value = .{ .object = rebuilt }, .changed = true };
+}
+
+fn deliverNormalizedChild(
+    scratch: std.mem.Allocator,
+    parent: *NormalizeFrame,
+    path: *EventJsonPath,
+    simulated_frames: *usize,
+    child_value: std.json.Value,
+    changed: bool,
+) !void {
+    switch (parent.*) {
+        .array => |*arr| {
+            simulated_frames.* -= 1;
+            if (changed) {
+                if (arr.items == null) {
+                    arr.items = try scratch.dupe(std.json.Value, arr.source.items);
+                }
+                arr.items.?[arr.index] = child_value;
+            }
+            arr.index += 1;
+        },
+        .object => |*obj| {
+            simulated_frames.* -= 2;
+            path.pop();
+            if (changed) {
+                if (obj.values == null) {
+                    const vals = try scratch.alloc(std.json.Value, obj.keys.len);
+                    for (obj.keys, 0..) |key, idx| {
+                        vals[idx] = if (obj.reordered)
+                            obj.source.get(key).?
+                        else
+                            obj.source.values()[idx];
+                    }
+                    obj.values = vals;
+                }
+                obj.values.?[obj.index] = child_value;
+            }
+            obj.index += 1;
+        },
+    }
+}
+
+const CloneArrayFrame = struct {
+    source: []const std.json.Value,
+    items: []std.json.Value,
+    index: usize = 0,
+};
+
+const CloneObjectFrame = struct {
+    keys: []const []const u8,
+    values: []const std.json.Value,
+    map: std.json.ObjectMap,
+    index: usize = 0,
+};
+
+const CloneFrame = union(enum) {
+    array: CloneArrayFrame,
+    object: CloneObjectFrame,
+};
+
+fn cloneJsonValueLeaky(
+    scratch: std.mem.Allocator,
+    root: std.json.Value,
+) !std.json.Value {
+    var frames: [max_event_json_frames]CloneFrame = undefined;
+    var depth: usize = 0;
+    if (try openCloneFrame(scratch, root, &frames, &depth)) |immediate| return immediate;
+    var result: std.json.Value = root;
+    while (depth > 0) {
+        const done = try stepCloneFrame(scratch, &frames, &depth);
+        if (done) |finished| {
+            result = finished;
+            if (depth > 0) deliverClonedChild(&frames[depth - 1], finished);
+        }
+    }
+    return result;
+}
+
+fn openCloneFrame(
+    scratch: std.mem.Allocator,
+    value: std.json.Value,
+    frames: *[max_event_json_frames]CloneFrame,
+    depth: *usize,
+) !?std.json.Value {
+    switch (value) {
+        .array => |arr| {
+            if (depth.* >= max_event_json_frames) return error.EventJsonDepthExceeded;
+            const items = try scratch.alloc(std.json.Value, arr.items.len);
+            frames[depth.*] = .{ .array = .{ .source = arr.items, .items = items } };
+            depth.* += 1;
+            return null;
+        },
+        .object => |obj| {
+            if (depth.* >= max_event_json_frames) return error.EventJsonDepthExceeded;
+            var map: std.json.ObjectMap = .empty;
+            try map.ensureTotalCapacity(scratch, obj.count());
+            frames[depth.*] = .{ .object = .{
+                .keys = obj.keys(),
+                .values = obj.values(),
+                .map = map,
+            } };
+            depth.* += 1;
+            return null;
+        },
+        else => return value,
+    }
+}
+
+fn stepCloneFrame(
+    scratch: std.mem.Allocator,
+    frames: *[max_event_json_frames]CloneFrame,
+    depth: *usize,
+) !?std.json.Value {
+    switch (frames[depth.* - 1]) {
+        .array => |*arr| {
+            if (arr.index < arr.source.len) {
+                const child = arr.source[arr.index];
+                if (try openCloneFrame(scratch, child, frames, depth)) |immediate| {
+                    arr.items[arr.index] = immediate;
+                    arr.index += 1;
+                }
+                return null;
+            }
+            const out: std.json.Value = .{
+                .array = std.json.Array.fromOwnedSlice(scratch, arr.items),
+            };
+            depth.* -= 1;
+            return out;
+        },
+        .object => |*obj| {
+            if (obj.index < obj.keys.len) {
+                const child = obj.values[obj.index];
+                if (try openCloneFrame(scratch, child, frames, depth)) |immediate| {
+                    obj.map.putAssumeCapacityNoClobber(obj.keys[obj.index], immediate);
+                    obj.index += 1;
+                }
+                return null;
+            }
+            const out: std.json.Value = .{ .object = obj.map };
+            depth.* -= 1;
+            return out;
+        },
+    }
+}
+
+fn deliverClonedChild(parent: *CloneFrame, child_value: std.json.Value) void {
+    switch (parent.*) {
+        .array => |*arr| {
+            arr.items[arr.index] = child_value;
+            arr.index += 1;
+        },
+        .object => |*obj| {
+            obj.map.putAssumeCapacityNoClobber(obj.keys[obj.index], child_value);
+            obj.index += 1;
+        },
+    }
+}
+
+fn recoverCanonicalPlainInputValue(
+    scratch: std.mem.Allocator,
+    state: ?*const ReplayState,
+    materialization: *const storage.EventMaterialization,
+    event: std.json.ObjectMap,
+    mappings: []const ReconstructedMapping,
+    reconstructed_root: std.json.Value,
+    original_err: anyerror,
+) !std.json.Value {
+    const reconstructed_bytes = try writeReconstructedMappingsAlloc(
+        scratch,
+        materialization,
+        mappings,
+    );
+    var canonical_out: std.Io.Writer.Allocating = .init(scratch);
+    fast_json.writeCanonicalJsonFast(scratch, &canonical_out.writer, reconstructed_root) catch |err|
+        return switch (err) {
+            error.WriteFailed => error.OutOfMemory,
+            else => err,
+        };
+    const canonical = canonical_out.written();
+    if (std.mem.eql(u8, canonical, reconstructed_bytes)) return original_err;
+    if (!try eventLayoutErasesCanonicalOrder(scratch, materialization, event)) {
+        return original_err;
+    }
+    const canonical_value = try fast_json.parseValueLeaky(scratch, canonical, .{});
+    try validateStoredEventDerivationsValue(
+        scratch,
+        state,
+        materialization,
+        event,
+        materialization.body_input_field,
+        canonical_value,
+    );
+    return canonical_value;
 }
 
 pub fn reconstructInputAlloc(
@@ -2076,16 +3075,28 @@ fn validateStoredEventDerivations(
     reconstructed: []const u8,
 ) !void {
     if (materialization.derive.len == 0) return;
-    var parsed = try std.json.parseFromSlice(
-        std.json.Value,
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const parsed = try fast_json.parseValueLeaky(arena.allocator(), reconstructed, .{});
+    return validateStoredEventDerivationsValue(
         allocator,
-        reconstructed,
-        .{
-            .allocate = .alloc_always,
-            .duplicate_field_behavior = .@"error",
-        },
+        state,
+        materialization,
+        event,
+        body_key,
+        parsed,
     );
-    defer parsed.deinit();
+}
+
+fn validateStoredEventDerivationsValue(
+    allocator: std.mem.Allocator,
+    state: ?*const ReplayState,
+    materialization: *const storage.EventMaterialization,
+    event: std.json.ObjectMap,
+    body_key: []const u8,
+    reconstructed_value: std.json.Value,
+) !void {
+    if (materialization.derive.len == 0) return;
     const body_value = event.get(body_key) orelse
         return error.EventEnvelopeFieldMissing;
     const body = switch (body_value) {
@@ -2109,7 +3120,7 @@ fn validateStoredEventDerivations(
             event,
             body,
             item,
-            parsed.value,
+            reconstructed_value,
             outputs[0..initialized],
         );
         initialized += 1;
@@ -3078,7 +4089,8 @@ const EventJsonArrayFrame = struct {
 
 const EventJsonObjectFrame = struct {
     object: std.json.ObjectMap,
-    keys: [][]const u8,
+    keys: []const []const u8,
+    owned_keys: bool = true,
     next_index: usize = 0,
 };
 
@@ -3098,6 +4110,25 @@ fn writeEventJsonValue(
     value: std.json.Value,
     path: *EventJsonPath,
 ) !void {
+    switch (value) {
+        .null => return writer.writeAll("null"),
+        .bool => |flag| return writer.writeAll(if (flag) "true" else "false"),
+        .integer => |number| return writer.print("{d}", .{number}),
+        .float => |number| return definition_core.canonical_json.writeCanonicalFloat(
+            writer,
+            number,
+        ),
+        .number_string => |number| return definition_core.exact_number.writeCanonical(
+            writer,
+            number,
+        ),
+        .string => |text| return writeEventJsonString(
+            writer,
+            text,
+            materialization.escape_non_ascii,
+        ),
+        .array, .object => {},
+    }
     var frame_storage: [max_event_json_frames]EventJsonFrame = undefined;
     const frames = frame_storage[0..];
     var frame_count: usize = 1;
@@ -3168,18 +4199,27 @@ fn advanceEventJsonValue(
             return;
         },
         .object => |object| {
-            const keys = try eventObjectKeysAtPathAlloc(
-                allocator,
-                materialization,
-                object,
-                path,
+            const declared = findEventObjectOrder(
+                materialization.object_orders,
+                path.slice(),
             );
-            errdefer allocator.free(keys);
-            try writer.writeByte('{');
-            frame.* = .{ .object = .{
-                .object = object,
-                .keys = keys,
-            } };
+            if (declared) |order| {
+                const keys = try orderedEventObjectKeysAlloc(allocator, object, order);
+                errdefer allocator.free(keys);
+                try writer.writeByte('{');
+                frame.* = .{ .object = .{
+                    .object = object,
+                    .keys = keys,
+                    .owned_keys = true,
+                } };
+            } else {
+                try writer.writeByte('{');
+                frame.* = .{ .object = .{
+                    .object = object,
+                    .keys = object.keys(),
+                    .owned_keys = false,
+                } };
+            }
             return;
         },
     }
@@ -3216,13 +4256,14 @@ fn advanceEventJsonObject(
     const frame = &frames[frame_count.* - 1].object;
     if (frame.next_index == frame.keys.len) {
         try writer.writeByte('}');
-        allocator.free(frame.keys);
+        if (frame.owned_keys) allocator.free(frame.keys);
         frame_count.* -= 1;
         return;
     }
     if (frame.next_index != 0) try writer.writeByte(',');
     try ensureEventJsonFrameCapacity(frame_count.*, 2);
-    const key = frame.keys[frame.next_index];
+    const idx = frame.next_index;
+    const key = frame.keys[idx];
     try writeEventJsonString(
         writer,
         key,
@@ -3233,7 +4274,10 @@ fn advanceEventJsonObject(
     frame.next_index += 1;
     frames[frame_count.*] = .pop_path;
     frames[frame_count.* + 1] = .{
-        .value = frame.object.get(key).?,
+        .value = if (frame.owned_keys)
+            frame.object.get(key).?
+        else
+            frame.object.values()[idx],
     };
     frame_count.* += 2;
 }
@@ -3257,42 +4301,29 @@ fn deinitEventJsonFrames(
     frames: []EventJsonFrame,
 ) void {
     for (frames) |frame| switch (frame) {
-        .object => |object| allocator.free(object.keys),
+        .object => |object| if (object.owned_keys) allocator.free(object.keys),
         else => {},
     };
 }
 
-fn eventObjectKeysAtPathAlloc(
+fn orderedEventObjectKeysAlloc(
     allocator: std.mem.Allocator,
-    materialization: *const storage.EventMaterialization,
     object: std.json.ObjectMap,
-    path: *const EventJsonPath,
+    order: *const storage.EventObjectOrder,
 ) ![][]const u8 {
-    const declared = findEventObjectOrder(
-        materialization.object_orders,
-        path.slice(),
-    );
     const keys = try allocator.alloc([]const u8, object.count());
     errdefer allocator.free(keys);
+    var iterator = object.iterator();
+    while (iterator.next()) |entry| {
+        if (!containsDeclaredName(
+            order.fields,
+            entry.key_ptr.*,
+        )) return error.EventObjectFieldCoverageMismatch;
+    }
     var key_count: usize = 0;
-    if (declared) |order| {
-        var iterator = object.iterator();
-        while (iterator.next()) |entry| {
-            if (!containsDeclaredName(
-                order.fields,
-                entry.key_ptr.*,
-            )) return error.EventObjectFieldCoverageMismatch;
-        }
-        for (order.fields) |field| {
-            if (object.get(field) != null) {
-                keys[key_count] = field;
-                key_count += 1;
-            }
-        }
-    } else {
-        var iterator = object.iterator();
-        while (iterator.next()) |entry| {
-            keys[key_count] = entry.key_ptr.*;
+    for (order.fields) |field| {
+        if (object.get(field) != null) {
+            keys[key_count] = field;
             key_count += 1;
         }
     }
@@ -3327,65 +4358,7 @@ fn writeEventJsonString(
     text: []const u8,
     escape_non_ascii: bool,
 ) !void {
-    if (!escape_non_ascii) {
-        return definition_core.canonical_json.writeCanonicalString(
-            writer,
-            text,
-        );
-    }
-    try writer.writeByte('"');
-    var index: usize = 0;
-    while (index < text.len) {
-        const byte = text[index];
-        if (byte < 0x80) {
-            switch (byte) {
-                '"' => try writer.writeAll("\\\""),
-                '\\' => try writer.writeAll("\\\\"),
-                '\x08' => try writer.writeAll("\\b"),
-                '\x0c' => try writer.writeAll("\\f"),
-                '\n' => try writer.writeAll("\\n"),
-                '\r' => try writer.writeAll("\\r"),
-                '\t' => try writer.writeAll("\\t"),
-                else => if (byte < 0x20)
-                    try writer.print("\\u00{X:0>2}", .{byte})
-                else
-                    try writer.writeByte(byte),
-            }
-            index += 1;
-            continue;
-        }
-        const sequence_len = std.unicode.utf8ByteSequenceLength(byte) catch {
-            try writer.print("\\u00{X:0>2}", .{byte});
-            index += 1;
-            continue;
-        };
-        if (index + sequence_len > text.len) {
-            try writer.print("\\u00{X:0>2}", .{byte});
-            index += 1;
-            continue;
-        }
-        const codepoint = std.unicode.utf8Decode(
-            text[index .. index + sequence_len],
-        ) catch {
-            try writer.print("\\u00{X:0>2}", .{byte});
-            index += 1;
-            continue;
-        };
-        index += sequence_len;
-        if (codepoint <= 0xFFFF) {
-            try writer.print("\\u{X:0>4}", .{codepoint});
-            continue;
-        }
-        const scalar = codepoint - 0x1_0000;
-        const high: u32 = 0xD800 + @as(u32, @intCast(scalar >> 10));
-        const low: u32 = 0xDC00 +
-            @as(u32, @intCast(scalar & 0x3FF));
-        try writer.print(
-            "\\u{X:0>4}\\u{X:0>4}",
-            .{ high, low },
-        );
-    }
-    try writer.writeByte('"');
+    return fast_json.writeEventJsonStringSimd(writer, text, escape_non_ascii);
 }
 
 fn materializedBodyAlloc(
@@ -3664,16 +4637,14 @@ fn materializedBodyInDeclaredOrderAlloc(
     return output.toOwnedSlice();
 }
 
-fn canonicalPlainStoredBodyAlloc(
+fn writeCanonicalPlainStoredBody(
     allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
     materialization: *const storage.EventMaterialization,
     body: std.json.Value,
-) ![]u8 {
+) !void {
     if (materialization.body_order.len == 0) {
-        return definition_core.canonical_json.canonicalJsonAlloc(
-            allocator,
-            body,
-        );
+        return fast_json.writeCanonicalJsonFast(allocator, writer, body);
     }
     const object = try definition_core.json.object(body);
     var iterator = object.iterator();
@@ -3683,31 +4654,19 @@ fn canonicalPlainStoredBodyAlloc(
             entry.key_ptr.*,
         )) return error.EventBodyFieldCoverageMismatch;
     }
-    var output: std.Io.Writer.Allocating = .init(allocator);
-    errdefer output.deinit();
-    try output.writer.writeByte('{');
+    try writer.writeByte('{');
     var written: usize = 0;
     for (materialization.body_order) |key| {
         const value = object.get(key) orelse continue;
-        if (written != 0) try output.writer.writeByte(',');
-        try definition_core.canonical_json.writeCanonicalString(
-            &output.writer,
-            key,
-        );
-        try output.writer.writeByte(':');
+        if (written != 0) try writer.writeByte(',');
+        try definition_core.canonical_json.writeCanonicalString(writer, key);
+        try writer.writeByte(':');
         var path = EventJsonPath{};
         try path.push(key);
-        try writeEventJsonValue(
-            allocator,
-            &output.writer,
-            materialization,
-            value,
-            &path,
-        );
+        try writeEventJsonValue(allocator, writer, materialization, value, &path);
         written += 1;
     }
-    try output.writer.writeByte('}');
-    return output.toOwnedSlice();
+    try writer.writeByte('}');
 }
 
 fn containsDeclaredName(
