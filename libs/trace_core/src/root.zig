@@ -5633,6 +5633,41 @@ test "missing null and invalid process exit statuses remain unknown" {
     }
 }
 
+test "full parses serialize records nested past the std.json depth limit" {
+    const depth = 300;
+    const nest: [depth]u8 = @splat('[');
+    const deep = nest ++ "1" ++ @as([depth]u8, @splat(']'));
+    const step = "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"," ++
+        "\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"view_file\"," ++
+        "\"args\":{\"x\":" ++ deep ++ "}}]";
+    const antigravity = "brain/10000000-0000-4000-8000-000000000001/.system_generated/logs/" ++
+        "transcript_full.jsonl";
+    const claude = "{\"type\":\"assistant\",\"uuid\":\"a\",\"parentUuid\":null," ++
+        "\"sessionId\":\"10000000-0000-4000-8000-000000000001\",\"version\":\"2.1.0\"," ++
+        "\"cwd\":\"/r\",\"timestamp\":\"2026-12-01T10:00:00Z\",\"isSidechain\":false," ++
+        "\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\"," ++
+        "\"model\":\"claude-x\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t\"," ++
+        "\"name\":\"Bash\",\"input\":{\"x\":" ++ deep ++ "}}],\"stop_reason\":\"tool_use\"}}\n";
+    const cases = [_]struct { path: []const u8, line: []const u8 }{
+        .{ .path = antigravity, .line = step ++ "}\n" },
+        .{ .path = antigravity, .line = step ++ ",\"thinking\":\"t\"}\n" },
+        .{ .path = "10000000-0000-4000-8000-000000000001.jsonl", .line = claude },
+    };
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (cases) |case| {
+        const options = TraceParseOptions{ .sidecar_dir = tmp.dir };
+        const io = std.testing.io;
+        var trace = try parseSessionTraceBytes(io, allocator, case.path, case.line, 0, options);
+        defer trace.deinit(allocator);
+        const arguments = trace.tools.items[0].arguments_json.?;
+        try std.testing.expectEqualStrings("{\"x\":" ++ deep ++ "}", arguments);
+        const payload = trace.occurrences.items[0].payload_json.?;
+        try std.testing.expect(std.mem.indexOf(u8, payload, arguments) != null);
+    }
+}
+
 test "nested output ownership survives every allocation failure" {
     try @import("test_support").checkAllAllocationFailures(
         std.testing.allocator,

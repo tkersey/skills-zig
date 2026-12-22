@@ -578,7 +578,7 @@ pub const Extractor = struct {
         };
         const input = block.get("input") orelse return result;
         if (!self.summary) {
-            result.input_json = try std.json.Stringify.valueAlloc(self.arena, input, .{});
+            result.input_json = try fast_json.stringifyValueAlloc(self.arena, input);
         }
         const object = valueObject(input) orelse return result;
         if (!self.summary) {
@@ -670,7 +670,7 @@ pub fn payloadJsonAlloc(
         if (root.get(field)) |value| try projected.put(arena, field, value);
     }
     if (kind.isConversation()) try projectConversation(arena, root, &projected);
-    return try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = projected }, .{});
+    return try fast_json.stringifyValueAlloc(allocator, .{ .object = projected });
 }
 
 const conversation_payload_fields = [_][]const u8{
