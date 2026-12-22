@@ -1708,10 +1708,11 @@ const MaterializedGraphStep = struct {
         self: *MaterializedGraphStep,
         first: usize,
         offered: usize,
+        allowance: usize,
     ) !seq.parallel.Window {
         const paths = self.paths[first..][0..offered];
         const budget = self.remaining();
-        return TranscriptWindow.plan(self.graph.io, self.graph.dir, paths, budget);
+        return TranscriptWindow.plan(self.graph.io, self.graph.dir, paths, budget, allowance);
     }
 
     pub fn speculate(
@@ -1813,7 +1814,7 @@ fn readMaterializedGraph(
         .digest_set = digest_set,
         .selection = selection,
     };
-    try seq.parallel.ordered(graph.io, graph.allocator, paths.len, TranscriptWindow.max, &step);
+    try seq.parallel.ordered(graph.io, graph.allocator, paths.len, .exhaustive, &step);
 }
 
 fn slotExceedsBudget(
@@ -2157,7 +2158,12 @@ const DiscoveryStep = struct {
     args: *const ObserveArgs,
     result: *DiscoveredSessions,
 
-    pub fn window(_: *DiscoveryStep, _: usize, offered: usize) !seq.parallel.Window {
+    pub fn window(
+        _: *DiscoveryStep,
+        _: usize,
+        offered: usize,
+        _: usize,
+    ) !seq.parallel.Window {
         return .{ .items = offered };
     }
 
@@ -2267,7 +2273,7 @@ const DiscoveredSessions = struct {
             .args = args,
             .result = &result,
         };
-        try seq.parallel.ordered(io, allocator, step.paths.len, DiscoveryStep.window_max, &step);
+        try seq.parallel.ordered(io, allocator, step.paths.len, .exhaustive, &step);
         return result;
     }
 
@@ -2708,6 +2714,7 @@ const StreamingGraphState = struct {
 
 const StreamingStep = struct {
     pub const window_max: usize = 32;
+    const plain_window_min: usize = 3;
     pub const Result = seq.trace_adapter.SelectedParse;
 
     allocator: std.mem.Allocator,
@@ -2722,13 +2729,21 @@ const StreamingStep = struct {
         return self.state.reservations.readLimit(&self.state.metrics, task.reserved_bytes);
     }
 
-    pub fn window(self: *StreamingStep, first: usize, offered: usize) !seq.parallel.Window {
+    pub fn window(
+        self: *StreamingStep,
+        first: usize,
+        offered: usize,
+        allowance: usize,
+    ) !seq.parallel.Window {
         const reservations = &self.state.reservations;
         const budget = if (self.has_compressed)
             reservations.bound - self.state.metrics.corpus_bytes
         else
             std.math.maxInt(usize);
-        var transcripts = TranscriptWindow.begin(budget);
+        var transcripts = TranscriptWindow{
+            .bound = @min(budget, allowance),
+            .count_min = if (self.has_compressed) 0 else plain_window_min,
+        };
         for (self.tasks[first..][0..offered], first..) |*task, index| {
             const limit = self.readLimit(index);
             if (!try transcripts.admit(task.io, task.dir, task.path, limit)) break;
@@ -2779,8 +2794,7 @@ fn runStreamingParseTasks(
             if (task.compressed) break true;
         } else false,
     };
-    const window_first = StreamingStep.window_max;
-    try seq.parallel.ordered(tasks[0].io, allocator, tasks.len, window_first, &step);
+    try seq.parallel.ordered(tasks[0].io, allocator, tasks.len, .exhaustive, &step);
 }
 
 const SeedColumns = struct {
@@ -3150,10 +3164,10 @@ fn executePhysicalObservation(
         .digest_set = &digest_set,
         .metrics = &metrics,
         .admission = &admission,
-        .can_stop = programCanStopEarly(program) and args.selectors.session_id == null,
+        .can_stop = program.canStopEarly() and args.selectors.session_id == null,
     };
-    const window_first = if (step.can_stop) 8 else PhysicalStep.window_max;
-    try seq.parallel.ordered(io, allocator, paths.items.len, window_first, &step);
+    const extent: seq.parallel.Extent = if (step.can_stop) .stoppable else .exhaustive;
+    try seq.parallel.ordered(io, allocator, paths.items.len, extent, &step);
     if (args.selectors.session_id != null) {
         if (metrics.sessions == 0) return error.SessionNotFound;
         if (metrics.sessions != 1) return error.AmbiguousSessionTarget;
@@ -3184,10 +3198,16 @@ const PhysicalStep = struct {
         return self.bounds.max_input_bytes -| self.metrics.corpus_bytes;
     }
 
-    pub fn window(self: *PhysicalStep, first: usize, offered: usize) !seq.parallel.Window {
+    pub fn window(
+        self: *PhysicalStep,
+        first: usize,
+        offered: usize,
+        allowance: usize,
+    ) !seq.parallel.Window {
         const paths = self.paths[first..][0..offered];
         const run = if (self.can_stop) antigravityFreeRun(paths) else paths.len;
-        return TranscriptWindow.plan(self.io, self.dir, paths[0..run], self.remaining());
+        const budget = self.remaining();
+        return TranscriptWindow.plan(self.io, self.dir, paths[0..run], budget, allowance);
     }
 
     pub fn speculate(
@@ -3506,17 +3526,6 @@ fn antigravityFreeRun(paths: []const []const u8) usize {
         if (PathIdentity.read(path).canonical_layout) return index;
     }
     return paths.len;
-}
-
-fn programCanStopEarly(program: *const seq.execution.Program) bool {
-    for (program.operations) |op| {
-        switch (op) {
-            .limit => return true,
-            .sort, .top_k, .aggregate => return false,
-            else => {},
-        }
-    }
-    return false;
 }
 
 fn foldPhysicalTrace(
@@ -4952,47 +4961,61 @@ test "discovery seed preserves lineage conflicts and leaves token coverage unkno
     try std.testing.expect(values.items[3] == .null);
 }
 
+fn streamingPlainTask(dir: std.Io.Dir, path: []const u8) StreamingParseTask {
+    return .{
+        .io = std.testing.io,
+        .dir = dir,
+        .path = path,
+        .relation = .sessions,
+        .options = .{ .max_input_bytes = 4096, .as_of_ns = 0 },
+        .reserved_bytes = 4096,
+        .repo = null,
+    };
+}
+
 test "failed first parse joins and releases prefetched successful results" {
-    const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "rollout.jsonl",
-        .data =
+    const record =
         \\{"type":"session_meta","payload":{"id":"session-prefetch"}}
-        ,
-    });
-    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "rollout.jsonl", allocator);
-    defer allocator.free(path);
-    const missing = try allocator.print("{s}.missing", .{path});
-    defer allocator.free(missing);
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.jsonl", .data = record });
+    const padding: [8192]u8 = @splat(' ');
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.jsonl", .data = &padding });
     var tasks = [_]StreamingParseTask{
-        .{
-            .io = std.testing.io,
-            .dir = std.Io.Dir.cwd(),
-            .path = missing,
-            .relation = .sessions,
-            .options = .{ .max_input_bytes = 4096, .as_of_ns = 0 },
-            .reserved_bytes = 4096,
-            .repo = null,
-        },
-        .{
-            .io = std.testing.io,
-            .dir = std.Io.Dir.cwd(),
-            .path = path,
-            .relation = .sessions,
-            .options = .{ .max_input_bytes = 4096, .as_of_ns = 0 },
-            .reserved_bytes = 4096,
-            .repo = null,
-        },
+        streamingPlainTask(tmp.dir, "a.jsonl"),
+        streamingPlainTask(tmp.dir, "b.jsonl"),
     };
-    // The first task must fail before the partition consumer is accessed.
     var state: StreamingGraphState = undefined;
     var reducer: seq.relation_graph.StreamingLineageReducer = undefined;
     try std.testing.expectError(
-        error.FileNotFound,
-        runStreamingParseTasks(allocator, &state, &tasks, &reducer),
+        error.ObservationInputByteBoundExceeded,
+        runStreamingParseTasks(std.testing.allocator, &state, &tasks, &reducer),
     );
+}
+
+test "plain streaming keeps three parses in flight whatever their size" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const names = [_][]const u8{ "a.jsonl", "b.jsonl", "c.jsonl", "d.jsonl" };
+    var tasks: [names.len]StreamingParseTask = undefined;
+    for (names, &tasks) |name, *task| {
+        const file = try tmp.dir.createFile(std.testing.io, name, .{});
+        defer file.close(std.testing.io);
+        try file.setLength(std.testing.io, 1 << 30);
+        task.* = streamingPlainTask(tmp.dir, name);
+    }
+    var state: StreamingGraphState = undefined;
+    var reducer: seq.relation_graph.StreamingLineageReducer = undefined;
+    var step = StreamingStep{
+        .allocator = std.testing.allocator,
+        .state = &state,
+        .tasks = &tasks,
+        .reducer = &reducer,
+        .has_compressed = false,
+    };
+    const window = try step.window(0, names.len, 512 << 20);
+    try std.testing.expectEqual(3, window.transcripts.count);
 }
 
 test "streaming reservations let growth borrow only unreserved budget" {
@@ -8404,41 +8427,28 @@ fn writeLimitAntigravityFixture(
     dir: std.Io.Dir,
     allocator: std.mem.Allocator,
 ) !void {
-    const id1 = "92000000-0000-4000-8000-000000000001";
-    const id2 = "92000000-0000-4000-8000-000000000002";
-    const rec =
-        "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
-        "\"status\":\"DONE\",\"created_at\":\"2026-12-19T10:00:00Z\",\"content\":\"hi\"}\n";
-    try dir.createDirPath(io, "apps/a/brain/" ++ id1 ++ "/.system_generated/logs");
-    try dir.createDirPath(io, "apps/b/brain/" ++ id2 ++ "/.system_generated/logs");
-    try dir.writeFile(io, .{
-        .sub_path = "apps/a/brain/" ++ id1 ++ "/.system_generated/logs/transcript_full.jsonl",
-        .data = rec,
-    });
-    try dir.writeFile(io, .{
-        .sub_path = "apps/b/brain/" ++ id2 ++ "/.system_generated/logs/transcript_full.jsonl",
-        .data = rec,
-    });
-    try seq.trace_core.sqlite_readonly.writeTestSummaryDb(
-        io,
-        dir,
-        allocator,
-        "apps/a/conversation_summaries.db",
-        id1,
-        "[]",
-        "t1",
-        "p1",
-    );
-    try seq.trace_core.sqlite_readonly.writeTestSummaryDb(
-        io,
-        dir,
-        allocator,
-        "apps/b/conversation_summaries.db",
-        id2,
-        "[]",
-        "t2",
-        "p2",
-    );
+    inline for (.{ "a", "b", "c" }, .{ 4096, 2, 2 }) |app, content_bytes| {
+        const id = "92000000-0000-4000-8000-00000000000" ++ app;
+        const content: [content_bytes]u8 = @splat('x');
+        const logs = "apps/" ++ app ++ "/brain/" ++ id ++ "/.system_generated/logs";
+        try dir.createDirPath(io, logs);
+        try dir.writeFile(io, .{
+            .sub_path = logs ++ "/transcript_full.jsonl",
+            .data = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"," ++
+                "\"status\":\"DONE\",\"created_at\":\"2026-12-19T10:00:00Z\",\"content\":\"" ++
+                content ++ "\"}\n",
+        });
+        try seq.trace_core.sqlite_readonly.writeTestSummaryDb(
+            io,
+            dir,
+            allocator,
+            "apps/" ++ app ++ "/conversation_summaries.db",
+            id,
+            "[]",
+            "t" ++ app,
+            "p" ++ app,
+        );
+    }
     const def_json =
         "{\"schema\":\"seq-observation-definition/v1\",\"id\":\"example/limit-agy\"," ++
         "\"requires\":{\"abi\":\"seq-observation-abi/v1\"," ++
@@ -8446,7 +8456,7 @@ fn writeLimitAntigravityFixture(
         "\"parameters\":{},\"selectors\":[\"root\"],\"inputs\":[]," ++
         "\"relations\":[{\"name\":\"sessions\",\"fields\":[\"session_id\"]}]," ++
         "\"pipeline\":[{\"op\":\"scan\",\"relation\":\"sessions\",\"as\":\"s\"}," ++
-        "{\"op\":\"limit\",\"input\":\"s\",\"as\":\"l\",\"limit\":1}," ++
+        "{\"op\":\"limit\",\"input\":\"s\",\"as\":\"l\",\"limit\":2}," ++
         "{\"op\":\"project\",\"input\":\"l\",\"as\":\"rows\",\"fields\":[\"session_id\"]}]," ++
         "\"projections\":{\"rows\":{\"relation\":\"rows\",\"schema\":\"example/limit/v1\"," ++
         "\"fields\":[\"session_id\"],\"renderers\":[\"json\"]}}," ++

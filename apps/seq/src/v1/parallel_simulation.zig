@@ -427,15 +427,22 @@ const ModelStep = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     behaviors: []const Behavior,
+    width: usize,
     live: *std.atomic.Value(usize),
     committed: std.ArrayList(usize) = .empty,
     direct_calls: usize = 0,
 
-    pub fn window(self: *ModelStep, first: usize, offered: usize) !parallel.Window {
-        for (self.behaviors[first..][0..offered], 0..) |behavior, index| {
+    pub fn window(
+        self: *ModelStep,
+        first: usize,
+        offered: usize,
+        _: usize,
+    ) !parallel.Window {
+        const width = @min(offered, self.width);
+        for (self.behaviors[first..][0..width], 0..) |behavior, index| {
             if (behavior == .barrier) return .{ .items = index };
         }
-        return .{ .items = offered };
+        return .{ .items = width };
     }
 
     pub fn speculate(
@@ -522,10 +529,11 @@ fn runModelSeed(seed: u64) !u64 {
         .io = io,
         .allocator = allocator,
         .behaviors = behaviors[0..count],
+        .width = rng.intRangeAtMost(usize, 1, ModelStep.window_max),
         .live = &live,
     };
     defer step.committed.deinit(allocator);
-    const outcome = ModelStep.parallel.ordered(io, allocator, count, 2, &step);
+    const outcome = ModelStep.parallel.ordered(io, allocator, count, .stoppable, &step);
     if (simulation.coordinator_canceled) try std.testing.expectError(error.Canceled, outcome);
     if (outcome) |_| {
         try std.testing.expectEqual(null, failure);
@@ -592,7 +600,7 @@ const native = @import("native.zig");
 
 const native_cases = [_]struct { native.Command, []const []const u8 }{
     .{ .sessions, &.{ "--root", "corpus", "--limit", "100" } },
-    .{ .sessions, &.{ "--root", "corpus", "--limit", "3" } },
+    .{ .sessions, &.{ "--root", "corpus", "--limit", "12" } },
     .{ .turns, &.{ "--root", "corpus", "--limit", "100" } },
     .{ .turns, &.{ "--root", "corpus", "--since", "2026-07-26T00:00:00Z", "--limit", "7" } },
     .{ .find_session, &.{ "--root", "corpus", "--prompt", "needle", "--limit", "100" } },
@@ -709,4 +717,134 @@ test "scarce descriptors never change what a parallel pipeline reports" {
             try std.testing.expectEqualStrings(expected.output.written(), actual.output.written());
         }
     }
+}
+
+const NestingStep = struct {
+    const parallel = @import("parallel.zig");
+    pub const window_max: usize = 4;
+    pub const Result = usize;
+
+    io: std.Io,
+    nested_workers: usize = 0,
+
+    pub fn window(_: *NestingStep, _: usize, offered: usize, _: usize) !parallel.Window {
+        return .{ .items = offered };
+    }
+
+    pub fn speculate(
+        self: *const NestingStep,
+        _: std.mem.Allocator,
+        _: usize,
+        _: usize,
+    ) !usize {
+        var slots: [4]parallel.Slot(u8) = @splat(.abstained);
+        return parallel.speculate(u8, self.io, &slots, {}, inner);
+    }
+
+    fn inner(_: void, _: usize) anyerror!u8 {
+        return 0;
+    }
+
+    pub fn discard(_: std.mem.Allocator, _: *usize) void {}
+
+    pub fn adopt(self: *NestingStep, _: usize, workers: *usize) !parallel.Adoption {
+        self.nested_workers += workers.*;
+        return .next;
+    }
+
+    pub fn direct(self: *NestingStep, index: usize) !parallel.Feed {
+        self.nested_workers += try self.speculate(std.testing.allocator, index, 0);
+        return .next;
+    }
+};
+
+test "a fan-out never starts inside another fan-out" {
+    var step = NestingStep{ .io = std.testing.io };
+    const allocator = std.testing.allocator;
+    try NestingStep.parallel.ordered(std.testing.io, allocator, 16, .exhaustive, &step);
+    try std.testing.expectEqual(0, step.nested_workers);
+    try std.testing.expect(try step.speculate(allocator, 0, 0) != 0);
+}
+
+const EarlyStopStep = struct {
+    const parallel = @import("parallel.zig");
+    const files_max = 48;
+    pub const window_max = parallel.TranscriptWindow.max;
+    pub const Result = usize;
+
+    dir: std.Io.Dir,
+    paths: []const []const u8,
+    sizes: []const usize,
+    stop_at: usize,
+    speculated: *std.atomic.Value(usize),
+    adopted: usize = 0,
+    needed: usize = 0,
+
+    pub fn window(
+        self: *EarlyStopStep,
+        first: usize,
+        offered: usize,
+        allowance: usize,
+    ) !parallel.Window {
+        const paths = self.paths[first..][0..offered];
+        const budget = std.math.maxInt(usize);
+        return parallel.TranscriptWindow.plan(std.testing.io, self.dir, paths, budget, allowance);
+    }
+
+    pub fn speculate(
+        self: *const EarlyStopStep,
+        _: std.mem.Allocator,
+        index: usize,
+        _: usize,
+    ) !usize {
+        _ = self.speculated.fetchAdd(self.sizes[index], .monotonic);
+        return index;
+    }
+
+    pub fn discard(_: std.mem.Allocator, _: *usize) void {}
+
+    pub fn adopt(self: *EarlyStopStep, index: usize, _: *usize) !parallel.Adoption {
+        self.adopted += self.sizes[index];
+        return if (try self.direct(index) == .stop) .stop else .next;
+    }
+
+    pub fn direct(self: *EarlyStopStep, index: usize) !parallel.Feed {
+        self.needed += self.sizes[index];
+        return if (index == self.stop_at) .stop else .next;
+    }
+};
+
+test "a stopped scan speculates no more bytes than it needed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var prng = std.Random.DefaultPrng.init(171);
+    const rng = prng.random();
+    var names: [EarlyStopStep.files_max][8]u8 = undefined;
+    var paths: [names.len][]const u8 = undefined;
+    var sizes: [names.len]usize = undefined;
+    for (&names, &paths, &sizes, 0..) |*name, *path, *size, index| {
+        path.* = try std.fmt.bufPrint(name, "{d:0>2}.jsonl", .{index});
+        size.* = @as(usize, 1) << rng.uintAtMost(u5, 24);
+        const file = try tmp.dir.createFile(std.testing.io, path.*, .{});
+        defer file.close(std.testing.io);
+        try file.setLength(std.testing.io, size.*);
+    }
+    var speculated_total: usize = 0;
+    for (0..names.len) |stop_at| {
+        var speculated: std.atomic.Value(usize) = .init(0);
+        var step = EarlyStopStep{
+            .dir = tmp.dir,
+            .paths = &paths,
+            .sizes = &sizes,
+            .stop_at = stop_at,
+            .speculated = &speculated,
+        };
+        const allocator = std.testing.allocator;
+        const count = names.len;
+        try EarlyStopStep.parallel.ordered(std.testing.io, allocator, count, .stoppable, &step);
+        const wasted = speculated.load(.monotonic) - step.adopted;
+        try std.testing.expect(wasted <= step.needed);
+        speculated_total += speculated.load(.monotonic);
+    }
+    try std.testing.expect(speculated_total != 0);
 }

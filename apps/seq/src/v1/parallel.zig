@@ -8,6 +8,7 @@ pub const workers_max: usize = 8;
 pub const worker_descriptors_max: usize = 16;
 
 pub const Feed = enum { next, stop };
+pub const Extent = enum { exhaustive, stoppable };
 pub const Adoption = enum { next, stop, replay };
 
 pub fn canParallelize(io: std.Io, allocator: std.mem.Allocator, count: usize) bool {
@@ -68,6 +69,8 @@ fn failedSlot(comptime Result: type, err: anyerror) Slot(Result) {
     };
 }
 
+var fan_out_active = std.atomic.Value(bool).init(false);
+
 pub fn speculate(
     comptime Result: type,
     io: std.Io,
@@ -93,6 +96,8 @@ pub fn speculate(
             }
         }
     };
+    if (fan_out_active.swap(true, .acquire)) return 0;
+    defer fan_out_active.store(false, .release);
     var shared = Shared{ .slots = slots, .context = context };
     var group: std.Io.Group = .init;
     var started: usize = 0;
@@ -108,32 +113,42 @@ pub fn ordered(
     io: std.Io,
     allocator: std.mem.Allocator,
     count: usize,
-    window_first: usize,
+    extent: Extent,
     step: anytype,
 ) !void {
     const Step = @typeInfo(@TypeOf(step)).pointer.child;
-    var window_cap = @min(window_first, Step.window_max);
+    var needed_bytes: usize = 0;
     var speculating = canParallelize(io, allocator, count);
     var index: usize = 0;
     while (index < count) {
-        const offered = @min(count - index, window_cap);
+        const offered = @min(count - index, Step.window_max);
+        const allowance = switch (extent) {
+            .exhaustive => window_bytes_max,
+            .stoppable => @min(needed_bytes, window_bytes_max),
+        };
         const window: Window = if (speculating)
-            try step.window(index, offered)
+            try step.window(index, offered, allowance)
         else
             .{ .items = 0 };
         const width = window.count();
         std.debug.assert(width <= offered);
+        needed_bytes +|= window.bytes();
         if (width < 2) {
-            if (try step.direct(index) == .stop) return;
+            if (try step.direct(index) == .stop) {
+                std.debug.assert(extent == .stoppable);
+                return;
+            }
             index += 1;
             continue;
         }
         const progress = try runWindow(Step, io, allocator, index, &window, step);
         std.debug.assert(progress.consumed > 0);
-        if (progress.stopped) return;
+        if (progress.stopped) {
+            std.debug.assert(extent == .stoppable);
+            return;
+        }
         index += progress.consumed;
         speculating = progress.workers != 0;
-        window_cap = @min(Step.window_max, window_cap *| 2);
     }
 }
 
@@ -221,6 +236,16 @@ pub const Window = union(enum) {
         };
     }
 
+    fn bytes(self: *const Window) usize {
+        return switch (self.*) {
+            .items => 0,
+            .transcripts => |*transcripts| if (transcripts.count < 2)
+                transcripts.first_bytes
+            else
+                transcripts.reserved_bytes,
+        };
+    }
+
     fn limit(self: *const Window, offset: usize) usize {
         return switch (self.*) {
             .items => std.math.maxInt(usize),
@@ -233,20 +258,20 @@ pub const TranscriptWindow = struct {
     pub const max: usize = 64;
 
     count: usize = 0,
-    unreserved: usize,
+    count_min: usize = 0,
+    bound: usize,
+    first_bytes: usize = 0,
+    reserved_bytes: usize = 0,
     limits: [max]usize = undefined,
-
-    pub fn begin(budget: usize) TranscriptWindow {
-        return .{ .unreserved = @min(budget, window_bytes_max) };
-    }
 
     pub fn plan(
         io: std.Io,
         dir: std.Io.Dir,
         paths: []const []const u8,
         budget: usize,
+        allowance: usize,
     ) !Window {
-        var self = begin(budget);
+        var self = TranscriptWindow{ .bound = @min(budget, allowance) };
         for (paths) |path| if (!try self.admit(io, dir, path, budget)) break;
         return .{ .transcripts = self };
     }
@@ -267,8 +292,10 @@ pub const TranscriptWindow = struct {
             @max(decoded_estimate_min, size *| decoded_estimate_ratio)
         else
             size;
-        if (reserved > self.unreserved) return false;
-        self.unreserved -= reserved;
+        if (self.count == 0) self.first_bytes = reserved;
+        const fits = reserved <= self.bound -| self.reserved_bytes;
+        if (!fits and self.count >= self.count_min) return false;
+        self.reserved_bytes +|= reserved;
         self.limits[self.count] = if (compressed) reserved else plain_limit;
         self.count += 1;
         return true;

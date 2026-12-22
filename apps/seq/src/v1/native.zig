@@ -866,13 +866,12 @@ fn runRelation(
         .selection = selection,
     };
     if (!step.finished()) {
-        try parallel.ordered(io, allocator, paths.items.len, rows_window_first, &step);
+        try parallel.ordered(io, allocator, paths.items.len, .stoppable, &step);
     }
     try writer.writeAll("]\n");
     if (idx_ctx) |*ctx| try ctx.saveDirtyBuckets(io, dir, allocator);
 }
 
-const rows_window_first: usize = 16;
 const RelationStep = struct {
     pub const window_max = parallel.TranscriptWindow.max;
     pub const Result = LoadedRelation;
@@ -894,10 +893,15 @@ const RelationStep = struct {
         return self.selection.remaining != null and self.remaining.* == 0;
     }
 
-    pub fn window(self: *RelationStep, first: usize, offered: usize) !parallel.Window {
+    pub fn window(
+        self: *RelationStep,
+        first: usize,
+        offered: usize,
+        allowance: usize,
+    ) !parallel.Window {
         const paths = self.paths[first..][0..offered];
         const budget = self.trace_options.max_input_bytes;
-        return parallel.TranscriptWindow.plan(self.io, self.dir, paths, budget);
+        return parallel.TranscriptWindow.plan(self.io, self.dir, paths, budget, allowance);
     }
 
     pub fn speculate(
@@ -1354,7 +1358,7 @@ fn runFindSession(
         .selection = selection,
     };
     if (!step.finished()) {
-        try parallel.ordered(io, allocator, paths.items.len, rows_window_first, &step);
+        try parallel.ordered(io, allocator, paths.items.len, .stoppable, &step);
     }
     try writer.writeAll("]\n");
     try idx_ctx.saveDirtyBuckets(io, dir, allocator);
@@ -1384,10 +1388,15 @@ const FindSessionStep = struct {
         return self.selection.remaining != null and self.remaining.* == 0;
     }
 
-    pub fn window(self: *FindSessionStep, first: usize, offered: usize) !parallel.Window {
+    pub fn window(
+        self: *FindSessionStep,
+        first: usize,
+        offered: usize,
+        allowance: usize,
+    ) !parallel.Window {
         const paths = self.paths[first..][0..offered];
         const budget = self.trace_options.max_input_bytes;
-        return parallel.TranscriptWindow.plan(self.io, self.dir, paths, budget);
+        return parallel.TranscriptWindow.plan(self.io, self.dir, paths, budget, allowance);
     }
 
     pub fn speculate(
@@ -1709,7 +1718,8 @@ fn runQueryObject(
         .trace_options = queryTraceOptions(query_options, &compilation, &admitted),
         .paths = paths.items,
     };
-    try parallel.ordered(io, allocator, paths.items.len, rows_window_first, &step);
+    const extent: parallel.Extent = if (runner.program.canStopEarly()) .stoppable else .exhaustive;
+    try parallel.ordered(io, allocator, paths.items.len, extent, &step);
     const result = try runner.finish();
     try writeQueryRows(
         writer,
@@ -1750,10 +1760,15 @@ const QueryStep = struct {
     trace_options: trace_core.TraceParseOptions,
     paths: []const []const u8,
 
-    pub fn window(self: *QueryStep, first: usize, offered: usize) !parallel.Window {
+    pub fn window(
+        self: *QueryStep,
+        first: usize,
+        offered: usize,
+        allowance: usize,
+    ) !parallel.Window {
         const paths = self.paths[first..][0..offered];
         const budget = self.trace_options.max_input_bytes;
-        return parallel.TranscriptWindow.plan(self.io, self.dir, paths, budget);
+        return parallel.TranscriptWindow.plan(self.io, self.dir, paths, budget, allowance);
     }
 
     pub fn speculate(
@@ -2713,7 +2728,7 @@ fn executeIndexAction(
         .summary_options = summary_opts,
         .status_only = status_only,
     };
-    try parallel.ordered(io, allocator, paths.items.len, parallel.TranscriptWindow.max, &step);
+    try parallel.ordered(io, allocator, paths.items.len, .exhaustive, &step);
     if (!status_only) {
         try idx_ctx.pruneAndSave(io, dir, allocator, paths.items);
     }
@@ -2734,7 +2749,7 @@ const IndexStep = struct {
     summary_options: trace_core.TraceParseOptions,
     status_only: bool,
 
-    pub fn window(_: *IndexStep, _: usize, offered: usize) !parallel.Window {
+    pub fn window(_: *IndexStep, _: usize, offered: usize, _: usize) !parallel.Window {
         return .{ .items = offered };
     }
 
@@ -3440,7 +3455,7 @@ const PathWindowStep = struct {
     rule: Rule,
     keep: []bool,
 
-    pub fn window(_: *PathWindowStep, _: usize, offered: usize) !parallel.Window {
+    pub fn window(_: *PathWindowStep, _: usize, offered: usize, _: usize) !parallel.Window {
         return .{ .items = offered };
     }
 
@@ -3522,7 +3537,7 @@ fn retainPathWindow(
         .rule = rule,
         .keep = keep,
     };
-    try parallel.ordered(io, allocator, keep.len, PathWindowStep.window_max, &step);
+    try parallel.ordered(io, allocator, keep.len, .exhaustive, &step);
     var write_index: usize = 0;
     for (paths.items, keep) |path, kept| {
         if (kept) {
@@ -5843,144 +5858,6 @@ pub fn rejectSourceConflict(options: Options) !void {
 
 const all_sources = std.enums.values(Source);
 
-const MultiSourceStep = struct {
-    pub const window_max = all_sources.len;
-    pub const Result = struct {
-        paths: std.ArrayList([]u8),
-        excluded: bool,
-        counts: DiscoveryCounts,
-    };
-
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    dir: std.Io.Dir,
-    options: Options,
-    sources: []const Source,
-    corpora: *[all_sources.len]std.ArrayList([]u8),
-    combined: std.ArrayList([]u8) = .empty,
-    candidate_count: usize = 0,
-    any_root_found: bool = false,
-    excluded: bool = false,
-
-    pub fn window(_: *MultiSourceStep, _: usize, offered: usize) !parallel.Window {
-        return .{ .items = offered };
-    }
-
-    pub fn speculate(
-        self: *const MultiSourceStep,
-        allocator: std.mem.Allocator,
-        index: usize,
-        _: usize,
-    ) !Result {
-        var reads = if (self.options.discovery_reads) |shared|
-            initWorkerDiscoveryReads(shared)
-        else
-            DiscoveryReads{};
-        var options = self.options;
-        if (options.discovery_reads != null) options.discovery_reads = &reads;
-        var excluded = false;
-        var paths = try resolveSource(
-            allocator,
-            self.io,
-            self.dir,
-            options,
-            self.sources[index],
-            &excluded,
-        );
-        errdefer freePaths(allocator, &paths);
-        return .{
-            .paths = paths,
-            .excluded = excluded,
-            .counts = try DiscoveryCounts.of(&reads),
-        };
-    }
-
-    pub fn discard(allocator: std.mem.Allocator, result: *Result) void {
-        freePaths(allocator, &result.paths);
-    }
-
-    pub fn adopt(self: *MultiSourceStep, index: usize, result: *Result) !parallel.Adoption {
-        if (self.options.discovery_reads) |reads| try result.counts.mergeInto(reads);
-        if (result.excluded) self.excluded = true;
-        try self.countCandidates(result.paths.items.len);
-        const corpus = self.corpusFor(index);
-        if (parallel.ownsWorkerMemory(self.allocator)) {
-            std.mem.swap(std.ArrayList([]u8), corpus, &result.paths);
-        } else {
-            try corpus.ensureTotalCapacity(self.allocator, result.paths.items.len);
-            for (result.paths.items) |path| {
-                corpus.appendAssumeCapacity(try self.allocator.dupe(u8, path));
-            }
-        }
-        try self.retain(index);
-        return .next;
-    }
-
-    pub fn direct(self: *MultiSourceStep, index: usize) !parallel.Feed {
-        const corpus = self.corpusFor(index);
-        corpus.* = resolveSource(
-            self.allocator,
-            self.io,
-            self.dir,
-            self.options,
-            self.sources[index],
-            &self.excluded,
-        ) catch |err| switch (err) {
-            error.SessionRootUnavailable, error.EnvironmentVariableNotFound => {
-                if (self.options.sources.explicit_all) return .next;
-                return error.SessionRootUnavailable;
-            },
-            else => return err,
-        };
-        try self.countCandidates(corpus.items.len);
-        try self.retain(index);
-        return .next;
-    }
-
-    fn corpusFor(self: *MultiSourceStep, index: usize) *std.ArrayList([]u8) {
-        return &self.corpora[@backingInt(self.sources[index])];
-    }
-
-    fn countCandidates(self: *MultiSourceStep, count: usize) !void {
-        self.any_root_found = true;
-        if (count > session_candidate_max -| self.candidate_count) {
-            return error.SessionCandidateBoundExceeded;
-        }
-        self.candidate_count += count;
-    }
-
-    fn retain(self: *MultiSourceStep, index: usize) !void {
-        const corpus = self.corpusFor(index);
-        if (self.options.session_id == null) {
-            try retainSourceCanonicalWindow(
-                self.allocator,
-                self.io,
-                self.dir,
-                self.sources[index],
-                corpus,
-                self.options,
-            );
-        }
-        try self.combined.appendSlice(self.allocator, corpus.items);
-    }
-};
-
-fn resolveSource(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    dir: std.Io.Dir,
-    options: Options,
-    source: Source,
-    excluded: *bool,
-) !std.ArrayList([]u8) {
-    var sub = options;
-    sub.source = source;
-    sub.session_id = null;
-    sub.since_ms = null;
-    sub.until_ms = null;
-    return resolveSingleSourceTargets(allocator, io, dir, sub, false, null, excluded);
-}
-
 fn resolveMultiSourceTargets(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -5991,24 +5868,45 @@ fn resolveMultiSourceTargets(
 ) !std.ArrayList([]u8) {
     var corpora: [all_sources.len]std.ArrayList([]u8) = @splat(.empty);
     defer for (&corpora) |*corpus| freePaths(allocator, corpus);
-    var selected: [all_sources.len]Source = undefined;
-    var selected_count: usize = 0;
-    for (all_sources) |src| if (options.sources.contains(src)) {
-        selected[selected_count] = src;
-        selected_count += 1;
-    };
-    var step = MultiSourceStep{
-        .allocator = allocator,
-        .io = io,
-        .dir = dir,
-        .options = options,
-        .sources = selected[0..selected_count],
-        .corpora = &corpora,
-    };
-    errdefer step.combined.deinit(allocator);
-    try parallel.ordered(io, allocator, selected_count, all_sources.len, &step);
-    const combined = &step.combined;
-    if (!step.any_root_found) return error.SessionRootUnavailable;
+    var combined: std.ArrayList([]u8) = .empty;
+    errdefer combined.deinit(allocator);
+    var any_root_found = false;
+    var candidate_count: usize = 0;
+    var excluded = false;
+    for (all_sources, &corpora) |src, *corpus| {
+        if (!options.sources.contains(src)) continue;
+        var sub = options;
+        sub.source = src;
+        sub.session_id = null;
+        sub.since_ms = null;
+        sub.until_ms = null;
+        corpus.* = resolveSingleSourceTargets(
+            allocator,
+            io,
+            dir,
+            sub,
+            false,
+            null,
+            &excluded,
+        ) catch |err|
+            switch (err) {
+                error.SessionRootUnavailable, error.EnvironmentVariableNotFound => {
+                    if (options.sources.explicit_all) continue;
+                    return error.SessionRootUnavailable;
+                },
+                else => return err,
+            };
+        any_root_found = true;
+        if (corpus.items.len > session_candidate_max -| candidate_count) {
+            return error.SessionCandidateBoundExceeded;
+        }
+        candidate_count += corpus.items.len;
+        if (options.session_id == null) {
+            try retainSourceCanonicalWindow(allocator, io, dir, src, corpus, options);
+        }
+        try combined.appendSlice(allocator, corpus.items);
+    }
+    if (!any_root_found) return error.SessionRootUnavailable;
     if (admitted) |set| set.* = try trace_core.Admission.initAlloc(allocator, combined.items);
     combined.clearRetainingCapacity();
     for (all_sources, &corpora) |src, *corpus| {
@@ -6019,13 +5917,13 @@ fn resolveMultiSourceTargets(
     for (&corpora) |*corpus| corpus.items.len = 0;
     errdefer for (combined.items) |path| allocator.free(path);
     std.mem.sort([]u8, combined.items, {}, lessThanPath);
-    dedupSortedPaths(allocator, combined);
+    dedupSortedPaths(allocator, &combined);
     if (require_single or options.session_id != null) {
-        if (combined.items.len == 0 and step.excluded and !require_single) return combined.*;
+        if (combined.items.len == 0 and excluded and !require_single) return combined;
         if (combined.items.len == 0) return error.SessionNotFound;
         if (combined.items.len != 1) return error.AmbiguousSessionTarget;
     }
-    return combined.*;
+    return combined;
 }
 
 fn retainSourceCanonicalWindow(
