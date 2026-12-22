@@ -431,17 +431,18 @@ const ModelStep = struct {
     committed: std.ArrayList(usize) = .empty,
     direct_calls: usize = 0,
 
-    pub fn window(self: *ModelStep, first: usize, offered: usize) !usize {
+    pub fn window(self: *ModelStep, first: usize, offered: usize) !parallel.Window {
         for (self.behaviors[first..][0..offered], 0..) |behavior, index| {
-            if (behavior == .barrier) return index;
+            if (behavior == .barrier) return .{ .items = index };
         }
-        return offered;
+        return .{ .items = offered };
     }
 
     pub fn speculate(
         self: *const ModelStep,
         allocator: std.mem.Allocator,
         index: usize,
+        _: usize,
     ) !Result {
         try self.io.checkCancel();
         switch (self.behaviors[index]) {
@@ -632,4 +633,80 @@ test "simulated native pipelines equal sequential execution under faults and can
         std.debug.print("native seed {d}: {t}\n", .{ seed, err });
         return err;
     };
+}
+
+fn lowestFreeDescriptor() !usize {
+    const probe = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{});
+    defer probe.close(std.testing.io);
+    return @intCast(probe.handle);
+}
+
+fn writeWorkerFamily(dir: std.Io.Dir, index: usize) !void {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var id_buffer: [36]u8 = undefined;
+    const id = try std.fmt.bufPrint(&id_buffer, "00000001-0000-4000-8000-{x:0>12}", .{index});
+    const base = try std.fmt.allocPrint(allocator, "corpus/{s}/subagents", .{id});
+    defer allocator.free(base);
+    try dir.createDirPath(io, base);
+    const record = "{{\"type\":\"user\",\"version\":\"2.1.0\",\"uuid\":\"{s}\"," ++
+        "\"parentUuid\":null,\"sessionId\":\"{s}\",\"cwd\":\"/r\"," ++
+        "\"timestamp\":\"2026-07-26T10:00:00Z\",\"isSidechain\":{s}," ++
+        "\"message\":{{\"role\":\"user\",\"content\":\"x\"}}}}\n";
+    const agent = "\"agentId\":\"a{x:0>16}\"";
+    const files = [_]struct { suffix: []const u8, worker: bool, sidecar: bool }{
+        .{ .suffix = ".jsonl", .worker = false, .sidecar = false },
+        .{ .suffix = ".jsonl", .worker = true, .sidecar = false },
+        .{ .suffix = ".meta.json", .worker = true, .sidecar = true },
+    };
+    for (files) |file| {
+        const path = if (file.worker)
+            try std.fmt.allocPrint(allocator, "{s}/agent-a{x:0>16}{s}", .{
+                base,
+                index,
+                file.suffix,
+            })
+        else
+            try std.fmt.allocPrint(allocator, "corpus/{s}{s}", .{ id, file.suffix });
+        defer allocator.free(path);
+        var flag_buffer: [64]u8 = undefined;
+        const flag = if (file.worker)
+            try std.fmt.bufPrint(&flag_buffer, "true," ++ agent, .{index})
+        else
+            "false";
+        const body = if (file.sidecar)
+            try allocator.dupe(u8, "{\"agentType\":\"general-purpose\",\"description\":\"d\"}")
+        else
+            try std.fmt.allocPrint(allocator, record, .{ id, id, flag });
+        defer allocator.free(body);
+        try dir.writeFile(io, .{ .sub_path = path, .data = body });
+    }
+}
+
+test "scarce descriptors never change what a parallel pipeline reports" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (0..24) |index| try writeWorkerFamily(tmp.dir, index);
+    const argv = [_][]const u8{ "--root", "corpus", "--limit", "100" };
+    var table: std.Io.VTable = undefined;
+    var expected = try NativeRun.init(sequentialIo(&table), tmp.dir, .sessions, &argv);
+    defer expected.output.deinit();
+    try std.testing.expectEqual(0, try expected.outcome);
+    const conflict = "\"lineage_conflict\":true";
+    try std.testing.expect(std.mem.find(u8, expected.output.written(), conflict) == null);
+    const original = try std.posix.getrlimit(.NOFILE);
+    defer std.posix.setrlimit(.NOFILE, original) catch |err| {
+        std.debug.panic("restore descriptor limit: {t}", .{err});
+    };
+    const floor = try lowestFreeDescriptor();
+    for ([_]usize{ 5, 6, 7, 8, 10, 12, 16, 24, 31, 32, 33, 48, 128 }) |free| {
+        try std.posix.setrlimit(.NOFILE, .{ .cur = @intCast(floor + free), .max = original.max });
+        for (0..4) |_| {
+            var actual = try NativeRun.init(std.testing.io, tmp.dir, .sessions, &argv);
+            defer actual.output.deinit();
+            try std.testing.expectEqual(0, try actual.outcome);
+            try std.testing.expectEqualStrings(expected.output.written(), actual.output.written());
+        }
+    }
 }

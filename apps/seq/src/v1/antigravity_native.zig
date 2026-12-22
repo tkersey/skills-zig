@@ -2152,6 +2152,8 @@ const WalkedSubtree = struct {
     }
 };
 
+const walk_depth_max = parallel.worker_descriptors_max - 4;
+
 const SubtreeWalk = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2184,6 +2186,7 @@ const SubtreeWalk = struct {
             &stack,
         );
         while (stack.items.len > 0) {
+            if (stack.items.len > walk_depth_max) return error.WalkAbstained;
             try stepWalkFrame(
                 self.allocator,
                 self.io,
@@ -2259,7 +2262,7 @@ fn walkSubtrees(
         if (found.paths.items.len > candidate_max - paths.items.len) return error.WalkAbstained;
         visited.* += found.visited;
         try paths.ensureUnusedCapacity(allocator, found.paths.items.len);
-        if (parallel.sameAllocator(work_allocator, allocator)) {
+        if (parallel.ownsWorkerMemory(allocator)) {
             paths.appendSliceAssumeCapacity(found.paths.items);
             found.paths.items.len = 0;
         } else for (found.paths.items) |path| {

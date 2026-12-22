@@ -713,7 +713,6 @@ pub const SummaryLine = struct {
     root_type: ?[]const u8 = null,
     timestamp: ?[]const u8 = null,
     payload: SummaryPayload = .{},
-    has_record_type: bool = false,
 };
 
 fn isSkippableRootType(root_type: ?[]const u8, filter: SummaryScanFilter) bool {

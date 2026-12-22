@@ -326,11 +326,10 @@ fn runSubcommand(
             try writeStdout(io, seq.native.help(command));
             return 0;
         }
-        var stdout_buf: [64 * 1024]u8 = undefined;
-        var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);
+        var stdout_writer = std.Io.File.stdout().writer(io, &.{});
         var diagnostic: seq.native.SourceDiagnostic = .{ .allocator = allocator };
         defer diagnostic.deinit();
-        const code = seq.native.runWithVersion(
+        return seq.native.runWithVersion(
             allocator,
             environment,
             command,
@@ -341,23 +340,12 @@ fn runSubcommand(
             &diagnostic,
             Version,
         ) catch |err| {
-            flushIgnoringWriteError(&stdout_writer.interface);
             if (diagnostic.path == null) return err;
             try emitSourceError(io, allocator, err, &diagnostic);
             return 2;
         };
-        stdout_writer.interface.flush() catch |write_err| {
-            return stdout_writer.err orelse write_err;
-        };
-        return code;
     }
     return error.UnknownCommand;
-}
-
-fn flushIgnoringWriteError(writer: *std.Io.Writer) void {
-    writer.flush() catch |flush_err| switch (flush_err) {
-        error.WriteFailed => return,
-    };
 }
 
 fn runDefinitionCommand(
@@ -1702,7 +1690,6 @@ const MaterializedGraphStep = struct {
     metrics: *PhysicalMetrics,
     digest_set: *CorpusSetHasher,
     selection: GraphSelection,
-    transcripts: TranscriptWindow = .{},
 
     fn inputBound(self: *const MaterializedGraphStep) usize {
         return self.graph.plans.definition_plan.bounds.max_input_bytes;
@@ -1717,18 +1704,23 @@ const MaterializedGraphStep = struct {
         return relations.len == 1 and relations[0] == .sessions;
     }
 
-    pub fn window(self: *MaterializedGraphStep, first: usize, offered: usize) !usize {
+    pub fn window(
+        self: *MaterializedGraphStep,
+        first: usize,
+        offered: usize,
+    ) !seq.parallel.Window {
         const paths = self.paths[first..][0..offered];
         const budget = self.remaining();
-        return self.transcripts.plan(self.graph.io, self.graph.dir, paths, first, budget);
+        return TranscriptWindow.plan(self.graph.io, self.graph.dir, paths, budget);
     }
 
     pub fn speculate(
         self: *const MaterializedGraphStep,
         allocator: std.mem.Allocator,
         index: usize,
+        limit: usize,
     ) !Result {
-        return self.parse(allocator, index, self.transcripts.limit(index));
+        return self.parse(allocator, index, limit);
     }
 
     pub fn discard(allocator: std.mem.Allocator, selected: *Result) void {
@@ -2160,20 +2152,20 @@ const DiscoveryStep = struct {
 
     io: std.Io,
     dir: std.Io.Dir,
-    allocator: std.mem.Allocator,
     paths: []const []const u8,
     options: seq.trace_adapter.Options,
     args: *const ObserveArgs,
     result: *DiscoveredSessions,
 
-    pub fn window(_: *DiscoveryStep, _: usize, offered: usize) !usize {
-        return offered;
+    pub fn window(_: *DiscoveryStep, _: usize, offered: usize) !seq.parallel.Window {
+        return .{ .items = offered };
     }
 
     pub fn speculate(
         self: *const DiscoveryStep,
         allocator: std.mem.Allocator,
         index: usize,
+        _: usize,
     ) !Result {
         var found = Result{ .identity = null, .ancestor_opened = 0 };
         var options = self.options;
@@ -2216,7 +2208,7 @@ const DiscoveryStep = struct {
 
     pub fn direct(self: *DiscoveryStep, index: usize) !seq.parallel.Feed {
         const allocator = self.result.identity_allocator;
-        var found = try self.speculate(allocator, index);
+        var found = try self.speculate(allocator, index, std.math.maxInt(usize));
         defer discard(allocator, &found);
         std.debug.assert(try self.adopt(index, &found) == .next);
         return .next;
@@ -2270,7 +2262,6 @@ const DiscoveredSessions = struct {
         var step = DiscoveryStep{
             .io = io,
             .dir = dir,
-            .allocator = allocator,
             .paths = paths.items,
             .options = options,
             .args = args,
@@ -2724,7 +2715,6 @@ const StreamingStep = struct {
     tasks: []const StreamingParseTask,
     reducer: *seq.relation_graph.StreamingLineageReducer,
     has_compressed: bool,
-    transcripts: TranscriptWindow = .{},
 
     fn readLimit(self: *const StreamingStep, index: usize) usize {
         const task = &self.tasks[index];
@@ -2732,26 +2722,27 @@ const StreamingStep = struct {
         return self.state.reservations.readLimit(&self.state.metrics, task.reserved_bytes);
     }
 
-    pub fn window(self: *StreamingStep, first: usize, offered: usize) !usize {
+    pub fn window(self: *StreamingStep, first: usize, offered: usize) !seq.parallel.Window {
         const reservations = &self.state.reservations;
         const budget = if (self.has_compressed)
             reservations.bound - self.state.metrics.corpus_bytes
         else
             std.math.maxInt(usize);
-        self.transcripts = .begin(first, budget);
+        var transcripts = TranscriptWindow.begin(budget);
         for (self.tasks[first..][0..offered], first..) |*task, index| {
             const limit = self.readLimit(index);
-            if (!try self.transcripts.admit(task.io, task.dir, task.path, limit)) break;
+            if (!try transcripts.admit(task.io, task.dir, task.path, limit)) break;
         }
-        return self.transcripts.count;
+        return .{ .transcripts = transcripts };
     }
 
     pub fn speculate(
         self: *const StreamingStep,
         allocator: std.mem.Allocator,
         index: usize,
+        limit: usize,
     ) !Result {
-        return self.tasks[index].parse(allocator, self.transcripts.limit(index));
+        return self.tasks[index].parse(allocator, limit);
     }
 
     pub fn discard(allocator: std.mem.Allocator, selected: *Result) void {
@@ -3188,24 +3179,24 @@ const PhysicalStep = struct {
     metrics: *PhysicalMetrics,
     admission: *const seq.trace_adapter.Admission,
     can_stop: bool,
-    transcripts: TranscriptWindow = .{},
 
     fn remaining(self: *const PhysicalStep) usize {
         return self.bounds.max_input_bytes -| self.metrics.corpus_bytes;
     }
 
-    pub fn window(self: *PhysicalStep, first: usize, offered: usize) !usize {
+    pub fn window(self: *PhysicalStep, first: usize, offered: usize) !seq.parallel.Window {
         const paths = self.paths[first..][0..offered];
         const run = if (self.can_stop) antigravityFreeRun(paths) else paths.len;
-        return self.transcripts.plan(self.io, self.dir, paths[0..run], first, self.remaining());
+        return TranscriptWindow.plan(self.io, self.dir, paths[0..run], self.remaining());
     }
 
     pub fn speculate(
         self: *const PhysicalStep,
         allocator: std.mem.Allocator,
         index: usize,
+        limit: usize,
     ) !Result {
-        return self.parse(allocator, index, self.transcripts.limit(index));
+        return self.parse(allocator, index, limit);
     }
 
     pub fn discard(allocator: std.mem.Allocator, selected: *Result) void {

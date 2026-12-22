@@ -894,26 +894,29 @@ const RelationStep = struct {
         return self.selection.remaining != null and self.remaining.* == 0;
     }
 
-    pub fn window(self: *RelationStep, first: usize, offered: usize) !usize {
+    pub fn window(self: *RelationStep, first: usize, offered: usize) !parallel.Window {
         const paths = self.paths[first..][0..offered];
-        var transcripts = parallel.TranscriptWindow{};
-        return transcripts.plan(self.io, self.dir, paths, first, std.math.maxInt(usize));
+        const budget = self.trace_options.max_input_bytes;
+        return parallel.TranscriptWindow.plan(self.io, self.dir, paths, budget);
     }
 
     pub fn speculate(
         self: *const RelationStep,
         allocator: std.mem.Allocator,
         index: usize,
+        limit: usize,
     ) !LoadedRelation {
         var options = self.options;
         options.diagnostic = null;
+        var trace_options = self.trace_options;
+        trace_options.max_input_bytes = limit;
         return loadRelation(
             self.io,
             self.dir,
             allocator,
             self.relation,
             self.paths[index],
-            self.trace_options,
+            trace_options,
             options,
             self.idx_ctx,
         );
@@ -1381,29 +1384,33 @@ const FindSessionStep = struct {
         return self.selection.remaining != null and self.remaining.* == 0;
     }
 
-    pub fn window(self: *FindSessionStep, first: usize, offered: usize) !usize {
+    pub fn window(self: *FindSessionStep, first: usize, offered: usize) !parallel.Window {
         const paths = self.paths[first..][0..offered];
-        var transcripts = parallel.TranscriptWindow{};
-        return transcripts.plan(self.io, self.dir, paths, first, std.math.maxInt(usize));
+        const budget = self.trace_options.max_input_bytes;
+        return parallel.TranscriptWindow.plan(self.io, self.dir, paths, budget);
     }
 
     pub fn speculate(
         self: *const FindSessionStep,
         allocator: std.mem.Allocator,
         index: usize,
+        limit: usize,
     ) !Result {
         const path = self.paths[index];
         const ctx: *const SessionIndexContext = self.idx_ctx;
         if (try ctx.canSkipFindPath(self.io, self.dir, allocator, path, self.options)) return .{};
+        var trace_options = self.trace_options;
+        trace_options.max_input_bytes = limit;
         var trace = try trace_core.parseSessionTrace(
             self.io,
             self.dir,
             allocator,
             path,
-            self.trace_options,
+            trace_options,
         );
         errdefer trace.deinit(allocator);
-        return .{ .trace = trace, .summary = try self.prefetchSummary(allocator, path, &trace) };
+        const summary = try self.prefetchSummary(allocator, path, &trace, limit);
+        return .{ .trace = trace, .summary = summary };
     }
 
     fn prefetchSummary(
@@ -1411,6 +1418,7 @@ const FindSessionStep = struct {
         allocator: std.mem.Allocator,
         path: []const u8,
         trace: *const trace_core.CanonicalSessionTrace,
+        limit: usize,
     ) !?trace_core.CanonicalSessionTrace {
         if (trace.warnings.items.len != 0) return null;
         const stat = trace.parsed_file_stat orelse return null;
@@ -1426,12 +1434,14 @@ const FindSessionStep = struct {
             summary_cache,
         );
         if (fresh != null) return null;
+        var summary_options = self.summary_options;
+        summary_options.max_input_bytes = limit;
         return try trace_core.parseSessionSummaryTrace(
             self.io,
             self.dir,
             allocator,
             path,
-            self.summary_options,
+            summary_options,
         );
     }
 
@@ -1740,22 +1750,25 @@ const QueryStep = struct {
     trace_options: trace_core.TraceParseOptions,
     paths: []const []const u8,
 
-    pub fn window(self: *QueryStep, first: usize, offered: usize) !usize {
+    pub fn window(self: *QueryStep, first: usize, offered: usize) !parallel.Window {
         const paths = self.paths[first..][0..offered];
-        var transcripts = parallel.TranscriptWindow{};
-        return transcripts.plan(self.io, self.dir, paths, first, std.math.maxInt(usize));
+        const budget = self.trace_options.max_input_bytes;
+        return parallel.TranscriptWindow.plan(self.io, self.dir, paths, budget);
     }
 
     pub fn speculate(
         self: *const QueryStep,
         allocator: std.mem.Allocator,
         index: usize,
+        limit: usize,
     ) !trace_core.CanonicalSessionTrace {
         const parse = if (self.compilation.relation == .sessions)
             &trace_core.parseSessionSummaryTrace
         else
             &trace_core.parseSessionTrace;
-        return parse(self.io, self.dir, allocator, self.paths[index], self.trace_options);
+        var trace_options = self.trace_options;
+        trace_options.max_input_bytes = limit;
+        return parse(self.io, self.dir, allocator, self.paths[index], trace_options);
     }
 
     pub fn discard(allocator: std.mem.Allocator, trace: *trace_core.CanonicalSessionTrace) void {
@@ -1784,7 +1797,8 @@ const QueryStep = struct {
             );
             return if (result == .stop) .stop else .next;
         }
-        var trace = self.speculate(self.allocator, index) catch |err|
+        const limit = self.trace_options.max_input_bytes;
+        var trace = self.speculate(self.allocator, index, limit) catch |err|
             return sourceFailure(self.options, path, err);
         defer trace.deinit(self.allocator);
         return if (try self.feed(&trace) == .stop) .stop else .next;
@@ -2720,14 +2734,15 @@ const IndexStep = struct {
     summary_options: trace_core.TraceParseOptions,
     status_only: bool,
 
-    pub fn window(_: *IndexStep, _: usize, offered: usize) !usize {
-        return offered;
+    pub fn window(_: *IndexStep, _: usize, offered: usize) !parallel.Window {
+        return .{ .items = offered };
     }
 
     pub fn speculate(
         self: *const IndexStep,
         allocator: std.mem.Allocator,
         index: usize,
+        _: usize,
     ) !IndexedFile {
         const path = self.paths[index];
         const stat = try indexableStat(self.io, self.dir, path) orelse return .{};
@@ -3425,14 +3440,15 @@ const PathWindowStep = struct {
     rule: Rule,
     keep: []bool,
 
-    pub fn window(_: *PathWindowStep, _: usize, offered: usize) !usize {
-        return offered;
+    pub fn window(_: *PathWindowStep, _: usize, offered: usize) !parallel.Window {
+        return .{ .items = offered };
     }
 
     pub fn speculate(
         self: *const PathWindowStep,
         allocator: std.mem.Allocator,
         index: usize,
+        _: usize,
     ) !Result {
         const shared = self.options.discovery_reads orelse
             return .{ .keep = try self.passes(allocator, index, self.options) };
@@ -5846,14 +5862,15 @@ const MultiSourceStep = struct {
     any_root_found: bool = false,
     excluded: bool = false,
 
-    pub fn window(_: *MultiSourceStep, _: usize, offered: usize) !usize {
-        return offered;
+    pub fn window(_: *MultiSourceStep, _: usize, offered: usize) !parallel.Window {
+        return .{ .items = offered };
     }
 
     pub fn speculate(
         self: *const MultiSourceStep,
         allocator: std.mem.Allocator,
         index: usize,
+        _: usize,
     ) !Result {
         var reads = if (self.options.discovery_reads) |shared|
             initWorkerDiscoveryReads(shared)
@@ -5887,7 +5904,7 @@ const MultiSourceStep = struct {
         if (result.excluded) self.excluded = true;
         try self.countCandidates(result.paths.items.len);
         const corpus = self.corpusFor(index);
-        if (parallel.sameAllocator(parallel.workerAllocator(self.allocator), self.allocator)) {
+        if (parallel.ownsWorkerMemory(self.allocator)) {
             std.mem.swap(std.ArrayList([]u8), corpus, &result.paths);
         } else {
             try corpus.ensureTotalCapacity(self.allocator, result.paths.items.len);
@@ -6495,6 +6512,74 @@ fn loadRelation(
         path,
         trace_options,
     ) catch |err| return sourceFailure(options, path, err) };
+}
+
+test "native speculation honors the decoded limit its window reserved" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = [_][]const u8{"rollout.jsonl"};
+    const data = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"s\"}}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = paths[0], .data = data });
+    const options = Options{ .root = "." };
+    const compilation = QueryCompilation{
+        .program = undefined,
+        .output_names = undefined,
+        .relation = .turns,
+        .format = .json,
+        .explicit_raw = false,
+    };
+    var idx_ctx = try SessionIndexContext.open(io, tmp.dir, allocator, options, null);
+    defer idx_ctx.deinit(allocator);
+    const selection = trace_adapter.RowSelection{};
+    const relation = RelationStep{
+        .io = io,
+        .dir = tmp.dir,
+        .allocator = allocator,
+        .writer = undefined,
+        .relation = .turns,
+        .options = options,
+        .trace_options = .{},
+        .paths = &paths,
+        .idx_ctx = null,
+        .first = undefined,
+        .remaining = undefined,
+        .selection = selection,
+    };
+    const find = FindSessionStep{
+        .io = io,
+        .dir = tmp.dir,
+        .allocator = allocator,
+        .writer = undefined,
+        .options = options,
+        .trace_options = .{},
+        .summary_options = .{},
+        .idx_ctx = &idx_ctx,
+        .paths = &paths,
+        .first = undefined,
+        .remaining = undefined,
+        .selection = selection,
+    };
+    const query = QueryStep{
+        .io = io,
+        .dir = tmp.dir,
+        .allocator = allocator,
+        .options = options,
+        .compilation = &compilation,
+        .runner = undefined,
+        .trace_options = .{},
+        .paths = &paths,
+    };
+    inline for (.{ relation, find, query }) |step| {
+        const Step = @TypeOf(step);
+        var result = try step.speculate(allocator, 0, data.len);
+        Step.discard(allocator, &result);
+        try std.testing.expectError(
+            error.SessionInputByteBoundExceeded,
+            step.speculate(allocator, 0, data.len - 1),
+        );
+    }
 }
 
 test "session graph reconciliation marks contradictions only for disagreeing parents" {

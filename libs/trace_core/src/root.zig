@@ -3601,22 +3601,6 @@ fn oneOfString(value: []const u8, allowed: []const []const u8) bool {
     return false;
 }
 
-fn mayContainStepIndex(line: []const u8) bool {
-    if (std.mem.indexOf(u8, line, "step_index\"") != null) return true;
-    if (std.mem.indexOf(u8, line, "\\u") == null) return false;
-    const key = "step_index\"";
-    var offset: usize = 0;
-    while (std.mem.findScalarPos(u8, line, offset, '"')) |quote| {
-        offset = quote + 1;
-        if (line.len - offset < key.len) break;
-        const candidate = line[offset..][0..key.len];
-        if (candidate[0] != key[0] and candidate[0] != '\\') continue;
-        const mismatch = std.mem.findDiff(u8, candidate, key) orelse return true;
-        if (std.mem.startsWith(u8, line[offset + mismatch ..], "\\u")) return true;
-    }
-    return false;
-}
-
 const SkippedLine = struct {
     timestamp: ?[]const u8,
     ensure_turn: bool,
@@ -3634,7 +3618,6 @@ fn scanSummaryLine(
         .codex_summary;
     const scanned = try fast_json.scanSummaryObjectLeaky(allocator, line, filter) orelse
         return null;
-    if (scanned.has_record_type) return null;
     const entry_type = scanned.root_type orelse return null;
     const response = std.mem.eql(u8, entry_type, "response_item");
     if (!response and !std.mem.eql(u8, entry_type, "event_msg")) return null;
@@ -8396,10 +8379,6 @@ test "Codex summary skips only records without a conflicting Antigravity signatu
     const header = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex\"}}\n";
     const agy = ",\"source\":\"MODEL\",\"status\":\"DONE\"";
     const step = ",\"step_index\":2";
-    try std.testing.expect(!mayContainStepIndex(
-        "{\"type\":\"response_item\",\"payload\":" ++
-            "{\"type\":\"message\",\"text\":\"value \\u00bf\"}}",
-    ));
     for ([_][]const u8{ "event_msg", "response_item" }) |kind| {
         for ([_][]const u8{
             step,

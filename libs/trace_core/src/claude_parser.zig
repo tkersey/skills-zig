@@ -1,6 +1,7 @@
 const std = @import("std");
 const antigravity_parser = @import("antigravity_parser.zig");
 const core = @import("root.zig");
+const fast_json = @import("fast_json.zig");
 const usage = @import("claude_usage.zig");
 
 const CanonicalSessionTrace = core.CanonicalSessionTrace;
@@ -201,7 +202,7 @@ pub const BlockKind = enum { text, tool_use, other };
 
 pub const Block = struct {
     kind: BlockKind,
-    identity: [16]u8 = @splat(0),
+    identity: [32]u8 = @splat(0),
     text: []const u8 = "",
     call_id: ?[]const u8 = null,
     name: ?[]const u8 = null,
@@ -236,7 +237,7 @@ pub const ResultBlock = struct {
 pub const Record = struct {
     line: usize,
     end_offset: usize,
-    content_digest: [16]u8 = @splat(0),
+    content_digest: [32]u8 = @splat(0),
     occurrence: ?usize = null,
     kind: Kind,
     timestamp: ?[]const u8 = null,
@@ -542,7 +543,7 @@ pub const Extractor = struct {
             const identity = if (need_identity)
                 try blockIdentity(self.arena, item)
             else
-                @as([16]u8, @splat(0));
+                @as([32]u8, @splat(0));
             const block = valueObject(item) orelse {
                 result.appendAssumeCapacity(.{ .kind = .other, .identity = identity });
                 continue;
@@ -1163,7 +1164,8 @@ pub const ClaudeParser = struct {
             .include_message_bodies = self.options.include_message_bodies,
         };
         var record = try extractor.record(root, line_number, end_offset);
-        if (record.uuid != null) record.content_digest = fastContentDigest(line);
+        const Sha256 = std.crypto.hash.sha2.Sha256;
+        if (record.uuid != null) Sha256.hash(line, &record.content_digest, .{});
         if (!self.summary and self.options.include_occurrences) {
             record.occurrence = try self.appendOccurrence(root, record, line);
         }
@@ -2345,173 +2347,12 @@ pub fn isPrefixSeed(root: std.json.ObjectMap) bool {
         stringField(root, "cwd") != null and stringField(root, "timestamp") != null;
 }
 
-fn fastContentDigest(bytes: []const u8) [16]u8 {
-    var out: [16]u8 = undefined;
-    std.mem.writeInt(u64, out[0..8], std.hash.Wyhash.hash(0, bytes), .little);
-    std.mem.writeInt(u64, out[8..16], std.hash.Wyhash.hash(0x9e3779b97f4a7c15, bytes), .little);
-    return out;
-}
-
-const HashFrame = union(enum) {
-    array: struct {
-        items: []const std.json.Value,
-        idx: usize,
-    },
-    object: struct {
-        keys: []const []const u8,
-        vals: []const std.json.Value,
-        idx: usize,
-    },
-};
-
-const block_hash_inline_depth: usize = 256;
-
-const HashStack = struct {
-    inline_frames: [block_hash_inline_depth]HashFrame = undefined,
-    overflow: std.ArrayList(HashFrame) = .empty,
-    len: usize = 0,
-
-    fn deinit(self: *HashStack, allocator: std.mem.Allocator) void {
-        self.overflow.deinit(allocator);
-    }
-
-    fn push(self: *HashStack, allocator: std.mem.Allocator, frame: HashFrame) !void {
-        if (self.len < block_hash_inline_depth) {
-            self.inline_frames[self.len] = frame;
-        } else {
-            try self.overflow.append(allocator, frame);
-        }
-        self.len += 1;
-    }
-
-    fn top(self: *HashStack) *HashFrame {
-        std.debug.assert(self.len > 0);
-        const idx = self.len - 1;
-        return if (idx < block_hash_inline_depth)
-            &self.inline_frames[idx]
-        else
-            &self.overflow.items[idx - block_hash_inline_depth];
-    }
-
-    fn pop(self: *HashStack) void {
-        std.debug.assert(self.len > 0);
-        if (self.len > block_hash_inline_depth) _ = self.overflow.pop();
-        self.len -= 1;
-    }
-};
-
-fn updateHashLen(h1: *std.hash.Wyhash, h2: *std.hash.Wyhash, tag: u8, bytes: []const u8) void {
-    var header: [9]u8 = undefined;
-    header[0] = tag;
-    std.mem.writeInt(u64, header[1..9], @intCast(bytes.len), .little);
-    h1.update(&header);
-    h1.update(bytes);
-    h2.update(&header);
-    h2.update(bytes);
-}
-
-fn updateHashTag(h1: *std.hash.Wyhash, h2: *std.hash.Wyhash, tag: u8, payload: []const u8) void {
-    h1.update(&.{tag});
-    h1.update(payload);
-    h2.update(&.{tag});
-    h2.update(payload);
-}
-
-fn blockIdentity(allocator: std.mem.Allocator, item: std.json.Value) ![16]u8 {
-    var h1 = std.hash.Wyhash.init(0);
-    var h2 = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
-    var stack = HashStack{};
-    defer stack.deinit(allocator);
-    var cur_opt: ?std.json.Value = item;
-    while (cur_opt) |cur| {
-        if (try hashJsonValueOrEnter(allocator, &h1, &h2, &stack, cur)) |child| {
-            cur_opt = child;
-            continue;
-        }
-        cur_opt = advanceHashStack(&h1, &h2, &stack);
-    }
-    var out: [16]u8 = undefined;
-    std.mem.writeInt(u64, out[0..8], h1.final(), .little);
-    std.mem.writeInt(u64, out[8..16], h2.final(), .little);
-    return out;
-}
-
-fn hashJsonValueOrEnter(
-    allocator: std.mem.Allocator,
-    h1: *std.hash.Wyhash,
-    h2: *std.hash.Wyhash,
-    stack: *HashStack,
-    val: std.json.Value,
-) !?std.json.Value {
-    switch (val) {
-        .null => updateHashTag(h1, h2, 'N', &.{}),
-        .bool => |b| updateHashTag(h1, h2, if (b) 'T' else 'F', &.{}),
-        .integer => |n| {
-            var buf: [8]u8 = undefined;
-            std.mem.writeInt(i64, &buf, n, .little);
-            updateHashTag(h1, h2, 'I', &buf);
-        },
-        .float => |f| {
-            var buf: [8]u8 = undefined;
-            std.mem.writeInt(u64, &buf, @bitCast(f), .little);
-            updateHashTag(h1, h2, 'D', &buf);
-        },
-        .number_string => |s| updateHashLen(h1, h2, 'R', s),
-        .string => |s| updateHashLen(h1, h2, 'S', s),
-        .array => |arr| {
-            updateHashTag(h1, h2, '[', &.{});
-            if (arr.items.len == 0) {
-                updateHashTag(h1, h2, ']', &.{});
-                return null;
-            }
-            try stack.push(allocator, .{ .array = .{ .items = arr.items, .idx = 1 } });
-            return arr.items[0];
-        },
-        .object => |obj| {
-            updateHashTag(h1, h2, '{', &.{});
-            const keys = obj.keys();
-            const vals = obj.values();
-            if (keys.len == 0) {
-                updateHashTag(h1, h2, '}', &.{});
-                return null;
-            }
-            updateHashLen(h1, h2, 'K', keys[0]);
-            try stack.push(allocator, .{ .object = .{ .keys = keys, .vals = vals, .idx = 1 } });
-            return vals[0];
-        },
-    }
-    return null;
-}
-
-fn advanceHashStack(
-    h1: *std.hash.Wyhash,
-    h2: *std.hash.Wyhash,
-    stack: *HashStack,
-) ?std.json.Value {
-    while (stack.len > 0) {
-        switch (stack.top().*) {
-            .array => |*arr| {
-                if (arr.idx < arr.items.len) {
-                    const next = arr.items[arr.idx];
-                    arr.idx += 1;
-                    return next;
-                }
-                updateHashTag(h1, h2, ']', &.{});
-                stack.pop();
-            },
-            .object => |*obj| {
-                if (obj.idx < obj.keys.len) {
-                    updateHashLen(h1, h2, 'K', obj.keys[obj.idx]);
-                    const next = obj.vals[obj.idx];
-                    obj.idx += 1;
-                    return next;
-                }
-                updateHashTag(h1, h2, '}', &.{});
-                stack.pop();
-            },
-        }
-    }
-    return null;
+fn blockIdentity(allocator: std.mem.Allocator, item: std.json.Value) ![32]u8 {
+    const canonical = try fast_json.stringifyValueAlloc(allocator, item);
+    defer allocator.free(canonical);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(canonical, &digest, .{});
+    return digest;
 }
 
 fn makeWideArrayValue(allocator: std.mem.Allocator, len: usize, tail: i64) !std.json.Value {
@@ -2541,6 +2382,38 @@ fn makeDeepNestedValue(allocator: std.mem.Allocator, depth: usize, leaf: i64) !s
         cur = .{ .array = arr };
     }
     return cur;
+}
+
+test "blockIdentity is equality of canonical JSON" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_][2][]const u8{
+        .{ "{\"n\":1}", "{\"n\":1.0}" },
+        .{ "{\"n\":100}", "{\"n\":1e2}" },
+        .{ "{\"n\":0}", "{\"n\":-0}" },
+        .{ "[1,\"2\"]", "[1,2]" },
+        .{ "{\"a\":1,\"b\":2}", "{\"b\":2,\"a\":1}" },
+        .{ "\"\\u00e9\"", "\"\u{e9}\"" },
+        .{ "[-1800455987208640293,1,7,7,7,7,7,7]", "[-1800455987208640293,2,7,7,7,7,7,7]" },
+        .{
+            "{\"text\":\"ACCEPTAAAAAAAAA\",\"x\":[-1800455987208640293,1,7,7,7,7,7,7]}",
+            "{\"text\":\"REJECTAAAAAAAAA\",\"x\":[-1800455987208640293,2,7,7,7,7,7,7]}",
+        },
+    };
+    for (cases) |case| {
+        var texts: [2][]const u8 = undefined;
+        var identities: [2][32]u8 = undefined;
+        for (case, &texts, &identities) |source, *text, *identity| {
+            const value = try std.json.parseFromSliceLeaky(std.json.Value, a, source, .{});
+            text.* = try std.json.Stringify.valueAlloc(a, value, .{});
+            identity.* = try blockIdentity(a, value);
+        }
+        try std.testing.expectEqual(
+            std.mem.eql(u8, texts[0], texts[1]),
+            std.mem.eql(u8, &identities[0], &identities[1]),
+        );
+    }
 }
 
 test "blockIdentity hashes complete wide arrays, wide objects, and deep nesting" {

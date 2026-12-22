@@ -720,32 +720,17 @@ fn parseSelectedRelations(
 ) !ParsedTrace {
     var metrics = trace_core.StreamMetrics{};
     var corpus_hasher = CorpusHasher{};
-    const parse_options = relationParseOptions(relations, options);
-    const sessions_only = relations.len == 1 and relations[0] == .sessions;
-    var trace = (if (sessions_only)
-        trace_core.parseSessionSummaryTraceReaderWithVisitorMetrics(
-            io,
-            allocator,
-            path,
-            reader,
-            modified_at,
-            parse_options,
-            &corpus_hasher,
-            CorpusHasher.visit,
-            &metrics,
-        )
-    else
-        trace_core.parseSessionTraceReaderWithVisitorMetrics(
-            io,
-            allocator,
-            path,
-            reader,
-            modified_at,
-            parse_options,
-            &corpus_hasher,
-            CorpusHasher.visit,
-            &metrics,
-        )) catch |err| return switch (err) {
+    var trace = trace_core.parseSessionTraceReaderWithVisitorMetrics(
+        io,
+        allocator,
+        path,
+        reader,
+        modified_at,
+        relationParseOptions(relations, options),
+        &corpus_hasher,
+        CorpusHasher.visit,
+        &metrics,
+    ) catch |err| return switch (err) {
         error.SessionInputByteBoundExceeded => error.ObservationInputByteBoundExceeded,
         else => err,
     };
@@ -3430,6 +3415,34 @@ test "trace adapter scans demanded session columns in one file pass" {
     );
     defer events.deinit(std.testing.allocator);
     try expectEventObservation(&events);
+}
+
+test "session totals do not depend on which other relations a graph scans" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const usage = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\"," ++
+        "\"info\":{\"last_token_usage\":{\"input_tokens\":";
+    const started = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"," ++
+        "\"turn_id\":\"";
+    const rollout = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"s\"}}\n" ++
+        started ++ "a\"}}\n" ++ usage ++ "10,\"total_tokens\":11}}}}\n" ++
+        started ++ "b\"}}\n" ++ usage ++ "20,\"total_tokens\":22}}}}\n";
+    const scans = [_][]const physical.Relation{ &.{.sessions}, &.{ .sessions, .turns } };
+    for (scans) |relations| {
+        var reader = std.Io.Reader.fixed(rollout);
+        var parsed = try parseSelectedRelations(
+            io,
+            allocator,
+            "rollout.jsonl",
+            &reader,
+            0,
+            relations,
+            .{},
+        );
+        defer parsed.deinit(allocator);
+        try std.testing.expectEqual(30, parsed.trace.session.input_tokens.?);
+        try std.testing.expectEqual(33, parsed.trace.session.total_tokens.?);
+    }
 }
 
 test "selector discovery replays the admitted prefix without a second read" {

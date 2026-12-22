@@ -5,6 +5,7 @@ const opencode_adapter = @import("opencode_adapter.zig");
 pub const simulation = @import("parallel_simulation.zig");
 
 pub const workers_max: usize = 8;
+pub const worker_descriptors_max: usize = 16;
 
 pub const Feed = enum { next, stop };
 pub const Adoption = enum { next, stop, replay };
@@ -22,13 +23,34 @@ pub fn workerAllocator(fallback: std.mem.Allocator) std.mem.Allocator {
     return if (comptime builtin.is_test) fallback else std.heap.smp_allocator;
 }
 
-pub fn sameAllocator(a: std.mem.Allocator, b: std.mem.Allocator) bool {
-    return a.vtable == b.vtable and a.ptr == b.ptr;
+pub fn ownsWorkerMemory(allocator: std.mem.Allocator) bool {
+    return builtin.is_test or allocator.vtable == std.heap.smp_allocator.vtable;
 }
 
 fn workerCount(count: usize) usize {
-    const cpus = std.Thread.getCpuCount() catch return @min(count, 1);
-    return @min(count, @max(2, @min(cpus, workers_max)));
+    const cpus = std.Thread.getCpuCount() catch return 0;
+    const wanted = @min(count, @max(2, @min(cpus, workers_max)));
+    const provisioned = @min(wanted, freeDescriptors() / worker_descriptors_max);
+    return if (provisioned < 2) 0 else provisioned;
+}
+
+fn freeDescriptors() usize {
+    const needed = workers_max * worker_descriptors_max;
+    if (comptime builtin.os.tag == .windows) return needed;
+    var held: [needed]std.posix.fd_t = undefined;
+    var count: usize = 0;
+    defer for (held[0..count]) |fd| {
+        _ = std.c.close(fd);
+    };
+    const flags: std.posix.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true };
+    held[0] = std.posix.openat(std.posix.AT.FDCWD, "/", flags, 0) catch return 0;
+    count = 1;
+    while (count < needed) : (count += 1) {
+        const fd = std.c.fcntl(held[0], std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
+        if (fd < 0) break;
+        held[count] = fd;
+    }
+    return count;
 }
 
 pub fn Slot(comptime Result: type) type {
@@ -95,14 +117,18 @@ pub fn ordered(
     var index: usize = 0;
     while (index < count) {
         const offered = @min(count - index, window_cap);
-        const width = if (speculating) try step.window(index, offered) else 0;
+        const window: Window = if (speculating)
+            try step.window(index, offered)
+        else
+            .{ .items = 0 };
+        const width = window.count();
         std.debug.assert(width <= offered);
         if (width < 2) {
             if (try step.direct(index) == .stop) return;
             index += 1;
             continue;
         }
-        const progress = try runWindow(Step, io, allocator, index, width, step);
+        const progress = try runWindow(Step, io, allocator, index, &window, step);
         std.debug.assert(progress.consumed > 0);
         if (progress.stopped) return;
         index += progress.consumed;
@@ -118,26 +144,30 @@ fn runWindow(
     io: std.Io,
     allocator: std.mem.Allocator,
     first: usize,
-    width: usize,
+    window: *const Window,
     step: *Step,
 ) !WindowProgress {
     const Context = struct {
         step: *const Step,
         allocator: std.mem.Allocator,
         first: usize,
+        window: *const Window,
 
         fn work(self: @This(), offset: usize) anyerror!Step.Result {
-            return self.step.speculate(self.allocator, self.first + offset);
+            const limit = self.window.limit(offset);
+            return self.step.speculate(self.allocator, self.first + offset, limit);
         }
     };
     const work_allocator = workerAllocator(allocator);
     var storage: [Step.window_max]Slot(Step.Result) = @splat(.abstained);
+    const width = window.count();
     const slots = storage[0..width];
     defer releaseSlots(Step, work_allocator, slots);
     const workers = try speculate(Step.Result, io, slots, Context{
         .step = step,
         .allocator = work_allocator,
         .first = first,
+        .window = window,
     }, Context.work);
     for (slots, 0..) |*slot, offset| {
         const index = first + offset;
@@ -180,29 +210,45 @@ const window_bytes_max: usize = 512 * 1024 * 1024;
 const decoded_estimate_ratio: usize = 8;
 const decoded_estimate_min: usize = 4 * 1024 * 1024;
 
+pub const Window = union(enum) {
+    items: usize,
+    transcripts: TranscriptWindow,
+
+    fn count(self: *const Window) usize {
+        return switch (self.*) {
+            .items => |items| items,
+            .transcripts => |*transcripts| transcripts.count,
+        };
+    }
+
+    fn limit(self: *const Window, offset: usize) usize {
+        return switch (self.*) {
+            .items => std.math.maxInt(usize),
+            .transcripts => |*transcripts| transcripts.limits[0..transcripts.count][offset],
+        };
+    }
+};
+
 pub const TranscriptWindow = struct {
     pub const max: usize = 64;
 
-    first: usize = 0,
     count: usize = 0,
-    unreserved: usize = 0,
+    unreserved: usize,
     limits: [max]usize = undefined,
 
-    pub fn begin(first: usize, budget: usize) TranscriptWindow {
-        return .{ .first = first, .unreserved = @min(budget, window_bytes_max) };
+    pub fn begin(budget: usize) TranscriptWindow {
+        return .{ .unreserved = @min(budget, window_bytes_max) };
     }
 
     pub fn plan(
-        self: *TranscriptWindow,
         io: std.Io,
         dir: std.Io.Dir,
         paths: []const []const u8,
-        first: usize,
         budget: usize,
-    ) !usize {
-        self.* = begin(first, budget);
+    ) !Window {
+        var self = begin(budget);
         for (paths) |path| if (!try self.admit(io, dir, path, budget)) break;
-        return self.count;
+        return .{ .transcripts = self };
     }
 
     pub fn admit(
@@ -226,10 +272,5 @@ pub const TranscriptWindow = struct {
         self.limits[self.count] = if (compressed) reserved else plain_limit;
         self.count += 1;
         return true;
-    }
-
-    pub fn limit(self: *const TranscriptWindow, index: usize) usize {
-        std.debug.assert(index - self.first < self.count);
-        return self.limits[index - self.first];
     }
 };
