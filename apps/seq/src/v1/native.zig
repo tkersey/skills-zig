@@ -2749,19 +2749,27 @@ const IndexStep = struct {
     summary_options: trace_core.TraceParseOptions,
     status_only: bool,
 
-    pub fn window(_: *IndexStep, _: usize, offered: usize, _: usize) !parallel.Window {
-        return .{ .items = offered };
+    pub fn window(
+        self: *IndexStep,
+        first: usize,
+        offered: usize,
+        allowance: usize,
+    ) !parallel.Window {
+        if (self.status_only) return .{ .items = offered };
+        const paths = self.paths[first..][0..offered];
+        const budget = self.summary_options.max_input_bytes;
+        return parallel.TranscriptWindow.plan(self.io, self.dir, paths, budget, allowance);
     }
 
     pub fn speculate(
         self: *const IndexStep,
         allocator: std.mem.Allocator,
         index: usize,
-        _: usize,
+        limit: usize,
     ) !IndexedFile {
         const path = self.paths[index];
         const stat = try indexableStat(self.io, self.dir, path) orelse return .{};
-        return .{ .stat = stat, .content = try self.read(allocator, path, stat) };
+        return .{ .stat = stat, .content = try self.read(allocator, path, stat, limit) };
     }
 
     fn read(
@@ -2769,18 +2777,21 @@ const IndexStep = struct {
         allocator: std.mem.Allocator,
         path: []const u8,
         stat: std.Io.File.Stat,
+        limit: usize,
     ) !IndexedFile.Content {
         if (opencode_adapter.recognizes(path)) return .unread;
         const ctx: *const SessionIndexContext = self.idx_ctx;
         const fresh = try ctx.freshEntry(self.io, self.dir, allocator, path, stat, self.options);
         if (fresh != null) return .reused;
         if (self.status_only) return .unread;
+        var summary_options = self.summary_options;
+        summary_options.max_input_bytes = limit;
         return .{ .parsed = try trace_core.parseSessionSummaryTrace(
             self.io,
             self.dir,
             allocator,
             path,
-            self.summary_options,
+            summary_options,
         ) };
     }
 
@@ -2803,7 +2814,8 @@ const IndexStep = struct {
         const stat = try indexableStat(self.io, self.dir, path) orelse return .next;
         try self.out.countFile(stat);
         var file = IndexedFile{ .stat = stat };
-        file.content = self.read(self.allocator, path, stat) catch |err| switch (err) {
+        const limit = self.summary_options.max_input_bytes;
+        file.content = self.read(self.allocator, path, stat, limit) catch |err| switch (err) {
             error.Canceled, error.OutOfMemory => return err,
             else => {
                 self.out.failed_files += 1;
@@ -6412,6 +6424,18 @@ fn loadRelation(
     ) catch |err| return sourceFailure(options, path, err) };
 }
 
+fn expectReservedLimit(planned: anytype, size: usize) !void {
+    const allocator = std.testing.allocator;
+    const Step = @TypeOf(planned);
+    var step = planned;
+    const window = try step.window(0, 1, size - 1);
+    try std.testing.expectEqual(0, window.transcripts.count);
+    var result = try step.speculate(allocator, 0, size);
+    Step.discard(allocator, &result);
+    const short = step.speculate(allocator, 0, size - 1);
+    try std.testing.expectError(error.SessionInputByteBoundExceeded, short);
+}
+
 test "native speculation honors the decoded limit its window reserved" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -6469,15 +6493,32 @@ test "native speculation honors the decoded limit its window reserved" {
         .trace_options = .{},
         .paths = &paths,
     };
-    inline for (.{ relation, find, query }) |step| {
-        const Step = @TypeOf(step);
-        var result = try step.speculate(allocator, 0, data.len);
-        Step.discard(allocator, &result);
-        try std.testing.expectError(
-            error.SessionInputByteBoundExceeded,
-            step.speculate(allocator, 0, data.len - 1),
-        );
-    }
+    inline for (.{ relation, find, query }) |step| try expectReservedLimit(step, data.len);
+}
+
+test "index speculation honors the decoded limit its window reserved" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = [_][]const u8{"rollout.jsonl"};
+    const data = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"s\"}}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = paths[0], .data = data });
+    const options = Options{ .root = "." };
+    var idx_ctx = try SessionIndexContext.open(io, tmp.dir, allocator, options, null);
+    defer idx_ctx.deinit(allocator);
+    const step = IndexStep{
+        .out = undefined,
+        .io = io,
+        .dir = tmp.dir,
+        .allocator = allocator,
+        .idx_ctx = &idx_ctx,
+        .paths = &paths,
+        .options = options,
+        .summary_options = .{},
+        .status_only = false,
+    };
+    try expectReservedLimit(step, data.len);
 }
 
 test "session graph reconciliation marks contradictions only for disagreeing parents" {
