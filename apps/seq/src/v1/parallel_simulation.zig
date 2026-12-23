@@ -643,10 +643,19 @@ test "simulated native pipelines equal sequential execution under faults and can
     };
 }
 
-fn lowestFreeDescriptor() !usize {
-    const probe = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{});
-    defer probe.close(std.testing.io);
-    return @intCast(probe.handle);
+fn duplicateDescriptor(source: std.posix.fd_t, lowest: usize) !std.posix.fd_t {
+    const fd = std.c.fcntl(source, std.c.F.DUPFD_CLOEXEC, @as(c_int, @intCast(lowest)));
+    return if (fd < 0) error.DescriptorUnavailable else fd;
+}
+
+fn limitLeavingFree(source: std.posix.fd_t, comptime free: usize) !usize {
+    var held: [free]std.posix.fd_t = undefined;
+    var count: usize = 0;
+    defer for (held[0..count]) |fd| {
+        _ = std.c.close(fd);
+    };
+    while (count < free) : (count += 1) held[count] = try duplicateDescriptor(source, 0);
+    return @as(usize, @intCast(held[free - 1])) + 1;
 }
 
 fn writeWorkerFamily(dir: std.Io.Dir, index: usize) !void {
@@ -707,9 +716,18 @@ test "scarce descriptors never change what a parallel pipeline reports" {
     defer std.posix.setrlimit(.NOFILE, original) catch |err| {
         std.debug.panic("restore descriptor limit: {t}", .{err});
     };
-    const floor = try lowestFreeDescriptor();
-    for ([_]usize{ 5, 6, 7, 8, 10, 12, 16, 24, 31, 32, 33, 48, 128 }) |free| {
-        try std.posix.setrlimit(.NOFILE, .{ .cur = @intCast(floor + free), .max = original.max });
+    const above_lowest = try limitLeavingFree(tmp.dir.handle, 1);
+    const gaps = [_]std.posix.fd_t{
+        try duplicateDescriptor(tmp.dir.handle, above_lowest),
+        try duplicateDescriptor(tmp.dir.handle, above_lowest),
+    };
+    defer for (gaps) |fd| {
+        _ = std.c.close(fd);
+    };
+    inline for (.{ 5, 6, 7, 8, 10, 12, 16, 24, 31, 32, 33, 48, 128 }) |free| {
+        try std.posix.setrlimit(.NOFILE, original);
+        const limit = try limitLeavingFree(tmp.dir.handle, free);
+        try std.posix.setrlimit(.NOFILE, .{ .cur = @intCast(limit), .max = original.max });
         for (0..4) |_| {
             var actual = try NativeRun.init(std.testing.io, tmp.dir, .sessions, &argv);
             defer actual.output.deinit();
