@@ -1,6 +1,7 @@
 const std = @import("std");
 const claude_parser = @import("claude_parser.zig");
 const core = @import("root.zig");
+const fast_json = @import("fast_json.zig");
 const discovery_mod = @import("antigravity_discovery.zig");
 const tools_mod = @import("antigravity_tools.zig");
 const turns_mod = @import("antigravity_turns.zig");
@@ -637,11 +638,7 @@ pub const AntigravityParser = struct {
             occ.payload_json = if (ctx.root.contains("thinking"))
                 try payloadJsonWithoutThinkingAlloc(self.allocator, ctx.root)
             else
-                try std.json.Stringify.valueAlloc(
-                    self.allocator,
-                    std.json.Value{ .object = ctx.root },
-                    .{},
-                );
+                try fast_json.stringifyValueAlloc(self.allocator, .{ .object = ctx.root });
         }
         if (self.options.include_raw and !self.options.implicit_raw) {
             occ.raw_json = try self.allocator.dupe(u8, ctx.line);
@@ -1210,11 +1207,7 @@ fn payloadJsonWithoutThinkingAlloc(
         if (std.mem.eql(u8, entry.key_ptr.*, "thinking")) continue;
         try projected.put(allocator, entry.key_ptr.*, entry.value_ptr.*);
     }
-    return std.json.Stringify.valueAlloc(
-        allocator,
-        std.json.Value{ .object = projected },
-        .{},
-    );
+    return fast_json.stringifyValueAlloc(allocator, .{ .object = projected });
 }
 
 const batch_fixture =

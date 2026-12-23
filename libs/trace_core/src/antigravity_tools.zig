@@ -1,6 +1,7 @@
 const std = @import("std");
 const claude_parser = @import("claude_parser.zig");
 const core = @import("root.zig");
+const fast_json = @import("fast_json.zig");
 const iso_time = @import("iso_time.zig");
 
 const stringField = claude_parser.stringField;
@@ -630,10 +631,9 @@ pub const Queue = struct {
         tool.file_op = fileOperation(name);
         tool.namespace = try core.namespaceFromName(self.allocator, name);
         if (args) |map| {
-            tool.arguments_json = try std.json.Stringify.valueAlloc(
+            tool.arguments_json = try fast_json.stringifyValueAlloc(
                 self.allocator,
-                std.json.Value{ .object = map },
-                .{},
+                .{ .object = map },
             );
             try self.populateToolRequestFields(&tool, name, map);
         }

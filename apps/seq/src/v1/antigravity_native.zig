@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const trace_core = @import("trace_core");
 const native = @import("native.zig");
+const parallel = @import("parallel.zig");
 const trace_adapter = @import("trace_adapter.zig");
 
 const discovery_mod = trace_core.antigravity_discovery;
@@ -2035,6 +2036,45 @@ pub fn collectPrunedJsonlPathsInto(
     var index = CandidateIndex{};
     defer index.deinit(allocator);
     if (opened.role == .unrestricted and prune_mode != .none) opened.index = &index;
+    if (opened.index == null and parallel.canParallelize(io, allocator, 2)) {
+        const start_visited = visited.*;
+        const start_paths_len = paths.items.len;
+        if (walkSubtrees(
+            allocator,
+            io,
+            opened,
+            prune_mode,
+            candidate_max,
+            entry_visit_max,
+            visited,
+            paths,
+        )) |_| return else |err| if (err == error.Canceled) return error.Canceled;
+        for (paths.items[start_paths_len..]) |path| allocator.free(path);
+        paths.items.len = start_paths_len;
+        visited.* = start_visited;
+    }
+    try collectPrunedJsonlPathsSequential(
+        allocator,
+        io,
+        opened,
+        prune_mode,
+        candidate_max,
+        entry_visit_max,
+        visited,
+        paths,
+    );
+}
+
+fn collectPrunedJsonlPathsSequential(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    opened: OpenedWalkRoot,
+    prune_mode: PruneMode,
+    candidate_max: usize,
+    entry_visit_max: usize,
+    visited: *usize,
+    paths: *std.ArrayList([]u8),
+) !void {
     var stack: std.ArrayList(WalkFrame) = .empty;
     defer {
         for (stack.items) |*frame| frame.deinit(io, allocator);
@@ -2060,6 +2100,174 @@ pub fn collectPrunedJsonlPathsInto(
             &stack,
             paths,
         );
+    }
+}
+
+const TopWalkChild = struct {
+    name: []u8,
+    link: bool,
+};
+
+fn collectTopWalkChildren(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    opened: OpenedWalkRoot,
+    root_frame: *WalkFrame,
+    candidate_max: usize,
+    entry_visit_max: usize,
+    visited: *usize,
+    paths: *std.ArrayList([]u8),
+    children: *std.ArrayList(TopWalkChild),
+) !void {
+    while (try root_frame.iter.next(io)) |entry| {
+        visited.* += 1;
+        if (visited.* > entry_visit_max) return error.WalkAbstained;
+        const kind = try resolveEntryKind(io, opened.dir, entry) orelse continue;
+        const link = kind == .sym_link and
+            (opened.role == .gemini_root or opened.role == .app_root);
+        if (kind == .directory or link) {
+            if (opened.role.child(entry.name) == .excluded) continue;
+            if (opened.role == .gemini_root and
+                try skipSharedBrain(allocator, io, opened.dir, entry.name)) continue;
+            const name = try allocator.dupe(u8, entry.name);
+            errdefer allocator.free(name);
+            try children.append(allocator, .{ .name = name, .link = link });
+            continue;
+        }
+        if (kind != .file or !isSessionSourcePath(entry.name)) continue;
+        try handleWalkFile(allocator, io, opened, root_frame, entry.name, candidate_max, paths);
+    }
+    const prio = root_frame.best_log_prio orelse return;
+    const name = variant_names[prio];
+    try appendCandidatePath(allocator, io, opened, root_frame, name, candidate_max, paths);
+}
+
+const WalkedSubtree = struct {
+    paths: std.ArrayList([]u8),
+    visited: usize,
+
+    fn deinit(self: *WalkedSubtree, allocator: std.mem.Allocator) void {
+        for (self.paths.items) |path| allocator.free(path);
+        self.paths.deinit(allocator);
+    }
+};
+
+const walk_depth_max = parallel.worker_descriptors_max - 4;
+
+const SubtreeWalk = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    opened: OpenedWalkRoot,
+    root_frame: *const WalkFrame,
+    children: []const TopWalkChild,
+    prune_mode: PruneMode,
+    candidate_max: usize,
+    entry_visit_max: usize,
+
+    fn walk(self: *const SubtreeWalk, index: usize) anyerror!WalkedSubtree {
+        const child = self.children[index];
+        var result = WalkedSubtree{ .paths = .empty, .visited = 0 };
+        errdefer result.deinit(self.allocator);
+        var stack: std.ArrayList(WalkFrame) = .empty;
+        defer {
+            for (stack.items) |*frame| frame.deinit(self.io, self.allocator);
+            stack.deinit(self.allocator);
+        }
+        try pushChildFrame(
+            self.allocator,
+            self.io,
+            self.opened.lookup,
+            self.prune_mode,
+            self.entry_visit_max,
+            &result.visited,
+            self.root_frame,
+            child.link,
+            child.name,
+            &stack,
+        );
+        while (stack.items.len > 0) {
+            if (stack.items.len > walk_depth_max) return error.WalkAbstained;
+            try stepWalkFrame(
+                self.allocator,
+                self.io,
+                self.opened,
+                self.prune_mode,
+                self.candidate_max,
+                self.entry_visit_max,
+                &result.visited,
+                &stack,
+                &result.paths,
+            );
+        }
+        return result;
+    }
+};
+
+fn walkSubtrees(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    opened: OpenedWalkRoot,
+    prune_mode: PruneMode,
+    candidate_max: usize,
+    entry_visit_max: usize,
+    visited: *usize,
+    paths: *std.ArrayList([]u8),
+) !void {
+    var root_frame = WalkFrame{
+        .dir = opened.dir,
+        .iter = opened.dir.iterate(),
+        .rel_dir = "",
+        .owns_dir = false,
+        .role = opened.role,
+    };
+    var children: std.ArrayList(TopWalkChild) = .empty;
+    defer {
+        for (children.items) |child| allocator.free(child.name);
+        children.deinit(allocator);
+    }
+    try collectTopWalkChildren(
+        allocator,
+        io,
+        opened,
+        &root_frame,
+        candidate_max,
+        entry_visit_max,
+        visited,
+        paths,
+        &children,
+    );
+    if (children.items.len == 0) return;
+    const work_allocator = parallel.workerAllocator(allocator);
+    const slots = try allocator.alloc(parallel.Slot(WalkedSubtree), children.items.len);
+    defer {
+        for (slots) |*slot| if (slot.* == .ready) slot.ready.deinit(work_allocator);
+        allocator.free(slots);
+    }
+    @memset(slots, .abstained);
+    const subtrees = SubtreeWalk{
+        .allocator = work_allocator,
+        .io = io,
+        .opened = opened,
+        .root_frame = &root_frame,
+        .children = children.items,
+        .prune_mode = prune_mode,
+        .candidate_max = candidate_max - paths.items.len,
+        .entry_visit_max = entry_visit_max - visited.*,
+    };
+    _ = try parallel.speculate(WalkedSubtree, io, slots, &subtrees, SubtreeWalk.walk);
+    for (slots) |*slot| {
+        if (slot.* != .ready) return error.WalkAbstained;
+        const found = &slot.ready;
+        if (found.visited > entry_visit_max - visited.*) return error.WalkAbstained;
+        if (found.paths.items.len > candidate_max - paths.items.len) return error.WalkAbstained;
+        visited.* += found.visited;
+        try paths.ensureUnusedCapacity(allocator, found.paths.items.len);
+        if (parallel.ownsWorkerMemory(allocator)) {
+            paths.appendSliceAssumeCapacity(found.paths.items);
+            found.paths.items.len = 0;
+        } else for (found.paths.items) |path| {
+            paths.appendAssumeCapacity(try allocator.dupe(u8, path));
+        }
     }
 }
 
@@ -6309,4 +6517,154 @@ test "matchesStandardAppDir keeps canonicalized roots invariant without exact .g
         try std.testing.expectEqual(@as(usize, 0), roots.brain_roots.len);
         try std.testing.expectEqualStrings(expected_display, roots.display_root);
     }
+}
+
+fn assertWalkCapParity(
+    a: std.mem.Allocator,
+    par_io: std.Io,
+    seq_io: std.Io,
+    dir: std.Io.Dir,
+    cand_cap: usize,
+) !void {
+    var par_paths: std.ArrayList([]u8) = .empty;
+    defer native.freePaths(a, &par_paths);
+    var par_vis: usize = 0;
+    const par_res = collectPrunedJsonlPathsInto(
+        a,
+        par_io,
+        dir,
+        "root",
+        true,
+        .none,
+        cand_cap,
+        1000,
+        &par_vis,
+        &par_paths,
+    );
+    var seq_paths: std.ArrayList([]u8) = .empty;
+    defer native.freePaths(a, &seq_paths);
+    var seq_vis: usize = 0;
+    const seq_res = collectPrunedJsonlPathsInto(
+        a,
+        seq_io,
+        dir,
+        "root",
+        true,
+        .none,
+        cand_cap,
+        1000,
+        &seq_vis,
+        &seq_paths,
+    );
+    if (seq_res) |_| {
+        try par_res;
+        try std.testing.expectEqual(seq_vis, par_vis);
+        try std.testing.expectEqual(seq_paths.items.len, par_paths.items.len);
+    } else |seq_err| {
+        try std.testing.expectError(seq_err, par_res);
+    }
+}
+
+test "parallel directory walk matches sequential error precedence across candidate bounds" {
+    if (builtin.os.tag == .windows) return;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root");
+    try writeEmptyRow(io, tmp.dir, "root/z1.jsonl");
+    try writeEmptyRow(io, tmp.dir, "root/z2.jsonl");
+    try writeEmptyRow(io, tmp.dir, "root/z3.jsonl");
+    var locked_dirs: [6]std.Io.Dir = undefined;
+    var locked_count: usize = 0;
+    defer {
+        for (locked_dirs[0..locked_count]) |*d| {
+            d.setPermissions(io, .fromMode(0o755)) catch |err| {
+                std.debug.panic("restore permissions: {t}", .{err});
+            };
+            d.close(io);
+        }
+    }
+    const names = [_][]const u8{ "a0", "a1", "a2", "a3", "a4", "a5" };
+    for (names) |d| {
+        const sub = try std.fmt.allocPrint(a, "root/{s}", .{d});
+        defer a.free(sub);
+        try tmp.dir.createDirPath(io, sub);
+        locked_dirs[locked_count] = try tmp.dir.openDir(io, sub, .{ .iterate = true });
+        try locked_dirs[locked_count].setPermissions(io, .fromMode(0o000));
+        locked_count += 1;
+    }
+    const SeqIo = struct {
+        fn open(
+            ud: ?*anyopaque,
+            dir: std.Io.Dir,
+            sub_path: []const u8,
+            flags: std.Io.Dir.OpenFileOptions,
+        ) std.Io.File.OpenError!std.Io.File {
+            return std.testing.io.vtable.dirOpenFile(ud, dir, sub_path, flags);
+        }
+    };
+    var seq_vtable = io.vtable.*;
+    seq_vtable.dirOpenFile = SeqIo.open;
+    const seq_io = std.Io{ .userdata = io.userdata, .vtable = &seq_vtable };
+    for ([_]usize{ 1, 2, 100 }) |cand_cap| {
+        try assertWalkCapParity(a, io, seq_io, tmp.dir, cand_cap);
+    }
+}
+
+test "collectTopWalkChildren cleans up duped child names on every OOM point" {
+    const base_alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/a");
+    try tmp.dir.createDirPath(io, "root/b");
+    try tmp.dir.createDirPath(io, "root/c");
+    try tmp.dir.createDirPath(io, "root/d");
+    var root_dir = try tmp.dir.openDir(io, "root", .{ .iterate = true });
+    defer root_dir.close(io);
+    const opened = OpenedWalkRoot{
+        .dir = root_dir,
+        .role = .unrestricted,
+        .path = "root",
+        .lookup = "root",
+    };
+    var saw_oom = false;
+    for (0..64) |fail_idx| {
+        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_idx });
+        const a = failing.allocator();
+        var root_frame = WalkFrame{
+            .dir = opened.dir,
+            .iter = opened.dir.iterate(),
+            .rel_dir = "",
+            .owns_dir = false,
+            .role = opened.role,
+        };
+        var visited: usize = 0;
+        var paths: std.ArrayList([]u8) = .empty;
+        defer native.freePaths(a, &paths);
+        var children: std.ArrayList(TopWalkChild) = .empty;
+        defer {
+            for (children.items) |child| a.free(child.name);
+            children.deinit(a);
+        }
+        const res = collectTopWalkChildren(
+            a,
+            io,
+            opened,
+            &root_frame,
+            100,
+            100,
+            &visited,
+            &paths,
+            &children,
+        );
+        if (res) |_| {
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
 }

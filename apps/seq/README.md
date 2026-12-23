@@ -140,10 +140,12 @@ Plain-only streaming lineage execution reserves discovered file sizes before
 prefetch; compressed disk sizes are never substituted for decoded reservations.
 The unreserved remainder of the bound is spare: a session that grows after
 discovery may read into it, and results are admitted in order only while the
-admitted decoded bytes plus the still-unconsumed reservations fit the bound. A
-corpus with compressed files is parsed sequentially, and each file may read the
-decoded budget that is neither admitted nor reserved by a later file. Growth
-beyond the spare fails with `ObservationInputByteBoundExceeded`; a failed read
+admitted decoded bytes plus the still-unconsumed reservations fit the bound. In a
+corpus with compressed files, each file is admitted in order against the decoded
+budget that is neither admitted nor reserved by a later file. Files may be parsed
+ahead of admission; a result that does not fit its exact budget is discarded and
+that file is read again under it, so results, errors, and counters match a
+sequential run. Growth beyond the spare fails with `ObservationInputByteBoundExceeded`; a failed read
 never yields a partial success. Each discovery read (a session identity or
 selection prefix) uses the parser's line limit of at most
 256 MiB of decoded bytes per file, not counting its newline. Discovery has no separate fixed

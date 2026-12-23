@@ -193,6 +193,7 @@ pub const SelectedParse = struct {
     rejected_limitations: AntigravityLimitations = .{},
     discovery_bytes_read: usize,
     cached_discovery_bytes: usize = 0,
+    min_decoded_limit: usize = 0,
     file_opened: bool,
     ancestor_opened: usize = 0,
     deferred_antigravity_repo: bool = false,
@@ -607,12 +608,12 @@ fn parseAdmittedFile(
         options.discovery_prefix_limit,
     ) else options.max_input_bytes;
     var raw = file.reader(io, &.{});
-    var input = try SessionInput.init(
+    var input = SessionInput.init(
         allocator,
         path,
         &raw.interface,
         max_read,
-    );
+    ) catch |err| return SessionInput.preserveCancel(&raw, err);
     defer input.deinit(allocator);
     var local: usize = 0;
     const opened = options.antigravity_ancestor_opened orelse &local;
@@ -627,7 +628,7 @@ fn parseAdmittedFile(
         admitted_options,
         filter,
         parser,
-    ) catch |err| return input.sourceError(err);
+    ) catch |err| return SessionInput.preserveCancel(&raw, input.sourceError(err));
     if (result.deferred_antigravity_repo) {
         const parsed = &result.parsed.?;
         errdefer parsed.deinit(allocator);
@@ -637,6 +638,7 @@ fn parseAdmittedFile(
             try parsed.checkAncestorBudget(options.max_input_bytes);
         }
     }
+    result.min_decoded_limit = input.minimumDecodedLimit();
     result.ancestor_opened = opened.* - before;
     return result;
 }
@@ -1130,7 +1132,10 @@ pub fn relationParseOptions(
             relation == .session_edges;
     }
     result.include_occurrence_payloads = for (relations) |relation| {
-        if (relation != .token_events) break true;
+        if (relation == .source_events or
+            relation == .messages or
+            relation == .structured_documents or
+            relation == .structured_values) break true;
     } else false;
     return result;
 }
@@ -3410,6 +3415,34 @@ test "trace adapter scans demanded session columns in one file pass" {
     );
     defer events.deinit(std.testing.allocator);
     try expectEventObservation(&events);
+}
+
+test "session totals do not depend on which other relations a graph scans" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const usage = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\"," ++
+        "\"info\":{\"last_token_usage\":{\"input_tokens\":";
+    const started = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"," ++
+        "\"turn_id\":\"";
+    const rollout = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"s\"}}\n" ++
+        started ++ "a\"}}\n" ++ usage ++ "10,\"total_tokens\":11}}}}\n" ++
+        started ++ "b\"}}\n" ++ usage ++ "20,\"total_tokens\":22}}}}\n";
+    const scans = [_][]const physical.Relation{ &.{.sessions}, &.{ .sessions, .turns } };
+    for (scans) |relations| {
+        var reader = std.Io.Reader.fixed(rollout);
+        var parsed = try parseSelectedRelations(
+            io,
+            allocator,
+            "rollout.jsonl",
+            &reader,
+            0,
+            relations,
+            .{},
+        );
+        defer parsed.deinit(allocator);
+        try std.testing.expectEqual(30, parsed.trace.session.input_tokens.?);
+        try std.testing.expectEqual(33, parsed.trace.session.total_tokens.?);
+    }
 }
 
 test "selector discovery replays the admitted prefix without a second read" {

@@ -70,6 +70,11 @@ pub const SessionInput = struct {
         }
     }
 
+    pub fn preserveCancel(raw: *const std.Io.File.Reader, err: anyerror) anyerror {
+        const cause = raw.err orelse return err;
+        return if (cause == error.Canceled) error.Canceled else err;
+    }
+
     pub fn sourceError(self: *const SessionInput, err: anyerror) anyerror {
         const compressed = self.compressed orelse return err;
         if (err != error.ReadFailed) return err;
@@ -158,7 +163,7 @@ const Compressed = struct {
             else => |failure| return failure,
         };
         const decoded = &self.decoder.reader;
-        self.hasher.update(decoded.buffer[decoded.seek..decoded.end]);
+        if (self.has_checksum) self.hasher.update(decoded.buffer[decoded.seek..decoded.end]);
         if (self.decoder.state == .new_frame and self.has_checksum) {
             std.debug.assert(self.input.seek >= @sizeOf(u32));
             const checksum_bytes = self.input.buffer[self.input.seek - @sizeOf(u32) ..][0..4];

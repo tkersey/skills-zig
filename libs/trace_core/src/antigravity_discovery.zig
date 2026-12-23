@@ -1413,10 +1413,6 @@ fn unreadableSiblingMatch(tag: []const u8, child_id: []const u8) SiblingMatch {
     };
 }
 
-fn lessThanSlice(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
-}
-
 fn findSiblingParentAlloc(
     io: std.Io,
     dir: std.Io.Dir,
@@ -1432,6 +1428,85 @@ fn findSiblingParentAlloc(
         child_id,
         parent_probe_entries_max,
     );
+}
+
+const SiblingCandidate = struct {
+    name: []u8,
+    linked: bool,
+
+    fn lessThan(_: void, a: SiblingCandidate, b: SiblingCandidate) bool {
+        return std.mem.order(u8, a.name, b.name) == .lt;
+    }
+};
+
+const uuid_text_len = 36;
+const sidecar_dir_segments = [_][]const u8{ ".system_generated", "subagents" };
+
+fn openSidecarDir(
+    io: std.Io,
+    brain_dir: std.Io.Dir,
+    cand: SiblingCandidate,
+) !PinnedDirResult {
+    if (!cand.linked) {
+        if (try openSidecarDirDirect(io, brain_dir, cand.name)) |result| return result;
+    }
+    return openSidecarDirPinned(io, brain_dir, cand.name);
+}
+
+fn openSidecarDirPinned(
+    io: std.Io,
+    brain_dir: std.Io.Dir,
+    name: []const u8,
+) !PinnedDirResult {
+    return openSubdirChainFromDir(
+        io,
+        brain_dir,
+        &.{ name, sidecar_dir_segments[0], sidecar_dir_segments[1] },
+        false,
+    );
+}
+
+fn openSidecarDirDirect(
+    io: std.Io,
+    brain_dir: std.Io.Dir,
+    name: []const u8,
+) !?PinnedDirResult {
+    std.debug.assert(name.len == uuid_text_len);
+    const generated_suffix = "/" ++ sidecar_dir_segments[0];
+    const leaf_suffix = generated_suffix ++ "/" ++ sidecar_dir_segments[1];
+    var path_buf: [uuid_text_len + leaf_suffix.len]u8 = undefined;
+    @memcpy(path_buf[0..uuid_text_len], name);
+    @memcpy(path_buf[uuid_text_len..], leaf_suffix);
+    const leaf_path: []const u8 = &path_buf;
+    const generated_path = leaf_path[0 .. uuid_text_len + generated_suffix.len];
+    const generated = brain_dir.statFile(
+        io,
+        generated_path,
+        .{ .follow_symlinks = false },
+    ) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        error.FileNotFound => PinnedDirResult.absent,
+        else => null,
+    };
+    if (generated.kind != .directory) return null;
+    var leaf = openSearchDir(io, brain_dir, leaf_path, false) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        error.FileNotFound => PinnedDirResult.absent,
+        else => null,
+    };
+    var keep = false;
+    defer if (!keep) leaf.close(io);
+    var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = leaf.realPath(io, &real_buf) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        else => null,
+    };
+    if (!pathTailMatches(
+        real_buf[0..len],
+        &.{ name, sidecar_dir_segments[0], sidecar_dir_segments[1] },
+    )) return null;
+    keep = true;
+    return .{ .opened = leaf };
 }
 
 fn findSiblingParentBoundedAlloc(
@@ -1451,9 +1526,9 @@ fn findSiblingParentBoundedAlloc(
         else => return unreadableSiblingMatch("\x00sibling-brain-open\x00", child_id),
     };
     defer brain_dir.close(io);
-    var candidates: std.ArrayList([]u8) = .empty;
+    var candidates: std.ArrayList(SiblingCandidate) = .empty;
     defer {
-        for (candidates.items) |item| allocator.free(item);
+        for (candidates.items) |item| allocator.free(item.name);
         candidates.deinit(allocator);
     }
     const overflow_tag = "\x00sibling-probe-cap\x00";
@@ -1480,9 +1555,12 @@ fn findSiblingParentBoundedAlloc(
             return unreadableSiblingMatch(overflow_tag, child_id);
         }
         try candidates.ensureUnusedCapacity(allocator, 1);
-        candidates.appendAssumeCapacity(try allocator.dupe(u8, entry.name));
+        candidates.appendAssumeCapacity(.{
+            .name = try allocator.dupe(u8, entry.name),
+            .linked = kind == .sym_link,
+        });
     }
-    std.mem.sort([]u8, candidates.items, {}, lessThanSlice);
+    std.mem.sort(SiblingCandidate, candidates.items, {}, SiblingCandidate.lessThan);
     return statSiblingCandidates(io, brain_dir, allocator, candidates.items, child_id);
 }
 
@@ -1534,15 +1612,11 @@ const SiblingScan = struct {
         io: std.Io,
         brain_dir: std.Io.Dir,
         allocator: std.mem.Allocator,
-        cand: []const u8,
+        candidate: SiblingCandidate,
         file_name: []const u8,
     ) !void {
-        var subagents_dir = switch (try openSubdirChainFromDir(
-            io,
-            brain_dir,
-            &.{ cand, ".system_generated", "subagents" },
-            false,
-        )) {
+        const cand = candidate.name;
+        var subagents_dir = switch (try openSidecarDir(io, brain_dir, candidate)) {
             .absent => return,
             .non_canonical, .unreadable => {
                 self.noteUnreadable("\x00sibling-dir-unreadable\x00", cand, null, false);
@@ -1631,7 +1705,7 @@ fn statSiblingCandidates(
     io: std.Io,
     brain_dir: std.Io.Dir,
     allocator: std.mem.Allocator,
-    candidates: []const []const u8,
+    candidates: []const SiblingCandidate,
     child_id: []const u8,
 ) !SiblingMatch {
     const file_name = try std.fmt.allocPrint(allocator, "{s}.json", .{child_id});
@@ -4837,4 +4911,215 @@ test "unreadable sibling-discovered sidecar binds probed parent identity and sta
     try std.testing.expect(
         !std.mem.eql(u8, &d1.ancestry_mtime_digest.?, &d2.ancestry_mtime_digest.?),
     );
+}
+
+fn expectSiblingProbeParity(
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    parents: []const []const u8,
+    child_id: []const u8,
+) !void {
+    var brain_dir = try dir.openDir(io, "brain", .{ .iterate = true });
+    defer brain_dir.close(io);
+    var pinned: std.ArrayList(SiblingCandidate) = .empty;
+    defer {
+        for (pinned.items) |item| allocator.free(item.name);
+        pinned.deinit(allocator);
+    }
+    for (parents) |parent| {
+        const kind = try statPathKindNoSymlink(io, brain_dir, parent) orelse continue;
+        if (kind != .directory and kind != .sym_link) continue;
+        try pinned.append(allocator, .{
+            .name = try allocator.dupe(u8, parent),
+            .linked = true,
+        });
+    }
+    std.mem.sort(SiblingCandidate, pinned.items, {}, SiblingCandidate.lessThan);
+    var expected = try statSiblingCandidates(io, brain_dir, allocator, pinned.items, child_id);
+    defer expected.deinit(allocator);
+    var actual = try findSiblingParentAlloc(io, dir, allocator, "brain", child_id);
+    defer actual.deinit(allocator);
+    try std.testing.expectEqual(expected.kind, actual.kind);
+    try std.testing.expectEqual(expected.worker_evidence, actual.worker_evidence);
+    try std.testing.expectEqual(expected.saw_unreadable, actual.saw_unreadable);
+    try std.testing.expectEqual(expected.parent_mtime_ns, actual.parent_mtime_ns);
+    try std.testing.expectEqual(expected.parent_id != null, actual.parent_id != null);
+    if (expected.parent_id) |id| try std.testing.expectEqualStrings(id, actual.parent_id.?);
+    try std.testing.expectEqual(expected.conflict_digest, actual.conflict_digest);
+    try std.testing.expectEqual(expected.conflict_mtime_digest, actual.conflict_mtime_digest);
+}
+
+const SiblingLayout = enum {
+    missing,
+    file_parent,
+    linked_parent,
+    linked_empty_parent,
+    no_generated,
+    linked_generated,
+    wrong_case_generated,
+    no_subagents,
+    linked_subagents,
+    file_subagents,
+    wrong_case_subagents,
+    empty,
+    child_file,
+    child_directory,
+    child_linked,
+    parent_locked,
+    generated_search_only,
+    subagents_locked,
+    subagents_search_only,
+    subagents_read_only,
+
+    fn locks(self: SiblingLayout) ?struct { []const u8, u9 } {
+        return switch (self) {
+            .parent_locked => .{ "", 0o000 },
+            .generated_search_only => .{ "/.system_generated", 0o111 },
+            .subagents_locked => .{ "/.system_generated/subagents", 0o000 },
+            .subagents_search_only => .{ "/.system_generated/subagents", 0o111 },
+            .subagents_read_only => .{ "/.system_generated/subagents", 0o444 },
+            else => null,
+        };
+    }
+};
+
+fn writeSiblingLayout(
+    io: std.Io,
+    dir: std.Io.Dir,
+    layout: SiblingLayout,
+    parent: []const u8,
+    child: []const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try std.fmt.allocPrint(a, "brain/{s}", .{parent});
+    const generated = try std.fmt.allocPrint(a, "{s}/.system_generated", .{base});
+    const subagents = try std.fmt.allocPrint(a, "{s}/subagents", .{generated});
+    const sidecar = try std.fmt.allocPrint(a, "{s}/{s}.json", .{ subagents, child });
+    switch (layout) {
+        .missing => {},
+        .file_parent => try dir.writeFile(io, .{ .sub_path = base, .data = "" }),
+        .linked_parent => try dir.symLink(io, "../elsewhere", base, .{}),
+        .linked_empty_parent => try dir.symLink(io, "../empty", base, .{}),
+        .no_generated => try dir.createDirPath(io, base),
+        .linked_generated => {
+            try dir.createDirPath(io, base);
+            try dir.symLink(io, "../../elsewhere/.system_generated", generated, .{});
+        },
+        .wrong_case_generated => try dir.createDirPath(
+            io,
+            try std.fmt.allocPrint(a, "{s}/.System_Generated/subagents", .{base}),
+        ),
+        .no_subagents => try dir.createDirPath(io, generated),
+        .linked_subagents => {
+            try dir.createDirPath(io, generated);
+            try dir.symLink(
+                io,
+                "../../../elsewhere/.system_generated/subagents",
+                subagents,
+                .{},
+            );
+        },
+        .file_subagents => {
+            try dir.createDirPath(io, generated);
+            try dir.writeFile(io, .{ .sub_path = subagents, .data = "" });
+        },
+        .wrong_case_subagents => try dir.createDirPath(
+            io,
+            try std.fmt.allocPrint(a, "{s}/Subagents", .{generated}),
+        ),
+        .empty => try dir.createDirPath(io, subagents),
+        .child_directory => try dir.createDirPath(io, sidecar),
+        .child_linked => {
+            try dir.createDirPath(io, subagents);
+            try dir.symLink(io, "missing", sidecar, .{});
+        },
+        .child_file,
+        .parent_locked,
+        .generated_search_only,
+        .subagents_locked,
+        .subagents_search_only,
+        .subagents_read_only,
+        => {
+            try dir.createDirPath(io, subagents);
+            try dir.writeFile(io, .{ .sub_path = sidecar, .data = "{}" });
+        },
+    }
+}
+
+fn setSiblingLock(
+    io: std.Io,
+    dir: std.Io.Dir,
+    layout: SiblingLayout,
+    parent: []const u8,
+    locked: *std.ArrayList(std.Io.Dir),
+) !void {
+    const suffix, const mode = layout.locks() orelse return;
+    var buffer: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, "brain/{s}{s}", .{ parent, suffix });
+    try locked.ensureUnusedCapacity(std.testing.allocator, 1);
+    var opened = try dir.openDir(io, path, .{ .iterate = true });
+    locked.appendAssumeCapacity(opened);
+    try opened.setPermissions(io, .fromMode(mode));
+}
+
+fn unlockSiblings(io: std.Io, locked: *std.ArrayList(std.Io.Dir)) void {
+    while (locked.pop()) |opened| {
+        opened.setPermissions(io, .fromMode(0o755)) catch |err| {
+            std.debug.panic("restore permissions: {t}", .{err});
+        };
+        opened.close(io);
+    }
+}
+
+test "seeded sibling probe equals the pinned descriptor chain across layouts and mutations" {
+    if (builtin.os.tag == .windows) return;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const parents = [_][]const u8{
+        "88000000-0000-4000-8000-000000000001",
+        "88000000-0000-4000-8000-000000000002",
+        "88000000-0000-4000-8000-000000000003",
+    };
+    const children = [_][]const u8{
+        "88000000-0000-4000-8000-0000000000aa",
+        "88000000-0000-4000-8000-0000000000bb",
+    };
+    const layouts = std.enums.values(SiblingLayout);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "elsewhere/.system_generated/subagents");
+    try tmp.dir.createDirPath(io, "empty");
+    try tmp.dir.createDirPath(io, "brain");
+    var locked: std.ArrayList(std.Io.Dir) = .empty;
+    defer locked.deinit(allocator);
+    defer unlockSiblings(io, &locked);
+    var prng = std.Random.DefaultPrng.init(0x51b1_1a7e);
+    const rng = prng.random();
+    for (0..layouts.len * 6) |step| {
+        unlockSiblings(io, &locked);
+        for (parents, 0..) |parent, index| {
+            if (step != 0 and rng.boolean() and index != 0) continue;
+            const layout = if (index == 0)
+                layouts[step % layouts.len]
+            else
+                layouts[rng.uintLessThan(usize, layouts.len)];
+            var buffer: [64]u8 = undefined;
+            const base = try std.fmt.bufPrint(&buffer, "brain/{s}", .{parent});
+            try tmp.dir.deleteTree(io, base);
+            try writeSiblingLayout(
+                io,
+                tmp.dir,
+                layout,
+                parent,
+                children[rng.uintLessThan(usize, children.len)],
+            );
+            try setSiblingLock(io, tmp.dir, layout, parent, &locked);
+        }
+        for (children) |child| {
+            try expectSiblingProbeParity(io, tmp.dir, allocator, &parents, child);
+        }
+    }
 }

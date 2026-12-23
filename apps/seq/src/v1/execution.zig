@@ -125,6 +125,15 @@ pub const Program = struct {
     bindings: ?definition_core.parameters.Bindings = null,
     selectors: expressions.RuntimeSelectors = .{},
 
+    pub fn canStopEarly(self: *const Program) bool {
+        for (self.operations) |operation| switch (operation) {
+            .limit => return true,
+            .sort, .top_k, .aggregate => return false,
+            else => {},
+        };
+        return false;
+    }
+
     pub fn deinit(self: *Program, allocator: std.mem.Allocator) void {
         for (self.derivations) |*derivation| derivation.deinit(allocator);
         allocator.free(self.derivations);

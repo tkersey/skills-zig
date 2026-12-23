@@ -5,6 +5,7 @@ const antigravity_native = @import("antigravity_native.zig");
 const execution = @import("execution.zig");
 const native_plan = @import("plan.zig");
 const opencode_adapter = @import("opencode_adapter.zig");
+const parallel = @import("parallel.zig");
 const physical = @import("physical.zig");
 const seq_time = @import("seq_time");
 const session_index = @import("session_index.zig");
@@ -849,28 +850,32 @@ fn runRelation(
     var remaining = options.limit;
     const selection = relationRowSelection(options, relation, &remaining);
     const trace_options = traceOptions(relation, &admitted, target_options);
-    for (paths.items) |path| {
-        if (selection.remaining != null and remaining == 0) break;
-        try emitRelationPath(
-            io,
-            dir,
-            allocator,
-            writer,
-            relation,
-            options,
-            trace_options,
-            path,
-            if (idx_ctx) |*ctx| ctx else null,
-            &first,
-            &remaining,
-            selection,
-        );
+    const idx_ptr: ?*SessionIndexContext = if (idx_ctx) |*ctx| ctx else null;
+    var step = RelationStep{
+        .io = io,
+        .dir = dir,
+        .allocator = allocator,
+        .writer = writer,
+        .relation = relation,
+        .options = options,
+        .trace_options = trace_options,
+        .paths = paths.items,
+        .idx_ctx = idx_ptr,
+        .first = &first,
+        .remaining = &remaining,
+        .selection = selection,
+    };
+    if (!step.finished()) {
+        try parallel.ordered(io, allocator, paths.items.len, .stoppable, &step);
     }
     try writer.writeAll("]\n");
     if (idx_ctx) |*ctx| try ctx.saveDirtyBuckets(io, dir, allocator);
 }
 
-fn emitRelationPath(
+const RelationStep = struct {
+    pub const window_max = parallel.TranscriptWindow.max;
+    pub const Result = LoadedRelation;
+
     io: std.Io,
     dir: std.Io.Dir,
     allocator: std.mem.Allocator,
@@ -878,48 +883,107 @@ fn emitRelationPath(
     relation: physical.Relation,
     options: Options,
     trace_options: trace_core.TraceParseOptions,
-    path: []const u8,
+    paths: []const []const u8,
     idx_ctx: ?*SessionIndexContext,
     first: *bool,
     remaining: *usize,
     selection: trace_adapter.RowSelection,
-) !void {
-    if (opencode_adapter.recognizes(path)) {
-        return writeOpenCodeRelationRows(
-            io,
-            dir,
+
+    fn finished(self: *const RelationStep) bool {
+        return self.selection.remaining != null and self.remaining.* == 0;
+    }
+
+    pub fn window(
+        self: *RelationStep,
+        first: usize,
+        offered: usize,
+        allowance: usize,
+    ) !parallel.Window {
+        const paths = self.paths[first..][0..offered];
+        const budget = self.trace_options.max_input_bytes;
+        return parallel.TranscriptWindow.plan(self.io, self.dir, paths, budget, allowance);
+    }
+
+    pub fn speculate(
+        self: *const RelationStep,
+        allocator: std.mem.Allocator,
+        index: usize,
+        limit: usize,
+    ) !LoadedRelation {
+        var options = self.options;
+        options.diagnostic = null;
+        var trace_options = self.trace_options;
+        trace_options.max_input_bytes = limit;
+        return loadRelation(
+            self.io,
+            self.dir,
             allocator,
-            writer,
-            relation,
+            self.relation,
+            self.paths[index],
+            trace_options,
             options,
-            path,
-            first,
-            remaining,
+            self.idx_ctx,
         );
     }
-    var trace = try loadRelationTrace(
-        io,
-        dir,
-        allocator,
-        relation,
-        path,
-        trace_options,
-        options,
-        idx_ctx,
-    );
-    defer trace.deinit(allocator);
-    try rejectTraceWarnings(&trace, options);
-    if (relation == .sessions and !sessionPasses(trace.session, options)) return;
-    if (relation != .sessions and options.exclude_current and
-        matchesCurrentEnvSession(trace.session, options)) return;
-    _ = try trace_adapter.writeRelationRowsJsonSelected(
-        writer,
-        &trace,
-        relation,
-        first,
-        selection,
-    );
-}
+
+    pub fn discard(allocator: std.mem.Allocator, loaded: *LoadedRelation) void {
+        loaded.trace.deinit(allocator);
+    }
+
+    pub fn adopt(self: *RelationStep, index: usize, loaded: *LoadedRelation) !parallel.Adoption {
+        try self.emit(self.paths[index], loaded);
+        return if (self.finished()) .stop else .next;
+    }
+
+    pub fn direct(self: *RelationStep, index: usize) !parallel.Feed {
+        const path = self.paths[index];
+        if (opencode_adapter.recognizes(path)) {
+            try writeOpenCodeRelationRows(
+                self.io,
+                self.dir,
+                self.allocator,
+                self.writer,
+                self.relation,
+                self.options,
+                path,
+                self.first,
+                self.remaining,
+            );
+        } else {
+            var loaded = try loadRelation(
+                self.io,
+                self.dir,
+                self.allocator,
+                self.relation,
+                path,
+                self.trace_options,
+                self.options,
+                self.idx_ctx,
+            );
+            defer loaded.trace.deinit(self.allocator);
+            try self.emit(path, &loaded);
+        }
+        return if (self.finished()) .stop else .next;
+    }
+
+    fn emit(self: *RelationStep, path: []const u8, loaded: *const LoadedRelation) !void {
+        const trace = &loaded.trace;
+        if (loaded.parsed_summary) {
+            if (self.idx_ctx) |ctx| _ = try ctx.recordTrace(self.allocator, path, trace);
+        }
+        try rejectTraceWarnings(trace, self.options);
+        if (self.relation == .sessions and !sessionPasses(trace.session, self.options)) return;
+        if (self.relation != .sessions and self.options.exclude_current and
+            matchesCurrentEnvSession(trace.session, self.options)) return;
+        _ = try trace_adapter.writeRelationRowsJsonSelected(
+            self.writer,
+            trace,
+            self.relation,
+            self.first,
+            self.selection,
+        );
+    }
+};
 
 fn relationTargets(options: Options, relation: physical.Relation) Options {
     var targets = options;
@@ -959,15 +1023,22 @@ fn runSessionDetail(
     if (opencode_adapter.recognizes(paths.items[0])) {
         return error.OpenCodeSessionDetailUnavailable;
     }
+    const detail_relations = [_]physical.Relation{
+        .sessions,
+        .turns,
+        .tool_lifecycle,
+        .session_edges,
+    };
+    const detail_options = trace_adapter.relationParseOptions(&detail_relations, .{
+        .admission = &admitted,
+        .antigravity_summary_cache = options.antigravity_summary_cache,
+    });
     var trace = trace_core.parseSessionTrace(
         io,
         dir,
         allocator,
         paths.items[0],
-        .{
-            .admission = &admitted,
-            .antigravity_summary_cache = options.antigravity_summary_cache,
-        },
+        detail_options,
     ) catch |err| return sourceFailure(options, paths.items[0], err);
     defer trace.deinit(allocator);
     try trace_adapter.writeTraceDetailJson(writer, &trace);
@@ -1272,75 +1343,194 @@ fn runFindSession(
     const selection = trace_adapter.RowSelection{
         .remaining = &remaining,
     };
-    for (paths.items) |path| {
-        if (selection.remaining != null and remaining == 0) break;
-        try emitFindSessionPath(
-            io,
-            dir,
-            allocator,
-            writer,
-            options,
-            &admitted,
-            &idx_ctx,
-            path,
-            &first,
-            &remaining,
-            selection,
-        );
+    var step = FindSessionStep{
+        .io = io,
+        .dir = dir,
+        .allocator = allocator,
+        .writer = writer,
+        .options = options,
+        .trace_options = traceOptions(.turns, &admitted, options),
+        .summary_options = traceOptions(.sessions, &admitted, options),
+        .idx_ctx = &idx_ctx,
+        .paths = paths.items,
+        .first = &first,
+        .remaining = &remaining,
+        .selection = selection,
+    };
+    if (!step.finished()) {
+        try parallel.ordered(io, allocator, paths.items.len, .stoppable, &step);
     }
     try writer.writeAll("]\n");
     try idx_ctx.saveDirtyBuckets(io, dir, allocator);
 }
 
-fn emitFindSessionPath(
+const FindSessionStep = struct {
+    pub const window_max = parallel.TranscriptWindow.max;
+    pub const Result = struct {
+        trace: ?trace_core.CanonicalSessionTrace = null,
+        summary: ?trace_core.CanonicalSessionTrace = null,
+    };
+
     io: std.Io,
     dir: std.Io.Dir,
     allocator: std.mem.Allocator,
     writer: *std.Io.Writer,
     options: Options,
-    admitted: *const trace_core.Admission,
+    trace_options: trace_core.TraceParseOptions,
+    summary_options: trace_core.TraceParseOptions,
     idx_ctx: *SessionIndexContext,
-    path: []const u8,
+    paths: []const []const u8,
     first: *bool,
     remaining: *usize,
     selection: trace_adapter.RowSelection,
-) !void {
-    if (opencode_adapter.recognizes(path)) {
-        var opencode_options = options;
-        opencode_options.contains = options.prompt;
-        return writeOpenCodeRelationRows(
-            io,
-            dir,
+
+    fn finished(self: *const FindSessionStep) bool {
+        return self.selection.remaining != null and self.remaining.* == 0;
+    }
+
+    pub fn window(
+        self: *FindSessionStep,
+        first: usize,
+        offered: usize,
+        allowance: usize,
+    ) !parallel.Window {
+        const paths = self.paths[first..][0..offered];
+        const budget = self.trace_options.max_input_bytes;
+        return parallel.TranscriptWindow.plan(self.io, self.dir, paths, budget, allowance);
+    }
+
+    pub fn speculate(
+        self: *const FindSessionStep,
+        allocator: std.mem.Allocator,
+        index: usize,
+        limit: usize,
+    ) !Result {
+        const path = self.paths[index];
+        const ctx: *const SessionIndexContext = self.idx_ctx;
+        if (try ctx.canSkipFindPath(self.io, self.dir, allocator, path, self.options)) return .{};
+        var trace_options = self.trace_options;
+        trace_options.max_input_bytes = limit;
+        var trace = try trace_core.parseSessionTrace(
+            self.io,
+            self.dir,
             allocator,
-            writer,
-            .sessions,
-            opencode_options,
             path,
-            first,
-            remaining,
+            trace_options,
+        );
+        errdefer trace.deinit(allocator);
+        const summary = try self.prefetchSummary(allocator, path, &trace, limit);
+        return .{ .trace = trace, .summary = summary };
+    }
+
+    fn prefetchSummary(
+        self: *const FindSessionStep,
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        trace: *const trace_core.CanonicalSessionTrace,
+        limit: usize,
+    ) !?trace_core.CanonicalSessionTrace {
+        if (trace.warnings.items.len != 0) return null;
+        const stat = trace.parsed_file_stat orelse return null;
+        const ctx: *const SessionIndexContext = self.idx_ctx;
+        const bucket = ctx.bucketForPathConst(path) orelse return null;
+        const summary_cache = self.options.antigravity_summary_cache;
+        const fresh = try bucket.index.isFresh(
+            self.io,
+            self.dir,
+            allocator,
+            path,
+            stat,
+            summary_cache,
+        );
+        if (fresh != null) return null;
+        var summary_options = self.summary_options;
+        summary_options.max_input_bytes = limit;
+        return try trace_core.parseSessionSummaryTrace(
+            self.io,
+            self.dir,
+            allocator,
+            path,
+            summary_options,
         );
     }
-    if (try idx_ctx.canSkipFindPath(io, dir, allocator, path, options)) return;
-    var trace = trace_core.parseSessionTrace(
-        io,
-        dir,
-        allocator,
-        path,
-        traceOptions(.messages, admitted, options),
-    ) catch |err| return sourceFailure(options, path, err);
-    defer trace.deinit(allocator);
-    try rejectTraceWarnings(&trace, options);
-    const summary_options = traceOptions(.sessions, admitted, options);
-    try idx_ctx.recordCleanFullParse(io, dir, allocator, path, &trace, summary_options, options);
-    if (!findSessionMatches(&trace, options)) return;
-    _ = try trace_adapter.writeRelationRowsJsonSelected(
-        writer,
-        &trace,
-        .sessions,
-        first,
-        selection,
-    );
-}
+
+    pub fn discard(allocator: std.mem.Allocator, found: *Result) void {
+        if (found.trace) |*trace| trace.deinit(allocator);
+        if (found.summary) |*summary| summary.deinit(allocator);
+    }
+
+    pub fn adopt(self: *FindSessionStep, index: usize, found: *Result) !parallel.Adoption {
+        const trace = if (found.trace) |*value| value else return .next;
+        try self.emit(self.paths[index], trace, if (found.summary) |*value| value else null);
+        return if (self.finished()) .stop else .next;
+    }
+
+    pub fn direct(self: *FindSessionStep, index: usize) !parallel.Feed {
+        try self.search(self.paths[index]);
+        return if (self.finished()) .stop else .next;
+    }
+
+    fn search(self: *FindSessionStep, path: []const u8) !void {
+        if (opencode_adapter.recognizes(path)) {
+            var opencode_options = self.options;
+            opencode_options.contains = self.options.prompt;
+            return writeOpenCodeRelationRows(
+                self.io,
+                self.dir,
+                self.allocator,
+                self.writer,
+                .sessions,
+                opencode_options,
+                path,
+                self.first,
+                self.remaining,
+            );
+        }
+        if (try self.idx_ctx.canSkipFindPath(
+            self.io,
+            self.dir,
+            self.allocator,
+            path,
+            self.options,
+        )) return;
+        var trace = trace_core.parseSessionTrace(
+            self.io,
+            self.dir,
+            self.allocator,
+            path,
+            self.trace_options,
+        ) catch |err| return sourceFailure(self.options, path, err);
+        defer trace.deinit(self.allocator);
+        try self.emit(path, &trace, null);
+    }
+
+    fn emit(
+        self: *FindSessionStep,
+        path: []const u8,
+        trace: *const trace_core.CanonicalSessionTrace,
+        summary: ?*const trace_core.CanonicalSessionTrace,
+    ) !void {
+        try rejectTraceWarnings(trace, self.options);
+        try self.idx_ctx.recordCleanFullParse(
+            self.io,
+            self.dir,
+            self.allocator,
+            path,
+            trace,
+            summary,
+            self.summary_options,
+            self.options,
+        );
+        if (!findSessionMatches(trace, self.options)) return;
+        _ = try trace_adapter.writeRelationRowsJsonSelected(
+            self.writer,
+            trace,
+            .sessions,
+            self.first,
+            self.selection,
+        );
+    }
+};
 
 fn findSessionMatches(trace: *const trace_core.CanonicalSessionTrace, options: Options) bool {
     if (options.session_id) |wanted| {
@@ -1518,19 +1708,18 @@ fn runQueryObject(
         &admitted,
     );
     defer freePaths(allocator, &paths);
-    for (paths.items) |path| {
-        const feed_result = try feedQueryPath(
-            io,
-            dir,
-            allocator,
-            path,
-            query_options,
-            &compilation,
-            &runner,
-            &admitted,
-        );
-        if (feed_result == .stop) break;
-    }
+    var step = QueryStep{
+        .io = io,
+        .dir = dir,
+        .allocator = allocator,
+        .options = query_options,
+        .compilation = &compilation,
+        .runner = &runner,
+        .trace_options = queryTraceOptions(query_options, &compilation, &admitted),
+        .paths = paths.items,
+    };
+    const extent: parallel.Extent = if (runner.program.canStopEarly()) .stoppable else .exhaustive;
+    try parallel.ordered(io, allocator, paths.items.len, extent, &step);
     const result = try runner.finish();
     try writeQueryRows(
         writer,
@@ -1540,27 +1729,11 @@ fn runQueryObject(
     );
 }
 
-fn feedQueryPath(
-    io: std.Io,
-    dir: std.Io.Dir,
-    allocator: std.mem.Allocator,
-    path: []const u8,
+fn queryTraceOptions(
     options: Options,
     compilation: *const QueryCompilation,
-    runner: *execution.Runner,
     admission: *const trace_core.Admission,
-) !execution.Feed {
-    if (opencode_adapter.recognizes(path)) {
-        return feedOpenCodeQueryPath(
-            io,
-            dir,
-            allocator,
-            path,
-            options,
-            compilation,
-            runner,
-        );
-    }
+) trace_core.TraceParseOptions {
     var trace_options = trace_adapter.traceParseOptions(
         compilation.relation,
         compilation.program.source_field_indices,
@@ -1571,22 +1744,97 @@ fn feedQueryPath(
         },
     );
     trace_options.implicit_raw = !compilation.explicit_raw;
-    var trace = (if (compilation.relation == .sessions)
-        trace_core.parseSessionSummaryTrace(io, dir, allocator, path, trace_options)
-    else
-        trace_core.parseSessionTrace(io, dir, allocator, path, trace_options)) catch |err|
-        return sourceFailure(options, path, err);
-    defer trace.deinit(allocator);
-    try rejectTraceWarnings(&trace, options);
-    if (compilation.relation == .sessions) {
-        if (!sessionPasses(trace.session, options)) {
-            return .continue_scanning;
-        }
-    } else if (!sessionMetadataPasses(trace.session, options)) {
-        return .continue_scanning;
-    }
-    return feedParsedQueryTrace(allocator, options, compilation, runner, &trace);
+    return trace_options;
 }
+
+const QueryStep = struct {
+    pub const window_max = parallel.TranscriptWindow.max;
+    pub const Result = trace_core.CanonicalSessionTrace;
+
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    options: Options,
+    compilation: *const QueryCompilation,
+    runner: *execution.Runner,
+    trace_options: trace_core.TraceParseOptions,
+    paths: []const []const u8,
+
+    pub fn window(
+        self: *QueryStep,
+        first: usize,
+        offered: usize,
+        allowance: usize,
+    ) !parallel.Window {
+        const paths = self.paths[first..][0..offered];
+        const budget = self.trace_options.max_input_bytes;
+        return parallel.TranscriptWindow.plan(self.io, self.dir, paths, budget, allowance);
+    }
+
+    pub fn speculate(
+        self: *const QueryStep,
+        allocator: std.mem.Allocator,
+        index: usize,
+        limit: usize,
+    ) !trace_core.CanonicalSessionTrace {
+        const parse = if (self.compilation.relation == .sessions)
+            &trace_core.parseSessionSummaryTrace
+        else
+            &trace_core.parseSessionTrace;
+        var trace_options = self.trace_options;
+        trace_options.max_input_bytes = limit;
+        return parse(self.io, self.dir, allocator, self.paths[index], trace_options);
+    }
+
+    pub fn discard(allocator: std.mem.Allocator, trace: *trace_core.CanonicalSessionTrace) void {
+        trace.deinit(allocator);
+    }
+
+    pub fn adopt(
+        self: *QueryStep,
+        _: usize,
+        trace: *trace_core.CanonicalSessionTrace,
+    ) !parallel.Adoption {
+        return if (try self.feed(trace) == .stop) .stop else .next;
+    }
+
+    pub fn direct(self: *QueryStep, index: usize) !parallel.Feed {
+        const path = self.paths[index];
+        if (opencode_adapter.recognizes(path)) {
+            const result = try feedOpenCodeQueryPath(
+                self.io,
+                self.dir,
+                self.allocator,
+                path,
+                self.options,
+                self.compilation,
+                self.runner,
+            );
+            return if (result == .stop) .stop else .next;
+        }
+        const limit = self.trace_options.max_input_bytes;
+        var trace = self.speculate(self.allocator, index, limit) catch |err|
+            return sourceFailure(self.options, path, err);
+        defer trace.deinit(self.allocator);
+        return if (try self.feed(&trace) == .stop) .stop else .next;
+    }
+
+    fn feed(self: *QueryStep, trace: *const trace_core.CanonicalSessionTrace) !execution.Feed {
+        try rejectTraceWarnings(trace, self.options);
+        const passes = if (self.compilation.relation == .sessions)
+            sessionPasses(trace.session, self.options)
+        else
+            sessionMetadataPasses(trace.session, self.options);
+        if (!passes) return .continue_scanning;
+        return feedParsedQueryTrace(
+            self.allocator,
+            self.options,
+            self.compilation,
+            self.runner,
+            trace,
+        );
+    }
+};
 
 fn feedParsedQueryTrace(
     allocator: std.mem.Allocator,
@@ -2437,50 +2685,11 @@ const IndexStats = struct {
     total_bytes: u64 = 0,
     newest_mtime_ns: i128 = 0,
 
-    fn indexFile(
-        self: *IndexStats,
-        io: std.Io,
-        dir: std.Io.Dir,
-        allocator: std.mem.Allocator,
-        idx_ctx: *SessionIndexContext,
-        path: []const u8,
-        options: Options,
-        summary_opts: trace_core.TraceParseOptions,
-        status_only: bool,
-    ) !void {
-        const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err|
-            switch (err) {
-                error.FileNotFound => return,
-                else => return err,
-            };
-        if (stat.kind != .file) return;
+    fn countFile(self: *IndexStats, stat: std.Io.File.Stat) !void {
         self.total_bytes = std.math.add(u64, self.total_bytes, stat.size) catch
             return error.SessionCorpusByteCountOverflow;
         self.newest_mtime_ns = @max(self.newest_mtime_ns, stat.mtime.nanoseconds);
         self.files += 1;
-        if (opencode_adapter.recognizes(path)) return;
-        if (try idx_ctx.freshEntry(io, dir, allocator, path, stat, options) != null) {
-            self.reused += 1;
-            self.indexed += 1;
-            return;
-        }
-        if (status_only) return;
-        var trace = trace_core.parseSessionSummaryTrace(
-            io,
-            dir,
-            allocator,
-            path,
-            summary_opts,
-        ) catch |err| switch (err) {
-            error.Canceled, error.OutOfMemory => return err,
-            else => {
-                self.failed_files += 1;
-                return;
-            },
-        };
-        defer trace.deinit(allocator);
-        self.parsed += 1;
-        if (try idx_ctx.recordTrace(allocator, path, &trace)) self.indexed += 1;
     }
 };
 
@@ -2508,22 +2717,150 @@ fn executeIndexAction(
     defer freePaths(allocator, &paths);
     var out = IndexStats{ .root = root_buf.root, .archive_root = root_buf.archive_root };
     const summary_opts = traceOptions(.sessions, &admitted, target_options);
-    for (paths.items) |path| {
-        try out.indexFile(
-            io,
-            dir,
-            allocator,
-            &idx_ctx,
-            path,
-            target_options,
-            summary_opts,
-            status_only,
-        );
-    }
+    var step = IndexStep{
+        .out = &out,
+        .io = io,
+        .dir = dir,
+        .allocator = allocator,
+        .idx_ctx = &idx_ctx,
+        .paths = paths.items,
+        .options = target_options,
+        .summary_options = summary_opts,
+        .status_only = status_only,
+    };
+    try parallel.ordered(io, allocator, paths.items.len, .exhaustive, &step);
     if (!status_only) {
         try idx_ctx.pruneAndSave(io, dir, allocator, paths.items);
     }
     return out;
+}
+
+const IndexStep = struct {
+    pub const window_max = parallel.TranscriptWindow.max;
+    pub const Result = IndexedFile;
+
+    out: *IndexStats,
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    idx_ctx: *SessionIndexContext,
+    paths: []const []const u8,
+    options: Options,
+    summary_options: trace_core.TraceParseOptions,
+    status_only: bool,
+
+    pub fn window(
+        self: *IndexStep,
+        first: usize,
+        offered: usize,
+        allowance: usize,
+    ) !parallel.Window {
+        if (self.status_only) return .{ .items = offered };
+        const paths = self.paths[first..][0..offered];
+        const budget = self.summary_options.max_input_bytes;
+        return parallel.TranscriptWindow.plan(self.io, self.dir, paths, budget, allowance);
+    }
+
+    pub fn speculate(
+        self: *const IndexStep,
+        allocator: std.mem.Allocator,
+        index: usize,
+        limit: usize,
+    ) !IndexedFile {
+        const path = self.paths[index];
+        const stat = try indexableStat(self.io, self.dir, path) orelse return .{};
+        return .{ .stat = stat, .content = try self.read(allocator, path, stat, limit) };
+    }
+
+    fn read(
+        self: *const IndexStep,
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        stat: std.Io.File.Stat,
+        limit: usize,
+    ) !IndexedFile.Content {
+        if (opencode_adapter.recognizes(path)) return .unread;
+        const ctx: *const SessionIndexContext = self.idx_ctx;
+        const fresh = try ctx.freshEntry(self.io, self.dir, allocator, path, stat, self.options);
+        if (fresh != null) return .reused;
+        if (self.status_only) return .unread;
+        var summary_options = self.summary_options;
+        summary_options.max_input_bytes = limit;
+        return .{ .parsed = try trace_core.parseSessionSummaryTrace(
+            self.io,
+            self.dir,
+            allocator,
+            path,
+            summary_options,
+        ) };
+    }
+
+    pub fn discard(allocator: std.mem.Allocator, file: *IndexedFile) void {
+        switch (file.content) {
+            .parsed => |*trace| trace.deinit(allocator),
+            .unread, .reused => {},
+        }
+    }
+
+    pub fn adopt(self: *IndexStep, index: usize, file: *IndexedFile) !parallel.Adoption {
+        const stat = file.stat orelse return .next;
+        try self.out.countFile(stat);
+        try self.record(self.paths[index], &file.content);
+        return .next;
+    }
+
+    pub fn direct(self: *IndexStep, index: usize) !parallel.Feed {
+        const path = self.paths[index];
+        const stat = try indexableStat(self.io, self.dir, path) orelse return .next;
+        try self.out.countFile(stat);
+        var file = IndexedFile{ .stat = stat };
+        const limit = self.summary_options.max_input_bytes;
+        file.content = self.read(self.allocator, path, stat, limit) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => {
+                self.out.failed_files += 1;
+                return .next;
+            },
+        };
+        defer discard(self.allocator, &file);
+        try self.record(path, &file.content);
+        return .next;
+    }
+
+    fn record(self: *IndexStep, path: []const u8, content: *const IndexedFile.Content) !void {
+        switch (content.*) {
+            .unread => {},
+            .reused => {
+                self.out.reused += 1;
+                self.out.indexed += 1;
+            },
+            .parsed => |*trace| {
+                self.out.parsed += 1;
+                if (try self.idx_ctx.recordTrace(self.allocator, path, trace)) {
+                    self.out.indexed += 1;
+                }
+            },
+        }
+    }
+};
+
+const IndexedFile = struct {
+    const Content = union(enum) {
+        unread,
+        reused,
+        parsed: trace_core.CanonicalSessionTrace,
+    };
+
+    stat: ?std.Io.File.Stat = null,
+    content: Content = .unread,
+};
+
+fn indexableStat(io: std.Io, dir: std.Io.Dir, path: []const u8) !?std.Io.File.Stat {
+    const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    return if (stat.kind == .file) stat else null;
 }
 
 const DisplayRoot = struct { root: []u8, archive_root: ?[]u8 = null };
@@ -3085,29 +3422,134 @@ fn appendArchivedPaths(
     std.mem.sort([]u8, paths.items, {}, lessThanPath);
 }
 
-fn retainCanonicalRolloutWindow(
+const DiscoveryCounts = struct {
+    bytes: usize = 0,
+    opened: usize = 0,
+    ancestor_opened: usize = 0,
+    workflow_journals_excluded: usize = 0,
+
+    fn of(reads: *const DiscoveryReads) !DiscoveryCounts {
+        if (reads.family_hashers != null) return error.DiscoveryReadsNotMergeable;
+        return .{
+            .bytes = reads.bytes,
+            .opened = reads.opened,
+            .ancestor_opened = reads.ancestor_opened,
+            .workflow_journals_excluded = reads.workflow_journals_excluded,
+        };
+    }
+
+    fn mergeInto(self: DiscoveryCounts, reads: *DiscoveryReads) !void {
+        inline for (@typeInfo(DiscoveryCounts).@"struct".field_names) |name| {
+            @field(reads, name) = std.math.add(usize, @field(reads, name), @field(self, name)) catch
+                return error.ObservationMetricOverflow;
+        }
+    }
+};
+
+fn initWorkerDiscoveryReads(src: *const DiscoveryReads) DiscoveryReads {
+    return .{
+        .excluded_pi_path = src.excluded_pi_path,
+        .summary_cache = src.summary_cache,
+    };
+}
+
+const PathWindowStep = struct {
+    pub const window_max: usize = 512;
+    pub const Result = struct { keep: bool, counts: DiscoveryCounts = .{} };
+    const Rule = union(enum) { canonical: struct { archive: ?[]const u8 }, antigravity };
+
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    paths: []const []const u8,
+    options: Options,
+    facts: RootFacts,
+    rule: Rule,
+    keep: []bool,
+
+    pub fn window(_: *PathWindowStep, _: usize, offered: usize, _: usize) !parallel.Window {
+        return .{ .items = offered };
+    }
+
+    pub fn speculate(
+        self: *const PathWindowStep,
+        allocator: std.mem.Allocator,
+        index: usize,
+        _: usize,
+    ) !Result {
+        const shared = self.options.discovery_reads orelse
+            return .{ .keep = try self.passes(allocator, index, self.options) };
+        var reads = initWorkerDiscoveryReads(shared);
+        var options = self.options;
+        options.discovery_reads = &reads;
+        const keep = try self.passes(allocator, index, options);
+        return .{ .keep = keep, .counts = try DiscoveryCounts.of(&reads) };
+    }
+
+    pub fn discard(_: std.mem.Allocator, _: *Result) void {}
+
+    pub fn adopt(self: *PathWindowStep, index: usize, result: *Result) !parallel.Adoption {
+        if (self.options.discovery_reads) |reads| try result.counts.mergeInto(reads);
+        self.keep[index] = result.keep;
+        return .next;
+    }
+
+    pub fn direct(self: *PathWindowStep, index: usize) !parallel.Feed {
+        self.keep[index] = try self.passes(self.allocator, index, self.options);
+        return .next;
+    }
+
+    fn passes(
+        self: *const PathWindowStep,
+        allocator: std.mem.Allocator,
+        index: usize,
+        options: Options,
+    ) !bool {
+        const path = self.paths[index];
+        const canonical = switch (self.rule) {
+            .canonical => |canonical| canonical,
+            .antigravity => return antigravityPathPassesWindow(
+                allocator,
+                self.io,
+                self.dir,
+                path,
+                options,
+                self.facts,
+            ),
+        };
+        const modified_ms: ?i64 = if (self.facts.live_codex_root and options.since_ms != null)
+            try modifiedMillis(self.io, self.dir, path)
+        else
+            null;
+        const archived = canonical.archive != null and
+            std.mem.eql(u8, std.fs.path.dirname(path) orelse "", canonical.archive.?);
+        return canonicalRolloutPathPassesWindow(path, options, modified_ms, archived) and
+            try claudePathPassesWindow(allocator, self.io, self.dir, path, options, self.facts);
+    }
+};
+
+fn retainPathWindow(
     allocator: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
     paths: *std.ArrayList([]u8),
     options: Options,
     facts: RootFacts,
-    archive: ?[]const u8,
+    rule: PathWindowStep.Rule,
 ) !void {
-    if (options.since_ms == null and options.until_ms == null) return;
     const keep = try allocator.alloc(bool, paths.items.len);
     defer allocator.free(keep);
-    for (paths.items, keep) |path, *kept| {
-        const modified_ms: ?i64 = if (facts.live_codex_root and
-            options.since_ms != null)
-            try modifiedMillis(io, dir, path)
-        else
-            null;
-        const archived = archive != null and
-            std.mem.eql(u8, std.fs.path.dirname(path) orelse "", archive.?);
-        kept.* = canonicalRolloutPathPassesWindow(path, options, modified_ms, archived) and
-            try claudePathPassesWindow(allocator, io, dir, path, options, facts);
-    }
+    var step = PathWindowStep{
+        .allocator = allocator,
+        .io = io,
+        .dir = dir,
+        .paths = paths.items,
+        .options = options,
+        .facts = facts,
+        .rule = rule,
+        .keep = keep,
+    };
+    try parallel.ordered(io, allocator, keep.len, .exhaustive, &step);
     var write_index: usize = 0;
     for (paths.items, keep) |path, kept| {
         if (kept) {
@@ -3120,6 +3562,20 @@ fn retainCanonicalRolloutWindow(
     paths.items.len = write_index;
 }
 
+fn retainCanonicalRolloutWindow(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    paths: *std.ArrayList([]u8),
+    options: Options,
+    facts: RootFacts,
+    archive: ?[]const u8,
+) !void {
+    if (options.since_ms == null and options.until_ms == null) return;
+    const rule: PathWindowStep.Rule = .{ .canonical = .{ .archive = archive } };
+    try retainPathWindow(allocator, io, dir, paths, options, facts, rule);
+}
+
 fn retainAntigravityRolloutWindow(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -3130,21 +3586,7 @@ fn retainAntigravityRolloutWindow(
 ) !void {
     if (options.since_ms == null and options.until_ms == null) return;
     if (!facts.antigravity_candidates or options.row_time_filter) return;
-    const keep = try allocator.alloc(bool, paths.items.len);
-    defer allocator.free(keep);
-    for (paths.items, keep) |path, *kept| {
-        kept.* = try antigravityPathPassesWindow(allocator, io, dir, path, options, facts);
-    }
-    var write_index: usize = 0;
-    for (paths.items, keep) |path, kept| {
-        if (kept) {
-            paths.items[write_index] = path;
-            write_index += 1;
-        } else {
-            allocator.free(path);
-        }
-    }
-    paths.items.len = write_index;
+    try retainPathWindow(allocator, io, dir, paths, options, facts, .antigravity);
 }
 
 const claude_window_margin_ms: i64 = 2 * std.time.ms_per_day;
@@ -5798,6 +6240,7 @@ const SessionIndexContext = struct {
         allocator: std.mem.Allocator,
         path: []const u8,
         full: *const trace_core.CanonicalSessionTrace,
+        prefetched: ?*const trace_core.CanonicalSessionTrace,
         summary_options: trace_core.TraceParseOptions,
         options: Options,
     ) !void {
@@ -5812,21 +6255,25 @@ const SessionIndexContext = struct {
             full_stat,
             options.antigravity_summary_cache,
         )) return;
-        var summary = trace_core.parseSessionSummaryTrace(
-            io,
-            dir,
-            allocator,
-            path,
-            summary_options,
-        ) catch |err| switch (err) {
-            error.Canceled, error.OutOfMemory => return err,
-            else => return,
+        var parsed: ?trace_core.CanonicalSessionTrace = null;
+        defer if (parsed) |*trace| trace.deinit(allocator);
+        const summary = prefetched orelse summary: {
+            parsed = trace_core.parseSessionSummaryTrace(
+                io,
+                dir,
+                allocator,
+                path,
+                summary_options,
+            ) catch |err| switch (err) {
+                error.Canceled, error.OutOfMemory => return err,
+                else => return,
+            };
+            break :summary &parsed.?;
         };
-        defer summary.deinit(allocator);
         const summary_stat = summary.parsed_file_stat orelse return;
         if (summary_stat.size != full_stat.size) return;
         if (summary_stat.mtime.nanoseconds != full_stat.mtime.nanoseconds) return;
-        _ = try b.index.putFromTrace(allocator, path, summary_stat, &summary, true);
+        _ = try b.index.putFromTrace(allocator, path, summary_stat, summary, true);
     }
 
     fn canSkipFindPath(
@@ -5936,7 +6383,12 @@ fn sourceBucket(
     };
 }
 
-fn loadRelationTrace(
+const LoadedRelation = struct {
+    trace: trace_core.CanonicalSessionTrace,
+    parsed_summary: bool = false,
+};
+
+fn loadRelation(
     io: std.Io,
     dir: std.Io.Dir,
     allocator: std.mem.Allocator,
@@ -5944,30 +6396,129 @@ fn loadRelationTrace(
     path: []const u8,
     trace_options: trace_core.TraceParseOptions,
     options: Options,
-    idx_ctx: ?*SessionIndexContext,
-) !trace_core.CanonicalSessionTrace {
+    idx_ctx: ?*const SessionIndexContext,
+) !LoadedRelation {
     if (relation != .sessions) {
-        return trace_core.parseSessionTrace(io, dir, allocator, path, trace_options) catch |err|
-            return sourceFailure(options, path, err);
+        return .{ .trace = trace_core.parseSessionTrace(
+            io,
+            dir,
+            allocator,
+            path,
+            trace_options,
+        ) catch |err| return sourceFailure(options, path, err) };
     }
     if (idx_ctx) |ctx| {
         const stat_opt = try optionalFileStat(io, dir, path);
         if (stat_opt) |stat| {
             if (try ctx.freshEntry(io, dir, allocator, path, stat, options)) |entry| {
-                return entry.toTrace(allocator);
+                return .{ .trace = try entry.toTrace(allocator) };
             }
         }
     }
-    var trace = trace_core.parseSessionSummaryTrace(
+    return .{ .parsed_summary = true, .trace = trace_core.parseSessionSummaryTrace(
         io,
         dir,
         allocator,
         path,
         trace_options,
-    ) catch |err| return sourceFailure(options, path, err);
-    errdefer trace.deinit(allocator);
-    if (idx_ctx) |ctx| _ = try ctx.recordTrace(allocator, path, &trace);
-    return trace;
+    ) catch |err| return sourceFailure(options, path, err) };
+}
+
+fn expectReservedLimit(planned: anytype, size: usize) !void {
+    const allocator = std.testing.allocator;
+    const Step = @TypeOf(planned);
+    var step = planned;
+    const window = try step.window(0, 1, size - 1);
+    try std.testing.expectEqual(0, window.transcripts.count);
+    var result = try step.speculate(allocator, 0, size);
+    Step.discard(allocator, &result);
+    const short = step.speculate(allocator, 0, size - 1);
+    try std.testing.expectError(error.SessionInputByteBoundExceeded, short);
+}
+
+test "native speculation honors the decoded limit its window reserved" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = [_][]const u8{"rollout.jsonl"};
+    const data = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"s\"}}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = paths[0], .data = data });
+    const options = Options{ .root = "." };
+    const compilation = QueryCompilation{
+        .program = undefined,
+        .output_names = undefined,
+        .relation = .turns,
+        .format = .json,
+        .explicit_raw = false,
+    };
+    var idx_ctx = try SessionIndexContext.open(io, tmp.dir, allocator, options, null);
+    defer idx_ctx.deinit(allocator);
+    const selection = trace_adapter.RowSelection{};
+    const relation = RelationStep{
+        .io = io,
+        .dir = tmp.dir,
+        .allocator = allocator,
+        .writer = undefined,
+        .relation = .turns,
+        .options = options,
+        .trace_options = .{},
+        .paths = &paths,
+        .idx_ctx = null,
+        .first = undefined,
+        .remaining = undefined,
+        .selection = selection,
+    };
+    const find = FindSessionStep{
+        .io = io,
+        .dir = tmp.dir,
+        .allocator = allocator,
+        .writer = undefined,
+        .options = options,
+        .trace_options = .{},
+        .summary_options = .{},
+        .idx_ctx = &idx_ctx,
+        .paths = &paths,
+        .first = undefined,
+        .remaining = undefined,
+        .selection = selection,
+    };
+    const query = QueryStep{
+        .io = io,
+        .dir = tmp.dir,
+        .allocator = allocator,
+        .options = options,
+        .compilation = &compilation,
+        .runner = undefined,
+        .trace_options = .{},
+        .paths = &paths,
+    };
+    inline for (.{ relation, find, query }) |step| try expectReservedLimit(step, data.len);
+}
+
+test "index speculation honors the decoded limit its window reserved" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = [_][]const u8{"rollout.jsonl"};
+    const data = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"s\"}}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = paths[0], .data = data });
+    const options = Options{ .root = "." };
+    var idx_ctx = try SessionIndexContext.open(io, tmp.dir, allocator, options, null);
+    defer idx_ctx.deinit(allocator);
+    const step = IndexStep{
+        .out = undefined,
+        .io = io,
+        .dir = tmp.dir,
+        .allocator = allocator,
+        .idx_ctx = &idx_ctx,
+        .paths = &paths,
+        .options = options,
+        .summary_options = .{},
+        .status_only = false,
+    };
+    try expectReservedLimit(step, data.len);
 }
 
 test "session graph reconciliation marks contradictions only for disagreeing parents" {
@@ -6411,14 +6962,14 @@ test "session index entries record the stat of the parsed file handle" {
     defer ctx.deinit(allocator);
     try ctx.buckets.append(allocator, .{ .cache_key = @splat(0) });
     var stats = IndexStats{ .root = &.{} };
-    try stats.indexFile(racing, tmp.dir, allocator, &ctx, path, .{}, .{}, false);
+    try indexOne(&stats, racing, tmp.dir, allocator, &ctx, path);
     try std.testing.expectEqual(1, stats.indexed);
     const transcript_bytes: u64 = regression_transcript.len;
     const entry = ctx.buckets.items[0].index.entries.getPtr(path).?;
     try std.testing.expectEqual(transcript_bytes, entry.file_size);
-    var parsed = try loadRelationTrace(io, tmp.dir, allocator, .sessions, path, .{}, .{}, null);
-    defer parsed.deinit(allocator);
-    const handle_stat = parsed.parsed_file_stat.?;
+    var parsed = try loadRelation(io, tmp.dir, allocator, .sessions, path, .{}, .{}, null);
+    defer parsed.trace.deinit(allocator);
+    const handle_stat = parsed.trace.parsed_file_stat.?;
     try std.testing.expectEqual(transcript_bytes, handle_stat.size);
     const handle_mtime_ns: i128 = handle_stat.mtime.nanoseconds;
     try std.testing.expectEqual(entry.mtime_ns, handle_mtime_ns);
@@ -7331,7 +7882,7 @@ test "find-session pruning requires full_warnings_clean even on a fresh summary 
     try std.testing.expect(!try ctx.canSkipFindPath(io, tmp.dir, allocator, path, opts));
     var full = try trace_core.parseSessionTrace(io, tmp.dir, allocator, path, .{});
     defer full.deinit(allocator);
-    try ctx.recordCleanFullParse(io, tmp.dir, allocator, path, &full, .{}, opts);
+    try ctx.recordCleanFullParse(io, tmp.dir, allocator, path, &full, null, .{}, opts);
     try std.testing.expect(entry.full_warnings_clean);
     try std.testing.expect(try ctx.canSkipFindPath(io, tmp.dir, allocator, path, opts));
 }
@@ -7420,6 +7971,28 @@ test "index build and refresh fail without a cache while status remains read onl
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"failed_files\":0") != null);
 }
 
+fn indexOne(
+    stats: *IndexStats,
+    io: std.Io,
+    dir: std.Io.Dir,
+    allocator: std.mem.Allocator,
+    idx_ctx: *SessionIndexContext,
+    path: []const u8,
+) !void {
+    var step = IndexStep{
+        .out = stats,
+        .io = io,
+        .dir = dir,
+        .allocator = allocator,
+        .idx_ctx = idx_ctx,
+        .paths = &.{path},
+        .options = .{},
+        .summary_options = .{},
+        .status_only = false,
+    };
+    try std.testing.expectEqual(parallel.Feed.next, try step.direct(0));
+}
+
 test "index counts failed transcripts and propagates cancellation and allocation failure" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -7430,14 +8003,14 @@ test "index counts failed transcripts and propagates cancellation and allocation
     var idx = SessionIndexContext{};
     defer idx.deinit(allocator);
     var stats = IndexStats{ .root = &.{} };
-    try stats.indexFile(io, tmp.dir, allocator, &idx, path, .{}, .{}, false);
+    try indexOne(&stats, io, tmp.dir, allocator, &idx, path);
     try std.testing.expectEqual(1, stats.failed_files);
     try std.testing.expectEqual(0, stats.indexed);
     try std.testing.expectEqual(0, stats.parsed);
     var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
     try std.testing.expectError(
         error.OutOfMemory,
-        stats.indexFile(io, tmp.dir, failing.allocator(), &idx, path, .{}, .{}, false),
+        indexOne(&stats, io, tmp.dir, failing.allocator(), &idx, path),
     );
     var table = io.vtable.*;
     table.dirOpenFile = struct {
@@ -7453,12 +8026,12 @@ test "index counts failed transcripts and propagates cancellation and allocation
     const canceled = std.Io{ .userdata = io.userdata, .vtable = &table };
     try std.testing.expectError(
         error.Canceled,
-        stats.indexFile(canceled, tmp.dir, allocator, &idx, path, .{}, .{}, false),
+        indexOne(&stats, canceled, tmp.dir, allocator, &idx, path),
     );
     try std.testing.expectEqual(1, stats.failed_files);
     const stray = "stray.jsonl";
     try tmp.dir.writeFile(io, .{ .sub_path = stray, .data = "{\"type\":\"paused\"}\n" });
-    try stats.indexFile(io, tmp.dir, allocator, &idx, stray, .{}, .{}, false);
+    try indexOne(&stats, io, tmp.dir, allocator, &idx, stray);
     try std.testing.expectEqual(2, stats.failed_files);
 }
 
@@ -7646,4 +8219,69 @@ test "Antigravity direct worker targets never open an excluded parent ancestor" 
         try std.testing.expect(trace.antigravity_limitations.worker_parent_missing);
         try std.testing.expectEqual(@as(usize, 0), trace.antigravity_discovery.?.ancestry_bytes);
     }
+}
+
+test "parallel DiscoveryReads worker init preserves excluded_pi_path and summary_cache" {
+    var cache = trace_core.antigravity_discovery.SummaryDbCache{};
+    const src = DiscoveryReads{
+        .excluded_pi_path = "/tmp/active.jsonl",
+        .summary_cache = &cache,
+        .bytes = 123,
+        .opened = 4,
+    };
+    const worker = initWorkerDiscoveryReads(&src);
+    try std.testing.expectEqualStrings("/tmp/active.jsonl", worker.excluded_pi_path.?);
+    try std.testing.expect(worker.summary_cache == &cache);
+    try std.testing.expectEqual(@as(usize, 0), worker.bytes);
+    try std.testing.expectEqual(@as(usize, 0), worker.opened);
+}
+
+test "resolveMultiSourceTargets enforces missing root before merging later source reads" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const cl_id = "91000000-0000-4000-8000-000000000002";
+    try tmp.dir.createDirPath(io, "claude/projects/-r");
+    const claude_line =
+        "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"" ++ cl_id ++
+        "\",\"cwd\":\"/r\",\"timestamp\":\"2026-12-19T10:00:00Z\"," ++
+        "\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "claude/projects/-r/" ++ cl_id ++ ".jsonl",
+        .data = claude_line,
+    });
+    const codex_missing = try std.fs.path.join(allocator, &.{ base, "no-codex" });
+    defer allocator.free(codex_missing);
+    const claude_dir = try std.fs.path.join(allocator, &.{ base, "claude" });
+    defer allocator.free(claude_dir);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", base);
+    try env.put("CODEX_HOME", codex_missing);
+    try env.put("CLAUDE_CONFIG_DIR", claude_dir);
+    var sources = SourceSet{};
+    try sources.add("codex", error.DuplicateSourceOption);
+    try sources.add("claude-code", error.DuplicateSourceOption);
+    var reads = DiscoveryReads{};
+    try std.testing.expectError(
+        error.SessionRootUnavailable,
+        resolveMultiSourceTargets(
+            allocator,
+            io,
+            tmp.dir,
+            .{
+                .sources = sources,
+                .environment = &env,
+                .since_ms = 1_766_000_000_000,
+                .discovery_reads = &reads,
+            },
+            false,
+            null,
+        ),
+    );
+    try std.testing.expectEqual(@as(usize, 0), reads.opened);
+    try std.testing.expectEqual(@as(usize, 0), reads.bytes);
 }
