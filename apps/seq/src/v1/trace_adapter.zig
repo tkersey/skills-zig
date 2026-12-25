@@ -2270,6 +2270,30 @@ pub const ValueInterner = struct {
         self.* = undefined;
     }
 
+    /// Moves the text of `values`, rows of `width` columns, to `retained_allocator`.
+    pub fn retainRows(
+        self: *ValueInterner,
+        map_allocator: std.mem.Allocator,
+        retained_allocator: std.mem.Allocator,
+        values: []execution.Value,
+        width: usize,
+    ) !void {
+        // A column mostly repeats the text of the row above it, at the same address.
+        var above: [256]struct { from: []const u8, to: []const u8 } =
+            @splat(.{ .from = "", .to = "" });
+        for (values, 0..) |*value, index| switch (value.*) {
+            .string, .json => |*text| {
+                const seen = &above[(index % width) % above.len];
+                if (text.ptr != seen.from.ptr or text.len != seen.from.len) seen.* = .{
+                    .from = text.*,
+                    .to = try self.intern(map_allocator, retained_allocator, text.*),
+                };
+                text.* = seen.to;
+            },
+            else => {},
+        };
+    }
+
     fn intern(
         self: *ValueInterner,
         map_allocator: std.mem.Allocator,
@@ -2284,6 +2308,33 @@ pub const ValueInterner = struct {
         return retained;
     }
 };
+
+test "retained rows share one copy of each text and outlive their source" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var interner: ValueInterner = .{};
+    defer interner.deinit(std.testing.allocator);
+    var first = "same".*;
+    var second = "same".*;
+    var other = "else".*;
+    var values = [_]execution.Value{
+        .{ .string = &first },  .{ .integer = 1 }, .{ .json = &other },
+        .{ .string = &first },  .null,             .{ .json = &other },
+        .{ .string = &second }, .{ .integer = 2 }, .{ .json = first[0..2] },
+    };
+    try interner.retainRows(std.testing.allocator, arena.allocator(), &values, 3);
+    @memset(&first, 0);
+    @memset(&second, 0);
+    @memset(&other, 0);
+    for ([_]usize{ 0, 3, 6 }) |index| {
+        try std.testing.expectEqualStrings("same", values[index].string);
+        try std.testing.expectEqual(values[0].string.ptr, values[index].string.ptr);
+    }
+    try std.testing.expectEqualStrings("else", values[2].json);
+    try std.testing.expectEqualStrings("else", values[5].json);
+    try std.testing.expectEqualStrings("sa", values[8].json);
+    try std.testing.expectEqual(2, values[7].integer);
+}
 
 const WriteContext = struct {
     writer: *std.Io.Writer,

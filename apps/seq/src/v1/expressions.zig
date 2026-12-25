@@ -347,6 +347,193 @@ pub fn evalCompiledExpr(
     });
 }
 
+/// An expression as a flat program over a value stack. Its text literals are borrowed, so the
+/// tree it was built from must outlive every value it produces.
+pub const FlatExpression = struct {
+    code: []const Instruction,
+
+    const Instruction = union(enum) {
+        literal: Value,
+        field: u16,
+        output_field: u16,
+        state: u16,
+        /// Evaluated by walking the tree.
+        node: ExpressionNode,
+        unary: UnaryOp,
+        binary: CompiledOp,
+        /// Keeps the value and jumps unless it is null, which it discards.
+        jump_unless_null: u32,
+        /// Discards the condition and jumps when it does not hold.
+        jump_unless_true: u32,
+        jump: u32,
+    };
+
+    pub fn init(allocator: std.mem.Allocator, root: ExpressionNode) !FlatExpression {
+        const compiled = switch (root) {
+            .compiled => |compiled| compiled,
+            .dynamic => {
+                const code = try allocator.alloc(Instruction, 1);
+                code[0] = .{ .node = root };
+                return .{ .code = code };
+            },
+        };
+        var flattener: ExpressionFlattener = .{ .allocator = allocator };
+        return .{ .code = try flattener.flatten(compiled) };
+    }
+
+    /// Evaluates on `stack`, which needs one slot per instruction.
+    pub fn evaluate(
+        self: *const FlatExpression,
+        workspace: *ExpressionWorkspace,
+        stack: []Value,
+        context: *const ExpressionContext,
+    ) !Value {
+        std.debug.assert(stack.len >= self.code.len);
+        var depth: usize = 0;
+        var pc: usize = 0;
+        // Every jump goes forward, so each instruction runs at most once.
+        while (pc < self.code.len) {
+            const instruction = &self.code[pc];
+            pc += 1;
+            switch (instruction.*) {
+                .unary => |op| stack[depth - 1] = try unaryExpression(op, stack[depth - 1]),
+                .binary => |op| {
+                    depth -= 1;
+                    stack[depth - 1] =
+                        try compiledBinaryExpression(op, stack[depth - 1], stack[depth]);
+                },
+                .jump_unless_null => |target| {
+                    if (stack[depth - 1] != .null) pc = target else depth -= 1;
+                },
+                .jump_unless_true => |target| {
+                    depth -= 1;
+                    if (!truthy(stack[depth])) pc = target;
+                },
+                .jump => |target| pc = target,
+                else => {
+                    stack[depth] = switch (instruction.*) {
+                        .literal => |value| value,
+                        .field => |index| context.row[index],
+                        .output_field => |index| context.output[index],
+                        .state => |index| context.state[index],
+                        .node => |node| try workspace.evaluate(node, context.*),
+                        else => unreachable,
+                    };
+                    depth += 1;
+                },
+            }
+        }
+        std.debug.assert(depth == 1);
+        return stack[0];
+    }
+};
+
+const ExpressionFlattener = struct {
+    allocator: std.mem.Allocator,
+    code: std.ArrayList(FlatExpression.Instruction) = .empty,
+    tasks: std.ArrayList(Task) = .empty,
+    /// Where each label landed; jumps hold label numbers until every one is placed.
+    labels: std.ArrayList(u32) = .empty,
+
+    const Task = union(enum) {
+        visit: *const CompiledExpr,
+        emit: FlatExpression.Instruction,
+        place: u32,
+    };
+
+    fn flatten(
+        self: *ExpressionFlattener,
+        root: *const CompiledExpr,
+    ) ![]const FlatExpression.Instruction {
+        defer self.tasks.deinit(self.allocator);
+        defer self.labels.deinit(self.allocator);
+        errdefer self.code.deinit(self.allocator);
+        try self.tasks.append(self.allocator, .{ .visit = root });
+        // Each task belongs to one node of an already compiled, bounded tree.
+        while (self.tasks.pop()) |task| switch (task) {
+            .visit => |expression| try self.visit(expression),
+            .emit => |instruction| try self.code.append(self.allocator, instruction),
+            .place => |label| self.labels.items[label] = @intCast(self.code.items.len),
+        };
+        for (self.code.items) |*instruction| switch (instruction.*) {
+            .jump_unless_null, .jump_unless_true, .jump => |*target| {
+                target.* = self.labels.items[target.*];
+            },
+            else => {},
+        };
+        return self.code.toOwnedSlice(self.allocator);
+    }
+
+    fn visit(self: *ExpressionFlattener, expression: *const CompiledExpr) !void {
+        const leaf: FlatExpression.Instruction = switch (expression.*) {
+            .null_value => .{ .literal = .null },
+            .boolean => |value| .{ .literal = .{ .boolean = value } },
+            .integer => |value| .{ .literal = .{ .integer = value } },
+            .float => |value| .{ .literal = .{ .float = value } },
+            .text => |value| .{ .literal = .{ .string = value } },
+            .field => |index| .{ .field = index },
+            .output_field => |index| .{ .output_field = index },
+            .state => |index| .{ .state = index },
+            .param, .selector, .dynamic, .concat => .{ .node = .{ .compiled = expression } },
+            .unary => |unary| return self.schedule(&.{
+                .{ .visit = unary.operand },
+                .{ .emit = .{ .unary = unary.op } },
+            }),
+            .binary => |binary| return self.schedule(&.{
+                .{ .visit = binary.left },
+                .{ .visit = binary.right },
+                .{ .emit = .{ .binary = binary.op } },
+            }),
+            .if_else => |branches| {
+                const otherwise = try self.newLabel();
+                const end = try self.newLabel();
+                return self.schedule(&.{
+                    .{ .visit = branches.condition },
+                    .{ .emit = .{ .jump_unless_true = otherwise } },
+                    .{ .visit = branches.then_value },
+                    .{ .emit = .{ .jump = end } },
+                    .{ .place = otherwise },
+                    .{ .visit = branches.else_value },
+                    .{ .place = end },
+                });
+            },
+            .coalesce => |nodes| if (nodes.len == 0)
+                .{ .literal = .null }
+            else
+                return self.coalesce(nodes),
+        };
+        try self.code.append(self.allocator, leaf);
+    }
+
+    fn coalesce(self: *ExpressionFlattener, nodes: []const *CompiledExpr) !void {
+        const end = try self.newLabel();
+        try self.tasks.append(self.allocator, .{ .place = end });
+        var remaining = nodes.len;
+        while (remaining > 0) {
+            remaining -= 1;
+            if (remaining + 1 < nodes.len) {
+                try self.tasks.append(self.allocator, .{ .emit = .{ .jump_unless_null = end } });
+            }
+            try self.tasks.append(self.allocator, .{ .visit = nodes[remaining] });
+        }
+    }
+
+    fn newLabel(self: *ExpressionFlattener) !u32 {
+        const index = self.labels.items.len;
+        try self.labels.append(self.allocator, undefined);
+        return @intCast(index);
+    }
+
+    fn schedule(self: *ExpressionFlattener, tasks: []const Task) !void {
+        try self.tasks.ensureUnusedCapacity(self.allocator, tasks.len);
+        var remaining = tasks.len;
+        while (remaining > 0) {
+            remaining -= 1;
+            self.tasks.appendAssumeCapacity(tasks[remaining]);
+        }
+    }
+};
+
 pub const ExpressionContext = struct {
     allocator: std.mem.Allocator,
     row: []const Value,
@@ -737,7 +924,7 @@ fn binaryExpression(
     right: Value,
 ) !Value {
     if (parseCompiledOp(op)) |compiled| return compiledBinaryExpression(compiled, left, right);
-    return numericOperator(op, left, right);
+    return numericOperator(null, left, right);
 }
 
 fn compiledBinaryExpression(
@@ -756,7 +943,7 @@ fn compiledBinaryExpression(
         .or_op => .{ .boolean = truthy(left) or truthy(right) },
         .text_prefix => textPrefix(left, right),
         .text_suffix => textSuffix(left, right),
-        .add, .subtract, .multiply, .divide => numericOperator(@tagName(op), left, right),
+        .add, .subtract, .multiply, .divide => numericOperator(op, left, right),
     };
 }
 
@@ -787,28 +974,6 @@ fn textSuffix(text_value: Value, bound_value: Value) !Value {
     return .{ .string = text[start..] };
 }
 
-pub fn evalExpr(
-    workspace: *ExpressionWorkspace,
-    allocator: std.mem.Allocator,
-    expression: ExpressionNode,
-    row: []const Value,
-    schema: *const plan.Schema,
-    state: []const Value,
-    state_names: []const []const u8,
-    bindings: *const definition_core.parameters.Bindings,
-    selectors: RuntimeSelectors,
-) !Value {
-    return workspace.evaluate(expression, .{
-        .allocator = allocator,
-        .row = row,
-        .schema = schema,
-        .state = state,
-        .state_names = state_names,
-        .bindings = bindings,
-        .selectors = selectors,
-    });
-}
-
 fn selectorValue(
     selectors: RuntimeSelectors,
     name: []const u8,
@@ -834,37 +999,28 @@ fn selectorValue(
     return if (value) |text| .{ .string = text } else .null;
 }
 
-fn numericOperator(
-    op: []const u8,
-    left: Value,
-    right: Value,
-) !Value {
+/// A null `op` is one no arithmetic knows; it still fails only once its operands are usable.
+fn numericOperator(op: ?CompiledOp, left: Value, right: Value) !Value {
     if (left == .null or right == .null) return .null;
-    if (left == .integer and right == .integer and !std.mem.eql(u8, op, "divide")) {
+    if (left == .integer and right == .integer and op != .divide) {
         const a = left.integer;
         const b = right.integer;
-        return .{ .integer = if (std.mem.eql(u8, op, "add"))
-            try std.math.add(i64, a, b)
-        else if (std.mem.eql(u8, op, "subtract"))
-            try std.math.sub(i64, a, b)
-        else if (std.mem.eql(u8, op, "multiply"))
-            try std.math.mul(i64, a, b)
-        else
-            return error.UnsupportedObservationExpression };
+        return .{ .integer = switch (op orelse return error.UnsupportedObservationExpression) {
+            .add => try std.math.add(i64, a, b),
+            .subtract => try std.math.sub(i64, a, b),
+            .multiply => try std.math.mul(i64, a, b),
+            else => return error.UnsupportedObservationExpression,
+        } };
     }
     const a = valueFloat(left) orelse return error.ObservationExpressionTypeMismatch;
     const b = valueFloat(right) orelse return error.ObservationExpressionTypeMismatch;
-    if (std.mem.eql(u8, op, "divide") and b == 0) return .null;
-    return .{ .float = if (std.mem.eql(u8, op, "add"))
-        a + b
-    else if (std.mem.eql(u8, op, "subtract"))
-        a - b
-    else if (std.mem.eql(u8, op, "multiply"))
-        a * b
-    else if (std.mem.eql(u8, op, "divide"))
-        a / b
-    else
-        return error.UnsupportedObservationExpression };
+    return switch (op orelse return error.UnsupportedObservationExpression) {
+        .add => .{ .float = a + b },
+        .subtract => .{ .float = a - b },
+        .multiply => .{ .float = a * b },
+        .divide => if (b == 0) .null else .{ .float = a / b },
+        else => error.UnsupportedObservationExpression,
+    };
 }
 
 pub fn scalarValue(value: definition_core.scalar.Value) Value {
@@ -1250,6 +1406,89 @@ test "compiled fold expressions evaluate exactly as their dynamic source" {
             try std.testing.expectError(err, results[1]);
         }
     };
+}
+
+fn flatTestSource(arena: std.mem.Allocator, random: std.Random) ![]const u8 {
+    const leaves = [_][]const u8{
+        "null",                   "true",               "0",                  "-3",
+        "2.5",                    "\"\"",               "\"text\"",           "{\"field\":\"n\"}",
+        "{\"field\":\"t\"}",      "{\"state\":\"s0\"}", "{\"state\":\"s1\"}", "{\"param\":\"p\"}",
+        "{\"param\":\"absent\"}",
+    };
+    const shapes = [_]struct { op: []const u8, arity: usize }{
+        .{ .op = "if", .arity = 3 },       .{ .op = "coalesce", .arity = 3 },
+        .{ .op = "coalesce", .arity = 1 }, .{ .op = "coalesce", .arity = 0 },
+        .{ .op = "not", .arity = 1 },      .{ .op = "is-null", .arity = 1 },
+        .{ .op = "text-len", .arity = 1 }, .{ .op = "concat", .arity = 2 },
+        .{ .op = "and", .arity = 2 },      .{ .op = "or", .arity = 2 },
+        .{ .op = "eq", .arity = 2 },       .{ .op = "lt", .arity = 2 },
+        .{ .op = "add", .arity = 2 },      .{ .op = "multiply", .arity = 2 },
+        .{ .op = "divide", .arity = 2 },   .{ .op = "text-prefix", .arity = 2 },
+    };
+    var built: [12][]const u8 = undefined;
+    for (&built, 0..) |*source, index| {
+        const shape = shapes[random.uintLessThan(usize, shapes.len)];
+        var text: std.ArrayList(u8) = .empty;
+        try text.print(arena, "{{\"op\":\"{s}\",\"args\":[", .{shape.op});
+        for (0..shape.arity) |argument| {
+            if (argument != 0) try text.append(arena, ',');
+            // Prefer the newest fragments, so branches nest inside branches.
+            const nested = index != 0 and random.boolean();
+            try text.appendSlice(arena, if (nested)
+                built[index - 1 - random.uintLessThan(usize, @min(index, 3))]
+            else
+                leaves[random.uintLessThan(usize, leaves.len)]);
+        }
+        try text.appendSlice(arena, "]}");
+        source.* = text.items;
+    }
+    return built[built.len - 1];
+}
+
+test "flat expressions evaluate exactly as the tree they came from" {
+    var columns = [_]plan.Column{
+        .{ .name = @constCast("n"), .kind = .integer, .nullable = true },
+        .{ .name = @constCast("t"), .kind = .string, .nullable = true },
+    };
+    const schema: plan.Schema = .{ .columns = &columns };
+    var items = [_]definition_core.parameters.Binding{
+        .{ .name = @constCast("p"), .value = .{ .integer = 3 } },
+    };
+    const names = [_][]const u8{ "s0", "s1" };
+    const rows = [_][2]Value{ .{ .{ .integer = 4 }, .{ .string = "abc" } }, .{ .null, .null } };
+    var prng = std.Random.DefaultPrng.init(0x176);
+    var succeeded: usize = 0;
+    for (0..4096) |_| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const source = try flatTestSource(arena, prng.random());
+        const node = try foldNode(arena, (try parseConfig(arena, source)).value, &schema, &names);
+        const flat = try FlatExpression.init(arena, node);
+        const stack = try arena.alloc(Value, flat.code.len);
+        for (&rows) |*row| {
+            var workspace: ExpressionWorkspace = .{
+                .allocator = arena,
+                .config_bytes = source.len,
+            };
+            const context: ExpressionContext = .{
+                .allocator = arena,
+                .row = row,
+                .schema = &schema,
+                .state = &.{ .{ .integer = 5 }, .null },
+                .state_names = &names,
+                .bindings = &.{ .items = &items, .values_digest = @splat(0) },
+                .selectors = .{},
+            };
+            const actual = flat.evaluate(&workspace, stack, &context);
+            if (workspace.evaluate(node, context)) |expected| {
+                succeeded += 1;
+                try std.testing.expectEqualDeep(expected, try actual);
+            } else |err| try std.testing.expectError(err, actual);
+        }
+    }
+    // Both outcomes must be well represented for the comparison to mean anything.
+    try std.testing.expect(succeeded > 1024 and succeeded < 7168);
 }
 
 test "text-suffix returns UTF-8-safe bounded suffixes and rejects invalid bounds or UTF-8" {

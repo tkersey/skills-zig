@@ -1193,6 +1193,7 @@ const GraphObservationContext = struct {
     args: *const ObserveArgs,
     plans: *const seq.compiled_plan.PlanSet,
     bindings: *const definition_core.parameters.Bindings,
+    programs: seq.relation_graph.StagePrograms,
     admission: ?*const seq.trace_adapter.Admission = null,
     has_selection_override: bool = false,
     selection_root_override: ?[]const u8 = null,
@@ -1206,7 +1207,7 @@ const GraphObservationContext = struct {
         args: *const ObserveArgs,
         plans: *const seq.compiled_plan.PlanSet,
         bindings: *const definition_core.parameters.Bindings,
-    ) GraphObservationContext {
+    ) !GraphObservationContext {
         return .{
             .io = io,
             .dir = dir,
@@ -1215,6 +1216,7 @@ const GraphObservationContext = struct {
             .args = args,
             .plans = plans,
             .bindings = bindings,
+            .programs = try .init(arena.allocator(), &plans.definition_plan, &plans.native_plan),
         };
     }
 
@@ -1238,6 +1240,7 @@ const GraphObservationContext = struct {
             &self.plans.native_plan,
             self.bindings,
             graphRuntimeSelectors(self.args),
+            &self.programs,
             self.args.projection,
             scans,
         );
@@ -1245,16 +1248,19 @@ const GraphObservationContext = struct {
 
     fn executeTarget(
         self: *const GraphObservationContext,
+        table_allocator: std.mem.Allocator,
+        retained_allocator: std.mem.Allocator,
         stage: u16,
         scans: []seq.relation_graph.ScanInput,
     ) !seq.relation_graph.TargetResult {
         return seq.relation_graph.executeTarget(
-            self.table_allocator,
-            self.arena.allocator(),
+            table_allocator,
+            retained_allocator,
             &self.plans.definition_plan,
             &self.plans.native_plan,
             self.bindings,
             graphRuntimeSelectors(self.args),
+            &self.programs,
             stage,
             scans,
         );
@@ -1947,7 +1953,8 @@ fn executeMaterializedGraphObservation(
     errdefer allocator.destroy(arena);
     arena.* = .init(allocator);
     errdefer arena.deinit();
-    var graph = GraphObservationContext.init(io, dir, allocator, arena, args, context, bindings);
+    var graph: GraphObservationContext =
+        try .init(io, dir, allocator, arena, args, context, bindings);
     var rows = try MaterializedGraphScans.init(&graph, scan_stages);
     defer rows.deinit(&graph);
     const physical_selection = try seq.relation_graph.selectsPhysically(
@@ -2023,15 +2030,8 @@ fn executeNativePrefixObservation(
     errdefer allocator.destroy(arena);
     arena.* = .init(allocator);
     errdefer arena.deinit();
-    const graph: GraphObservationContext = .{
-        .io = io,
-        .dir = dir,
-        .allocator = allocator,
-        .arena = arena,
-        .args = args,
-        .plans = context,
-        .bindings = bindings,
-    };
+    const graph: GraphObservationContext =
+        try .init(io, dir, allocator, arena, args, context, bindings);
     const retained = try retainPrefixRows(arena.allocator(), prefix.result.rows().values);
     var scans = [_]seq.relation_graph.ScanInput{.{
         .stage_index = stage,
@@ -2094,6 +2094,72 @@ const DiscoveredSession = struct {
     }
 };
 
+const StreamingPartitioner = struct {
+    graph: *const GraphObservationContext,
+    schedule: seq.relation_graph.StreamingLineagePlan,
+
+    /// Runs the stages that need only this transcript. Touches no shared state.
+    fn run(
+        self: *const StreamingPartitioner,
+        allocator: std.mem.Allocator,
+        trace: *const seq.trace_core.CanonicalSessionTrace,
+    ) !StreamingPartition {
+        const graph = self.graph;
+        const scan = graph.plans.native_plan.stages[self.schedule.scan_stage].operation.scan;
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        errdefer arena.deinit();
+        var interner: seq.trace_adapter.ValueInterner = .{};
+        defer interner.deinit(allocator);
+        var values: std.ArrayList(seq.execution.Value) = .empty;
+        defer values.deinit(allocator);
+        _ = try seq.trace_adapter.appendRelationRowsAlloc(
+            allocator,
+            arena.allocator(),
+            &interner,
+            &values,
+            trace,
+            scan.relation,
+            scan.field_indices,
+            .{},
+        );
+        var seeds = [_]seq.relation_graph.ScanInput{
+            takeGraphScan(self.schedule.scan_stage, scan.field_indices.len, &values),
+        };
+        defer freeGraphScans(allocator, &seeds);
+        const result = try graph.executeTarget(
+            allocator,
+            arena.allocator(),
+            self.schedule.local_stage,
+            &seeds,
+        );
+        return .{ .allocator = allocator, .arena = arena, .result = result };
+    }
+};
+
+const StreamingPartition = struct {
+    allocator: std.mem.Allocator,
+    /// Owns the text of the rows.
+    arena: std.heap.ArenaAllocator,
+    result: seq.relation_graph.TargetResult,
+
+    fn deinit(self: *StreamingPartition) void {
+        self.allocator.free(self.result.table.values);
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+const StreamedTranscript = struct {
+    selected: seq.trace_adapter.SelectedParse,
+    partition: ?StreamingPartition = null,
+
+    fn deinit(self: *StreamedTranscript, allocator: std.mem.Allocator) void {
+        if (self.partition) |*partition| partition.deinit();
+        self.partition = null;
+        discardSelected(allocator, &self.selected);
+    }
+};
+
 const StreamingParseTask = struct {
     io: std.Io,
     dir: std.Io.Dir,
@@ -2108,6 +2174,8 @@ const StreamingParseTask = struct {
     rank: usize = 0,
     repo: ?[]const u8,
     roots_only: bool = false,
+    /// Lets the worker that parses the transcript also run its partition of the graph.
+    partitioner: ?StreamingPartitioner = null,
 
     fn parse(
         self: *const StreamingParseTask,
@@ -2432,6 +2500,7 @@ fn createStreamingParseTasks(
             .rank = ranks[item.path_index],
             .repo = graph.args.selectors.repo,
             .roots_only = graph.args.selectors.roots_only,
+            .partitioner = .{ .graph = graph, .schedule = schedule },
         });
         const discovery = &discovered.items[index].identity.claude_discovery;
         if (discovery.*) |*facts| tasks.items[tasks.items.len - 1].options.claude_discovery = facts;
@@ -2617,9 +2686,10 @@ const StreamingGraphState = struct {
     fn consume(
         self: *StreamingGraphState,
         task: *const StreamingParseTask,
-        selected: *seq.trace_adapter.SelectedParse,
+        streamed: *StreamedTranscript,
         reducer: *seq.relation_graph.StreamingLineageReducer,
     ) !void {
+        const selected = &streamed.selected;
         const identity = &self.discovered[task.path_index].identity;
         const parsed = try task.validateReopened(identity, selected);
         try recordTraceRead(&self.metrics, selected.*);
@@ -2646,40 +2716,33 @@ const StreamingGraphState = struct {
                 .agy_artifacts = parsed.antigravity_artifacts_digest,
             },
         });
-        try self.appendPartition(parsed, task, reducer);
+        if (streamed.partition == null) {
+            const partitioner: StreamingPartitioner = .{
+                .graph = self.graph,
+                .schedule = self.schedule,
+            };
+            streamed.partition = try partitioner.run(self.graph.allocator, &parsed.trace);
+        }
+        try self.appendPartition(&streamed.partition.?.result, task, reducer);
     }
 
     fn appendPartition(
         self: *StreamingGraphState,
-        parsed: *const seq.trace_adapter.ParsedTrace,
+        local: *const seq.relation_graph.TargetResult,
         task: *const StreamingParseTask,
         reducer: *seq.relation_graph.StreamingLineageReducer,
     ) !void {
-        const graph = self.graph;
-        const scan = graph.plans.native_plan.stages[self.schedule.scan_stage].operation.scan;
-        var values: std.ArrayList(seq.execution.Value) = .empty;
-        defer values.deinit(graph.table_allocator);
-        const appended = try seq.trace_adapter.appendRelationRowsAlloc(
-            graph.table_allocator,
-            graph.arena.allocator(),
-            &self.interner,
-            &values,
-            &parsed.trace,
-            scan.relation,
-            scan.field_indices,
-            .{},
-        );
-        self.source_rows = try std.math.add(usize, self.source_rows, appended);
-        var seeds = [_]seq.relation_graph.ScanInput{
-            takeGraphScan(self.schedule.scan_stage, scan.field_indices.len, &values),
-        };
-        defer freeGraphScans(graph.table_allocator, &seeds);
-        const local = try graph.executeTarget(self.schedule.local_stage, &seeds);
-        defer graph.table_allocator.free(local.table.values);
+        self.source_rows = try std.math.add(usize, self.source_rows, local.source_rows);
         self.materialized_rows = try std.math.add(
             usize,
             self.materialized_rows,
             local.materialized_rows,
+        );
+        try self.interner.retainRows(
+            self.graph.table_allocator,
+            self.graph.arena.allocator(),
+            local.table.values,
+            local.table.width,
         );
         try reducer.appendPartition(task.session, task.rank, local.table);
     }
@@ -2720,9 +2783,9 @@ const StreamingGraphState = struct {
 };
 
 const StreamingStep = struct {
-    pub const window_max: usize = 32;
+    pub const window_max: usize = TranscriptWindow.max;
     const plain_window_min: usize = 3;
-    pub const Result = seq.trace_adapter.SelectedParse;
+    pub const Result = StreamedTranscript;
 
     allocator: std.mem.Allocator,
     state: *StreamingGraphState,
@@ -2764,23 +2827,35 @@ const StreamingStep = struct {
         index: usize,
         limit: usize,
     ) !Result {
-        return self.tasks[index].parse(allocator, limit);
+        const task = &self.tasks[index];
+        var streamed: Result = .{ .selected = try task.parse(allocator, limit) };
+        errdefer streamed.deinit(allocator);
+        const parsed = if (streamed.selected.parsed) |*parsed| parsed else return streamed;
+        if (task.partitioner) |*partitioner| {
+            streamed.partition = try partitioner.run(allocator, &parsed.trace);
+            // The consumer reads only what describes the transcript.
+            parsed.trace.releaseRecords(allocator);
+        }
+        return streamed;
     }
 
-    pub fn discard(allocator: std.mem.Allocator, selected: *Result) void {
-        discardSelected(allocator, selected);
+    pub fn discard(allocator: std.mem.Allocator, streamed: *Result) void {
+        streamed.deinit(allocator);
     }
 
-    pub fn adopt(self: *StreamingStep, index: usize, selected: *Result) !seq.parallel.Adoption {
-        if (slotExceedsBudget(selected.*, self.readLimit(index))) return .replay;
-        try self.state.consume(&self.tasks[index], selected, self.reducer);
+    pub fn adopt(self: *StreamingStep, index: usize, streamed: *Result) !seq.parallel.Adoption {
+        if (slotExceedsBudget(streamed.selected, self.readLimit(index))) return .replay;
+        try self.state.consume(&self.tasks[index], streamed, self.reducer);
         return .next;
     }
 
     pub fn direct(self: *StreamingStep, index: usize) !seq.parallel.Feed {
-        var selected = try self.tasks[index].parse(self.allocator, self.readLimit(index));
-        defer discardSelected(self.allocator, &selected);
-        try self.state.consume(&self.tasks[index], &selected, self.reducer);
+        const task = &self.tasks[index];
+        var streamed: Result = .{
+            .selected = try task.parse(self.allocator, self.readLimit(index)),
+        };
+        defer streamed.deinit(self.allocator);
+        try self.state.consume(task, &streamed, self.reducer);
         return .next;
     }
 };
@@ -2829,6 +2904,17 @@ fn sessionSeedColumn(
     return null;
 }
 
+fn executeLineageGraph(
+    graph: *const GraphObservationContext,
+    schedule: seq.relation_graph.StreamingLineagePlan,
+    session_seed: seq.relation_graph.ScanInput,
+) !seq.relation_graph.TargetResult {
+    const tables = graph.table_allocator;
+    var seeds = [_]seq.relation_graph.ScanInput{try copyGraphScan(tables, session_seed)};
+    defer freeGraphScans(tables, &seeds);
+    return graph.executeTarget(tables, graph.arena.allocator(), schedule.graph_stage, &seeds);
+}
+
 fn executeStreamingGraphObservation(
     io: std.Io,
     dir: std.Io.Dir,
@@ -2842,7 +2928,8 @@ fn executeStreamingGraphObservation(
     errdefer allocator.destroy(arena);
     arena.* = .init(allocator);
     errdefer arena.deinit();
-    var graph = GraphObservationContext.init(io, dir, allocator, arena, args, context, bindings);
+    var graph: GraphObservationContext =
+        try .init(io, dir, allocator, arena, args, context, bindings);
     var family = seq.native.DiscoveryReads{};
     var paths = try resolveGraphPaths(allocator, io, dir, args, false, &family, &graph);
     defer seq.native.freePaths(allocator, &paths);
@@ -2854,11 +2941,7 @@ fn executeStreamingGraphObservation(
         try buildSessionSeed(&graph, schedule, &discovered, paths.items),
     };
     defer freeGraphScans(graph.table_allocator, &session_seed);
-    var graph_seed = [_]seq.relation_graph.ScanInput{
-        try copyGraphScan(graph.table_allocator, session_seed[0]),
-    };
-    defer freeGraphScans(graph.table_allocator, &graph_seed);
-    const lineage_graph = try graph.executeTarget(schedule.graph_stage, &graph_seed);
+    const lineage_graph = try executeLineageGraph(&graph, schedule, session_seed[0]);
     defer graph.table_allocator.free(lineage_graph.table.values);
     var reducer = try seq.relation_graph.StreamingLineageReducer.init(
         graph.table_allocator,
@@ -5098,6 +5181,7 @@ fn exerciseRetainedGraphResultFailure(allocator: std.mem.Allocator) !void {
         .args = undefined,
         .plans = undefined,
         .bindings = undefined,
+        .programs = undefined,
     };
     const source = try std.testing.allocator.alloc(seq.execution.Value, 1);
     source[0] = .{ .integer = 42 };
@@ -8803,7 +8887,8 @@ test "speculative parses that outgrow the remaining budget replay before any fol
     streaming_step.state = &state;
     streaming_step.tasks = &tasks;
     streaming_step.has_compressed = true;
-    try std.testing.expectEqual(.replay, try streaming_step.adopt(0, &selected));
+    var streamed: StreamedTranscript = .{ .selected = selected };
+    try std.testing.expectEqual(.replay, try streaming_step.adopt(0, &streamed));
     try std.testing.expectEqual(50, metrics.corpus_bytes);
     try std.testing.expect(fitsBudget(&selected, args.selectors, 60));
     args.selectors.repo = "/unrelated";
