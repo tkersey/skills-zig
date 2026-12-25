@@ -58,7 +58,7 @@ jobs:
       github.repository == 'tkersey/skills-zig' &&
       github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 105
     env:
       TAP_APP: ${{ inputs.app }}
     steps:

@@ -69,7 +69,9 @@ Examples:
 - `siwc-v1.2.3-darwin-arm64.tar.gz`
 
 SIWC qualifies its offline authentication and command tests in Debug and
-ReleaseSafe on both platforms before producing release archives. Its Linux
+ReleaseSafe on native Linux, compiles its Darwin unit test targets in Debug and
+ReleaseSafe on `ubuntu-latest`, and validates the Darwin Mach-O binary and
+ad-hoc SHA-256 signature before producing release archives. Its Linux
 target is `x86_64-linux-musl`; macOS uses `aarch64-macos.15.0`. Each archive
 contains only `siwc`, and qualification verifies its version and help surface.
 No release or CI job uses a real ChatGPT account or performs paid inference.
@@ -83,22 +85,32 @@ job was not acquired by Runner of type hosted even after multiple attempts", and
 "capacity constraints" notice. On 2026-11-23 this hit both `macos-15` and
 `macos-latest` (macOS 26), so changing the label does not avoid it.
 
-Two mechanisms absorb it without masking real failures:
+To keep binary releases off contested macOS runners while preserving native macOS
+installation verification before formulas land:
 
+- `pr-ci.yml` and all three `release-<cli>.yml` workflows cross-compile
+  `darwin-arm64` (`-Dtarget=aarch64-macos.15.0 -Dcpu=baseline -Doptimize=fast`)
+  and compile-check all Darwin unit test targets (`compile-tests` /
+  `compile-test-siwc`) on `ubuntu-latest`, then validate every Darwin executable
+  with `.github/scripts/verify_darwin_macho.py` (64-bit ARM64 `MH_EXECUTE`,
+  `LC_BUILD_VERSION` `minos 15.0.0`, sole `/usr/lib/libSystem.B.dylib` import,
+  page-by-page SHA-256 `CodeDirectory` ad-hoc signature, embedded release
+  version, and forbidden domain vocabulary). Native macOS runtime verification
+  runs once per release on `tkersey/homebrew-tap` PRs via `test-bot (macos-latest)`
+  (`brew test`).
 - Auto Release dispatches version-bumped releases one at a time
-  (`max-parallel: 1`). Each dispatch step then supervises its own run with
-  `.github/scripts/runner_retry.sh supervise`. Releases no longer start a burst of
-  macOS jobs at once.
-- `.github/workflows/retry-unacquired-runners.yml` sweeps completed runs from the
-  last six hours every 20 minutes. It skips runs whose branch or tag has moved
-  since they ran.
+  (`max-parallel: 1`). Each dispatch step supervises its run with
+  `.github/scripts/runner_retry.sh supervise`, tolerating transient post-dispatch
+  `gh run view` 404 propagation lag before polling completion.
+- `.github/workflows/retry-unacquired-runners.yml` remains as a backstop sweep
+  for completed runs from the last six hours whose branch or tag has not moved.
 
-Both re-run a run's failed jobs (`gh run rerun --failed`) only when every
-failed job is a zero-step cancellation that never had a runner and carries the
-not-acquired annotation. Retries are capped at four attempts per run and back
-off between attempts. Any real test, build, or timeout failure is reported
-unchanged and never retried. `.github/scripts/test_runner_retry.sh` covers these
-rules in PR CI.
+Both `runner_retry.sh` modes re-run failed jobs (`gh run rerun --failed`) only
+when every failed job is a zero-step cancellation that never had a runner and
+carries the not-acquired annotation. Retries are capped at four attempts per run
+and back off between attempts. Any real test, build, or timeout failure is
+reported unchanged and never retried. `.github/scripts/test_runner_retry.sh`
+covers these rules in PR CI.
 
 ## Homebrew Tap Handoff
 
@@ -138,11 +150,16 @@ branch, the sole changed file, and the formula bytes against the verified releas
   both `test-bot (macos-latest)` and `test-bot (ubuntu-latest)` from GitHub
   Actions (app ID 15368), plus resolved review conversations.
 - **Review blocks:** active change requests or review requests block the merge.
-- **Waiting:** the job waits up to sixty minutes for both checks on the verified
-  head. A cancelled check counts as not yet ready rather than failed, because the
-  tap repository's `retry-unacquired-runners.yml` re-runs test-bot jobs that no
-  hosted macOS runner acquired. Before merging, the job revalidates and uses an
-  exact-head merge guard.
+- **Waiting and recovery:** the job waits up to ninety minutes for both checks on
+  the verified head. If the verified head is merged externally while waiting,
+  `auto-merge.cjs` verifies the formula bytes, sole modified file, and terminal
+  `MERGED` state at that exact head and exits cleanly. If a required check settles
+  as `cancel`, `auto-merge.cjs` inspects the job steps and check-run annotations:
+  zero-step unacquired hosted-runner cancellations re-dispatch a fresh `attempt = 1`
+  commit over the identical verified Git `tree` SHA on `automation/<app>-<version>`
+  (capped at four re-dispatches) and revalidate the new head, whereas any other
+  cancellation fails closed immediately. Before merging, the job revalidates and
+  uses an exact-head merge guard.
 - **No auto-merge:** it does not arm GitHub auto-merge for unverified successor
   commits.
 

@@ -5,6 +5,8 @@ GH=${GH:-gh}
 SLEEP=${SLEEP:-sleep}
 POLL_SECONDS=${POLL_SECONDS:-30}
 POLLS_MAX=${POLLS_MAX:-480}
+VIEW_RETRIES_MAX=${VIEW_RETRIES_MAX:-6}
+VIEW_RETRY_SECONDS=${VIEW_RETRY_SECONDS:-5}
 not_acquired_marker='was not acquired by Runner'
 
 usage() {
@@ -48,10 +50,25 @@ resolve_run() {
   printf '%s\n' "$id"
 }
 
+view_run_field() {
+  local repo=$1 run=$2 field=$3 value attempt
+  for attempt in $(seq 1 "$VIEW_RETRIES_MAX"); do
+    if value=$("$GH" run view "$run" --repo "$repo" --json "$field" --jq ".$field") &&
+       [[ -n "$value" && "$value" != null ]]; then
+      printf '%s\n' "$value"
+      return 0
+    fi
+    [[ $attempt -lt $VIEW_RETRIES_MAX ]] || break
+    "$SLEEP" "$VIEW_RETRY_SECONDS" || return 1
+  done
+  echo "::error::could not read $field for run $run after $VIEW_RETRIES_MAX attempt(s)" >&2
+  return 1
+}
+
 wait_for_completion() {
   local repo=$1 run=$2 status
   for _ in $(seq 1 "$POLLS_MAX"); do
-    status=$("$GH" run view "$run" --repo "$repo" --json status --jq '.status')
+    status=$(view_run_field "$repo" "$run" status) || return 1
     [[ "$status" == completed ]] && return 0
     "$SLEEP" "$POLL_SECONDS"
   done
@@ -63,7 +80,7 @@ supervise_run() {
   local repo=$1 run=$2 attempts_max=$3 backoff=$4 attempt=1 conclusion
   while true; do
     wait_for_completion "$repo" "$run"
-    conclusion=$("$GH" run view "$run" --repo "$repo" --json conclusion --jq '.conclusion')
+    conclusion=$(view_run_field "$repo" "$run" conclusion) || return 1
     if [[ "$conclusion" == success ]]; then
       echo "run $run succeeded after $attempt attempt(s)"
       return 0

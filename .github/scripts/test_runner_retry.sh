@@ -38,6 +38,13 @@ case "$1 $2" in
     fi
     ;;
   "run view")
+    not_found="$state/not-found-$3-$(attempt_of "$3")"
+    missing_left=$(cat "$not_found" 2>/dev/null || echo 0)
+    if [[ "$missing_left" -gt 0 ]]; then
+      echo $((missing_left - 1)) >"$not_found"
+      echo "HTTP 404: Not Found" >&2
+      exit 1
+    fi
     if [[ " $* " == *" status "* ]]; then
       pending="$state/pending-$3-$(attempt_of "$3")"
       left=$(cat "$pending" 2>/dev/null || echo 0)
@@ -141,6 +148,22 @@ reset_state supervise-poll-cap
 echo success >"$FAKE_DIR/conclusion-206-1"
 echo 99 >"$FAKE_DIR/pending-206-1"
 expect_not "supervise gives up when a run never completes" env POLLS_MAX=3 "$script" supervise o/r 206 4 60
+
+reset_state supervise-transient-404
+echo success >"$FAKE_DIR/conclusion-207-1"
+echo 2 >"$FAKE_DIR/not-found-207-1"
+echo 1 >"$FAKE_DIR/pending-207-1"
+expect "supervise tolerates initial HTTP 404 right after workflow dispatch" \
+  env VIEW_RETRIES_MAX=4 VIEW_RETRY_SECONDS=3 POLL_SECONDS=11 "$script" supervise o/r 207 4 60
+[[ "$(paste -sd, "$FAKE_DIR/sleeps")" == 3,3,11 ]] || { echo "FAIL: transient 404 sleeps" >&2; exit 1; }
+[[ ! -f "$FAKE_DIR/reruns" ]] || { echo "FAIL: transient 404 triggered rerun" >&2; exit 1; }
+
+reset_state supervise-persistent-404
+echo success >"$FAKE_DIR/conclusion-208-1"
+echo 9 >"$FAKE_DIR/not-found-208-1"
+expect_not "supervise fails when run view persistently 404s past retry cap" \
+  env VIEW_RETRIES_MAX=3 VIEW_RETRY_SECONDS=2 "$script" supervise o/r 208 4 60
+[[ "$(paste -sd, "$FAKE_DIR/sleeps")" == 2,2 ]] || { echo "FAIL: persistent 404 sleeps" >&2; exit 1; }
 
 reset_state supervise-retry
 echo failure >"$FAKE_DIR/conclusion-201-1"

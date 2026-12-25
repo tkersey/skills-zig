@@ -24,8 +24,24 @@ pub fn build(ctx: BuildContext, shared: SharedModules) AppSurface {
     });
     const executable = support.addInstalledExecutable(b, "siwc", cli);
     support.addRunStep(b, executable.exe, "run-siwc", "Run Sign in with ChatGPT");
-    const core_tests = support.addTestStep(b, core, "test-siwc-core", "Test SIWC authentication");
-    const cli_tests = support.addTestStep(b, cli, "test-siwc-cli", "Test SIWC command admission");
+    const compile_tests = b.step(
+        "compile-test-siwc",
+        "Compile SIWC authentication and command tests",
+    );
+    const core_tests = support.addTestStepWithOptions(
+        b,
+        core,
+        "test-siwc-core",
+        "Test SIWC authentication",
+        .{ .compile_group = compile_tests },
+    );
+    const cli_tests = support.addTestStepWithOptions(
+        b,
+        cli,
+        "test-siwc-cli",
+        "Test SIWC command admission",
+        .{ .compile_group = compile_tests },
+    );
     const process_gate = b.addSystemCommand(&.{"bash"});
     process_gate.addFileArg(b.path("apps/siwc/scripts/command_surface_gate.sh"));
     process_gate.addArtifactArg(executable.exe);

@@ -83,6 +83,7 @@ fn addLedgerPanicProbe(ctx: BuildContext, product: *std.Build.Module) *std.Build
     var imports = product.import_table.iterator();
     while (imports.next()) |entry| root.addImport(entry.key_ptr.*, entry.value_ptr.*);
     const executable = support.addExecutable(b, "ledger-panic-probe", root);
+    support.compileTestsStep(b).dependOn(&executable.step);
     const run = b.addRunArtifact(executable);
     run.addCheck(.{ .expect_term = .{ .signal = switch (ctx.target.result.cpu.arch) {
         .aarch64 => .TRAP,
@@ -133,6 +134,7 @@ fn addLedgerRootAnchorProbe(
         .{ .name = "storage_root", .module = ledger_storage_root },
     });
     const probe = support.addExecutable(b, "ledger-root-anchor-probe", probe_root);
+    support.compileTestsStep(b).dependOn(&probe.step);
     const run_probe = b.addRunArtifact(probe);
     const step = b.step(
         "test-ledger-root-anchor",
@@ -150,6 +152,7 @@ fn addLedgerPreparationProbe(
     var imports = product.import_table.iterator();
     while (imports.next()) |entry| root.addImport(entry.key_ptr.*, entry.value_ptr.*);
     const executable = support.addExecutable(ctx.b, "ledger-preparation-probe", root);
+    support.compileTestsStep(ctx.b).dependOn(&executable.step);
     const install = ctx.b.addInstallArtifact(executable, .{});
     const step = ctx.b.step(
         "build-ledger-preparation-probe",

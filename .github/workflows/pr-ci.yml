@@ -98,6 +98,8 @@ jobs:
         run: .github/scripts/test_seq_release_transaction.sh
       - name: Test hosted-runner retry supervisor
         run: .github/scripts/test_runner_retry.sh
+      - name: Test Darwin Mach-O release verifier
+        run: python3 .github/scripts/test_verify_darwin_macho.py
       - name: Require VERSION bumps for release-relevant CLI changes
         run: |
           set -euo pipefail
@@ -208,6 +210,33 @@ jobs:
           find zig-out/bin -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort > actual-binaries.txt
           diff -u expected-binaries.txt actual-binaries.txt
 
+  darwin-cross-linux:
+    needs: changes
+    if: contains(needs.changes.outputs.*, 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Cross-compile all Darwin release binaries and unit tests
+        run: >-
+          zig build build-seq build-ledger build-siwc compile-tests
+          -Dtarget=aarch64-macos.15.0 -Dcpu=baseline -Doptimize=fast -j2 --summary all
+      - name: Verify Darwin Mach-O headers, minOS 15.0, and ad-hoc SHA-256 signatures
+        run: |
+          python3 .github/scripts/verify_darwin_macho.py zig-out/bin/seq \
+            --version-file apps/seq/VERSION \
+            --forbid actuation universalist review-compiler decision-capsule \
+              execution-policy learnings negative-ledger synesthesia skill-decision
+          python3 .github/scripts/verify_darwin_macho.py zig-out/bin/ledger \
+            --version-file apps/ledger/VERSION \
+            --forbid actuation universalist learnings negative-ledger \
+              synesthesia source-memory-checkpoint
+          python3 .github/scripts/verify_darwin_macho.py zig-out/bin/siwc \
+            --version-file apps/siwc/VERSION
+
   perf-hub:
     needs: changes
     if: needs.changes.outputs.perf == 'true'
@@ -243,11 +272,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - platform: linux-x86_64
             target: x86_64-linux-musl
-          - os: macos-15
+          - platform: darwin-arm64
             target: aarch64-macos.15.0
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -256,14 +285,27 @@ jobs:
           version: 0.17.1
       - name: Build SIWC release surface
         run: zig build build-siwc -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=fast
-      - name: Test SIWC in Debug
+      - name: Test SIWC in Debug (native Linux)
+        if: matrix.platform == 'linux-x86_64'
         run: zig build test-siwc -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=debug
-      - name: Test SIWC in ReleaseSafe
+      - name: Test SIWC in ReleaseSafe (native Linux)
+        if: matrix.platform == 'linux-x86_64'
         run: zig build test-siwc -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=safe
-      - name: Verify SIWC version and help
+      - name: Compile SIWC Darwin tests in Debug
+        if: matrix.platform == 'darwin-arm64'
+        run: zig build compile-test-siwc -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=debug
+      - name: Compile SIWC Darwin tests in ReleaseSafe
+        if: matrix.platform == 'darwin-arm64'
+        run: zig build compile-test-siwc -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=safe
+      - name: Verify SIWC version and help or Darwin Mach-O signature
         shell: bash
         run: |
           set -euo pipefail
-          expected="$(tr -d '[:space:]' < apps/siwc/VERSION)"
-          test "$(zig-out/bin/siwc --version)" = "$expected"
-          zig-out/bin/siwc --help
+          if [ "${{ matrix.platform }}" = "linux-x86_64" ]; then
+            expected="$(tr -d '[:space:]' < apps/siwc/VERSION)"
+            test "$(zig-out/bin/siwc --version)" = "$expected"
+            zig-out/bin/siwc --help
+          else
+            python3 .github/scripts/verify_darwin_macho.py zig-out/bin/siwc \
+              --version-file apps/siwc/VERSION
+          fi
