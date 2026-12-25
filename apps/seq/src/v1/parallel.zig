@@ -200,7 +200,7 @@ fn runWindow(
             .ready => |*result| try step.adopt(index, result),
             .abstained, .exhausted => .replay,
         };
-        releaseSlots(Step, work_allocator, slots[offset..][0..1]);
+        if (adoption == .replay) releaseSlots(Step, work_allocator, slots[offset..][0..1]);
         const feed: Feed = switch (adoption) {
             .next => .next,
             .stop => .stop,
@@ -211,8 +211,40 @@ fn runWindow(
             .workers = workers,
             .stopped = feed == .stop,
         };
+        const consumed = offset + 1;
+        if (consumed % release_batch == 0 or consumed == width) {
+            const batch = slots[offset - offset % release_batch .. consumed];
+            try releaseOnWorkers(Step, io, work_allocator, limit, batch);
+        }
     }
     return .{ .consumed = width, .workers = workers, .stopped = false };
+}
+
+/// Consumed results wait for at most this many others before their memory is freed.
+const release_batch: usize = workers_max;
+
+/// The allocator keeps freed blocks for the thread that frees them, so results freed by their
+/// consumer would leave every later window to map its memory anew.
+fn releaseOnWorkers(
+    comptime Step: type,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    limit: usize,
+    slots: []Slot(Step.Result),
+) !void {
+    const Context = struct {
+        allocator: std.mem.Allocator,
+        slots: []Slot(Step.Result),
+
+        fn work(self: @This(), index: usize) anyerror!void {
+            releaseSlots(Step, self.allocator, self.slots[index..][0..1]);
+        }
+    };
+    var released: [release_batch]Slot(void) = @splat(.abstained);
+    _ = try speculateLimited(void, io, limit, released[0..slots.len], Context{
+        .allocator = allocator,
+        .slots = slots,
+    }, Context.work);
 }
 
 fn releaseSlots(

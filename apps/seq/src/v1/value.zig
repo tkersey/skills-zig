@@ -33,8 +33,11 @@ fn isNan(value: Value) bool {
 
 pub fn equal(left: Value, right: Value, ignore_case: bool) bool {
     if (left == .null or right == .null) return left == .null and right == .null;
-    if (ignore_case and kind(left) == .text and kind(right) == .text) {
-        return std.ascii.eqlIgnoreCase(text(left), text(right));
+    if (kind(left) == .text and kind(right) == .text) {
+        return if (ignore_case)
+            std.ascii.eqlIgnoreCase(text(left), text(right))
+        else
+            std.mem.eql(u8, text(left), text(right));
     }
     const ordered = compare(left, right) orelse return false;
     return ordered == .eq;

@@ -820,25 +820,25 @@ pub const CanonicalSessionTrace = struct {
     }
 
     pub fn deinit(self: *CanonicalSessionTrace, allocator: std.mem.Allocator) void {
+        self.releaseRecords(allocator);
         self.session.deinit(allocator);
-        for (self.turns.items) |*turn| turn.deinit(allocator);
-        self.turns.deinit(allocator);
-        for (self.tools.items) |*tool| tool.deinit(allocator);
-        self.tools.deinit(allocator);
         var omitted_it = self.omitted_tool_call_ids.keyIterator();
         while (omitted_it.next()) |call_id| allocator.free(call_id.*);
         self.omitted_tool_call_ids.deinit(allocator);
-        for (self.graph_edges.items) |*edge| edge.deinit(allocator);
-        self.graph_edges.deinit(allocator);
-        for (self.occurrences.items) |*occurrence| occurrence.deinit(allocator);
-        self.occurrences.deinit(allocator);
-        for (self.token_events.items) |*event| event.deinit(allocator);
-        self.token_events.deinit(allocator);
         for (self.warnings.items) |warning| allocator.free(warning);
         self.warnings.deinit(allocator);
         if (self.claude_discovery) |*discovery| discovery.deinit(allocator);
         if (self.claude_admitted_parent) |path| allocator.free(path);
         if (self.antigravity_discovery) |*discovery| discovery.deinit(allocator);
+    }
+
+    /// Frees the rows of every relation but the session, keeping what describes the transcript.
+    pub fn releaseRecords(self: *CanonicalSessionTrace, allocator: std.mem.Allocator) void {
+        inline for (.{ "turns", "tools", "graph_edges", "occurrences", "token_events" }) |name| {
+            const records = &@field(self, name);
+            for (records.items) |*record| record.deinit(allocator);
+            records.clearAndFree(allocator);
+        }
     }
 };
 

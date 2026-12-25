@@ -10,7 +10,7 @@ const ExpressionWorkspace = expressions.ExpressionWorkspace;
 const ExpressionNode = expressions.ExpressionNode;
 const compileExpr = expressions.compileExpr;
 const foldNode = expressions.foldNode;
-const evalExpr = expressions.evalExpr;
+const FlatExpression = expressions.FlatExpression;
 const parseConfig = expressions.parseConfig;
 const scalarValue = expressions.scalarValue;
 const findName = expressions.findName;
@@ -773,6 +773,67 @@ fn reachableStages(
     return reachable;
 }
 
+/// The generic stages of a definition, compiled once for every graph run over it.
+pub const StagePrograms = struct {
+    slots: []const Slot,
+
+    const Slot = union(enum) {
+        none,
+        /// Raised when the stage runs, so a stage no projection reaches cannot fail one.
+        failed: anyerror,
+        derive: DeriveProgram,
+        join: JoinSpec,
+        fold: FoldStage,
+        /// A union's order.
+        order: ?[]plan.SortKey,
+    };
+
+    /// `retained_allocator` must be an arena that outlives every row the graph produces: rows
+    /// borrow the text literals of these programs.
+    pub fn init(
+        retained_allocator: std.mem.Allocator,
+        definition_plan: *const definition.Plan,
+        native_plan: *const plan.Plan,
+    ) error{OutOfMemory}!StagePrograms {
+        const slots = try retained_allocator.alloc(Slot, native_plan.stages.len);
+        for (native_plan.stages, definition_plan.steps, slots) |*stage, step, *slot| {
+            const compiled = compile(retained_allocator, native_plan, stage, step);
+            slot.* = compiled catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => .{ .failed = err },
+            };
+        }
+        return .{ .slots = slots };
+    }
+
+    fn compile(
+        allocator: std.mem.Allocator,
+        native_plan: *const plan.Plan,
+        stage: *const plan.Stage,
+        step: definition.Step,
+    ) !Slot {
+        const generic = switch (stage.operation) {
+            .generic => |generic| generic,
+            else => return .none,
+        };
+        const config = generic.canonical_config;
+        switch (generic.operator) {
+            .join => return .{ .join = try compileJoin(allocator, native_plan, step, config) },
+            .union_relations => return .{
+                .order = try compileUnionOrder(allocator, &stage.schema, config),
+            },
+            .derive, .ordered_fold => {},
+            else => return .none,
+        }
+        const input_index = native_plan.findStage(step.input_names[0]) orelse return .none;
+        const input = &native_plan.stages[input_index].schema;
+        return if (generic.operator == .derive)
+            .{ .derive = try .init(allocator, input, &stage.schema, config) }
+        else
+            .{ .fold = try .init(allocator, input, config) };
+    }
+};
+
 const GraphExecution = struct {
     allocator: std.mem.Allocator,
     retained_allocator: std.mem.Allocator,
@@ -786,6 +847,7 @@ const GraphExecution = struct {
     owned: []bool,
     allocations: []?[]execution.Value,
     consumers: []usize,
+    programs: *const StagePrograms,
     source_rows: usize = 0,
     materialized_rows: usize = 0,
 
@@ -796,6 +858,7 @@ const GraphExecution = struct {
         native_plan: *const plan.Plan,
         bindings: *const definition_core.parameters.Bindings,
         selectors: RuntimeSelectors,
+        programs: *const StagePrograms,
         scans: []ScanInput,
         target: u16,
     ) !GraphExecution {
@@ -829,6 +892,7 @@ const GraphExecution = struct {
             .owned = owned,
             .allocations = allocations,
             .consumers = consumers,
+            .programs = programs,
         };
         try result.countConsumers(target);
         return result;
@@ -894,7 +958,6 @@ const GraphExecution = struct {
             const input = self.tables[first_index] orelse return error.ObservationInputNotExecuted;
             const exclusive = self.owned[first_index] and self.consumers[first_index] == 1;
             const copy_input = !exclusive and switch (stage.operation) {
-                .filter => true,
                 .generic => |generic| generic.operator == .ordered_fold,
                 else => false,
             };
@@ -908,6 +971,7 @@ const GraphExecution = struct {
                 self.native_plan,
                 self.bindings,
                 self.selectors,
+                &self.programs.slots[index],
                 stage,
                 step,
                 self.tables,
@@ -965,6 +1029,7 @@ pub fn execute(
     native_plan: *const plan.Plan,
     bindings: *const definition_core.parameters.Bindings,
     selectors: RuntimeSelectors,
+    programs: *const StagePrograms,
     projection_name: []const u8,
     scans: []ScanInput,
 ) !Result {
@@ -978,6 +1043,7 @@ pub fn execute(
         native_plan,
         bindings,
         selectors,
+        programs,
         scans,
         projection.stage_index,
     );
@@ -1008,6 +1074,7 @@ pub fn executeTarget(
     native_plan: *const plan.Plan,
     bindings: *const definition_core.parameters.Bindings,
     selectors: RuntimeSelectors,
+    programs: *const StagePrograms,
     target_stage: u16,
     scans: []ScanInput,
 ) !TargetResult {
@@ -1018,6 +1085,7 @@ pub fn executeTarget(
         native_plan,
         bindings,
         selectors,
+        programs,
         scans,
         target_stage,
     );
@@ -1114,6 +1182,7 @@ fn executeStage(
     native_plan: *const plan.Plan,
     bindings: *const definition_core.parameters.Bindings,
     selectors: RuntimeSelectors,
+    program: *const StagePrograms.Slot,
     stage: plan.Stage,
     step: definition.Step,
     tables: []const ?Table,
@@ -1129,6 +1198,7 @@ fn executeStage(
             bindings,
             input,
             filter,
+            input_is_exclusive,
         ),
         .project => |project| try projectTable(allocator, input, project),
         .limit => |limit| try limitTable(
@@ -1153,6 +1223,7 @@ fn executeStage(
             native_plan,
             bindings,
             selectors,
+            program,
             stage,
             step,
             tables,
@@ -1225,6 +1296,7 @@ fn executeGenericStage(
     native_plan: *const plan.Plan,
     bindings: *const definition_core.parameters.Bindings,
     selectors: RuntimeSelectors,
+    program: *const StagePrograms.Slot,
     stage: plan.Stage,
     step: definition.Step,
     tables: []const ?Table,
@@ -1233,6 +1305,7 @@ fn executeGenericStage(
     input_is_exclusive: bool,
 ) !Table {
     const generic = stage.operation.generic;
+    if (program.* == .failed and generic.operator != .union_relations) return program.failed;
     return switch (generic.operator) {
         .derive => try deriveTable(
             allocator,
@@ -1241,16 +1314,13 @@ fn executeGenericStage(
             selectors,
             input,
             &native_plan.stages[first_index].schema,
-            stage.schema,
-            generic.canonical_config,
+            &program.derive,
         ),
         .join => try joinTable(
             allocator,
-            native_plan,
-            step,
             tables,
             stage.schema,
-            generic.canonical_config,
+            &program.join,
             definition_plan.bounds,
             input_is_exclusive,
         ),
@@ -1262,7 +1332,7 @@ fn executeGenericStage(
             input,
             &native_plan.stages[first_index].schema,
             stage.schema,
-            generic.canonical_config,
+            &program.fold,
             definition_plan.bounds.max_fold_states,
         ),
         .reachability => try reachabilityTable(
@@ -1279,7 +1349,7 @@ fn executeGenericStage(
             step,
             tables,
             stage.schema,
-            generic.canonical_config,
+            program,
             definition_plan.bounds.max_rows,
         ),
         else => error.ObservationOperatorPlanNotCompiled,
@@ -1295,7 +1365,7 @@ fn unionTable(
     step: definition.Step,
     tables: []const ?Table,
     output_schema: plan.Schema,
-    config: []const u8,
+    program: *const StagePrograms.Slot,
     max_rows: usize,
 ) !Table {
     const width = output_schema.columns.len;
@@ -1327,17 +1397,29 @@ fn unionTable(
         }
     }
     const output: Table = .{ .values = values, .width = width };
+    const order = switch (program.*) {
+        .order => |order| order,
+        .failed => |err| return err,
+        else => unreachable,
+    };
+    const keys = order orelse return output;
+    return sortTableInPlace(allocator, output, .{ .keys = keys });
+}
+
+fn compileUnionOrder(
+    allocator: std.mem.Allocator,
+    output_schema: *const plan.Schema,
+    config: []const u8,
+) !?[]plan.SortKey {
     var parsed = try parseConfig(allocator, config);
     defer parsed.deinit();
     const root = try definition_core.json.object(parsed.value);
-    const order_by = root.get("order_by") orelse return output;
-    const keys = try compileDynamicSort(
+    const order_by = root.get("order_by") orelse return null;
+    return try compileDynamicSort(
         allocator,
-        &output_schema,
+        output_schema,
         try definition_core.json.array(order_by),
     );
-    defer allocator.free(keys);
-    return sortTableInPlace(allocator, output, .{ .keys = keys });
 }
 
 fn copyTable(allocator: std.mem.Allocator, input: Table) !Table {
@@ -1368,14 +1450,16 @@ fn projectTable(
 }
 
 fn filterTable(
-    _: std.mem.Allocator,
+    allocator: std.mem.Allocator,
     definition_plan: *const definition.Plan,
     bindings: *const definition_core.parameters.Bindings,
     input: Table,
     filter: plan.Filter,
+    input_is_exclusive: bool,
 ) !Table {
-    var accepted_count: usize = 0;
-    for (0..try input.rowCount()) |row_index| {
+    const keep = try allocator.alloc(bool, try input.rowCount());
+    defer allocator.free(keep);
+    for (keep, 0..) |*accepted, row_index| {
         const row = input.row(row_index);
         var matches_count: usize = 0;
         for (filter.predicates) |predicate| {
@@ -1391,24 +1475,38 @@ fn filterTable(
                 predicate.case_insensitive,
             )) matches_count += 1;
         }
-        const accepted = switch (filter.mode) {
+        accepted.* = switch (filter.mode) {
             .all => matches_count == filter.predicates.len,
             .any => matches_count != 0,
         };
-        if (accepted) {
-            if (accepted_count != row_index) {
-                @memcpy(
-                    input.values[accepted_count * input.width ..][0..input.width],
-                    row,
-                );
-            }
-            accepted_count += 1;
-        }
     }
-    return .{
-        .values = input.values[0 .. accepted_count * input.width],
-        .width = input.width,
+    return keepRows(allocator, input, keep, !input_is_exclusive);
+}
+
+/// Compacts the kept rows in place, or into a table of exactly their size.
+fn keepRows(
+    allocator: std.mem.Allocator,
+    input: Table,
+    keep: []const bool,
+    copy_output: bool,
+) !Table {
+    var retained: usize = 0;
+    for (keep) |retain| if (retain) {
+        retained += 1;
     };
+    const output = if (copy_output)
+        try allocator.alloc(execution.Value, retained * input.width)
+    else
+        input.values;
+    var kept: usize = 0;
+    for (keep, 0..) |retain, source_index| {
+        if (!retain) continue;
+        if (copy_output or kept != source_index) {
+            @memcpy(output[kept * input.width ..][0..input.width], input.row(source_index));
+        }
+        kept += 1;
+    }
+    return .{ .values = output[0 .. kept * input.width], .width = input.width };
 }
 
 const AggregateState = struct {
@@ -1683,13 +1781,19 @@ fn sortTableInPlace(
     sort: plan.Sort,
 ) !Table {
     const count = try input.rowCount();
+    const context: SortContext = .{ .table = input, .keys = sort.keys };
+    // Ties keep their order, so rows already in order are the whole answer.
+    const ordered = for (1..@max(count, 1)) |index| {
+        if (context.lessThan(index, index - 1)) break false;
+    } else true;
+    if (ordered) return input;
     const indices = try allocator.alloc(usize, count);
     defer allocator.free(indices);
     for (indices, 0..) |*index, value| index.* = value;
     std.sort.heap(
         usize,
         indices,
-        SortContext{ .table = input, .keys = sort.keys },
+        context,
         SortContext.lessThan,
     );
     try permuteRowsInPlace(allocator, input, indices);
@@ -1773,6 +1877,40 @@ fn distinctTable(
     return .{ .values = try values.toOwnedSlice(allocator), .width = input.width };
 }
 
+const DeriveProgram = struct {
+    code: []FlatExpression,
+    /// Columns kept from the input, ahead of the derived ones.
+    preserved: usize,
+    width: usize,
+    stack_len: usize,
+    config_bytes: usize,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        input_schema: *const plan.Schema,
+        output_schema: *const plan.Schema,
+        config: []const u8,
+    ) !DeriveProgram {
+        const derivation =
+            try expressions.Derivation.init(allocator, input_schema, output_schema, config);
+        const code = try allocator.alloc(FlatExpression, derivation.expressions.len);
+        var stack_len: usize = 0;
+        for (derivation.expressions, code) |expression, *flat| {
+            flat.* = try .init(allocator, .{ .compiled = expression });
+            stack_len = @max(stack_len, flat.code.len);
+        }
+        const preserved = if (derivation.preserve_input) input_schema.columns.len else 0;
+        std.debug.assert(preserved + code.len == derivation.output_width);
+        return .{
+            .code = code,
+            .preserved = preserved,
+            .width = derivation.output_width,
+            .stack_len = stack_len,
+            .config_bytes = config.len,
+        };
+    }
+};
+
 fn deriveTable(
     allocator: std.mem.Allocator,
     retained_allocator: std.mem.Allocator,
@@ -1780,29 +1918,36 @@ fn deriveTable(
     selectors: RuntimeSelectors,
     input: Table,
     input_schema: *const plan.Schema,
-    output_schema: plan.Schema,
-    config: []const u8,
+    program: *const DeriveProgram,
 ) !Table {
-    var workspace: ExpressionWorkspace = .{ .allocator = allocator, .config_bytes = config.len };
+    var workspace: ExpressionWorkspace = .{
+        .allocator = allocator,
+        .config_bytes = program.config_bytes,
+    };
     defer workspace.deinit();
-    var derivation = try expressions.Derivation.init(
-        allocator,
-        input_schema,
-        &output_schema,
-        config,
-    );
-    defer derivation.deinit();
-    const values = try allocator.alloc(
-        execution.Value,
-        (try input.rowCount()) * output_schema.columns.len,
-    );
+    const stack = try allocator.alloc(execution.Value, program.stack_len);
+    defer allocator.free(stack);
+    const rows = try input.rowCount();
+    const values = try allocator.alloc(execution.Value, rows * program.width);
     errdefer allocator.free(values);
-    for (0..try input.rowCount()) |row_index| {
+    var context: expressions.ExpressionContext = .{
+        .allocator = retained_allocator,
+        .row = &.{},
+        .schema = input_schema,
+        .bindings = bindings,
+        .selectors = selectors,
+    };
+    for (0..rows) |row_index| {
         const row = input.row(row_index);
-        const out = values[row_index * output_schema.columns.len ..][0..output_schema.columns.len];
-        try derivation.apply(&workspace, retained_allocator, bindings, selectors, row, out);
+        const out = values[row_index * program.width ..][0..program.width];
+        @memcpy(out[0..program.preserved], row[0..program.preserved]);
+        context.row = row;
+        context.output = out;
+        for (program.code, out[program.preserved..]) |*code, *value| {
+            value.* = try code.evaluate(&workspace, stack, &context);
+        }
     }
-    return .{ .values = values, .width = output_schema.columns.len };
+    return .{ .values = values, .width = program.width };
 }
 
 const JoinContext = struct {
@@ -1846,26 +1991,7 @@ const JoinContext = struct {
             keep[left_index] = if (self.spec.kind == .anti) !matched else matched;
         }
         const copy_output = !input_is_exclusive or self.left.values.ptr == self.right.values.ptr;
-        var retained: usize = 0;
-        for (keep) |retain| if (retain) {
-            retained += 1;
-        };
-        const output = if (copy_output)
-            try self.allocator.alloc(execution.Value, retained * self.left.width)
-        else
-            self.left.values;
-        var kept: usize = 0;
-        for (keep, 0..) |retain, source_index| {
-            if (!retain) continue;
-            if (copy_output or kept != source_index) {
-                @memcpy(
-                    output[kept * self.left.width ..][0..self.left.width],
-                    self.left.row(source_index),
-                );
-            }
-            kept += 1;
-        }
-        return .{ .values = output[0 .. kept * self.left.width], .width = self.left.width };
+        return keepRows(self.allocator, self.left, keep, copy_output);
     }
 
     fn materialize(self: *const JoinContext) !Table {
@@ -1902,16 +2028,12 @@ const JoinContext = struct {
 
 fn joinTable(
     allocator: std.mem.Allocator,
-    native_plan: *const plan.Plan,
-    step: definition.Step,
     tables: []const ?Table,
     output_schema: plan.Schema,
-    config: []const u8,
+    spec: *const JoinSpec,
     bounds: definition.Bounds,
     input_is_exclusive: bool,
 ) !Table {
-    var spec = try compileJoin(allocator, native_plan, step, config);
-    defer spec.deinit(allocator);
     const left = tables[spec.left_stage] orelse return error.ObservationInputNotExecuted;
     const right = tables[spec.right_stage] orelse return error.ObservationInputNotExecuted;
     var lineage = if (spec.lineage) |columns| try LineageIndex.init(
@@ -1923,12 +2045,12 @@ fn joinTable(
     defer if (lineage) |*index| index.deinit(allocator);
     var index = try JoinIndex.init(allocator, try right.rowCount());
     defer index.deinit(allocator);
-    try populateJoinIndex(allocator, &index, right, &spec);
+    try populateJoinIndex(allocator, &index, right, spec);
     const context: JoinContext = .{
         .allocator = allocator,
         .left = left,
         .right = right,
-        .spec = &spec,
+        .spec = spec,
         .output_width = output_schema.columns.len,
         .lineage = if (lineage) |*value| value else null,
         .index = &index,
@@ -2623,6 +2745,64 @@ fn configArray(object: std.json.ObjectMap, name: []const u8) !std.json.Array {
     return definition_core.json.array(try definition_core.json.field(object, name));
 }
 
+const FoldStage = struct {
+    keys: []u16,
+    order: []plan.SortKey,
+    state_count: usize,
+    /// Raised only after the bound on states.
+    body: anyerror!Body,
+    config_bytes: usize,
+
+    const Body = struct {
+        emit_count: usize,
+        /// Raised only by a fold over at least one row.
+        program: anyerror!FoldProgram,
+
+        fn init(
+            allocator: std.mem.Allocator,
+            input_schema: *const plan.Schema,
+            root: std.json.ObjectMap,
+            state_defs: std.json.Array,
+        ) !Body {
+            const transitions = try configArray(root, "transitions");
+            const emit = try configArray(root, "emit");
+            const program =
+                FoldProgram.init(allocator, input_schema, state_defs, transitions, emit);
+            return .{ .emit_count = emit.items.len, .program = try deferred(FoldProgram, program) };
+        }
+    };
+
+    /// Keeps a failure for the run that reaches it; running out of memory is never one.
+    fn deferred(comptime T: type, result: anyerror!T) error{OutOfMemory}!(anyerror!T) {
+        return if (result) |value| value else |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => @as(anyerror!T, err),
+        };
+    }
+
+    fn init(
+        allocator: std.mem.Allocator,
+        input_schema: *const plan.Schema,
+        config: []const u8,
+    ) !FoldStage {
+        // The programs borrow this text, so it lives as long as they do.
+        const parsed = try parseConfig(allocator, config);
+        const root = try definition_core.json.object(parsed.value);
+        const keys = try stringFieldIndices(allocator, input_schema, try configArray(root, "keys"));
+        const order =
+            try compileDynamicSort(allocator, input_schema, try configArray(root, "order_by"));
+        const state_defs = try configArray(root, "state");
+        const body = Body.init(allocator, input_schema, root, state_defs);
+        return .{
+            .keys = keys,
+            .order = order,
+            .state_count = state_defs.items.len,
+            .body = try deferred(Body, body),
+            .config_bytes = config.len,
+        };
+    }
+};
+
 fn orderedFoldTable(
     allocator: std.mem.Allocator,
     retained_allocator: std.mem.Allocator,
@@ -2631,49 +2811,27 @@ fn orderedFoldTable(
     input: Table,
     input_schema: *const plan.Schema,
     output_schema: plan.Schema,
-    config: []const u8,
+    stage: *const FoldStage,
     max_states: usize,
 ) !Table {
-    var workspace: ExpressionWorkspace = .{ .allocator = allocator, .config_bytes = config.len };
+    var workspace: ExpressionWorkspace = .{
+        .allocator = allocator,
+        .config_bytes = stage.config_bytes,
+    };
     defer workspace.deinit();
-    var parsed = try parseConfig(allocator, config);
-    defer parsed.deinit();
-    const root = try definition_core.json.object(parsed.value);
-    const keys = try stringFieldIndices(
-        allocator,
-        input_schema,
-        try definition_core.json.array(
-            try definition_core.json.field(root, "keys"),
-        ),
-    );
-    defer allocator.free(keys);
-    const order = try compileDynamicSort(
-        allocator,
-        input_schema,
-        try definition_core.json.array(
-            try definition_core.json.field(root, "order_by"),
-        ),
-    );
-    defer allocator.free(order);
-    const sorted = try sortTableInPlace(allocator, input, .{ .keys = order });
-    const state_defs = try configArray(root, "state");
-    if (state_defs.items.len > max_states) return error.ObservationFoldStateBoundExceeded;
-    const transitions = try configArray(root, "transitions");
-    const emit = try configArray(root, "emit");
-    var scratch = try FoldScratch.init(allocator, state_defs.items.len, keys.len, emit.items.len);
+    const sorted = try sortTableInPlace(allocator, input, .{ .keys = stage.order });
+    if (stage.state_count > max_states) return error.ObservationFoldStateBoundExceeded;
+    const rows = try sorted.rowCount();
+    const body = try stage.body;
+    const program = if (rows == 0) FoldProgram{} else try body.program;
+    var scratch = try FoldScratch.init(allocator, stage, body.emit_count, program.stack_len);
     defer scratch.deinit(allocator);
-    const program = if (try sorted.rowCount() == 0)
-        FoldProgram{}
-    else
-        try FoldProgram.init(parsed.arena.allocator(), input_schema, state_defs, transitions, emit);
-    const in_place = output_schema.columns.len <= input.width;
+    const width = output_schema.columns.len;
+    const in_place = width <= input.width;
     const output_values = if (in_place)
         input.values
     else
-        try allocator.alloc(
-            execution.Value,
-            (try sorted.rowCount()) * output_schema.columns.len,
-        );
+        try allocator.alloc(execution.Value, rows * width);
     errdefer if (!in_place) allocator.free(output_values);
     var fold: FoldExecution = .{
         .workspace = &workspace,
@@ -2682,14 +2840,11 @@ fn orderedFoldTable(
         .selectors = selectors,
         .input_schema = input_schema,
         .program = &program,
-        .keys = keys,
+        .keys = stage.keys,
         .scratch = &scratch,
     };
-    try fold.run(sorted, output_values, output_schema.columns.len);
-    return .{
-        .values = output_values[0 .. (try sorted.rowCount()) * output_schema.columns.len],
-        .width = output_schema.columns.len,
-    };
+    try fold.run(sorted, output_values, width);
+    return .{ .values = output_values[0 .. rows * width], .width = width };
 }
 
 const FoldScratch = struct {
@@ -2697,24 +2852,34 @@ const FoldScratch = struct {
     current_key: []execution.Value,
     emit_values: []execution.Value,
     previous: []execution.Value,
+    stack: []execution.Value,
 
-    fn init(allocator: std.mem.Allocator, states: usize, keys: usize, emit: usize) !FoldScratch {
-        const state = try allocator.alloc(execution.Value, states);
+    fn init(
+        allocator: std.mem.Allocator,
+        stage: *const FoldStage,
+        emit_count: usize,
+        stack_len: usize,
+    ) !FoldScratch {
+        const state = try allocator.alloc(execution.Value, stage.state_count);
         errdefer allocator.free(state);
-        const current_key = try allocator.alloc(execution.Value, keys);
+        const current_key = try allocator.alloc(execution.Value, stage.keys.len);
         errdefer allocator.free(current_key);
-        const emit_values = try allocator.alloc(execution.Value, emit);
+        const emit_values = try allocator.alloc(execution.Value, emit_count);
         errdefer allocator.free(emit_values);
-        const previous = try allocator.alloc(execution.Value, states);
+        const previous = try allocator.alloc(execution.Value, stage.state_count);
+        errdefer allocator.free(previous);
+        const stack = try allocator.alloc(execution.Value, stack_len);
         return .{
             .state = state,
             .current_key = current_key,
             .emit_values = emit_values,
             .previous = previous,
+            .stack = stack,
         };
     }
 
     fn deinit(self: *FoldScratch, allocator: std.mem.Allocator) void {
+        allocator.free(self.stack);
         allocator.free(self.previous);
         allocator.free(self.emit_values);
         allocator.free(self.current_key);
@@ -2723,12 +2888,13 @@ const FoldScratch = struct {
 };
 
 const FoldProgram = struct {
-    const Transition = struct { state: usize, node: ExpressionNode };
+    const Transition = struct { state: usize, code: FlatExpression };
 
     state_names: []const []const u8 = &.{},
-    initial: []const ExpressionNode = &.{},
+    initial: []const FlatExpression = &.{},
     transitions: []const Transition = &.{},
-    emit: []const ExpressionNode = &.{},
+    emit: []const FlatExpression = &.{},
+    stack_len: usize = 0,
 
     fn init(
         allocator: std.mem.Allocator,
@@ -2739,13 +2905,15 @@ const FoldProgram = struct {
     ) !FoldProgram {
         const json = definition_core.json;
         const names = try allocator.alloc([]const u8, state_defs.items.len);
-        const initial = try allocator.alloc(ExpressionNode, state_defs.items.len);
-        for (state_defs.items, names, initial, 0..) |item, *name, *node, index| {
+        const initial = try allocator.alloc(FlatExpression, state_defs.items.len);
+        var stack_len: usize = 0;
+        for (state_defs.items, names, initial, 0..) |item, *name, *code, index| {
             const object = try json.object(item);
             name.* = try json.requiredString(object, "name");
             // An initial value reads only the states declared before it.
             const expression = try json.field(object, "initial");
-            node.* = try foldNode(allocator, expression, schema, names[0..index]);
+            code.* = try foldCode(allocator, expression, schema, names[0..index]);
+            stack_len = @max(stack_len, code.code.len);
         }
         const transitions = try allocator.alloc(Transition, transition_defs.items.len);
         for (transition_defs.items, transitions) |item, *transition| {
@@ -2753,22 +2921,34 @@ const FoldProgram = struct {
             const name = try json.requiredString(object, "state");
             transition.* = .{
                 .state = findName(names, name) orelse return error.UnknownObservationFoldState,
-                .node = try foldNode(allocator, try json.field(object, "expr"), schema, names),
+                .code = try foldCode(allocator, try json.field(object, "expr"), schema, names),
             };
+            stack_len = @max(stack_len, transition.code.code.len);
         }
-        const emit = try allocator.alloc(ExpressionNode, emit_defs.items.len);
-        for (emit_defs.items, emit) |item, *node| {
+        const emit = try allocator.alloc(FlatExpression, emit_defs.items.len);
+        for (emit_defs.items, emit) |item, *code| {
             const expression = try json.field(try json.object(item), "expr");
-            node.* = try foldNode(allocator, expression, schema, names);
+            code.* = try foldCode(allocator, expression, schema, names);
+            stack_len = @max(stack_len, code.code.len);
         }
         return .{
             .state_names = names,
             .initial = initial,
             .transitions = transitions,
             .emit = emit,
+            .stack_len = stack_len,
         };
     }
 };
+
+fn foldCode(
+    allocator: std.mem.Allocator,
+    expression: std.json.Value,
+    schema: *const plan.Schema,
+    state_names: []const []const u8,
+) !FlatExpression {
+    return .init(allocator, try foldNode(allocator, expression, schema, state_names));
+}
 
 const FoldExecution = struct {
     workspace: *ExpressionWorkspace,
@@ -2790,45 +2970,43 @@ const FoldExecution = struct {
                 try self.initializePartition(row);
             }
             try self.transition(row);
-            for (self.program.emit, self.scratch.emit_values) |node, *value| {
-                value.* = try self.evaluate(row, node, self.scratch.state);
+            for (self.program.emit, self.scratch.emit_values) |*code, *value| {
+                value.* = try self.evaluate(row, code, self.scratch.state);
             }
             @memcpy(output[row_index * width ..][0..width], self.scratch.emit_values);
         }
     }
 
     fn initializePartition(self: *FoldExecution, row: []const execution.Value) !void {
-        for (self.program.initial, 0..) |node, index| {
-            const value = try self.evaluate(row, node, self.scratch.state[0..index]);
+        for (self.program.initial, 0..) |*code, index| {
+            const value = try self.evaluate(row, code, self.scratch.state[0..index]);
             self.scratch.state[index] = value;
         }
     }
 
     fn transition(self: *FoldExecution, row: []const execution.Value) !void {
         @memcpy(self.scratch.previous, self.scratch.state);
-        for (self.program.transitions) |step| {
+        for (self.program.transitions) |*step| {
             self.scratch.state[step.state] =
-                try self.evaluate(row, step.node, self.scratch.previous);
+                try self.evaluate(row, &step.code, self.scratch.previous);
         }
     }
 
     fn evaluate(
         self: *FoldExecution,
         row: []const execution.Value,
-        expression: ExpressionNode,
+        code: *const FlatExpression,
         state: []const execution.Value,
     ) !execution.Value {
-        return evalExpr(
-            self.workspace,
-            self.allocator,
-            expression,
-            row,
-            self.input_schema,
-            state,
-            self.program.state_names[0..state.len],
-            self.bindings,
-            self.selectors,
-        );
+        return code.evaluate(self.workspace, self.scratch.stack, &.{
+            .allocator = self.allocator,
+            .row = row,
+            .schema = self.input_schema,
+            .state = state,
+            .state_names = self.program.state_names[0..state.len],
+            .bindings = self.bindings,
+            .selectors = self.selectors,
+        });
     }
 };
 
@@ -4107,6 +4285,13 @@ fn exerciseGraphAllocationFailures(allocator: std.mem.Allocator, max_rows: usize
     defer if (scans[0].owned) allocator.free(owned);
     var definition_plan = graph_test_definition;
     definition_plan.bounds.max_rows = max_rows;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const programs = try StagePrograms.init(
+        arena.allocator(),
+        &definition_plan,
+        &graph_test_native,
+    );
     const result = execute(
         allocator,
         allocator,
@@ -4114,6 +4299,7 @@ fn exerciseGraphAllocationFailures(allocator: std.mem.Allocator, max_rows: usize
         &graph_test_native,
         &expression_test_bindings,
         .{},
+        &programs,
         "rows",
         &scans,
     ) catch |err| {
@@ -4148,6 +4334,13 @@ test "target graph output survives shared execution scratch teardown" {
     var scans = [_]ScanInput{
         .{ .stage_index = 0, .table = .{ .values = &source, .width = 1 } },
     };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const programs = try StagePrograms.init(
+        arena.allocator(),
+        &graph_test_definition,
+        &graph_test_native,
+    );
     const result = try executeTarget(
         std.testing.allocator,
         std.testing.allocator,
@@ -4155,6 +4348,7 @@ test "target graph output survives shared execution scratch teardown" {
         &graph_test_native,
         &expression_test_bindings,
         .{},
+        &programs,
         2,
         &scans,
     );
@@ -4187,6 +4381,9 @@ fn exerciseSharedGraph(
         .{ .stage_index = 0, .table = .{ .values = values, .width = 2 }, .owned = owned },
     };
     defer if (scans[0].owned) allocator.free(values);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const programs = try StagePrograms.init(arena.allocator(), definition_plan, native_plan);
     const result = try executeTarget(
         allocator,
         allocator,
@@ -4194,6 +4391,7 @@ fn exerciseSharedGraph(
         native_plan,
         &expression_test_bindings,
         .{},
+        &programs,
         native_plan.findStage("rows").?,
         &scans,
     );
@@ -4260,6 +4458,9 @@ test "streaming lineage falls back when the projection reads an unseeded scan" {
                 .table = .{ .values = &.{}, .width = 3 },
             },
         };
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const programs = try StagePrograms.init(arena.allocator(), &definition_plan, &native_plan);
         try std.testing.expectError(error.ObservationInputNotExecuted, executeTarget(
             std.testing.allocator,
             std.testing.allocator,
@@ -4267,6 +4468,7 @@ test "streaming lineage falls back when the projection reads an unseeded scan" {
             &native_plan,
             &expression_test_bindings,
             .{},
+            &programs,
             native_plan.findStage("joined_rows").?,
             &scans,
         ));
@@ -4823,6 +5025,9 @@ fn exerciseUnion(
     var scans = [_]ScanInput{
         .{ .stage_index = 0, .table = .{ .values = borrowed[0..], .width = 2 }, .owned = false },
     };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const programs = try StagePrograms.init(arena.allocator(), definition_plan, native_plan);
     const result = try executeTarget(
         allocator,
         allocator,
@@ -4830,6 +5035,7 @@ fn exerciseUnion(
         native_plan,
         &expression_test_bindings,
         .{},
+        &programs,
         native_plan.findStage("rows").?,
         &scans,
     );
@@ -5109,6 +5315,9 @@ fn executeUnionRows(
     var scans = [_]ScanInput{
         .{ .stage_index = 0, .table = .{ .values = rows, .width = 3 }, .owned = false },
     };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const programs = try StagePrograms.init(arena.allocator(), definition_plan, native_plan);
     const result = try executeTarget(
         allocator,
         allocator,
@@ -5116,6 +5325,7 @@ fn executeUnionRows(
         native_plan,
         &expression_test_bindings,
         .{},
+        &programs,
         native_plan.findStage("rows").?,
         &scans,
     );
@@ -5452,6 +5662,35 @@ test "reachability BFS matches reference shortest-path oracle across permutation
     }
 }
 
+test "ordered-fold reports too many states before anything after them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var columns = [_]plan.Column{
+        .{ .name = @constCast("k"), .kind = .string, .nullable = false },
+    };
+    const schema: plan.Schema = .{ .columns = &columns };
+    const stage = try FoldStage.init(arena.allocator(), &schema,
+        \\{"keys":["k"],"order_by":[],"emit":[],
+        \\ "state":[{"name":"a","initial":0},{"name":"b","initial":0}]}
+    );
+    const bindings: definition_core.parameters.Bindings = .{
+        .items = &.{},
+        .values_digest = @splat(0),
+    };
+    const failures = [_]anyerror{ error.ObservationFoldStateBoundExceeded, error.MissingField };
+    for (failures, 1..) |failure, max_states| try std.testing.expectError(failure, orderedFoldTable(
+        arena.allocator(),
+        arena.allocator(),
+        &bindings,
+        .{},
+        .{ .values = &.{}, .width = 1 },
+        &schema,
+        schema,
+        &stage,
+        max_states,
+    ));
+}
+
 test "ordered-fold initial rejects self and forward state references" {
     const allocator = std.testing.allocator;
     var key_name = "k".*;
@@ -5485,6 +5724,9 @@ test "ordered-fold initial rejects self and forward state references" {
             .{ .string = "p1" }, .{ .integer = 1 },
             .{ .string = "p2" }, .{ .integer = 2 },
         };
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const stage = try FoldStage.init(arena.allocator(), &.{ .columns = &in_cols }, config);
         try std.testing.expectError(
             error.UnknownObservationFoldState,
             orderedFoldTable(
@@ -5495,7 +5737,7 @@ test "ordered-fold initial rejects self and forward state references" {
                 .{ .values = &values, .width = 2 },
                 &.{ .columns = &in_cols },
                 .{ .columns = &out_cols },
-                config,
+                &stage,
                 4,
             ),
         );
