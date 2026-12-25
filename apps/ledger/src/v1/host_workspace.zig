@@ -124,16 +124,27 @@ pub fn verifiedGit(
     environment: *const std.process.Environ.Map,
     path: []const u8,
 ) !GitPaths {
-    const inside = try git(
-        allocator,
-        io,
-        environment,
-        path,
-        &.{ "rev-parse", "--is-inside-work-tree" },
-    );
-    defer allocator.free(inside);
-    if (!std.mem.eql(u8, std.mem.trim(u8, inside, "\r\n"), "true"))
-        return error.GitContextUnavailable;
+    const output = try git(allocator, io, environment, path, &.{
+        "rev-parse",
+        "--is-inside-work-tree",
+        "--show-toplevel",
+        "--path-format=absolute",
+        "--git-common-dir",
+    });
+    defer allocator.free(output);
+    const inside = "true\n";
+    if (!std.mem.startsWith(u8, output, inside)) return error.GitContextUnavailable;
+    const paths = output[inside.len..];
+    if (std.mem.count(u8, paths, "\n") == 2) {
+        const split = std.mem.findScalar(u8, paths, '\n').?;
+        const root = try realPath(allocator, io, paths[0..split]);
+        errdefer allocator.free(root);
+        const common = if (std.mem.eql(u8, root, path))
+            try realPath(allocator, io, paths[split + 1 .. paths.len - 1])
+        else
+            try commonDirectory(allocator, io, environment, root);
+        return .{ .root = root, .common = common };
+    }
     const raw_root = try git(
         allocator,
         io,
@@ -142,14 +153,17 @@ pub fn verifiedGit(
         &.{ "rev-parse", "--show-toplevel" },
     );
     defer allocator.free(raw_root);
-    const canonical_root = try std.Io.Dir.cwd().realPathFileAlloc(
-        io,
-        std.mem.trimEnd(u8, raw_root, "\n"),
-        allocator,
-    );
-    defer allocator.free(canonical_root);
-    const root = try allocator.dupe(u8, canonical_root);
+    const root = try realPath(allocator, io, std.mem.trimEnd(u8, raw_root, "\n"));
     errdefer allocator.free(root);
+    return .{ .root = root, .common = try commonDirectory(allocator, io, environment, root) };
+}
+
+fn commonDirectory(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    root: []const u8,
+) ![]const u8 {
     const raw_common = try git(
         allocator,
         io,
@@ -158,14 +172,13 @@ pub fn verifiedGit(
         &.{ "rev-parse", "--path-format=absolute", "--git-common-dir" },
     );
     defer allocator.free(raw_common);
-    const canonical_common = try std.Io.Dir.cwd().realPathFileAlloc(
-        io,
-        std.mem.trimEnd(u8, raw_common, "\n"),
-        allocator,
-    );
-    defer allocator.free(canonical_common);
-    const common = try allocator.dupe(u8, canonical_common);
-    return .{ .root = root, .common = common };
+    return realPath(allocator, io, std.mem.trimEnd(u8, raw_common, "\n"));
+}
+
+fn realPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
+    const canonical = try std.Io.Dir.cwd().realPathFileAlloc(io, path, allocator);
+    defer allocator.free(canonical);
+    return allocator.dupe(u8, canonical);
 }
 
 pub fn worktrees(

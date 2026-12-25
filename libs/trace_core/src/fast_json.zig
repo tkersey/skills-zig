@@ -18,15 +18,29 @@ const v_slash: Vec = @splat('\\');
 const ParseErrorInternal = Error || error{DepthFallback};
 
 pub fn parseValueLeaky(allocator: std.mem.Allocator, input: []const u8) Error!std.json.Value {
-    var cursor = Cursor{ .input = input, .pos = 0 };
+    return parseCursorLeaky(allocator, .{ .input = input, .pos = 0 });
+}
+
+/// Keeps every number as its source text, as `std.json` does without `parse_numbers`.
+pub fn parseRawNumbersLeaky(allocator: std.mem.Allocator, input: []const u8) Error!std.json.Value {
+    return parseCursorLeaky(allocator, .{ .input = input, .pos = 0, .parse_numbers = false });
+}
+
+fn parseCursorLeaky(allocator: std.mem.Allocator, start: Cursor) Error!std.json.Value {
+    var cursor = start;
     return parseRoot(&cursor, allocator) catch |err| switch (err) {
-        error.DepthFallback => fallbackParse(allocator, input),
+        error.DepthFallback => fallbackParse(allocator, start.input, start.parse_numbers),
         else => |e| return e,
     };
 }
 
-fn fallbackParse(allocator: std.mem.Allocator, input: []const u8) Error!std.json.Value {
-    return std.json.parseFromSliceLeaky(std.json.Value, allocator, input, .{}) catch |err|
+fn fallbackParse(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    parse_numbers: bool,
+) Error!std.json.Value {
+    const options = std.json.ParseOptions{ .parse_numbers = parse_numbers };
+    return std.json.parseFromSliceLeaky(std.json.Value, allocator, input, options) catch |err|
         switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.DuplicateField => error.DuplicateField,
@@ -38,6 +52,7 @@ fn fallbackParse(allocator: std.mem.Allocator, input: []const u8) Error!std.json
 const Cursor = struct {
     input: []const u8,
     pos: usize,
+    parse_numbers: bool = true,
 
     inline fn skipWs(self: *Cursor) void {
         const s = self.input;
@@ -306,80 +321,74 @@ fn parseEscapedString(
     first_slash: usize,
 ) Error![]const u8 {
     const s = cursor.input;
-    var out: std.ArrayList(u8) = .empty;
-    try out.ensureTotalCapacity(allocator, (first_slash - start) + 32);
-    out.appendSliceAssumeCapacity(s[start..first_slash]);
+    // No escape decodes to more bytes than it spans, so the rest of the input bounds the text.
+    const buffer = try allocator.alloc(u8, s.len - start + copy_slack);
+    @memcpy(buffer[0 .. first_slash - start], s[start..first_slash]);
+    var out: usize = first_slash - start;
     var p = first_slash;
     while (p < s.len) {
-        p = try appendEscape(allocator, &out, s, p);
-        const run_start = p;
-        while (p < s.len) {
-            p = scanPlainAscii(s, p);
-            if (p >= s.len) return error.UnexpectedEndOfInput;
-            const c = s[p];
-            if (c == '"') {
-                if (p > run_start) try out.appendSlice(allocator, s[run_start..p]);
-                cursor.pos = p + 1;
-                return out.items;
-            }
-            if (c == '\\') {
-                if (p > run_start) try out.appendSlice(allocator, s[run_start..p]);
-                break;
-            }
-            if (c >= 0x80) {
-                p += try validateUtf8Char(s, p);
-                continue;
-            }
+        const c = s[p];
+        if (c == '"') {
+            cursor.pos = p + 1;
+            _ = allocator.resize(buffer, out);
+            return buffer[0..out];
+        }
+        if (c == '\\') {
+            p = try decodeEscape(buffer, &out, s, p);
+        } else if (c >= 0x80) {
+            const length = try validateUtf8Char(s, p);
+            @memcpy(buffer[out..][0..length], s[p..][0..length]);
+            out += length;
+            p += length;
+        } else if (c < 0x20) {
             return error.SyntaxError;
         }
+        const run = copyPlainAscii(buffer[out..], s[p..]);
+        out += run;
+        p += run;
     }
     return error.UnexpectedEndOfInput;
 }
 
-fn appendEscape(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    s: []const u8,
-    slash_pos: usize,
-) Error!usize {
-    if (slash_pos + 1 >= s.len) return error.UnexpectedEndOfInput;
-    const esc = s[slash_pos + 1];
-    switch (esc) {
-        '"', '\\', '/' => {
-            try out.append(allocator, esc);
-            return slash_pos + 2;
-        },
-        'b' => {
-            try out.append(allocator, 0x08);
-            return slash_pos + 2;
-        },
-        'f' => {
-            try out.append(allocator, 0x0c);
-            return slash_pos + 2;
-        },
-        'n' => {
-            try out.append(allocator, '\n');
-            return slash_pos + 2;
-        },
-        'r' => {
-            try out.append(allocator, '\r');
-            return slash_pos + 2;
-        },
-        't' => {
-            try out.append(allocator, '\t');
-            return slash_pos + 2;
-        },
-        'u' => return appendUnicodeEscape(allocator, out, s, slash_pos + 2),
-        else => return error.SyntaxError,
+const copy_slack = 16;
+
+/// Copies the leading plain bytes of `source`, writing up to `copy_slack` bytes past them.
+inline fn copyPlainAscii(target: []u8, source: []const u8) usize {
+    var p: usize = 0;
+    while (p + 16 <= source.len) {
+        const chunk: Vec = source[p..][0..16].*;
+        target[p..][0..16].* = chunk;
+        const plain = (chunk >= v_space) & (chunk < v_ascii) &
+            (chunk != v_quote) & (chunk != v_slash);
+        const mask: u16 = @bitCast(plain);
+        if (mask != 0xFFFF) return p + @ctz(~mask);
+        p += 16;
     }
+    while (p < source.len) : (p += 1) {
+        const c = source[p];
+        if (c < 0x20 or c >= 0x80 or c == '"' or c == '\\') break;
+        target[p] = c;
+    }
+    return p;
 }
 
-fn appendUnicodeEscape(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    s: []const u8,
-    hex_pos: usize,
-) Error!usize {
+fn decodeEscape(target: []u8, out: *usize, s: []const u8, slash_pos: usize) Error!usize {
+    if (slash_pos + 1 >= s.len) return error.UnexpectedEndOfInput;
+    target[out.*] = switch (s[slash_pos + 1]) {
+        '"', '\\', '/' => |plain| plain,
+        'b' => 0x08,
+        'f' => 0x0c,
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'u' => return decodeUnicodeEscape(target, out, s, slash_pos + 2),
+        else => return error.SyntaxError,
+    };
+    out.* += 1;
+    return slash_pos + 2;
+}
+
+fn decodeUnicodeEscape(target: []u8, out: *usize, s: []const u8, hex_pos: usize) Error!usize {
     const cu1 = try parseHex4(s, hex_pos);
     var next_pos = hex_pos + 4;
     var codepoint: u21 = cu1;
@@ -396,9 +405,9 @@ fn appendUnicodeEscape(
     } else if (cu1 >= 0xDC00 and cu1 <= 0xDFFF) {
         return error.SyntaxError;
     }
-    var utf8_buf: [4]u8 = undefined;
-    const len = std.unicode.utf8Encode(codepoint, &utf8_buf) catch return error.SyntaxError;
-    try out.appendSlice(allocator, utf8_buf[0..len]);
+    const length = std.unicode.utf8Encode(codepoint, target[out.*..]) catch
+        return error.SyntaxError;
+    out.* += length;
     return next_pos;
 }
 
@@ -483,6 +492,7 @@ fn parseNumber(cursor: *Cursor) Error!std.json.Value {
     }
     cursor.pos = p;
     const slice = s[start..p];
+    if (!cursor.parse_numbers) return .{ .number_string = slice };
     if (is_float or (neg and acc == 0)) return std.json.Value.parseFromNumberSlice(slice);
     if (!overflow) {
         if (!neg and acc <= std.math.maxInt(i64)) return .{ .integer = @intCast(acc) };
@@ -1007,6 +1017,46 @@ pub fn stringifyValueAlloc(
     return out.toOwnedSlice(allocator);
 }
 
+pub const OutputPartFields = struct {
+    source_event_id: ?[]const u8,
+    line_number: usize,
+    timestamp: ?[]const u8,
+    payload_pointer: []const u8,
+    text: []const u8,
+    is_error: ?bool = null,
+};
+
+/// Encodes one tool output part that carries no nested process results.
+pub fn stringifyOutputPartAlloc(
+    allocator: std.mem.Allocator,
+    part: OutputPartFields,
+) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, part.text.len + part.text.len / 16 + 256);
+    try out.appendSlice(allocator, "{\"source_event_id\":");
+    try stringifyValueInto(&out, allocator, optionalStringValue(part.source_event_id));
+    try out.appendSlice(allocator, ",\"line_number\":");
+    try appendDecimalInt(&out, allocator, part.line_number);
+    try out.appendSlice(allocator, ",\"timestamp\":");
+    try stringifyValueInto(&out, allocator, optionalStringValue(part.timestamp));
+    try out.appendSlice(allocator, ",\"payload_pointer\":");
+    try stringifyValueInto(&out, allocator, .{ .string = part.payload_pointer });
+    try out.appendSlice(allocator, ",\"text\":");
+    try stringifyValueInto(&out, allocator, .{ .string = part.text });
+    try out.appendSlice(allocator, ",\"process_results\":[]");
+    if (part.is_error) |is_error| {
+        try out.appendSlice(allocator, ",\"is_error\":");
+        try out.appendSlice(allocator, if (is_error) "true" else "false");
+    }
+    try out.append(allocator, '}');
+    return out.toOwnedSlice(allocator);
+}
+
+fn optionalStringValue(text: ?[]const u8) std.json.Value {
+    return if (text) |value| .{ .string = value } else .null;
+}
+
 fn stringifyValueInto(
     out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
@@ -1184,6 +1234,18 @@ fn expectSameJson(allocator: std.mem.Allocator, input: []const u8) !void {
     } else |_| {
         try std.testing.expect(std.meta.isError(fast_res));
     }
+    const raw_options = std.json.ParseOptions{ .parse_numbers = false };
+    const ref_raw =
+        std.json.parseFromSliceLeaky(std.json.Value, ref_arena.allocator(), input, raw_options);
+    const fast_raw = parseRawNumbersLeaky(fast_arena.allocator(), input);
+    if (ref_raw) |ref_val| {
+        const ref_json = try std.json.Stringify.valueAlloc(ref_arena.allocator(), ref_val, .{});
+        const fast_json =
+            try std.json.Stringify.valueAlloc(fast_arena.allocator(), try fast_raw, .{});
+        try std.testing.expectEqualStrings(ref_json, fast_json);
+    } else |err| {
+        try std.testing.expectError(mapStdJsonError(err), fast_raw);
+    }
 }
 
 test "fast_json matches std.json across valid edge cases and invalid inputs" {
@@ -1227,6 +1289,41 @@ test "fast_json matches std.json across valid edge cases and invalid inputs" {
         "{\"a\":1,}",
     };
     for (invalid) |sample| try expectSameJson(std.testing.allocator, sample);
+}
+
+test "tool output part encoding matches std.json.Stringify" {
+    const allocator = std.testing.allocator;
+    const no_results: []const struct {} = &.{};
+    const texts = [_][]const u8{
+        "",
+        "plain",
+        "quote \" slash \\ tab \t nul \x00 del \x7f \u{e9}\u{1f600}",
+        "\xff\xfe",
+        "\xff",
+    };
+    const ids = [_]?[]const u8{ null, "id-1" };
+    for (texts) |text| for (ids) |id| for ([_]bool{ true, false }) |bad| {
+        const want = try std.json.Stringify.valueAlloc(allocator, .{
+            .source_event_id = id,
+            .line_number = text.len,
+            .timestamp = id,
+            .payload_pointer = text,
+            .text = text,
+            .process_results = no_results,
+            .is_error = bad,
+        }, .{});
+        defer allocator.free(want);
+        const got = try stringifyOutputPartAlloc(allocator, .{
+            .source_event_id = id,
+            .line_number = text.len,
+            .timestamp = id,
+            .payload_pointer = text,
+            .text = text,
+            .is_error = bad,
+        });
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(want, got);
+    };
 }
 
 test "fast_json stringifyValueAlloc matches std.json.Stringify across values" {

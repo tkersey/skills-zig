@@ -4,7 +4,7 @@ const definition_core = @import("definition_core");
 const durable_store = @import("durable_store");
 const trace_core = @import("trace_core");
 
-pub const index_format_version: u16 = 7;
+pub const index_format_version: u16 = 8;
 pub const index_bytes_max: u32 = 64 * 1024 * 1024;
 pub const index_entries_max: u32 = 250_000;
 pub const field_bytes_max: u32 = 64 * 1024;
@@ -66,6 +66,7 @@ pub const Entry = struct {
     workspace_paths_json: ?[]u8 = null,
     artifact_paths_json: ?[]u8 = null,
     workspace_paths: [][]u8 = &.{},
+    admitted_parent_path: ?[]u8 = null,
     has_non_linear_branches: bool = false,
 
     fn fitsLimits(self: *const Entry) bool {
@@ -86,7 +87,11 @@ pub const Entry = struct {
         if (self.has_warnings or self.was_ongoing_open) return false;
         const needs_admission = self.source == .claude or self.source == .antigravity;
         const admission_bound = self.is_external_worker or self.parent_session_id != null;
-        return !(needs_admission and admission_bound);
+        return !(needs_admission and admission_bound) or self.hasClaudeParent();
+    }
+
+    fn hasClaudeParent(self: *const Entry) bool {
+        return self.source == .claude and self.admitted_parent_path != null;
     }
 
     fn sameRecord(self: *const Entry, other: *const Entry) bool {
@@ -103,6 +108,7 @@ pub const Entry = struct {
         freeOpt(allocator, self.sidecar_path);
         freeOpt(allocator, self.annotation_path);
         freeOpt(allocator, self.conv_dir_path);
+        freeOpt(allocator, self.admitted_parent_path);
         freeOpt(allocator, self.session_id);
         freeOpt(allocator, self.start_time);
         freeOpt(allocator, self.end_time);
@@ -219,6 +225,8 @@ fn copyEntryToSession(
 pub const Index = struct {
     entries: std.StringHashMapUnmanaged(Entry) = .empty,
     dirty: bool = false,
+    /// The transcripts this run admits; without them no worker entry is fresh.
+    admission: ?*const trace_core.Admission = null,
 
     pub fn deinit(self: *Index, allocator: std.mem.Allocator) void {
         var it = self.entries.valueIterator();
@@ -291,6 +299,10 @@ pub const Index = struct {
         const entry = self.entries.getPtr(path) orelse return null;
         if (!entry.isCacheable()) return null;
         if (entry.file_size != stat.size or entry.mtime_ns != stat.mtime.nanoseconds) return null;
+        if (entry.admitted_parent_path) |parent| {
+            const admission = self.admission orelse return null;
+            if (!admission.admits(parent)) return null;
+        }
         if (!try isReadableFile(io, dir, path)) return null;
         if (!try mtimeMatches(io, dir, entry.sidecar_path, entry.sidecar_mtime_ns)) return null;
         if (!try annotationMatches(io, dir, entry)) return null;
@@ -479,6 +491,7 @@ fn populateEntrySidecars(
     trace: *const trace_core.CanonicalSessionTrace,
 ) !void {
     if (trace.source == .claude) {
+        entry.admitted_parent_path = try dupOpt(allocator, trace.claude_admitted_parent);
         const pid = trace_core.claude_parser.PathIdentity.read(path);
         if (pid.agent != null and pid.transcript) {
             const extension_len = std.fs.path.basename(path).len - pid.stem.len;
@@ -576,7 +589,7 @@ fn annotationMatches(io: std.Io, dir: std.Io.Dir, entry: *const Entry) !bool {
     return true;
 }
 
-fn isReadableFile(io: std.Io, dir: std.Io.Dir, path: []const u8) !bool {
+pub fn isReadableFile(io: std.Io, dir: std.Io.Dir, path: []const u8) !bool {
     const base = if (std.fs.path.isAbsolute(path)) std.Io.Dir.cwd() else dir;
     base.access(io, path, .{ .read = true }) catch |err| switch (err) {
         error.Canceled => return err,
@@ -664,6 +677,7 @@ fn encodeEntry(enc: *definition_core.cache.Encoder, e: *const Entry) !void {
     try writeOptI128(enc, e.annotation_mtime_ns);
     try enc.writeOptionalBytes(e.conv_dir_path);
     try writeOptI128(enc, e.conv_dir_mtime_ns);
+    try enc.writeOptionalBytes(e.admitted_parent_path);
     try enc.writeFixed(&e.summary_row_digest);
     try enc.writeBool(e.has_warnings);
     try enc.writeBool(e.full_warnings_clean);
@@ -750,6 +764,7 @@ fn decodeEntry(allocator: std.mem.Allocator, dec: *definition_core.cache.Decoder
     e.annotation_mtime_ns = try readOptI128(dec);
     e.conv_dir_path = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
     e.conv_dir_mtime_ns = try readOptI128(dec);
+    e.admitted_parent_path = try dec.readOptionalBytesAlloc(allocator, field_bytes_max);
     @memcpy(&e.summary_row_digest, try dec.readFixed(71));
     e.has_warnings = try dec.readBool();
     e.full_warnings_clean = try dec.readBool();

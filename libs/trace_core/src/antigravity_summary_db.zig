@@ -1,6 +1,7 @@
 const std = @import("std");
 const discovery = @import("antigravity_discovery.zig");
 const sqlite = @import("sqlite_readonly.zig");
+const SiblingIndex = @import("antigravity_sibling_index.zig").SiblingIndex;
 
 pub const summary_db_bytes_max: u32 = 16 * 1024 * 1024;
 pub const conv_dir_entries_max: u32 = 1024;
@@ -307,9 +308,24 @@ pub const SummaryDbCache = struct {
     by_app_dir: std.StringHashMapUnmanaged(*SummaryDb) = .empty,
     total_opened: usize = 0,
     total_bytes_read: usize = 0,
+    sibling_indexes: std.StringHashMapUnmanaged(SiblingSlot) = .empty,
+
+    const SiblingSlot = union(enum) { unqueried, queried, unavailable, ready: *SiblingIndex };
 
     pub fn deinit(self: *SummaryDbCache, fallback: std.mem.Allocator) void {
         const owner = self.allocator orelse fallback;
+        var slots = self.sibling_indexes.iterator();
+        while (slots.next()) |slot| {
+            owner.free(slot.key_ptr.*);
+            switch (slot.value_ptr.*) {
+                .ready => |index| {
+                    index.deinit();
+                    owner.destroy(index);
+                },
+                .unqueried, .queried, .unavailable => {},
+            }
+        }
+        self.sibling_indexes.deinit(owner);
         var it = self.by_app_dir.iterator();
         while (it.next()) |kv| {
             owner.free(kv.key_ptr.*);
@@ -349,6 +365,45 @@ pub const SummaryDbCache = struct {
         self.total_opened = opened;
         self.total_bytes_read = bytes;
         return loaded;
+    }
+
+    /// Returns the shared index once a command scans the same siblings repeatedly. A null
+    /// result means the caller scans live.
+    pub fn siblingIndex(
+        self: *SummaryDbCache,
+        io: std.Io,
+        dir: std.Io.Dir,
+        fallback: std.mem.Allocator,
+        brain_base: []const u8,
+    ) !?*const SiblingIndex {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        const owner = self.allocator orelse fallback;
+        self.allocator = owner;
+        const key = try canonicalCacheKeyAlloc(io, dir, owner, brain_base);
+        const slot = self.sibling_indexes.getOrPut(owner, key) catch |err| {
+            owner.free(key);
+            return err;
+        };
+        if (slot.found_existing) owner.free(key) else slot.value_ptr.* = .unqueried;
+        switch (slot.value_ptr.*) {
+            .unqueried => {
+                slot.value_ptr.* = .queried;
+                return null;
+            },
+            .queried => {},
+            .unavailable => return null,
+            .ready => |index| return index,
+        }
+        var built = try SiblingIndex.build(io, dir, owner, brain_base) orelse {
+            slot.value_ptr.* = .unavailable;
+            return null;
+        };
+        errdefer built.deinit();
+        const index = try owner.create(SiblingIndex);
+        index.* = built;
+        slot.value_ptr.* = .{ .ready = index };
+        return index;
     }
 };
 

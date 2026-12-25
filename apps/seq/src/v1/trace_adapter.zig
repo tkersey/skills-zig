@@ -1,5 +1,6 @@
 const std = @import("std");
 const definition_core = @import("definition_core");
+const BackgroundSha256 = @import("background_sha256.zig").BackgroundSha256;
 const trace_core = @import("trace_core");
 pub const SessionInput = trace_core.SessionInput;
 pub const SessionRecord = trace_core.SessionRecord;
@@ -35,6 +36,21 @@ pub const Options = struct {
     admission: ?*const trace_core.Admission = null,
     discovery_failure_bytes: ?*?usize = null,
     bind_antigravity_seed: bool = false,
+    /// Fields each scan reads. Empty means every field of every relation.
+    scan_fields: []const ScanFields = &.{},
+
+    fn demands(self: Options, relation: physical.Relation, field: u16) bool {
+        if (self.scan_fields.len == 0) return true;
+        for (self.scan_fields) |scan| {
+            if (scan.relation == relation and containsField(scan.fields, field)) return true;
+        }
+        return false;
+    }
+};
+
+pub const ScanFields = struct {
+    relation: physical.Relation,
+    fields: []const u16,
 };
 
 pub const PathExclusion = struct {
@@ -719,7 +735,8 @@ fn parseSelectedRelations(
     options: Options,
 ) !ParsedTrace {
     var metrics = trace_core.StreamMetrics{};
-    var corpus_hasher = CorpusHasher{};
+    var line_hasher = BackgroundSha256.init(io, allocator);
+    defer line_hasher.deinit();
     var trace = trace_core.parseSessionTraceReaderWithVisitorMetrics(
         io,
         allocator,
@@ -727,8 +744,8 @@ fn parseSelectedRelations(
         reader,
         modified_at,
         relationParseOptions(relations, options),
-        &corpus_hasher,
-        CorpusHasher.visit,
+        &line_hasher,
+        CorpusHasher.visitLine,
         &metrics,
     ) catch |err| return switch (err) {
         error.SessionInputByteBoundExceeded => error.ObservationInputByteBoundExceeded,
@@ -738,6 +755,7 @@ fn parseSelectedRelations(
     if (metrics.bytes_read > options.max_input_bytes) {
         return error.ObservationInputByteBoundExceeded;
     }
+    var corpus_hasher = CorpusHasher{ .hasher = line_hasher.finish() };
     corpus_hasher.addDiscovery(&trace);
     metrics.bytes_read +|= trace.claude_discovery_bytes +| trace.antigravity_discovery_bytes;
     if (metrics.bytes_read > options.max_input_bytes) {
@@ -1112,25 +1130,42 @@ pub fn relationParseOptions(
         .include_session_edges = false,
     };
     for (relations) |relation| {
-        result.include_raw = result.include_raw or relation == .source_events;
+        const tool_parts = switch (relation) {
+            .tool_results => options.demands(relation, 12),
+            .tool_lifecycle => options.demands(relation, 20),
+            else => false,
+        };
+        const tool_failures = switch (relation) {
+            .tool_results => options.demands(relation, 16),
+            .tool_lifecycle => options.demands(relation, 24),
+            else => false,
+        };
+        result.include_raw = result.include_raw or
+            (relation == .source_events and options.demands(relation, 8));
         result.include_occurrences = result.include_occurrences or
             relation == .source_events or
             relation == .messages or
-            relation == .tool_invocations or
-            relation == .tool_results or
-            relation == .tool_lifecycle or
+            (relation == .tool_invocations and options.demands(relation, 12)) or
+            (relation == .tool_results and options.demands(relation, 10)) or
+            tool_parts or
             relation == .token_events or
             relation == .structured_documents or
             relation == .structured_values;
         result.include_token_events = result.include_token_events or
             relation == .token_events;
-        result.include_tool_output_parts = result.include_tool_output_parts or
-            relation == .tool_results or relation == .tool_lifecycle;
+        result.include_tool_output_parts = result.include_tool_output_parts or tool_parts;
+        result.inspect_tool_output_failures = result.inspect_tool_output_failures or
+            tool_failures;
         result.include_message_bodies = result.include_message_bodies or
-            relation == .turns or relation == .messages;
+            (relation == .turns and
+                (options.demands(relation, 9) or options.demands(relation, 10))) or
+            relation == .messages;
         result.include_session_edges = result.include_session_edges or
             relation == .session_edges;
     }
+    result.sparse_occurrences = for (relations) |relation| {
+        if (readsEveryOccurrence(relation)) break false;
+    } else true;
     result.include_occurrence_payloads = for (relations) |relation| {
         if (relation == .source_events or
             relation == .messages or
@@ -1138,6 +1173,32 @@ pub fn relationParseOptions(
             relation == .structured_values) break true;
     } else false;
     return result;
+}
+
+test "relation parsing builds only what the declared scan fields read" {
+    const relations = [_]physical.Relation{ .tool_lifecycle, .turns };
+    const every = relationParseOptions(&relations, .{});
+    try std.testing.expect(every.include_occurrences and every.include_tool_output_parts);
+    try std.testing.expect(every.include_message_bodies);
+    const narrow = relationParseOptions(&relations, .{ .scan_fields = &.{
+        .{ .relation = .tool_lifecycle, .fields = &.{ 0, 11 } },
+        .{ .relation = .turns, .fields = &.{20} },
+    } });
+    try std.testing.expect(!narrow.include_occurrences and !narrow.include_tool_output_parts);
+    try std.testing.expect(!narrow.include_message_bodies);
+    try std.testing.expect(!narrow.inspect_tool_output_failures);
+    const failures = relationParseOptions(&relations, .{ .scan_fields = &.{
+        .{ .relation = .tool_lifecycle, .fields = &.{24} },
+    } });
+    try std.testing.expect(!failures.include_tool_output_parts);
+    try std.testing.expect(failures.inspect_tool_output_failures);
+    const repeated = relationParseOptions(&relations, .{ .scan_fields = &.{
+        .{ .relation = .tool_lifecycle, .fields = &.{0} },
+        .{ .relation = .tool_lifecycle, .fields = &.{20} },
+        .{ .relation = .turns, .fields = &.{9} },
+    } });
+    try std.testing.expect(repeated.include_occurrences and repeated.include_tool_output_parts);
+    try std.testing.expect(repeated.include_message_bodies);
 }
 
 test "token event parsing omits unused occurrence payload copies" {
@@ -1184,7 +1245,8 @@ fn parseSelectedReader(
 ) !ParsedTrace {
     var metrics = trace_core.StreamMetrics{};
     const parse_options = traceParseOptions(relation, fields, options);
-    var corpus_hasher = CorpusHasher{};
+    var line_hasher = BackgroundSha256.init(io, allocator);
+    defer line_hasher.deinit();
     var trace = (if (relation == .sessions)
         trace_core.parseSessionSummaryTraceReaderWithVisitorMetrics(
             io,
@@ -1193,8 +1255,8 @@ fn parseSelectedReader(
             reader,
             source_mtime_ns,
             parse_options,
-            &corpus_hasher,
-            CorpusHasher.visit,
+            &line_hasher,
+            CorpusHasher.visitLine,
             &metrics,
         )
     else
@@ -1205,8 +1267,8 @@ fn parseSelectedReader(
             reader,
             source_mtime_ns,
             parse_options,
-            &corpus_hasher,
-            CorpusHasher.visit,
+            &line_hasher,
+            CorpusHasher.visitLine,
             &metrics,
         )) catch |err| return switch (err) {
         error.SessionInputByteBoundExceeded => error.ObservationInputByteBoundExceeded,
@@ -1216,6 +1278,7 @@ fn parseSelectedReader(
     if (metrics.bytes_read > options.max_input_bytes) {
         return error.ObservationInputByteBoundExceeded;
     }
+    var corpus_hasher = CorpusHasher{ .hasher = line_hasher.finish() };
     corpus_hasher.addDiscovery(&trace);
     metrics.bytes_read +|= trace.claude_discovery_bytes +| trace.antigravity_discovery_bytes;
     if (metrics.bytes_read > options.max_input_bytes) {
@@ -2591,12 +2654,20 @@ pub fn traceParseOptions(
             include_tool_parts or
             relation == .structured_documents or
             relation == .structured_values,
+        .sparse_occurrences = !readsEveryOccurrence(relation),
         .include_token_events = relation == .token_events,
         .include_tool_output_parts = include_tool_parts,
         .include_message_bodies = relation == .turns and
             (containsField(demanded_fields, 9) or
                 containsField(demanded_fields, 10)),
         .include_session_edges = relation == .session_edges,
+    };
+}
+
+fn readsEveryOccurrence(relation: physical.Relation) bool {
+    return switch (relation) {
+        .source_events, .structured_documents, .structured_values => true,
+        else => false,
     };
 }
 
@@ -2684,11 +2755,11 @@ const CorpusHasher = struct {
     hasher: std.crypto.hash.sha2.Sha256 = .init(.{}),
     artifacts_digest: ?[71]u8 = null,
 
-    fn visit(self: *CorpusHasher, line: []const u8, _: usize) !void {
+    fn visitLine(lines: *BackgroundSha256, line: []const u8, _: usize) !void {
         var length: [8]u8 = undefined;
         std.mem.writeInt(u64, &length, @intCast(line.len), .big);
-        self.hasher.update(&length);
-        self.hasher.update(line);
+        try lines.update(&length);
+        try lines.update(line);
     }
 
     fn updateOptSlice(self: *CorpusHasher, tag: []const u8, opt: ?[]const u8) void {

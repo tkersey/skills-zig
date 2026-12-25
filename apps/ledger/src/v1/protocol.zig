@@ -1916,6 +1916,40 @@ fn literalIsSafeForPlainFastPath(raw: []const u8) bool {
     };
 }
 
+pub fn plainFastReconstructSupported(
+    materialization: *const storage.EventMaterialization,
+) bool {
+    return materialization.mode == .plain and plainLiteralsAreFastSafe(materialization);
+}
+
+pub fn plainReconstructedInputLen(
+    scratch: std.mem.Allocator,
+    materialization: *const storage.EventMaterialization,
+    reconstructed: std.json.Value,
+) !usize {
+    var buffer: [512]u8 = undefined;
+    var counter: std.Io.Writer.Discarding = .init(&buffer);
+    const writer = &counter.writer;
+    try writer.writeByte('{');
+    const input = try definition_core.json.object(reconstructed);
+    for (input.keys(), input.values(), 0..) |key, value, index| {
+        if (index != 0) try writer.writeByte(',');
+        try definition_core.canonical_json.writeCanonicalString(writer, key);
+        try writer.writeByte(':');
+        const literal = for (materialization.request_literals) |item| {
+            if (std.mem.eql(u8, item.field, key)) break item.literal;
+        } else null;
+        if (literal) |bytes| {
+            try writer.writeAll(bytes);
+        } else {
+            var path = EventJsonPath{};
+            try writeEventJsonValue(scratch, writer, materialization, value, &path);
+        }
+    }
+    try writer.writeByte('}');
+    return std.math.cast(usize, counter.fullCount()) orelse error.InputBytesExceeded;
+}
+
 pub fn plainFastReconstructSafe(
     materialization: *const storage.EventMaterialization,
     bytes_len: usize,

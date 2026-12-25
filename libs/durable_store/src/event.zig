@@ -394,15 +394,45 @@ pub const EventHash = std.crypto.hash.sha2.Sha256;
 
 pub const max_event_record_bytes: usize = 16 * 1024 * 1024;
 
-const RawHashObserver = struct {
-    hash: *EventHash,
+const EventScanHashes = struct {
+    raw: EventHash = .init(.{}),
+    canonical: EventHash = .init(.{}),
+    canonical_is_raw: bool = true,
+
+    fn addLine(
+        self: *EventScanHashes,
+        bytes: []const u8,
+        payload: []const u8,
+        terminated: bool,
+    ) void {
+        std.debug.assert(payload.len <= bytes.len);
+        const canonical_line = terminated and bytes.len != 0 and payload.len == bytes.len;
+        if (self.canonical_is_raw and !canonical_line) {
+            self.canonical = self.raw;
+            self.canonical_is_raw = false;
+        }
+        self.raw.update(bytes);
+        if (terminated) self.raw.update("\n");
+        if (self.canonical_is_raw or payload.len == 0) return;
+        self.canonical.update(payload);
+        self.canonical.update("\n");
+    }
+
+    fn finishCanonical(self: *EventScanHashes) *EventHash {
+        if (self.canonical_is_raw) self.canonical = self.raw;
+        self.canonical_is_raw = false;
+        return &self.canonical;
+    }
+};
+
+const RawBytesObserver = struct {
     visitor: EventRecordVisitor,
     max_bytes: usize,
     bytes_observed: usize = 0,
     last_byte: ?u8 = null,
 
     fn observe(context: *anyopaque, bytes: []const u8) !void {
-        const self: *RawHashObserver = @ptrCast(@alignCast(context));
+        const self: *RawBytesObserver = @ptrCast(@alignCast(context));
         const bytes_observed = std.math.add(
             usize,
             self.bytes_observed,
@@ -410,7 +440,6 @@ const RawHashObserver = struct {
         ) catch return error.StreamTooLong;
         if (bytes_observed > self.max_bytes) return error.StreamTooLong;
         self.bytes_observed = bytes_observed;
-        self.hash.update(bytes);
         try self.visitor.observeRaw(bytes);
         if (bytes.len != 0) self.last_byte = bytes[bytes.len - 1];
     }
@@ -423,10 +452,8 @@ pub fn scanEventReader(
     visitor: EventRecordVisitor,
     reader: *std.Io.Reader,
 ) !EventScanSummary {
-    var raw_hash = EventHash.init(.{});
-    var canonical_hash = EventHash.init(.{});
-    var raw_observer = RawHashObserver{
-        .hash = &raw_hash,
+    var hashes: EventScanHashes = .{};
+    var raw_observer = RawBytesObserver{
         .visitor = visitor,
         .max_bytes = max_bytes,
     };
@@ -437,18 +464,18 @@ pub fn scanEventReader(
         ),
         .chunk_observer = .{
             .context = &raw_observer,
-            .observeFn = RawHashObserver.observe,
+            .observeFn = RawBytesObserver.observe,
         },
     });
     defer stream.deinit();
 
-    const counts = try visitEventLines(&stream, &canonical_hash, visitor);
+    const counts = try visitEventLines(&stream, &hashes, visitor);
     return finishEventScanSummary(
         allocator,
         logical_ref,
         true,
-        &raw_hash,
-        &canonical_hash,
+        &hashes.raw,
+        hashes.finishCanonical(),
         counts.records,
         counts.blank_entries,
         stream.bytes_read,
@@ -463,20 +490,19 @@ const EventLineCounts = struct {
 
 fn visitEventLines(
     stream: *jsonl_core.Stream,
-    canonical_hash: *EventHash,
+    hashes: *EventScanHashes,
     visitor: EventRecordVisitor,
 ) !EventLineCounts {
     var record_count: usize = 0;
     var blank_entries: usize = 0;
     while (try stream.next()) |line| {
         const payload = std.mem.trim(u8, line.bytes, " \t\r\n");
+        hashes.addLine(line.bytes, payload, stream.line_start_offset != line.end_offset);
         if (payload.len == 0) {
             blank_entries += 1;
             continue;
         }
         record_count += 1;
-        canonical_hash.update(payload);
-        canonical_hash.update("\n");
         const leading = std.mem.trimStart(u8, line.bytes, " \t\r\n");
         const payload_start = line.start_offset +
             (line.bytes.len - leading.len);
@@ -608,4 +634,46 @@ pub fn renderEventRecordsAlloc(allocator: std.mem.Allocator, records: []const []
         out.writer.writeByte('\n') catch return error.OutOfMemory;
     }
     return out.toOwnedSlice();
+}
+
+test "event scan digests match independent raw and canonical digests" {
+    const sources = [_][]const u8{
+        "",
+        "\n",
+        "{}\n{\"a\":1}\n",
+        "{}\n{\"a\":1}",
+        "{}\r\n{\"a\":1}\n",
+        "{}\n\n{\"a\":1}\n",
+        "{}\n  {\"a\":1}\n{}\n",
+        "{}\n{}\n \t",
+    };
+    const allocator = std.testing.allocator;
+    const Visitor = struct {
+        fn visit(_: *anyopaque, _: EventRecordView) !void {}
+    };
+    for (sources) |source| {
+        var context: u8 = 0;
+        var reader = std.Io.Reader.fixed(source);
+        var summary = try scanEventReader(allocator, "events", 1024, .{
+            .context = &context,
+            .visitFn = Visitor.visit,
+        }, &reader);
+        defer summary.deinit(allocator);
+        var raw = EventHash.init(.{});
+        raw.update(source);
+        var canonical = EventHash.init(.{});
+        var lines = std.mem.splitScalar(u8, source, '\n');
+        while (lines.next()) |line| {
+            const payload = std.mem.trim(u8, line, " \t\r\n");
+            if (payload.len == 0) continue;
+            canonical.update(payload);
+            canonical.update("\n");
+        }
+        const revision = try finishEventHashAlloc(allocator, &raw);
+        defer allocator.free(revision);
+        const content_digest = try finishEventHashAlloc(allocator, &canonical);
+        defer allocator.free(content_digest);
+        try std.testing.expectEqualStrings(revision, summary.revision);
+        try std.testing.expectEqualStrings(content_digest, summary.content_digest);
+    }
 }

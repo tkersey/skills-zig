@@ -1329,6 +1329,7 @@ const BatchResult = struct {
 const BatchWorkerContext = struct {
     bytes: []const u8,
     items: []const BatchItem,
+    order: []const u16,
     results: []BatchResult,
     worker_arenas: *[parallel.max_workers]?std.heap.ArenaAllocator,
     observer: ReplayObserver,
@@ -1536,12 +1537,7 @@ const StreamEventValidator = struct {
         const checkpoint_hit = self.checkpoint_records != null and
             global_ordinal == self.checkpoint_records.?;
         const end = row.record_end.?;
-        if (batchModeFor(
-            resolved,
-            record.payload.len,
-            require_canonical,
-            self.protocol_required,
-        )) |mode| {
+        if (batchModeFor(resolved, self.protocol_required)) |mode| {
             return self.enqueueBatchRecord(
                 resolved,
                 row,
@@ -1685,7 +1681,7 @@ const StreamEventValidator = struct {
         @memset(self.batch_results.items, .{});
         const is_raw = self.batch_items.items[0].mode == .raw_json;
         const min_per_worker: usize = if (is_raw) 16 else 8;
-        const chunk_size: usize = if (is_raw) 16 else 4;
+        const chunk_size: usize = if (is_raw) 16 else 1;
         const use_parallel = count >= (if (is_raw) @as(usize, 64) else parallel_min_items) and
             self.batch_bytes.items.len >= parallel_min_bytes;
         const workers = if (use_parallel)
@@ -1699,9 +1695,16 @@ const StreamEventValidator = struct {
                 );
             }
         }
+        var order_storage: [batch_max_items]u16 = undefined;
+        const order = order_storage[0..count];
+        for (order, 0..) |*slot, index| slot.* = @intCast(index);
+        if (workers > 1 and !is_raw) {
+            std.mem.sortUnstable(u16, order, self.batch_items.items, longerItemFirst);
+        }
         const ctx: BatchWorkerContext = .{
             .bytes = self.batch_bytes.items,
             .items = self.batch_items.items,
+            .order = order,
             .results = self.batch_results.items,
             .worker_arenas = &self.worker_arenas,
             .observer = self.observer,
@@ -1816,11 +1819,11 @@ const StreamEventValidator = struct {
             res.unchecked.?,
         );
         if (recovered) |canon_val| {
-            const valid = try validation.executeReplayParsed(
+            const valid = try plainReplayIsValid(
                 self.scratch_arena.allocator(),
-                item.resolved.archived.validationPlan(),
-                item.resolved.effect.input_index,
-                0,
+                item.resolved,
+                item.len,
+                item.require_canonical,
                 canon_val,
             );
             if (!valid) return error.HistoricalArtifactInvalid;
@@ -2071,10 +2074,32 @@ fn digestBytes(digest: []const u8) ?[71]u8 {
     return out;
 }
 
+fn plainReplayIsValid(
+    scratch: std.mem.Allocator,
+    resolved: ResolvedEffect,
+    stored_len: usize,
+    require_canonical: bool,
+    reconstructed: std.json.Value,
+) !bool {
+    const mat = &resolved.effect.event.?;
+    const plan = resolved.archived.validationPlan();
+    const index = resolved.effect.input_index;
+    const max_bytes = @min(plan.inputs[index].max_bytes, plan.max_input_bytes);
+    const fits = protocol.plainFastReconstructSafe(
+        mat,
+        stored_len,
+        max_bytes,
+        require_canonical,
+    );
+    const len = if (fits)
+        0
+    else
+        try protocol.plainReconstructedInputLen(scratch, mat, reconstructed);
+    return validation.executeReplayParsed(scratch, plan, index, len, reconstructed);
+}
+
 fn batchModeFor(
     resolved: ResolvedEffect,
-    bytes_len: usize,
-    require_canonical: bool,
     protocol_required: bool,
 ) ?BatchMode {
     const historical_plan = historicalProtocolPlan(resolved);
@@ -2083,13 +2108,7 @@ fn batchModeFor(
         if (historical_plan) |plan| {
             if (plan.mode != .plain) return null;
         }
-        const max_bytes = @min(
-            resolved.archived.validationPlan().inputs[resolved.effect.input_index].max_bytes,
-            resolved.archived.validationPlan().max_input_bytes,
-        );
-        if (!protocol.plainFastReconstructSafe(mat, bytes_len, max_bytes, require_canonical)) {
-            return null;
-        }
+        if (!protocol.plainFastReconstructSupported(mat)) return null;
         if (protocol.plainRecordIsStateless(mat)) return .plain_stateless;
         if (protocol.plainBodyAndFieldsAreStateless(mat)) return .plain_stateful_derivations;
         return null;
@@ -2110,6 +2129,10 @@ fn matchesRowDigest(bytes: []const u8, expected: []const u8) bool {
     return std.mem.eql(u8, &formatted, expected);
 }
 
+fn longerItemFirst(items: []const BatchItem, left: u16, right: u16) bool {
+    return items[left].len > items[right].len;
+}
+
 fn processBatchRange(
     worker_index: usize,
     start: usize,
@@ -2117,7 +2140,7 @@ fn processBatchRange(
     ctx: BatchWorkerContext,
 ) void {
     const scratch = ctx.worker_arenas[worker_index].?.allocator();
-    for (start..end) |i| {
+    for (ctx.order[start..end]) |i| {
         const item = ctx.items[i];
         const bytes = ctx.bytes[item.offset .. item.offset + item.len];
         ctx.results[i] = processBatchItem(scratch, item, bytes, ctx.observer);
@@ -2261,11 +2284,11 @@ fn processPlainStatelessBatchItem(
         result.err = err;
         return;
     };
-    const valid = validation.executeReplayParsed(
+    const valid = plainReplayIsValid(
         scratch,
-        item.resolved.archived.validationPlan(),
-        item.resolved.effect.input_index,
-        0,
+        item.resolved,
+        bytes.len,
+        item.require_canonical,
         reconstructed,
     ) catch |err| {
         result.err = err;
@@ -2324,11 +2347,11 @@ fn processPlainStatefulBatchItem(
         result.err = err;
         return;
     };
-    if (validation.executeReplayParsed(
+    if (plainReplayIsValid(
         scratch,
-        item.resolved.archived.validationPlan(),
-        item.resolved.effect.input_index,
-        0,
+        item.resolved,
+        bytes.len,
+        item.require_canonical,
         unchecked.reconstructed,
     )) |valid| {
         result.validation_invalid = !valid;
@@ -2871,14 +2894,10 @@ fn existingEventsBatchMode(
     records: []const []const u8,
     protocol_required: bool,
 ) ?BatchMode {
-    var max_len: usize = 0;
     var total_bytes: usize = 0;
-    for (records) |rec| {
-        if (rec.len > max_len) max_len = rec.len;
-        total_bytes += rec.len;
-    }
+    for (records) |rec| total_bytes += rec.len;
     if (total_bytes < parallel_min_bytes) return null;
-    return batchModeFor(resolved, max_len, false, protocol_required);
+    return batchModeFor(resolved, protocol_required);
 }
 
 const ExistingWorkerContext = struct {
@@ -2994,6 +3013,19 @@ fn validateExistingEventsParallel(
     }
 }
 
+fn activateHistoricalState(
+    allocator: std.mem.Allocator,
+    plan: *const protocol.Plan,
+    protocol_state: *?protocol.ReplayState,
+    activated: *bool,
+) !void {
+    if (activated.*) return;
+    if (protocol_state.*) |*state| {
+        try protocol.activateCheckpoint(allocator, plan, state);
+        activated.* = true;
+    }
+}
+
 fn foldExistingBatchItem(
     allocator: std.mem.Allocator,
     scratch_arena: *std.heap.ArenaAllocator,
@@ -3025,12 +3057,7 @@ fn foldExistingBatchItem(
     }
     const historical_plan = historicalProtocolPlan(resolved);
     if (historical_plan) |plan| {
-        if (protocol_state.*) |*state| {
-            if (!activated_protocol.*) {
-                try protocol.activateCheckpoint(allocator, plan, state);
-                activated_protocol.* = true;
-            }
-        }
+        try activateHistoricalState(allocator, plan, protocol_state, activated_protocol);
     }
     if (res.err) |err| return err;
     if (historical_plan) |plan| {
@@ -3043,7 +3070,13 @@ fn foldExistingBatchItem(
         }
     }
     if (mode == .plain_stateful_derivations) {
-        try validateExistingStatefulDerivations(scratch_arena, resolved, protocol_state, res);
+        try validateExistingStatefulDerivations(
+            scratch_arena,
+            resolved,
+            bytes.len,
+            protocol_state,
+            res,
+        );
     }
     if (historical_plan) |plan| {
         try applyHistoricalValue(
@@ -3088,6 +3121,7 @@ fn notifyFoldObserver(
 fn validateExistingStatefulDerivations(
     scratch_arena: *std.heap.ArenaAllocator,
     resolved: ResolvedEffect,
+    stored_len: usize,
     protocol_state: *?protocol.ReplayState,
     res: *const BatchResult,
 ) !void {
@@ -3100,11 +3134,11 @@ fn validateExistingStatefulDerivations(
         res.unchecked.?,
     );
     if (recovered) |canon_val| {
-        const valid = try validation.executeReplayParsed(
+        const valid = try plainReplayIsValid(
             scratch_arena.allocator(),
-            resolved.archived.validationPlan(),
-            resolved.effect.input_index,
-            0,
+            resolved,
+            stored_len,
+            false,
             canon_val,
         );
         if (!valid) return error.HistoricalArtifactInvalid;
@@ -3312,13 +3346,7 @@ fn validateMaterializedEvent(
         bytes,
         .{ .parse_numbers = true },
     );
-    if (canUsePlainFastPath(
-        materialization_plan,
-        parsed.meta,
-        resolved,
-        bytes.len,
-        require_canonical,
-    )) {
+    if (canUsePlainFastPath(materialization_plan, parsed.meta)) {
         return validatePlainMaterializedEventFast(
             allocator,
             scratch,
@@ -3408,24 +3436,10 @@ fn validateMaterializedEventSlow(
 fn canUsePlainFastPath(
     materialization_plan: *const storage.EventMaterialization,
     meta: fast_json.ParseMeta,
-    resolved: ResolvedEffect,
-    bytes_len: usize,
-    require_canonical: bool,
 ) bool {
-    const plan = resolved.archived.validationPlan();
-    const max_input_bytes = @min(
-        plan.inputs[resolved.effect.input_index].max_bytes,
-        plan.max_input_bytes,
-    );
-    return materialization_plan.mode == .plain and
-        !meta.has_fallback_float and
+    return !meta.has_fallback_float and
         !meta.has_number_string and
-        protocol.plainFastReconstructSafe(
-            materialization_plan,
-            bytes_len,
-            max_input_bytes,
-            require_canonical,
-        );
+        protocol.plainFastReconstructSupported(materialization_plan);
 }
 
 fn validatePlainMaterializedEventFast(
@@ -3463,11 +3477,11 @@ fn validatePlainMaterializedEventFast(
         materialization_plan,
         value,
     );
-    const valid = try validation.executeReplayParsed(
+    const valid = try plainReplayIsValid(
         scratch,
-        resolved.archived.validationPlan(),
-        resolved.effect.input_index,
-        0,
+        resolved,
+        bytes.len,
+        require_canonical,
         reconstructed_value,
     );
     if (!valid) return error.HistoricalArtifactInvalid;

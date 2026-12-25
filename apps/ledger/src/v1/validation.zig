@@ -5593,7 +5593,14 @@ const RuleEvaluationContext = struct {
 };
 
 fn evaluateRule(context: RuleEvaluationContext) anyerror!?bool {
-    return switch (context.rule.operator) {
+    return if (isNestedOperator(context.rule.operator))
+        evaluateNestedRule(context)
+    else
+        evaluateLeafRule(context);
+}
+
+fn isNestedOperator(operator: definition.Operator) bool {
+    return switch (operator) {
         .optional_field,
         .one_of,
         .all_rules,
@@ -5607,8 +5614,8 @@ fn evaluateRule(context: RuleEvaluationContext) anyerror!?bool {
         .reference_exists,
         .keyed_join,
         .implies,
-        => evaluateNestedRule(context),
-        else => evaluateLeafRule(context),
+        => true,
+        else => false,
     };
 }
 
@@ -5707,23 +5714,27 @@ const ItemRulesEvaluation = struct {
     root: std.json.Value,
     next: usize = 0,
 
-    fn advance(self: *ItemRulesEvaluation, result: ?bool) EvaluationStep {
+    fn advance(self: *ItemRulesEvaluation, result: ?bool) !EvaluationStep {
         if (self.next != 0 and !result.?) return .{ .done = false };
-        if (self.next == self.rules.len) return .{ .done = true };
-        const rule = &self.rules[self.next];
-        self.next += 1;
-        return .{ .child = .{ .rule = .{
-            .allocator = self.allocator,
-            .plan = self.plan,
-            .loaded = &.{},
-            .rule = rule,
-            .root = self.root,
-            .target = if (rule.pointer_id) |pointer_id|
-                resolve(self.root, self.plan.pointers[pointer_id])
-            else
-                self.root,
-            .item = true,
-        } } };
+        while (self.next != self.rules.len) {
+            const rule = &self.rules[self.next];
+            self.next += 1;
+            const context = RuleEvaluationContext{
+                .allocator = self.allocator,
+                .plan = self.plan,
+                .loaded = &.{},
+                .rule = rule,
+                .root = self.root,
+                .target = if (rule.pointer_id) |pointer_id|
+                    resolve(self.root, self.plan.pointers[pointer_id])
+                else
+                    self.root,
+                .item = true,
+            };
+            if (isNestedOperator(rule.operator)) return .{ .child = .{ .rule = context } };
+            if (!(try evaluateLeafRule(context)).?) return .{ .done = false };
+        }
+        return .{ .done = true };
     }
 };
 
@@ -5950,17 +5961,20 @@ const ImportedEvaluation = struct {
         allocator.free(self.loaded);
     }
 
+    fn note(self: *ImportedEvaluation, rule: *const CompiledRule, result: ?bool) !void {
+        if (result orelse true) return;
+        const path = if (rule.pointer_id) |id| self.plan.pointers[id].raw else "";
+        try self.diagnostics.add(
+            rule.operator.id(),
+            path,
+            "artifact does not satisfy the compiled structural rule",
+        );
+    }
+
     fn advance(self: *ImportedEvaluation, result: ?bool) !EvaluationStep {
         if (self.waiting) |rule| {
             self.waiting = null;
-            if (result != null and !result.?) {
-                const path = if (rule.pointer_id) |id| self.plan.pointers[id].raw else "";
-                try self.diagnostics.add(
-                    rule.operator.id(),
-                    path,
-                    "artifact does not satisfy the compiled structural rule",
-                );
-            }
+            try self.note(rule, result);
         }
         while (self.cursor_count != 0) {
             const cursor = &self.cursors[self.cursor_count - 1];
@@ -5987,8 +6001,7 @@ const ImportedEvaluation = struct {
                     }
                 }
             }
-            self.waiting = rule;
-            return .{ .child = .{ .rule = .{
+            const context = RuleEvaluationContext{
                 .allocator = self.allocator,
                 .plan = self.plan,
                 .loaded = self.loaded,
@@ -5998,7 +6011,12 @@ const ImportedEvaluation = struct {
                     resolve(root, self.plan.pointers[id])
                 else
                     root,
-            } } };
+            };
+            if (isNestedOperator(rule.operator)) {
+                self.waiting = rule;
+                return .{ .child = .{ .rule = context } };
+            }
+            try self.note(rule, try evaluateLeafRule(context));
         }
         return .{ .done = self.diagnostics.items.items.len == 0 };
     }
@@ -7607,47 +7625,39 @@ fn compiledRegexMatches(
     pattern: CompiledRegexPattern,
 ) bool {
     var active: [4]u64 = @splat(0);
-    regexStateSet(&active, 0);
-    regexEpsilonClosure(pattern, &active);
+    regexStateEnter(pattern, &active, 0);
     for (text) |byte| {
         var next: [4]u64 = @splat(0);
-        for (pattern.atoms, 0..) |atom, index| {
-            if (!regexStateContains(active, index) or
-                !regexByteSetContains(atom.bytes, byte))
-            {
-                continue;
-            }
-            switch (atom.quantifier) {
-                .one, .zero_or_one => regexStateSet(&next, index + 1),
-                .zero_or_more, .one_or_more => {
-                    regexStateSet(&next, index);
-                    regexStateSet(&next, index + 1);
-                },
+        for (active, 0..) |word, word_index| {
+            var states = word;
+            while (states != 0) : (states &= states - 1) {
+                const state = word_index * 64 + @ctz(states);
+                if (state == pattern.atoms.len) break;
+                const atom = &pattern.atoms[state];
+                if (!regexByteSetContains(atom.bytes, byte)) continue;
+                switch (atom.quantifier) {
+                    .one, .zero_or_one => {},
+                    .zero_or_more, .one_or_more => regexStateEnter(pattern, &next, state),
+                }
+                regexStateEnter(pattern, &next, state + 1);
             }
         }
         active = next;
-        if (active[0] | active[1] | active[2] | active[3] == 0) {
-            return false;
-        }
-        regexEpsilonClosure(pattern, &active);
+        if (active[0] | active[1] | active[2] | active[3] == 0) return false;
     }
-    regexEpsilonClosure(pattern, &active);
     return regexStateContains(active, pattern.atoms.len);
 }
 
-fn regexEpsilonClosure(
-    pattern: CompiledRegexPattern,
-    states: *[4]u64,
-) void {
-    for (pattern.atoms, 0..) |atom, index| {
-        if (!regexStateContains(states.*, index)) continue;
+/// Activates `state` and every later state reachable by skipping optional atoms.
+fn regexStateEnter(pattern: CompiledRegexPattern, states: *[4]u64, state: usize) void {
+    for (pattern.atoms[state..], state..) |atom, index| {
+        regexStateSet(states, index);
         switch (atom.quantifier) {
-            .zero_or_one, .zero_or_more => {
-                regexStateSet(states, index + 1);
-            },
-            .one, .one_or_more => {},
+            .zero_or_one, .zero_or_more => {},
+            .one, .one_or_more => return,
         }
     }
+    regexStateSet(states, pattern.atoms.len);
 }
 
 fn regexStateSet(states: *[4]u64, state: usize) void {

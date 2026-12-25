@@ -15,6 +15,8 @@ pub const session_index = @import("session_index.zig");
 pub const structured = @import("structured.zig");
 pub const trace_adapter = @import("trace_adapter.zig");
 pub const trace_core = @import("trace_core");
+pub const background_sha256 = @import("background_sha256.zig");
+pub const window_starts = @import("window_starts.zig");
 
 test {
     _ = antigravity_native;
@@ -34,6 +36,8 @@ test {
     _ = session_index;
     _ = structured;
     _ = trace_adapter;
+    _ = background_sha256;
+    _ = window_starts;
     _ = @import("claude_turn_tests.zig");
     _ = @import("claude_token_tests.zig");
     _ = @import("claude_source_tests.zig");

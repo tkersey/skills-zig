@@ -9,6 +9,7 @@ pub const RuntimeSelectors = expressions.RuntimeSelectors;
 const ExpressionWorkspace = expressions.ExpressionWorkspace;
 const ExpressionNode = expressions.ExpressionNode;
 const compileExpr = expressions.compileExpr;
+const foldNode = expressions.foldNode;
 const evalExpr = expressions.evalExpr;
 const parseConfig = expressions.parseConfig;
 const scalarValue = expressions.scalarValue;
@@ -2661,6 +2662,10 @@ fn orderedFoldTable(
     const emit = try configArray(root, "emit");
     var scratch = try FoldScratch.init(allocator, state_defs.items.len, keys.len, emit.items.len);
     defer scratch.deinit(allocator);
+    const program = if (try sorted.rowCount() == 0)
+        FoldProgram{}
+    else
+        try FoldProgram.init(parsed.arena.allocator(), input_schema, state_defs, transitions, emit);
     const in_place = output_schema.columns.len <= input.width;
     const output_values = if (in_place)
         input.values
@@ -2676,9 +2681,7 @@ fn orderedFoldTable(
         .bindings = bindings,
         .selectors = selectors,
         .input_schema = input_schema,
-        .state_defs = state_defs,
-        .transitions = transitions,
-        .emit = emit,
+        .program = &program,
         .keys = keys,
         .scratch = &scratch,
     };
@@ -2691,7 +2694,6 @@ fn orderedFoldTable(
 
 const FoldScratch = struct {
     state: []execution.Value,
-    state_names: [][]const u8,
     current_key: []execution.Value,
     emit_values: []execution.Value,
     previous: []execution.Value,
@@ -2699,8 +2701,6 @@ const FoldScratch = struct {
     fn init(allocator: std.mem.Allocator, states: usize, keys: usize, emit: usize) !FoldScratch {
         const state = try allocator.alloc(execution.Value, states);
         errdefer allocator.free(state);
-        const names = try allocator.alloc([]const u8, states);
-        errdefer allocator.free(names);
         const current_key = try allocator.alloc(execution.Value, keys);
         errdefer allocator.free(current_key);
         const emit_values = try allocator.alloc(execution.Value, emit);
@@ -2708,7 +2708,6 @@ const FoldScratch = struct {
         const previous = try allocator.alloc(execution.Value, states);
         return .{
             .state = state,
-            .state_names = names,
             .current_key = current_key,
             .emit_values = emit_values,
             .previous = previous,
@@ -2719,8 +2718,55 @@ const FoldScratch = struct {
         allocator.free(self.previous);
         allocator.free(self.emit_values);
         allocator.free(self.current_key);
-        allocator.free(self.state_names);
         allocator.free(self.state);
+    }
+};
+
+const FoldProgram = struct {
+    const Transition = struct { state: usize, node: ExpressionNode };
+
+    state_names: []const []const u8 = &.{},
+    initial: []const ExpressionNode = &.{},
+    transitions: []const Transition = &.{},
+    emit: []const ExpressionNode = &.{},
+
+    fn init(
+        allocator: std.mem.Allocator,
+        schema: *const plan.Schema,
+        state_defs: std.json.Array,
+        transition_defs: std.json.Array,
+        emit_defs: std.json.Array,
+    ) !FoldProgram {
+        const json = definition_core.json;
+        const names = try allocator.alloc([]const u8, state_defs.items.len);
+        const initial = try allocator.alloc(ExpressionNode, state_defs.items.len);
+        for (state_defs.items, names, initial, 0..) |item, *name, *node, index| {
+            const object = try json.object(item);
+            name.* = try json.requiredString(object, "name");
+            // An initial value reads only the states declared before it.
+            const expression = try json.field(object, "initial");
+            node.* = try foldNode(allocator, expression, schema, names[0..index]);
+        }
+        const transitions = try allocator.alloc(Transition, transition_defs.items.len);
+        for (transition_defs.items, transitions) |item, *transition| {
+            const object = try json.object(item);
+            const name = try json.requiredString(object, "state");
+            transition.* = .{
+                .state = findName(names, name) orelse return error.UnknownObservationFoldState,
+                .node = try foldNode(allocator, try json.field(object, "expr"), schema, names),
+            };
+        }
+        const emit = try allocator.alloc(ExpressionNode, emit_defs.items.len);
+        for (emit_defs.items, emit) |item, *node| {
+            const expression = try json.field(try json.object(item), "expr");
+            node.* = try foldNode(allocator, expression, schema, names);
+        }
+        return .{
+            .state_names = names,
+            .initial = initial,
+            .transitions = transitions,
+            .emit = emit,
+        };
     }
 };
 
@@ -2730,9 +2776,7 @@ const FoldExecution = struct {
     bindings: *const definition_core.parameters.Bindings,
     selectors: RuntimeSelectors,
     input_schema: *const plan.Schema,
-    state_defs: std.json.Array,
-    transitions: std.json.Array,
-    emit: std.json.Array,
+    program: *const FoldProgram,
     keys: []const u16,
     scratch: *FoldScratch,
 
@@ -2746,57 +2790,34 @@ const FoldExecution = struct {
                 try self.initializePartition(row);
             }
             try self.transition(row);
-            for (self.emit.items, 0..) |item, index| {
-                const field = try definition_core.json.object(item);
-                self.scratch.emit_values[index] = try self.evaluate(
-                    row,
-                    try definition_core.json.field(field, "expr"),
-                    self.scratch.state,
-                    self.scratch.state_names,
-                );
+            for (self.program.emit, self.scratch.emit_values) |node, *value| {
+                value.* = try self.evaluate(row, node, self.scratch.state);
             }
             @memcpy(output[row_index * width ..][0..width], self.scratch.emit_values);
         }
     }
 
     fn initializePartition(self: *FoldExecution, row: []const execution.Value) !void {
-        for (self.state_defs.items, 0..) |item, index| {
-            const object = try definition_core.json.object(item);
-            const name = try definition_core.json.requiredString(object, "name");
-            self.scratch.state[index] = try self.evaluate(
-                row,
-                try definition_core.json.field(object, "initial"),
-                self.scratch.state[0..index],
-                self.scratch.state_names[0..index],
-            );
-            self.scratch.state_names[index] = name;
+        for (self.program.initial, 0..) |node, index| {
+            const value = try self.evaluate(row, node, self.scratch.state[0..index]);
+            self.scratch.state[index] = value;
         }
     }
 
     fn transition(self: *FoldExecution, row: []const execution.Value) !void {
         @memcpy(self.scratch.previous, self.scratch.state);
-        for (self.transitions.items) |item| {
-            const step = try definition_core.json.object(item);
-            const name = try definition_core.json.requiredString(step, "state");
-            const index = findName(self.scratch.state_names, name) orelse
-                return error.UnknownObservationFoldState;
-            self.scratch.state[index] = try self.evaluate(
-                row,
-                try definition_core.json.field(step, "expr"),
-                self.scratch.previous,
-                self.scratch.state_names,
-            );
+        for (self.program.transitions) |step| {
+            self.scratch.state[step.state] =
+                try self.evaluate(row, step.node, self.scratch.previous);
         }
     }
 
     fn evaluate(
         self: *FoldExecution,
         row: []const execution.Value,
-        expression: std.json.Value,
+        expression: ExpressionNode,
         state: []const execution.Value,
-        state_names: []const []const u8,
     ) !execution.Value {
-        std.debug.assert(state.len == state_names.len);
         return evalExpr(
             self.workspace,
             self.allocator,
@@ -2804,7 +2825,7 @@ const FoldExecution = struct {
             row,
             self.input_schema,
             state,
-            state_names,
+            self.program.state_names[0..state.len],
             self.bindings,
             self.selectors,
         );
