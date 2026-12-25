@@ -1818,13 +1818,13 @@ const StreamEventValidator = struct {
             &item.resolved.effect.event.?,
             res.unchecked.?,
         );
-        if (recovered) |canon_val| {
+        if (recovered) |canonical| {
             const valid = try plainReplayIsValid(
                 self.scratch_arena.allocator(),
                 item.resolved,
                 item.len,
                 item.require_canonical,
-                canon_val,
+                canonical,
             );
             if (!valid) return error.HistoricalArtifactInvalid;
         } else {
@@ -2079,7 +2079,7 @@ fn plainReplayIsValid(
     resolved: ResolvedEffect,
     stored_len: usize,
     require_canonical: bool,
-    reconstructed: std.json.Value,
+    input: protocol.PlainInput,
 ) !bool {
     const mat = &resolved.effect.event.?;
     const plan = resolved.archived.validationPlan();
@@ -2091,11 +2091,11 @@ fn plainReplayIsValid(
         max_bytes,
         require_canonical,
     );
-    const len = if (fits)
+    const len = input.canonical_len orelse if (fits)
         0
     else
-        try protocol.plainReconstructedInputLen(scratch, mat, reconstructed);
-    return validation.executeReplayParsed(scratch, plan, index, len, reconstructed);
+        try protocol.plainReconstructedInputLen(scratch, mat, input.value);
+    return validation.executeReplayParsed(scratch, plan, index, len, input.value);
 }
 
 fn batchModeFor(
@@ -2352,7 +2352,7 @@ fn processPlainStatefulBatchItem(
         item.resolved,
         bytes.len,
         item.require_canonical,
-        unchecked.reconstructed,
+        .{ .value = unchecked.reconstructed },
     )) |valid| {
         result.validation_invalid = !valid;
     } else |err| {
@@ -3133,13 +3133,13 @@ fn validateExistingStatefulDerivations(
         &resolved.effect.event.?,
         res.unchecked.?,
     );
-    if (recovered) |canon_val| {
+    if (recovered) |canonical| {
         const valid = try plainReplayIsValid(
             scratch_arena.allocator(),
             resolved,
             stored_len,
             false,
-            canon_val,
+            canonical,
         );
         if (!valid) return error.HistoricalArtifactInvalid;
     } else {

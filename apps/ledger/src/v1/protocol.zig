@@ -2260,12 +2260,19 @@ fn buildPlainReconstructedInputLeaky(
     return result;
 }
 
+/// `canonical_len` is the exact input size when `value` was recovered from canonical bytes,
+/// whose encoding differs from the one the event materialization writes.
+pub const PlainInput = struct {
+    value: std.json.Value,
+    canonical_len: ?usize = null,
+};
+
 pub fn validatePlainDerivationsLeaky(
     scratch: std.mem.Allocator,
     state: ?*const ReplayState,
     materialization: *const storage.EventMaterialization,
     built: *const PlainUncheckedReconstruction,
-) !?std.json.Value {
+) !?PlainInput {
     if (built.reference_bytes) |raw_bytes| {
         const copy = try scratch.dupe(u8, raw_bytes);
         const validated = try validateReconstructedInputAlloc(
@@ -2277,11 +2284,12 @@ pub fn validatePlainDerivationsLeaky(
             copy,
         );
         if (!std.mem.eql(u8, validated, raw_bytes)) {
-            return try fast_json.parseValueLeaky(
+            const value = try fast_json.parseValueLeaky(
                 scratch,
                 validated,
                 .{ .parse_numbers = false },
             );
+            return .{ .value = value, .canonical_len = validated.len };
         }
         return null;
     }
@@ -2312,7 +2320,7 @@ pub fn reconstructPlainInputValueLeaky(
     state: ?*const ReplayState,
     materialization: *const storage.EventMaterialization,
     event: std.json.Value,
-) !std.json.Value {
+) !PlainInput {
     const built = try buildPlainReconstructedInputLeaky(
         scratch,
         materialization,
@@ -2321,7 +2329,7 @@ pub fn reconstructPlainInputValueLeaky(
     if (try validatePlainDerivationsLeaky(scratch, state, materialization, &built)) |recovered| {
         return recovered;
     }
-    return built.reconstructed;
+    return .{ .value = built.reconstructed };
 }
 
 fn reconstructBodyPhase1Leaky(
@@ -2928,7 +2936,7 @@ fn recoverCanonicalPlainInputValue(
     mappings: []const ReconstructedMapping,
     reconstructed_root: std.json.Value,
     original_err: anyerror,
-) !std.json.Value {
+) !PlainInput {
     const reconstructed_bytes = try writeReconstructedMappingsAlloc(
         scratch,
         materialization,
@@ -2954,7 +2962,7 @@ fn recoverCanonicalPlainInputValue(
         materialization.body_input_field,
         canonical_value,
     );
-    return canonical_value;
+    return .{ .value = canonical_value, .canonical_len = canonical.len };
 }
 
 pub fn reconstructInputAlloc(
