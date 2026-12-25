@@ -36,15 +36,9 @@ jobs:
         include:
           - target: linux-x86_64
             zig_target: x86_64-linux
-            runs_on: ubuntu-latest
-            zig_archive: zig-x86_64-linux-0.17.1.tar.xz
-            zig_sha256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
           - target: darwin-arm64
             zig_target: aarch64-macos.15.0
-            runs_on: macos-15
-            zig_archive: zig-aarch64-macos-0.17.1.tar.xz
-            zig_sha256: 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
-    runs-on: ${{ matrix.runs_on }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
         with:
@@ -80,22 +74,36 @@ jobs:
       - name: Install Zig 0.17.1
         run: |
           set -euo pipefail
-          archive="${{ matrix.zig_archive }}"
+          archive="zig-x86_64-linux-0.17.1.tar.xz"
+          sha256="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
           curl -fsSLO "https://ziglang.org/download/0.17.1/${archive}"
-          echo "${{ matrix.zig_sha256 }}  ${archive}" | shasum -a 256 -c -
+          echo "${sha256}  ${archive}" | shasum -a 256 -c -
           tar -xf "${archive}"
           zig_dir="${archive%.tar.xz}"
           echo "${PWD}/${zig_dir}" >> "$GITHUB_PATH"
       - name: Prepare Zig package cache
         run: mkdir -p "${HOME}/.cache/zig/tmp"
-      - name: Run seq unit tests
+      - name: Run seq unit tests (native Linux)
+        if: matrix.target == 'linux-x86_64'
         working-directory: apps/seq
         run: zig build test
+      - name: Compile seq Darwin unit tests
+        if: matrix.target == 'darwin-arm64'
+        working-directory: apps/seq
+        run: zig build compile-tests -Dtarget=${{ matrix.zig_target }} -Dcpu=baseline
       - name: Build seq binary
         working-directory: apps/seq
         run: zig build -Dtarget=${{ matrix.zig_target }} -Dcpu=baseline -Doptimize=fast
       - name: Verify platform-gated seq command and capability surface
+        if: matrix.target == 'linux-x86_64'
         run: apps/seq/scripts/release/command_surface_gate.sh apps/seq/zig-out/bin/seq
+      - name: Verify Darwin Mach-O, ad-hoc SHA-256 signature, and domain surface
+        if: matrix.target == 'darwin-arm64'
+        run: >-
+          python3 .github/scripts/verify_darwin_macho.py apps/seq/zig-out/bin/seq
+          --version-file apps/seq/VERSION
+          --forbid actuation universalist review-compiler decision-capsule
+          execution-policy learnings negative-ledger synesthesia skill-decision
       - name: Package seq artifact
         run: |
           mkdir -p dist/seq

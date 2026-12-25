@@ -50,6 +50,14 @@ pub fn build(b: *std.Build) void {
     });
     const run_trace_core_tests = b.addRunArtifact(trace_core_tests);
     run_trace_core_tests.setCwd(b.path("../.."));
+    const compile_test_step = b.step(
+        "compile-tests",
+        "Compile Seq 1.0 tests without executing",
+    );
+    compile_test_step.dependOn(&unit_tests.step);
+    compile_test_step.dependOn(&seq_core_tests.step);
+    compile_test_step.dependOn(&trace_core_tests.step);
+
     const test_step = b.step("test", "Run Seq 1.0 tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_seq_core_tests.step);

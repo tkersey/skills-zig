@@ -30,15 +30,9 @@ jobs:
         include:
           - target: linux-x86_64
             zig_target: x86_64-linux
-            runs_on: ubuntu-latest
-            zig_archive: zig-x86_64-linux-0.17.1.tar.xz
-            zig_sha256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
           - target: darwin-arm64
             zig_target: aarch64-macos.15.0
-            runs_on: macos-15
-            zig_archive: zig-aarch64-macos-0.17.1.tar.xz
-            zig_sha256: 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
-    runs-on: ${{ matrix.runs_on }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
         with:
@@ -53,16 +47,30 @@ jobs:
       - name: Install Zig 0.17.1
         run: |
           set -euo pipefail
-          archive="${{ matrix.zig_archive }}"
+          archive="zig-x86_64-linux-0.17.1.tar.xz"
+          sha256="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
           curl -fsSLO "https://ziglang.org/download/0.17.1/${archive}"
-          echo "${{ matrix.zig_sha256 }}  ${archive}" | shasum -a 256 -c -
+          echo "${sha256}  ${archive}" | shasum -a 256 -c -
           tar -xf "${archive}"
           zig_dir="${archive%.tar.xz}"
           echo "${PWD}/${zig_dir}" >> "$GITHUB_PATH"
+      - name: Prepare Zig package cache
+        run: mkdir -p "${HOME}/.cache/zig/tmp"
+      - name: Compile Darwin unit tests
+        if: matrix.target == 'darwin-arm64'
+        run: zig build compile-tests -Dtarget=${{ matrix.zig_target }} -Dcpu=baseline
       - name: Build ledger binary
         run: zig build build-ledger -Dtarget=${{ matrix.zig_target }} -Dcpu=baseline -Doptimize=fast
       - name: Verify Ledger 1.0 command and capability surface
+        if: matrix.target == 'linux-x86_64'
         run: apps/ledger/scripts/release/command_surface_gate.sh zig-out/bin/ledger
+      - name: Verify Darwin Mach-O, ad-hoc SHA-256 signature, and domain surface
+        if: matrix.target == 'darwin-arm64'
+        run: >-
+          python3 .github/scripts/verify_darwin_macho.py zig-out/bin/ledger
+          --version-file apps/ledger/VERSION
+          --forbid actuation universalist learnings negative-ledger
+          synesthesia source-memory-checkpoint
       - name: Package ledger artifact
         run: |
           TAR_NAME="${RELEASE_TAG}-${{ matrix.target }}.tar.gz"

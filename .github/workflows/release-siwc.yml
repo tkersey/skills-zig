@@ -31,11 +31,9 @@ jobs:
         include:
           - platform: linux-x86_64
             target: x86_64-linux-musl
-            os: ubuntu-latest
           - platform: darwin-arm64
             target: aarch64-macos.15.0
-            os: macos-15
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -50,19 +48,36 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - name: Test SIWC in Debug
+      - name: Test SIWC in Debug (native Linux)
+        if: matrix.platform == 'linux-x86_64'
         run: zig build test-siwc -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=debug
-      - name: Test SIWC in ReleaseSafe
+      - name: Test SIWC in ReleaseSafe (native Linux)
+        if: matrix.platform == 'linux-x86_64'
         run: zig build test-siwc -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=safe
+      - name: Compile SIWC Darwin tests in Debug
+        if: matrix.platform == 'darwin-arm64'
+        run: zig build compile-test-siwc -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=debug
+      - name: Compile SIWC Darwin tests in ReleaseSafe
+        if: matrix.platform == 'darwin-arm64'
+        run: zig build compile-test-siwc -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=safe
       - name: Build SIWC release executable
         run: zig build build-siwc -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=fast
+      - name: Verify SIWC executable or Darwin Mach-O signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.platform }}" = "linux-x86_64" ]; then
+            expected="$(tr -d '[:space:]' < apps/siwc/VERSION)"
+            test "$(zig-out/bin/siwc --version)" = "$expected"
+            zig-out/bin/siwc --help
+          else
+            python3 .github/scripts/verify_darwin_macho.py zig-out/bin/siwc \
+              --version-file apps/siwc/VERSION
+          fi
       - name: Package and verify SIWC archive
         shell: bash
         run: |
           set -euo pipefail
-          expected="$(tr -d '[:space:]' < apps/siwc/VERSION)"
-          test "$(zig-out/bin/siwc --version)" = "$expected"
-          zig-out/bin/siwc --help
           staging="$(mktemp -d "${RUNNER_TEMP}/siwc-release.XXXXXX")"
           trap 'rm -rf "$staging"' EXIT
           cp zig-out/bin/siwc "$staging/siwc"

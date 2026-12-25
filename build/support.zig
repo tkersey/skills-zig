@@ -125,7 +125,15 @@ pub const TestStepOptions = struct {
     link_libc: bool = false,
     cwd: ?std.Build.LazyPath = null,
     filters: []const []const u8 = &.{},
+    compile_group: ?*std.Build.Step = null,
 };
+
+pub fn compileTestsStep(b: *std.Build) *std.Build.Step {
+    if (b.top_level_steps.get("compile-tests")) |existing| {
+        return &existing.step;
+    }
+    return b.step("compile-tests", "Compile all unit test binaries without executing");
+}
 
 pub fn addExecutable(
     b: *std.Build,
@@ -229,6 +237,10 @@ pub fn addTestStepWithOptions(
     const tests = b.addTest(.{ .root_module = root_module, .filters = options.filters });
     if (options.link_libc) {
         tests.root_module.linkSystemLibrary("c", .{});
+    }
+    compileTestsStep(b).dependOn(&tests.step);
+    if (options.compile_group) |group| {
+        group.dependOn(&tests.step);
     }
     const run_tests = b.addRunArtifact(tests);
     if (options.cwd) |cwd| run_tests.setCwd(cwd);
