@@ -12,9 +12,6 @@ const dupOpt = claude_parser.dupOpt;
 const freeOpt = claude_parser.freeOpt;
 const replaceOpt = claude_parser.replaceOpt;
 
-const NoProcessResult = struct {};
-const no_process_results: []const NoProcessResult = &.{};
-
 fn fileOperation(name: []const u8) ?core.FileOp {
     if (claude_parser.oneOf(name, &.{ "read_file", "view_file" })) return .read;
     if (claude_parser.oneOf(name, &.{ "write_file", "write_to_file" })) return .write;
@@ -780,14 +777,13 @@ pub const Queue = struct {
             self.trace.occurrences.items[occ_idx].sourceEventId()
         else
             null;
-        const part_json = try std.json.Stringify.valueAlloc(self.allocator, .{
+        const part_json = try fast_json.stringifyOutputPartAlloc(self.allocator, .{
             .source_event_id = source_event_id,
             .line_number = line_number,
             .timestamp = timestamp,
             .payload_pointer = payload_pointer,
             .text = text,
-            .process_results = no_process_results,
-        }, .{});
+        });
         errdefer self.allocator.free(part_json);
         try tool.output_parts.append(self.allocator, part_json);
     }

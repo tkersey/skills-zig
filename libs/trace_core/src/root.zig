@@ -90,6 +90,11 @@ pub const TraceParseOptions = struct {
     /// Derived output parts are unnecessary for queries that only need wrapper
     /// fields or raw source events. Text normalization still occurs without them.
     include_tool_output_parts: bool = true,
+    /// Omits Codex occurrences that can never be a message, a token event or a tool line.
+    /// The remaining occurrences keep the ordinals and identities of a complete parse.
+    sparse_occurrences: bool = false,
+    /// Records whether any output part failed even when parts are not encoded.
+    inspect_tool_output_failures: bool = false,
     /// Retain the stable top N tools ordered by turn_index descending. This
     /// matches the tool_lifecycle dataset's limit semantics without retaining
     /// large payloads for rows that cannot reach that result.
@@ -780,6 +785,7 @@ pub const CanonicalSessionTrace = struct {
     omitted_tool_call_ids: std.StringHashMapUnmanaged(void) = .empty,
     graph_edges: std.ArrayList(SessionGraphEdge) = .empty,
     occurrences: std.ArrayList(TraceOccurrence) = .empty,
+    occurrences_omitted: usize = 0,
     token_events: std.ArrayList(TokenEventRecord) = .empty,
     warnings: std.ArrayList([]u8) = .empty,
     source: TraceSource = .none,
@@ -788,6 +794,8 @@ pub const CanonicalSessionTrace = struct {
     claude_limitations: claude_parser.Limitations = .{},
     claude_discovery: ?claude_parser.Discovery = null,
     claude_discovery_bytes: usize = 0,
+    /// The parent transcript whose admission this Claude worker's lineage rests on.
+    claude_admitted_parent: ?[]u8 = null,
     antigravity_limitations: antigravity_parser.Limitations = .{},
     antigravity_discovery: ?antigravity_parser.Discovery = null,
     antigravity_discovery_bytes: usize = 0,
@@ -829,6 +837,7 @@ pub const CanonicalSessionTrace = struct {
         for (self.warnings.items) |warning| allocator.free(warning);
         self.warnings.deinit(allocator);
         if (self.claude_discovery) |*discovery| discovery.deinit(allocator);
+        if (self.claude_admitted_parent) |path| allocator.free(path);
         if (self.antigravity_discovery) |*discovery| discovery.deinit(allocator);
     }
 };
@@ -1377,7 +1386,7 @@ pub fn parseSessionTraceReaderWithVisitorMetrics(
     defer parser.tool_lookup.deinit(allocator);
     var pi_parser = PiParser.init(allocator, &trace, options, false);
     defer pi_parser.deinit();
-    var claude = claude_parser.ClaudeParser.init(allocator, &trace, options, false);
+    var claude = claude_parser.ClaudeParser.init(io, allocator, &trace, options, false);
     defer claude.deinit();
     var antigravity = antigravity_parser.AntigravityParser.init(allocator, &trace, options, false);
     defer antigravity.deinit();
@@ -2606,7 +2615,7 @@ const TraceParser = struct {
         line: []const u8,
         workers: *const WorkerGraphParser,
     ) !bool {
-        if (self.options.include_occurrences) return false;
+        if (self.options.include_occurrences and !self.options.sparse_occurrences) return false;
         const filter: fast_json.SummaryScanFilter = if (workers.pending.count() > 0)
             .codex_trace_no_occ_need_item
         else
@@ -2639,6 +2648,7 @@ const TraceParser = struct {
                 scanned.payload.turn_id,
             );
         }
+        if (self.options.include_occurrences) self.trace.occurrences_omitted += 1;
         return true;
     }
 
@@ -3095,7 +3105,7 @@ pub fn parseSessionSummaryTraceReaderWithVisitorMetrics(
     defer parser.deinit();
     var pi_parser = PiParser.init(allocator, &trace, options, true);
     defer pi_parser.deinit();
-    var claude = claude_parser.ClaudeParser.init(allocator, &trace, options, true);
+    var claude = claude_parser.ClaudeParser.init(io, allocator, &trace, options, true);
     defer claude.deinit();
     var antigravity = antigravity_parser.AntigravityParser.init(allocator, &trace, options, true);
     defer antigravity.deinit();
@@ -3414,7 +3424,7 @@ fn appendOccurrence(
         allocator,
         trace.session.path,
         line_number,
-        trace.occurrences.items.len,
+        trace.occurrences.items.len + trace.occurrences_omitted,
         if (current_turn_index) |index| trace.turns.items[index].turn_index else null,
         source.entry_type,
         source.event_type,
@@ -5133,7 +5143,9 @@ fn finalizeToolOutput(
     else
         null;
     const source = ToolOutputSource{
-        .include_parts = options.include_tool_output_parts,
+        .include_parts = options.include_tool_output_parts or
+            options.inspect_tool_output_failures,
+        .encode_parts = options.include_tool_output_parts,
         .line_number = line_number,
         .timestamp = timestamp,
         .source_event_id = if (occurrence) |value|
@@ -5195,6 +5207,7 @@ fn applyToolOutput(
 
 const ToolOutputSource = struct {
     include_parts: bool,
+    encode_parts: bool,
     source_event_id: ?[]const u8,
     line_number: usize,
     timestamp: ?[]const u8,
@@ -5294,17 +5307,19 @@ fn appendToolOutputPart(
         &.{};
     const code = if (block) |obj| exactIntegerField(obj, "exit_code") else null;
     const failed = if (block) |obj| boolField(obj, "is_error") else null;
-    const json = try serializeToolOutputPartAlloc(
-        allocator,
-        source,
-        pointer,
-        text,
-        results,
-        code,
-        failed,
-    );
-    errdefer allocator.free(json);
-    try rec.output_parts.append(allocator, json);
+    if (source.encode_parts) {
+        const json = try serializeToolOutputPartAlloc(
+            allocator,
+            source,
+            pointer,
+            text,
+            results,
+            code,
+            failed,
+        );
+        errdefer allocator.free(json);
+        try rec.output_parts.append(allocator, json);
+    }
     if ((code orelse 0) != 0 or failed == true) rec.failed_part_seen = true;
     for (results) |result| {
         if ((result.exit_code orelse 0) != 0 or result.is_error == true) {
@@ -5386,6 +5401,9 @@ pub fn finishToolOutputParts(allocator: std.mem.Allocator, rec: *ToolLifecycleRe
     if (rec.output_parts.items.len == 0) return;
     var output: std.ArrayList(u8) = .empty;
     defer output.deinit(allocator);
+    var encoded_bytes: usize = 1 + rec.output_parts.items.len;
+    for (rec.output_parts.items) |part| encoded_bytes += part.len;
+    try output.ensureTotalCapacityPrecise(allocator, encoded_bytes);
     try output.append(allocator, '[');
     for (rec.output_parts.items, 0..) |part, index| {
         if (index > 0) try output.append(allocator, ',');
@@ -5406,6 +5424,69 @@ fn nestedOutputFixture(allocator: std.mem.Allocator) !CanonicalSessionTrace {
         "libs/trace_core/testdata/nested_tool_outputs.jsonl",
         .{ .include_raw = true, .ongoing_threshold_secs = 0 },
     );
+}
+
+test "tool failure evidence does not depend on encoding output parts" {
+    const allocator = std.testing.allocator;
+    var encoded = try nestedOutputFixture(allocator);
+    defer encoded.deinit(allocator);
+    var inspected = try parseSessionTrace(
+        std.testing.io,
+        std.Io.Dir.cwd(),
+        allocator,
+        "libs/trace_core/testdata/nested_tool_outputs.jsonl",
+        .{
+            .ongoing_threshold_secs = 0,
+            .include_occurrences = false,
+            .include_tool_output_parts = false,
+            .inspect_tool_output_failures = true,
+        },
+    );
+    defer inspected.deinit(allocator);
+    try std.testing.expectEqual(encoded.tools.items.len, inspected.tools.items.len);
+    for (encoded.tools.items, inspected.tools.items) |*want, *got| {
+        try std.testing.expectEqual(want.hasFailedOutputPart(), got.hasFailedOutputPart());
+        try std.testing.expectEqual(want.lifecycle_status, got.lifecycle_status);
+        try std.testing.expectEqual(want.exit_code, got.exit_code);
+        try std.testing.expect(got.output_parts_json == null);
+    }
+}
+
+test "sparse occurrences keep the identity of every occurrence they retain" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const source =
+        \\{"type":"session_meta","payload":{"id":"s"}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}
+        \\{"type":"response_item","payload":{"type":"reasoning","summary":[]}}
+        \\{"type":"event_msg","payload":{"type":"user_message","message":"question"}}
+        \\{"type":"event_msg","payload":{"type":"item_completed","turn_id":"t","item":{}}}
+        \\{"type":"event_msg","payload":{"type":"agent_message","message":"answer"}}
+        \\
+    ;
+    var every = try parseSessionTraceBytes(io, allocator, "s.jsonl", source, 0, .{
+        .ongoing_threshold_secs = 0,
+    });
+    defer every.deinit(allocator);
+    var sparse = try parseSessionTraceBytes(io, allocator, "s.jsonl", source, 0, .{
+        .ongoing_threshold_secs = 0,
+        .sparse_occurrences = true,
+    });
+    defer sparse.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), sparse.occurrences_omitted);
+    try std.testing.expectEqual(every.occurrences.items.len, sparse.occurrences.items.len + 2);
+    var next: usize = 0;
+    for (every.occurrences.items) |*want| {
+        if (next == sparse.occurrences.items.len) break;
+        const got = &sparse.occurrences.items[next];
+        if (want.ordinal != got.ordinal) continue;
+        try std.testing.expectEqualSlices(u8, &want.source_event_id, &got.source_event_id);
+        try std.testing.expectEqual(want.line_number, got.line_number);
+        try std.testing.expectEqual(want.turn_index, got.turn_index);
+        try std.testing.expectEqualDeep(want.text, got.text);
+        next += 1;
+    }
+    try std.testing.expectEqual(sparse.occurrences.items.len, next);
 }
 
 test "nested process results retain independent status and source attribution" {
@@ -8399,6 +8480,7 @@ test "session identity comes only from the first line" {
 test {
     _ = fast_json;
     _ = claude_parser;
+    _ = @import("zstd_decoder.zig");
     _ = @import("claude_usage.zig");
     _ = @import("claude_turns.zig");
     _ = @import("claude_tokens.zig");

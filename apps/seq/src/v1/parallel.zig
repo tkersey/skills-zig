@@ -28,30 +28,23 @@ pub fn ownsWorkerMemory(allocator: std.mem.Allocator) bool {
     return builtin.is_test or allocator.vtable == std.heap.smp_allocator.vtable;
 }
 
-fn workerCount(count: usize) usize {
+fn workerCount(count: usize, limit: usize) usize {
     const cpus = std.Thread.getCpuCount() catch return 0;
-    const wanted = @min(count, @max(2, @min(cpus, workers_max)));
-    const provisioned = @min(wanted, freeDescriptors() / worker_descriptors_max);
+    const wanted = @min(count, @max(2, @min(cpus, limit)));
+    const provisioned = freeDescriptors(wanted * worker_descriptors_max) / worker_descriptors_max;
     return if (provisioned < 2) 0 else provisioned;
 }
 
-fn freeDescriptors() usize {
-    const needed = workers_max * worker_descriptors_max;
+/// Counts descriptors this process could still open, up to `needed`, without opening any.
+fn freeDescriptors(needed: usize) usize {
     if (comptime builtin.os.tag == .windows) return needed;
-    var held: [needed]std.posix.fd_t = undefined;
-    var count: usize = 0;
-    defer for (held[0..count]) |fd| {
-        _ = std.c.close(fd);
-    };
-    const flags: std.posix.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true };
-    held[0] = std.posix.openat(std.posix.AT.FDCWD, "/", flags, 0) catch return 0;
-    count = 1;
-    while (count < needed) : (count += 1) {
-        const fd = std.c.fcntl(held[0], std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
-        if (fd < 0) break;
-        held[count] = fd;
+    const limit = std.posix.getrlimit(.NOFILE) catch return 0;
+    var free: usize = 0;
+    var fd: std.posix.fd_t = 0;
+    while (free < needed and fd < limit.cur and fd < std.math.maxInt(std.posix.fd_t)) : (fd += 1) {
+        if (std.c.fcntl(fd, std.c.F.GETFD) < 0) free += 1;
     }
-    return count;
+    return free;
 }
 
 pub fn Slot(comptime Result: type) type {
@@ -74,6 +67,17 @@ var fan_out_active = std.atomic.Value(bool).init(false);
 pub fn speculate(
     comptime Result: type,
     io: std.Io,
+    slots: []Slot(Result),
+    context: anytype,
+    comptime work: fn (@TypeOf(context), usize) anyerror!Result,
+) std.Io.Cancelable!usize {
+    return speculateLimited(Result, io, workers_max, slots, context, work);
+}
+
+pub fn speculateLimited(
+    comptime Result: type,
+    io: std.Io,
+    limit: usize,
     slots: []Slot(Result),
     context: anytype,
     comptime work: fn (@TypeOf(context), usize) anyerror!Result,
@@ -101,7 +105,7 @@ pub fn speculate(
     var shared = Shared{ .slots = slots, .context = context };
     var group: std.Io.Group = .init;
     var started: usize = 0;
-    for (0..workerCount(slots.len)) |_| {
+    for (0..workerCount(slots.len, limit)) |_| {
         group.concurrent(io, Shared.run, .{&shared}) catch break;
         started += 1;
     }
@@ -178,7 +182,11 @@ fn runWindow(
     const width = window.count();
     const slots = storage[0..width];
     defer releaseSlots(Step, work_allocator, slots);
-    const workers = try speculate(Step.Result, io, slots, Context{
+    const limit = if (@hasDecl(Step, "workersMax"))
+        step.workersMax(first, width)
+    else
+        workers_max;
+    const workers = try speculateLimited(Step.Result, io, limit, slots, Context{
         .step = step,
         .allocator = work_allocator,
         .first = first,

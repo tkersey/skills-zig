@@ -218,9 +218,6 @@ pub const OutputPart = struct {
     text: []const u8,
 };
 
-const NoProcessResult = struct {};
-const no_process_results: []const NoProcessResult = &.{};
-
 pub const ResultBlock = struct {
     call_id: []const u8,
     is_error: bool,
@@ -237,7 +234,7 @@ pub const ResultBlock = struct {
 pub const Record = struct {
     line: usize,
     end_offset: usize,
-    content_digest: [32]u8 = @splat(0),
+    content_digest: RecordDigest.Value = @splat(0),
     occurrence: ?usize = null,
     kind: Kind,
     timestamp: ?[]const u8 = null,
@@ -1116,6 +1113,28 @@ const Prefix = struct {
     }
 };
 
+/// Tells whether two records of one parse hold the same bytes; it never leaves the process.
+const RecordDigest = struct {
+    const Mac = std.crypto.auth.aegis.Aegis128LMac;
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    const keyed = std.crypto.core.aes.has_hardware_support;
+    const Value = [32]u8;
+
+    key: [Mac.key_length]u8,
+
+    fn init(io: std.Io) RecordDigest {
+        var out = RecordDigest{ .key = @splat(0) };
+        if (keyed) io.random(&out.key);
+        return out;
+    }
+
+    fn of(self: *const RecordDigest, bytes: []const u8) Value {
+        var out: Value = undefined;
+        if (keyed) Mac.create(&out, bytes, &self.key) else Sha256.hash(bytes, &out, .{});
+        return out;
+    }
+};
+
 pub const ClaudeParser = struct {
     allocator: std.mem.Allocator,
     trace: *CanonicalSessionTrace,
@@ -1126,8 +1145,10 @@ pub const ClaudeParser = struct {
     prefix: Prefix = .{},
     declared: ?Declarations = null,
     tool_indices: std.StringHashMapUnmanaged(usize) = .empty,
+    record_digest: RecordDigest,
 
     pub fn init(
+        io: std.Io,
         allocator: std.mem.Allocator,
         trace: *CanonicalSessionTrace,
         options: TraceParseOptions,
@@ -1139,6 +1160,7 @@ pub const ClaudeParser = struct {
             .options = options,
             .summary = summary,
             .arena_state = std.heap.ArenaAllocator.init(allocator),
+            .record_digest = .init(io),
         };
     }
 
@@ -1164,8 +1186,7 @@ pub const ClaudeParser = struct {
             .include_message_bodies = self.options.include_message_bodies,
         };
         var record = try extractor.record(root, line_number, end_offset);
-        const Sha256 = std.crypto.hash.sha2.Sha256;
-        if (record.uuid != null) Sha256.hash(line, &record.content_digest, .{});
+        if (record.uuid != null) record.content_digest = self.record_digest.of(line);
         if (!self.summary and self.options.include_occurrences) {
             record.occurrence = try self.appendOccurrence(root, record, line);
         }
@@ -1422,7 +1443,10 @@ pub const ClaudeParser = struct {
         for ([_][]const u8{ ".jsonl", ".jsonl.zst" }) |extension| {
             const name = try std.mem.concat(self.arena(), u8, &.{ stem, extension });
             const path = try std.fs.path.join(self.arena(), &.{ directory, name });
-            if (admission.admits(path)) return true;
+            if (!admission.admits(path)) continue;
+            std.debug.assert(self.trace.claude_admitted_parent == null);
+            self.trace.claude_admitted_parent = try self.allocator.dupe(u8, path);
+            return true;
         }
         return false;
     }
@@ -1944,15 +1968,14 @@ pub const ClaudeParser = struct {
         else
             null;
         for (result.parts) |part| {
-            const json = try std.json.Stringify.valueAlloc(self.allocator, .{
+            const json = try fast_json.stringifyOutputPartAlloc(self.allocator, .{
                 .source_event_id = source_event_id,
                 .line_number = record.line,
                 .timestamp = record.timestamp,
                 .payload_pointer = part.pointer,
                 .text = part.text,
-                .process_results = no_process_results,
                 .is_error = result.is_error,
-            }, .{});
+            });
             errdefer self.allocator.free(json);
             try tool.output_parts.append(self.allocator, json);
         }

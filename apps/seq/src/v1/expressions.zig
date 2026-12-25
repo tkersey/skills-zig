@@ -2,6 +2,7 @@ const std = @import("std");
 const definition_core = @import("definition_core");
 const plan = @import("plan.zig");
 const seq_time = @import("seq_time");
+const trace_core = @import("trace_core");
 const value_module = @import("value.zig");
 const Value = value_module.Value;
 
@@ -118,6 +119,21 @@ const CompiledOp = enum {
     text_suffix,
 };
 
+const UnaryOp = enum {
+    is_null,
+    not,
+    parse_time,
+    text_len,
+
+    fn parse(op: []const u8) ?UnaryOp {
+        if (std.mem.eql(u8, op, "is-null")) return .is_null;
+        if (std.mem.eql(u8, op, "not")) return .not;
+        if (std.mem.eql(u8, op, "parse-time")) return .parse_time;
+        if (std.mem.eql(u8, op, "text-len")) return .text_len;
+        return null;
+    }
+};
+
 pub const CompiledExpr = union(enum) {
     null_value,
     boolean: bool,
@@ -126,16 +142,18 @@ pub const CompiledExpr = union(enum) {
     text: []const u8,
     field: u16,
     output_field: u16,
+    state: u16,
+    param: []const u8,
+    selector: []const u8,
     dynamic: std.json.Value,
-    is_null: *CompiledExpr,
-    text_len: *CompiledExpr,
-    not: *CompiledExpr,
+    unary: struct { op: UnaryOp, operand: *CompiledExpr },
     if_else: struct {
         condition: *CompiledExpr,
         then_value: *CompiledExpr,
         else_value: *CompiledExpr,
     },
     coalesce: []*CompiledExpr,
+    concat: []*CompiledExpr,
     binary: struct {
         op: CompiledOp,
         left: *CompiledExpr,
@@ -148,6 +166,8 @@ const ExpressionCompiler = struct {
     schema: *const plan.Schema,
     output_schema: ?*const plan.Schema,
     output_limit: usize,
+    /// Set for folds, whose failed compilations fall back to dynamic evaluation as a whole.
+    state_names: ?[]const []const u8 = null,
     tasks: std.ArrayList(Task) = .empty,
 
     const Task = struct { source: std.json.Value, output: *CompiledExpr };
@@ -186,7 +206,14 @@ const ExpressionCompiler = struct {
     ) !CompiledExpr {
         const operation = switch (try expressionForm(object)) {
             .field => |raw| return self.compileField(raw),
-            .state, .param, .selector => return .{ .dynamic = source },
+            .state => |raw| {
+                const names = self.state_names orelse return .{ .dynamic = source };
+                const index = findName(names, try definition_core.json.string(raw)) orelse
+                    return error.UnknownObservationFoldState;
+                return .{ .state = @intCast(index) };
+            },
+            .param => |raw| return .{ .param = try definition_core.json.string(raw) },
+            .selector => |raw| return .{ .selector = try definition_core.json.string(raw) },
             .operation => |operation| operation,
         };
         const op = operation.op;
@@ -194,6 +221,9 @@ const ExpressionCompiler = struct {
         if (std.mem.eql(u8, op, "coalesce")) {
             return .{ .coalesce = try self.children(args) };
         }
+        const lazy = std.mem.eql(u8, op, "concat") or std.mem.eql(u8, op, "parse-time");
+        if (lazy and self.state_names == null) return .{ .dynamic = source };
+        if (std.mem.eql(u8, op, "concat")) return .{ .concat = try self.children(args) };
         if (std.mem.eql(u8, op, "if")) {
             if (args.len != 3) return error.InvalidObservationExpressionArity;
             const nodes = try self.children(args);
@@ -203,16 +233,10 @@ const ExpressionCompiler = struct {
                 .else_value = nodes[2],
             } };
         }
-        if (std.mem.eql(u8, op, "is-null") or std.mem.eql(u8, op, "not") or
-            std.mem.eql(u8, op, "text-len"))
-        {
+        if (UnaryOp.parse(op)) |unary_op| {
             if (args.len != 1) return error.InvalidObservationExpressionArity;
             const nodes = try self.children(args);
-            if (std.mem.eql(u8, op, "text-len")) return .{ .text_len = nodes[0] };
-            return if (std.mem.eql(u8, op, "is-null"))
-                .{ .is_null = nodes[0] }
-            else
-                .{ .not = nodes[0] };
+            return .{ .unary = .{ .op = unary_op, .operand = nodes[0] } };
         }
         const compiled_op = parseCompiledOp(op) orelse return .{ .dynamic = source };
         if (args.len != 2) return error.InvalidObservationExpressionArity;
@@ -262,6 +286,27 @@ pub fn compileExpr(
         .output_limit = output_limit,
     };
     return compiler.compile(expression);
+}
+
+/// Resolves a fold expression once; one that does not compile keeps its lazy evaluation errors.
+pub fn foldNode(
+    allocator: std.mem.Allocator,
+    expression: std.json.Value,
+    schema: *const plan.Schema,
+    state_names: []const []const u8,
+) error{OutOfMemory}!ExpressionNode {
+    var compiler: ExpressionCompiler = .{
+        .allocator = allocator,
+        .schema = schema,
+        .output_schema = null,
+        .output_limit = 0,
+        .state_names = state_names,
+    };
+    const compiled = compiler.compile(expression) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .dynamic = expression },
+    };
+    return .{ .compiled = compiled };
 }
 
 fn parseCompiledOp(op: []const u8) ?CompiledOp {
@@ -315,8 +360,9 @@ pub const ExpressionContext = struct {
 
 const ExpressionBranch = struct {
     kind: enum { coalesce, if_else, unary, binary, concat },
-    op: []const u8,
+    op: []const u8 = "",
     count: usize,
+    unary_op: UnaryOp = .is_null,
     compiled_op: ?CompiledOp = null,
 };
 
@@ -343,14 +389,19 @@ pub const ExpressionNode = union(enum) {
                 .field => |index| .{ .value = context.row[index] },
                 .output_field => |index| .{ .value = context.output[index] },
                 .dynamic => |value| inspectDynamicExpression(value, context),
-                .is_null => expressionBranch("is-null", 1),
-                .text_len => expressionBranch("text-len", 1),
-                .not => expressionBranch("not", 1),
-                .if_else => expressionBranch("if", 3),
-                .coalesce => |children| expressionBranch("coalesce", children.len),
+                .state => |index| .{ .value = context.state[index] },
+                .param => |name| .{ .value = try parameterValue(context, name) },
+                .selector => |name| .{ .value = try selectorValue(context.selectors, name) },
+                .unary => |unary| .{ .branch = .{
+                    .kind = .unary,
+                    .count = 1,
+                    .unary_op = unary.op,
+                } },
+                .if_else => .{ .branch = .{ .kind = .if_else, .count = 3 } },
+                .coalesce => |nodes| .{ .branch = .{ .kind = .coalesce, .count = nodes.len } },
+                .concat => |nodes| .{ .branch = .{ .kind = .concat, .count = nodes.len } },
                 .binary => |binary| .{ .branch = .{
                     .kind = .binary,
-                    .op = compiledOpName(binary.op),
                     .count = 2,
                     .compiled_op = binary.op,
                 } },
@@ -365,14 +416,14 @@ pub const ExpressionNode = union(enum) {
                 .dynamic => |value| .{
                     .dynamic = value.object.get("args").?.array.items[index],
                 },
-                .is_null, .not, .text_len => |value| .{ .compiled = value },
+                .unary => |value| .{ .compiled = value.operand },
                 .if_else => |value| .{ .compiled = switch (index) {
                     0 => value.condition,
                     1 => value.then_value,
                     2 => value.else_value,
                     else => unreachable,
                 } },
-                .coalesce => |children| .{ .compiled = children[index] },
+                .coalesce, .concat => |nodes| .{ .compiled = nodes[index] },
                 .binary => |value| .{ .compiled = if (index == 0) value.left else value.right },
                 else => unreachable,
             },
@@ -380,25 +431,15 @@ pub const ExpressionNode = union(enum) {
     }
 };
 
-fn compiledOpName(op: CompiledOp) []const u8 {
-    return switch (op) {
-        .and_op => "and",
-        .or_op => "or",
-        .text_prefix => "text-prefix",
-        .text_suffix => "text-suffix",
-        else => @tagName(op),
-    };
-}
-
 fn expressionBranch(op: []const u8, count: usize) !ExpressionInspection {
+    const unary_op = UnaryOp.parse(op);
     const kind: @FieldType(ExpressionBranch, "kind") = if (std.mem.eql(u8, op, "coalesce"))
         .coalesce
     else if (std.mem.eql(u8, op, "if"))
         .if_else
     else if (std.mem.eql(u8, op, "concat"))
         .concat
-    else if (std.mem.eql(u8, op, "is-null") or std.mem.eql(u8, op, "not") or
-        std.mem.eql(u8, op, "parse-time") or std.mem.eql(u8, op, "text-len"))
+    else if (unary_op != null)
         .unary
     else
         .binary;
@@ -409,7 +450,12 @@ fn expressionBranch(op: []const u8, count: usize) !ExpressionInspection {
         .coalesce, .concat => null,
     };
     if (required) |arity| if (count != arity) return error.InvalidObservationExpressionArity;
-    return .{ .branch = .{ .kind = kind, .op = op, .count = count } };
+    return .{ .branch = .{
+        .kind = kind,
+        .op = op,
+        .count = count,
+        .unary_op = unary_op orelse .is_null,
+    } };
 }
 
 fn inspectDynamicExpression(
@@ -450,8 +496,7 @@ fn inspectDynamicObject(
         },
         .param => |raw| {
             const name = try definition_core.json.string(raw);
-            const binding = context.bindings.find(name) orelse return error.UnknownParameter;
-            return .{ .value = scalarValue(binding.value) };
+            return .{ .value = try parameterValue(context, name) };
         },
         .selector => |raw| return .{ .value = try selectorValue(
             context.selectors,
@@ -459,6 +504,11 @@ fn inspectDynamicObject(
         ) },
         .operation => |operation| return expressionBranch(operation.op, operation.args.len),
     }
+}
+
+fn parameterValue(context: ExpressionContext, name: []const u8) !Value {
+    const binding = context.bindings.find(name) orelse return error.UnknownParameter;
+    return scalarValue(binding.value);
 }
 
 const ExpressionForm = union(enum) {
@@ -542,7 +592,7 @@ const ExpressionFrame = struct {
                 self.next = if (truthy(value.*)) 1 else 2;
                 return false;
             },
-            .unary => value.* = try unaryExpression(self.branch.op, value.*),
+            .unary => value.* = try unaryExpression(self.branch.unary_op, value.*),
             .binary => {
                 if (self.next == 0) {
                     self.left = value.*;
@@ -664,20 +714,21 @@ pub const ExpressionWorkspace = struct {
     }
 };
 
-fn unaryExpression(op: []const u8, value: Value) !Value {
-    if (std.mem.eql(u8, op, "text-len")) {
-        if (value == .null) return .null;
-        const bytes = valueText(value) orelse return error.ObservationExpressionTypeMismatch;
-        return .{ .integer = @intCast(bytes.len) };
+fn unaryExpression(op: UnaryOp, value: Value) !Value {
+    switch (op) {
+        .is_null => return .{ .boolean = value == .null },
+        .not => return .{ .boolean = !truthy(value) },
+        .parse_time => {
+            const text = valueText(value) orelse return .null;
+            const millis = seq_time.parseIsoTimestampMillis(text) orelse return .null;
+            return .{ .integer = millis };
+        },
+        .text_len => {
+            if (value == .null) return .null;
+            const bytes = valueText(value) orelse return error.ObservationExpressionTypeMismatch;
+            return .{ .integer = @intCast(bytes.len) };
+        },
     }
-    if (std.mem.eql(u8, op, "parse-time")) {
-        const text = valueText(value) orelse return .null;
-        return if (seq_time.parseIsoTimestampMillis(text)) |millis|
-            .{ .integer = millis }
-        else
-            .null;
-    }
-    return .{ .boolean = if (std.mem.eql(u8, op, "is-null")) value == .null else !truthy(value) };
 }
 
 fn binaryExpression(
@@ -739,7 +790,7 @@ fn textSuffix(text_value: Value, bound_value: Value) !Value {
 pub fn evalExpr(
     workspace: *ExpressionWorkspace,
     allocator: std.mem.Allocator,
-    expression: std.json.Value,
+    expression: ExpressionNode,
     row: []const Value,
     schema: *const plan.Schema,
     state: []const Value,
@@ -747,7 +798,7 @@ pub fn evalExpr(
     bindings: *const definition_core.parameters.Bindings,
     selectors: RuntimeSelectors,
 ) !Value {
-    return workspace.evaluate(.{ .dynamic = expression }, .{
+    return workspace.evaluate(expression, .{
         .allocator = allocator,
         .row = row,
         .schema = schema,
@@ -861,11 +912,14 @@ pub fn parseConfig(
     allocator: std.mem.Allocator,
     config: []const u8,
 ) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, config, .{
-        .allocate = .alloc_always,
-        .duplicate_field_behavior = .@"error",
-        .parse_numbers = false,
-    });
+    const arena = try allocator.create(std.heap.ArenaAllocator);
+    errdefer allocator.destroy(arena);
+    arena.* = .init(allocator);
+    errdefer arena.deinit();
+    // The parsed strings borrow the text they came from.
+    const text = try arena.allocator().dupe(u8, config);
+    const value = try trace_core.fast_json.parseRawNumbersLeaky(arena.allocator(), text);
+    return .{ .arena = arena, .value = value };
 }
 
 test "sequential derivation reads earlier fields after preserved input columns" {
@@ -1103,7 +1157,7 @@ test "planner field queries agree with the compiler and the dynamic evaluator" {
 }
 
 test "text-len counts bytes and distinguishes absent text from invalid types" {
-    const op = "text-len";
+    const op = UnaryOp.text_len;
     try std.testing.expectEqual(Value.null, try unaryExpression(op, .null));
     try std.testing.expectEqual(0, (try unaryExpression(op, .{ .string = "" })).integer);
     try std.testing.expectEqual(3, (try unaryExpression(op, .{ .string = "€" })).integer);
@@ -1114,8 +1168,88 @@ test "text-len counts bytes and distinguishes absent text from invalid types" {
             value,
         ));
     }
-    try std.testing.expectError(error.InvalidObservationExpressionArity, expressionBranch(op, 2));
-    try std.testing.expectError(error.InvalidObservationExpressionArity, expressionBranch(op, 0));
+    for ([_]usize{ 0, 2 }) |arity| {
+        try std.testing.expectError(
+            error.InvalidObservationExpressionArity,
+            expressionBranch("text-len", arity),
+        );
+    }
+}
+
+const fold_parity_sources = [_][]const u8{
+    \\{"op":"add","args":[{"state":"s0"},{"op":"coalesce","args":[{"field":"n"},-0]}]}
+    ,
+    \\{"op":"if","args":[{"op":"is-null","args":[{"state":"s1"}]},{"param":"p"},{"field":"x"}]}
+    ,
+    \\{"op":"if","args":[{"op":"not","args":[{"state":"s0"}]},{"state":"absent"},1.5]}
+    ,
+    \\{"op":"concat","args":[{"field":"t"},"-",{"op":"parse-time","args":[{"field":"t"}]}]}
+    ,
+    \\{"op":"concat","args":[]}
+    ,
+    \\{"op":"parse-time","args":[{"field":"t"}]}
+    ,
+    \\{"op":"text-len","args":[{"field":"n"}]}
+    ,
+    \\{"op":"is-null","args":[{"selector":"session-id"}]}
+    ,
+    \\{"op":"coalesce","args":[{"field":"n"},{"param":"absent"}]}
+    ,
+    \\{"op":"unknown","args":[1,2]}
+    ,
+    \\{"op":"not","args":[1,2]}
+    ,
+};
+
+test "compiled fold expressions evaluate exactly as their dynamic source" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var columns = [_]plan.Column{
+        .{ .name = @constCast("n"), .kind = .integer, .nullable = true },
+        .{ .name = @constCast("t"), .kind = .string, .nullable = true },
+    };
+    const schema: plan.Schema = .{ .columns = &columns };
+    var items = [_]definition_core.parameters.Binding{
+        .{ .name = @constCast("p"), .value = .{ .integer = 3 } },
+    };
+    const bindings: definition_core.parameters.Bindings = .{
+        .items = &items,
+        .values_digest = @splat(0),
+    };
+    const names = [_][]const u8{ "s0", "s1" };
+    const state = [_]Value{ .{ .integer = 5 }, .null };
+    const rows = [_][2]Value{
+        .{ .{ .integer = 4 }, .{ .string = "2026-12-19T10:00:00Z" } },
+        .{ .null, .null },
+    };
+    for (fold_parity_sources) |source| for (rows) |row| {
+        const expression = (try parseConfig(arena, source)).value;
+        const node = try foldNode(arena, expression, &schema, &names);
+        var results: [2]anyerror!Value = undefined;
+        for ([_]ExpressionNode{ .{ .dynamic = expression }, node }, &results) |tested, *result| {
+            var workspace: ExpressionWorkspace = .{
+                .allocator = std.testing.allocator,
+                .config_bytes = source.len,
+            };
+            defer workspace.deinit();
+            const context: ExpressionContext = .{
+                .allocator = arena,
+                .row = &row,
+                .schema = &schema,
+                .state = &state,
+                .state_names = &names,
+                .bindings = &bindings,
+                .selectors = .{},
+            };
+            result.* = workspace.evaluate(tested, context);
+        }
+        if (results[0]) |expected| {
+            try std.testing.expectEqualDeep(expected, try results[1]);
+        } else |err| {
+            try std.testing.expectError(err, results[1]);
+        }
+    };
 }
 
 test "text-suffix returns UTF-8-safe bounded suffixes and rejects invalid bounds or UTF-8" {

@@ -3160,7 +3160,10 @@ fn expectPlainReconstructParity(
         mat,
         parsed.value,
     );
-    const fast_canon = try definition_core.canonical_json.canonicalJsonAlloc(allocator, fast_val);
+    const fast_canon = try definition_core.canonical_json.canonicalJsonAlloc(
+        allocator,
+        fast_val.value,
+    );
     defer allocator.free(fast_canon);
     var slow_parsed = try std.json.parseFromSlice(
         std.json.Value,
@@ -3797,7 +3800,8 @@ test "simulator W30b: reconstructPlainInputValueLeaky preserves exact decimal an
         "{\"v\":1,\"body\":{\"ok\":1}}",
         .{},
     );
-    const rec = try protocol.reconstructPlainInputValueLeaky(arena.allocator(), null, mat, ev);
+    const input = try protocol.reconstructPlainInputValueLeaky(arena.allocator(), null, mat, ev);
+    const rec = input.value;
     const tiny = rec.object.get("tiny") orelse return error.TestUnexpectedResult;
     var num_buf: [128]u8 = undefined;
     try expectLaw(
@@ -3900,7 +3904,7 @@ test "simulator W31a: direct plain value matches 1e-7 input_json derivation" {
         mat,
         good_val,
     );
-    const rate = fast_good.object.get("record").?.object.get("rate").?;
+    const rate = fast_good.value.object.get("record").?.object.get("rate").?;
     var num_buf: [128]u8 = undefined;
     try expectLaw(
         .w31_protocol_direct_plain_value_parity,
@@ -3943,7 +3947,13 @@ test "simulator W31b: direct plain value preserves 1e-200 on canonical recovery"
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const ev_val = try fast_json.parseValueLeaky(arena.allocator(), ev_json, .{});
-    const rec = try protocol.reconstructPlainInputValueLeaky(arena.allocator(), null, mat, ev_val);
+    const input = try protocol.reconstructPlainInputValueLeaky(
+        arena.allocator(),
+        null,
+        mat,
+        ev_val,
+    );
+    const rec = input.value;
     const tiny = rec.object.get("tiny") orelse return error.TestUnexpectedResult;
     var num_buf: [128]u8 = undefined;
     try expectLaw(
@@ -3981,7 +3991,7 @@ test "simulator W31c: direct plain value validates leaves and unparsed numbers" 
         &safe_mat,
         ev_unparsed,
     );
-    const ok_val = rec.object.get("body").?.object.get("ok").?;
+    const ok_val = rec.value.object.get("body").?.object.get("ok").?;
     try expectLaw(
         .w31_protocol_direct_plain_value_parity,
         ok_val == .integer or
@@ -4020,4 +4030,104 @@ fn verifyW31cInvalidLeaf(
         .{ .object = bad_ev },
     )) |_| null else |err| err;
     try expectSameError(.w31_protocol_direct_plain_value_parity, expected, actual);
+}
+
+const recovered_size_def =
+    \\{"schema":"ledger-artifact-definition/v1","id":"example/w99","owner":"example",
+    \\"requires":{"abi":"ledger-artifact-abi/v1","operators":["compare-and-append",
+    \\"event-materialization","exact-object","export","sha1"]},
+    \\"parameters":{},"inputs":{"submission":{"codec":"json","max_bytes":550}},
+    \\"canonicalization":{},"shape":{"documents":{"submission":{"object":"exact","fields":{
+    \\"record":{"object":"exact","fields":{"context":{"object":"exact","fields":{
+    \\"branch":{},"note":{},"repo":{}}}}}}}}},
+    \\"constraints":{"laws":[]},"identity":{},"storage":{"kind":"event-log","slots":{
+    \\"events":{"path":"example/w99.jsonl","kind":"event-log","codec":"jsonl",
+    \\"max_bytes":65536}}},"operations":{"capture":{"effects":[{"op":"compare-and-append",
+    \\"slot":"events","input":"submission","event":{"mode":"plain",
+    \\"body_input_field":"record","escape_non_ascii":true,
+    \\"field_order":["event","record"],"body_order":["context","fp"],
+    \\"object_orders":[{"path":"/context","fields":["repo","branch","note"]}],
+    \\"fields":[{"field":"event","literal":"cap"}],
+    \\"derive":[{"name":"fp","op":"sha1","encoding":"hex","prefix_bytes":16,
+    \\"fragments":[{"input_json":"/record/context"}],"max_bytes":4096}],
+    \\"body_fields":[{"field":"fp","derived":"fp"}]}}]}},
+    \\"projections":{"all":{"slot":"events","pipeline":[{"op":"export","path":"/record"}]}},
+    \\"bounds":{"max_input_bytes":550,"max_store_bytes":65536,"max_records":16,
+    \\"max_output_bytes":4096,"max_diagnostics":8,"max_reducer_states":1}}
+;
+
+fn recoveredSizeLine(arena: std.mem.Allocator, count: usize, sorted: bool) ![]u8 {
+    const raw = try arena.alloc([2]u8, count);
+    @memset(raw, "\u{e9}".*);
+    const escaped = try arena.alloc([6]u8, count);
+    @memset(escaped, "\\u00E9".*);
+    const note = std.mem.sliceAsBytes(raw);
+    const source = if (sorted)
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"branch\":\"b\",\"note\":\"{s}\",\"repo\":\"r\"}}",
+            .{note},
+        )
+    else
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"repo\":\"r\",\"branch\":\"b\",\"note\":\"{s}\"}}",
+            .{note},
+        );
+    var digest: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(source, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return std.fmt.allocPrint(
+        arena,
+        "{{\"event\":\"cap\",\"record\":{{\"context\":{{\"repo\":\"r\",\"branch\":\"b\"," ++
+            "\"note\":\"{s}\"}},\"fp\":\"{s}\"}}}}",
+        .{ std.mem.sliceAsBytes(escaped), hex[0..16] },
+    );
+}
+
+fn recoveredSizeIsValid(allocator: std.mem.Allocator, count: usize, sorted: bool) !bool {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var scope = storage_root.Scope.init(.init(std.testing.io, std.Io.Dir.cwd()));
+    var defs = std.testing.tmpDir(.{});
+    defer defs.cleanup();
+    var repo = std.testing.tmpDir(.{});
+    defer repo.cleanup();
+    const root = try repo.dir.realPathFileAlloc(std.testing.io, ".", arena);
+    try defs.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "def.json", .data = recovered_size_def },
+    );
+    var bundle = try CompiledBundle.init(std.testing.io, allocator, &defs.dir, "def.json");
+    defer bundle.deinit(allocator);
+    try archiveBundle(&scope, allocator, root, "def.json", &bundle);
+    const line = try recoveredSizeLine(arena, count, sorted);
+    const path = "example/w99.jsonl";
+    try writeSingleRecordStore(&scope, allocator, root, path, &bundle, "capture", line);
+    var params = try emptyParams(allocator);
+    defer params.deinit(allocator);
+    var state: ?protocol.ReplayState = null;
+    const want = oracleLineErr(allocator, &bundle, "capture", line, true, &state, &params);
+    const got = try validateSlotErr(&scope, allocator, root, &bundle, &params, null);
+    try std.testing.expectEqual(want, got);
+    return got == null;
+}
+
+test "recovered canonical inputs keep their own size at the input limit" {
+    const allocator = std.testing.allocator;
+    for ([_]bool{ true, false }) |sorted| {
+        var accepted: usize = 0;
+        var rejected: usize = 0;
+        for ([_]usize{ 78, 236 }) |first| for (first..first + 14) |count| {
+            if (try recoveredSizeIsValid(allocator, count, sorted)) {
+                accepted += 1;
+            } else {
+                rejected += 1;
+            }
+        };
+        try std.testing.expect(accepted != 0 and rejected != 0);
+        // Escaped, 91 characters exceed the limit; as canonical bytes they do not.
+        try std.testing.expectEqual(sorted, try recoveredSizeIsValid(allocator, 91, sorted));
+    }
 }

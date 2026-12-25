@@ -1,4 +1,5 @@
 const std = @import("std");
+const zstd_decoder = @import("zstd_decoder.zig");
 
 pub const SessionInput = struct {
     source: *std.Io.Reader,
@@ -17,9 +18,9 @@ pub const SessionInput = struct {
         if (!isCompressed(path)) return .{ .source = source };
         const compressed = try allocator.create(Compressed);
         errdefer allocator.destroy(compressed);
-        const window = try allocator.alloc(u8, window_bytes);
+        const window = try allocator.alloc(u8, zstd_decoder.window_buffer_bytes);
         errdefer allocator.free(window);
-        const buffer = try allocator.alloc(u8, input_buffer_bytes);
+        const buffer = try allocator.alloc(u8, zstd_decoder.input_buffer_bytes);
         errdefer allocator.free(buffer);
         compressed.* = .{
             .source = source,
@@ -38,10 +39,7 @@ pub const SessionInput = struct {
                 .end = 0,
             },
         };
-        compressed.decoder = .init(&compressed.input, window, .{
-            .verify_checksum = false,
-            .window_len = std.compress.zstd.default_window_len,
-        });
+        compressed.decoder.init(&compressed.input, window);
         return .{ .source = source, .compressed = compressed };
     }
 
@@ -85,7 +83,6 @@ pub const SessionInput = struct {
         else
             return err;
         return switch (cause) {
-            error.OutputBufferUndersize,
             error.WindowOversize,
             error.WindowSizeUnknown,
             => error.CompressedSessionWindowExceeded,
@@ -98,7 +95,7 @@ pub const SessionInput = struct {
 
     pub fn deinit(self: *SessionInput, allocator: std.mem.Allocator) void {
         if (self.compressed) |compressed| {
-            allocator.free(compressed.decoder.reader.buffer);
+            allocator.free(compressed.decoder.window);
             allocator.free(compressed.input.buffer);
             allocator.destroy(compressed);
         }
@@ -106,15 +103,12 @@ pub const SessionInput = struct {
     }
 };
 
-const window_bytes = std.compress.zstd.default_window_len + std.compress.zstd.block_size_max;
-const input_buffer_bytes = std.compress.zstd.block_size_max + 16;
-
 const Compressed = struct {
     source: *std.Io.Reader,
     encoded_limit: usize,
     encoded_bytes: usize = 0,
     input: std.Io.Reader,
-    decoder: std.compress.zstd.Decompress,
+    decoder: zstd_decoder.Decoder,
     interface: std.Io.Reader,
     hasher: std.hash.XxHash64 = .init(0),
     has_checksum: bool = false,
@@ -143,27 +137,16 @@ const Compressed = struct {
         limit: std.Io.Limit,
     ) std.Io.Reader.StreamError!usize {
         const self: *Compressed = @fieldParentPtr("interface", reader);
-        const decoded = &self.decoder.reader;
-        if (decoded.bufferedLen() == 0) try self.decodeBlock();
-        const bytes = limit.sliceConst(decoded.buffer[decoded.seek..decoded.end]);
-        const count = try writer.write(bytes);
-        decoded.seek += count;
+        if (self.decoder.buffered().len == 0) try self.decodeBlock();
+        const count = try writer.write(limit.sliceConst(self.decoder.buffered()));
+        self.decoder.seek += count;
         return count;
     }
 
     fn decodeBlock(self: *Compressed) std.Io.Reader.Error!void {
         if (self.decoder.state == .new_frame) try self.startFrame();
-        var unused: std.Io.Writer.Discarding = .init(&.{});
-        _ = self.decoder.reader.vtable.stream(
-            &self.decoder.reader,
-            &unused.writer,
-            .unlimited,
-        ) catch |err| switch (err) {
-            error.WriteFailed => unreachable,
-            else => |failure| return failure,
-        };
-        const decoded = &self.decoder.reader;
-        if (self.has_checksum) self.hasher.update(decoded.buffer[decoded.seek..decoded.end]);
+        try self.decoder.next();
+        if (self.has_checksum) self.hasher.update(self.decoder.buffered());
         if (self.decoder.state == .new_frame and self.has_checksum) {
             std.debug.assert(self.input.seek >= @sizeOf(u32));
             const checksum_bytes = self.input.buffer[self.input.seek - @sizeOf(u32) ..][0..4];
@@ -177,9 +160,7 @@ const Compressed = struct {
     }
 
     fn startFrame(self: *Compressed) std.Io.Reader.Error!void {
-        std.debug.assert(self.decoder.reader.bufferedLen() == 0);
-        self.decoder.reader.seek = 0;
-        self.decoder.reader.end = 0;
+        std.debug.assert(self.decoder.buffered().len == 0);
         const magic_bytes = self.input.peek(4) catch |err| {
             if (err == error.EndOfStream and self.input.bufferedLen() == 0 and self.saw_frame) {
                 return error.EndOfStream;

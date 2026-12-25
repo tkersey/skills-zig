@@ -1289,7 +1289,16 @@ pub fn readDiscoveryTrackedWithSummary(
             &result,
         );
     } else if (!first_line_is_user_input) {
-        try probeSiblingParents(io, dir, allocator, brain_base, conv_id, &budget, &result);
+        try probeSiblingParents(
+            io,
+            dir,
+            allocator,
+            brain_base,
+            conv_id,
+            cache,
+            &budget,
+            &result,
+        );
     }
     if (result.parent_id) |parent_id| {
         try resolveRootSession(
@@ -1300,6 +1309,7 @@ pub fn readDiscoveryTrackedWithSummary(
             conv_id,
             parent_id,
             admission,
+            cache,
             &budget,
             &result,
         );
@@ -1419,7 +1429,18 @@ fn findSiblingParentAlloc(
     allocator: std.mem.Allocator,
     brain_base: []const u8,
     child_id: []const u8,
+    cache: ?*SummaryDbCache,
 ) !SiblingMatch {
+    if (cache) |shared| if (try shared.siblingIndex(io, dir, allocator, brain_base)) |index| {
+        if (try index.candidatesAlloc(allocator, child_id)) |candidates| {
+            defer allocator.free(candidates);
+            if (candidates.len == 0) return .{ .kind = .absent };
+            const brain_dir = openBrainDir(io, dir, brain_base) catch |err|
+                return unopenedBrainMatch(err, child_id);
+            defer brain_dir.close(io);
+            return statSiblingCandidates(io, brain_dir, allocator, candidates, child_id);
+        }
+    };
     return findSiblingParentBoundedAlloc(
         io,
         dir,
@@ -1430,8 +1451,8 @@ fn findSiblingParentAlloc(
     );
 }
 
-const SiblingCandidate = struct {
-    name: []u8,
+pub const SiblingCandidate = struct {
+    name: []const u8,
     linked: bool,
 
     fn lessThan(_: void, a: SiblingCandidate, b: SiblingCandidate) bool {
@@ -1442,7 +1463,7 @@ const SiblingCandidate = struct {
 const uuid_text_len = 36;
 const sidecar_dir_segments = [_][]const u8{ ".system_generated", "subagents" };
 
-fn openSidecarDir(
+pub fn openSidecarDir(
     io: std.Io,
     brain_dir: std.Io.Dir,
     cand: SiblingCandidate,
@@ -1517,51 +1538,72 @@ fn findSiblingParentBoundedAlloc(
     child_id: []const u8,
     entries_max: usize,
 ) !SiblingMatch {
-    var brain_dir = (if (std.fs.path.isAbsolute(brain_base))
-        std.Io.Dir.openDirAbsolute(io, brain_base, .{ .iterate = true })
-    else
-        dir.openDir(io, brain_base, .{ .iterate = true })) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return .{ .kind = .absent },
-        error.Canceled => return err,
-        else => return unreadableSiblingMatch("\x00sibling-brain-open\x00", child_id),
-    };
+    const brain_dir = openBrainDir(io, dir, brain_base) catch |err|
+        return unopenedBrainMatch(err, child_id);
     defer brain_dir.close(io);
-    var candidates: std.ArrayList(SiblingCandidate) = .empty;
-    defer {
-        for (candidates.items) |item| allocator.free(item.name);
-        candidates.deinit(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const listing = try listSiblingCandidates(io, brain_dir, arena.allocator(), entries_max);
+    return switch (listing) {
+        .unreadable => |tag| unreadableSiblingMatch(tag, child_id),
+        .candidates => |found| statSiblingCandidates(io, brain_dir, allocator, found, child_id),
+    };
+}
+
+pub fn openBrainDir(io: std.Io, dir: std.Io.Dir, brain_base: []const u8) !std.Io.Dir {
+    if (std.fs.path.isAbsolute(brain_base)) {
+        return std.Io.Dir.openDirAbsolute(io, brain_base, .{ .iterate = true });
     }
+    return dir.openDir(io, brain_base, .{ .iterate = true });
+}
+
+fn unopenedBrainMatch(err: anyerror, child_id: []const u8) !SiblingMatch {
+    return switch (err) {
+        error.FileNotFound, error.NotDir => .{ .kind = .absent },
+        error.Canceled => error.Canceled,
+        else => unreadableSiblingMatch("\x00sibling-brain-open\x00", child_id),
+    };
+}
+
+pub const SiblingListing = union(enum) {
+    candidates: []const SiblingCandidate,
+    unreadable: []const u8,
+};
+
+/// Lists conversation directories by ascending name. The caller's arena owns the names.
+pub fn listSiblingCandidates(
+    io: std.Io,
+    brain_dir: std.Io.Dir,
+    arena: std.mem.Allocator,
+    entries_max: usize,
+) !SiblingListing {
     const overflow_tag = "\x00sibling-probe-cap\x00";
+    var candidates: std.ArrayList(SiblingCandidate) = .empty;
     var entries_seen: usize = 0;
     var iter = brain_dir.iterate();
     while (iter.next(io) catch |err| switch (err) {
         error.Canceled => return err,
-        else => return unreadableSiblingMatch("\x00sibling-brain-iter\x00", child_id),
+        else => return .{ .unreadable = "\x00sibling-brain-iter\x00" },
     }) |entry| {
         entries_seen += 1;
-        if (entries_seen > entries_max) {
-            return unreadableSiblingMatch(overflow_tag, child_id);
-        }
+        if (entries_seen > entries_max) return .{ .unreadable = overflow_tag };
         if (!claude_parser.isUuid(entry.name)) continue;
         const kind = if (entry.kind == .unknown)
             (statPathKindNoSymlink(io, brain_dir, entry.name) catch |err| switch (err) {
                 error.Canceled => return err,
-                else => return unreadableSiblingMatch("\x00sibling-entry-stat\x00", child_id),
+                else => return .{ .unreadable = "\x00sibling-entry-stat\x00" },
             }) orelse continue
         else
             entry.kind;
         if (kind != .directory and kind != .sym_link) continue;
-        if (candidates.items.len >= parent_probe_max) {
-            return unreadableSiblingMatch(overflow_tag, child_id);
-        }
-        try candidates.ensureUnusedCapacity(allocator, 1);
-        candidates.appendAssumeCapacity(.{
-            .name = try allocator.dupe(u8, entry.name),
+        if (candidates.items.len >= parent_probe_max) return .{ .unreadable = overflow_tag };
+        try candidates.append(arena, .{
+            .name = try arena.dupe(u8, entry.name),
             .linked = kind == .sym_link,
         });
     }
     std.mem.sort(SiblingCandidate, candidates.items, {}, SiblingCandidate.lessThan);
-    return statSiblingCandidates(io, brain_dir, allocator, candidates.items, child_id);
+    return .{ .candidates = candidates.items };
 }
 
 const SiblingScan = struct {
@@ -1738,10 +1780,11 @@ fn probeSiblingParents(
     allocator: std.mem.Allocator,
     brain_base: []const u8,
     child_id: []const u8,
+    cache: ?*SummaryDbCache,
     budget: *ByteBudget,
     result: *Discovery,
 ) !void {
-    var match = try findSiblingParentAlloc(io, dir, allocator, brain_base, child_id);
+    var match = try findSiblingParentAlloc(io, dir, allocator, brain_base, child_id, cache);
     defer match.deinit(allocator);
     switch (match.kind) {
         .absent => {},
@@ -1896,6 +1939,15 @@ fn finishUnresolvedRoot(
     try copyAncestors(allocator, &result.ancestor_ids, ancestors);
 }
 
+fn appendCopy(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList([]u8),
+    text: []const u8,
+) !void {
+    try list.ensureUnusedCapacity(allocator, 1);
+    list.appendAssumeCapacity(try allocator.dupe(u8, text));
+}
+
 fn resolveRootSession(
     io: std.Io,
     dir: std.Io.Dir,
@@ -1904,6 +1956,7 @@ fn resolveRootSession(
     child_id: []const u8,
     parent_id: []const u8,
     admission: ?*const core.Admission,
+    cache: ?*SummaryDbCache,
     budget: *ByteBudget,
     result: *Discovery,
 ) !void {
@@ -1912,8 +1965,7 @@ fn resolveRootSession(
         for (visited.items) |item| allocator.free(item);
         visited.deinit(allocator);
     }
-    try visited.ensureUnusedCapacity(allocator, 1);
-    visited.appendAssumeCapacity(try allocator.dupe(u8, child_id));
+    try appendCopy(allocator, &visited, child_id);
     var current = try allocator.dupe(u8, parent_id);
     defer allocator.free(current);
     var hashers = AncestryHashers{};
@@ -1922,8 +1974,7 @@ fn resolveRootSession(
             hashers.noteTag("\x00hop-cycle\x00", current);
             return finishUnresolvedRoot(allocator, &hashers, visited.items[1..], false, result);
         }
-        try visited.ensureUnusedCapacity(allocator, 1);
-        visited.appendAssumeCapacity(try allocator.dupe(u8, current));
+        try appendCopy(allocator, &visited, current);
         const variants = try admittedVariants(io, dir, allocator, layout, current, admission);
         result.queried_variants[depth] = variants;
         var next_step = try resolveNextAncestorHop(
@@ -1933,6 +1984,7 @@ fn resolveRootSession(
             layout.brain_base.?,
             current,
             variants,
+            cache,
             budget,
             &hashers,
             result,
@@ -1957,8 +2009,7 @@ fn resolveRootSession(
     } else {
         hashers.noteTag("\x00hop-depth-limit\x00", current);
         if (!containsSlice(visited.items, current)) {
-            try visited.ensureUnusedCapacity(allocator, 1);
-            visited.appendAssumeCapacity(try allocator.dupe(u8, current));
+            try appendCopy(allocator, &visited, current);
         }
         return finishUnresolvedRoot(allocator, &hashers, visited.items[1..], false, result);
     }
@@ -1986,10 +2037,11 @@ fn resolveSiblingHop(
     brain_base: []const u8,
     current: []const u8,
     transcript_absent: bool,
+    cache: ?*SummaryDbCache,
     hashers: *AncestryHashers,
     next_parent: *?[]u8,
 ) !?HopResolution {
-    var sib = try findSiblingParentAlloc(io, dir, allocator, brain_base, current);
+    var sib = try findSiblingParentAlloc(io, dir, allocator, brain_base, current, cache);
     defer sib.deinit(allocator);
     switch (sib.kind) {
         .absent => {
@@ -2032,6 +2084,7 @@ fn resolveNextAncestorHop(
     brain_base: []const u8,
     current: []const u8,
     variants: VariantSet,
+    cache: ?*SummaryDbCache,
     budget: *ByteBudget,
     hashers: *AncestryHashers,
     result: *Discovery,
@@ -2059,6 +2112,7 @@ fn resolveNextAncestorHop(
                 brain_base,
                 current,
                 transcript_absent,
+                cache,
                 hashers,
                 &next_parent,
             )) |done| return done;
@@ -2126,6 +2180,7 @@ pub fn resolveVerifiedParentStepAlloc(
         brain_base,
         conv_id,
         .full,
+        null,
         &budget,
         &hashers,
         &scratch,
@@ -4938,8 +4993,21 @@ fn expectSiblingProbeParity(
     std.mem.sort(SiblingCandidate, pinned.items, {}, SiblingCandidate.lessThan);
     var expected = try statSiblingCandidates(io, brain_dir, allocator, pinned.items, child_id);
     defer expected.deinit(allocator);
-    var actual = try findSiblingParentAlloc(io, dir, allocator, "brain", child_id);
-    defer actual.deinit(allocator);
+    var live = try findSiblingParentAlloc(io, dir, allocator, "brain", child_id, null);
+    defer live.deinit(allocator);
+    try expectSameSiblingMatch(expected, live);
+    var cache = SummaryDbCache{ .allocator = allocator };
+    defer cache.deinit(allocator);
+    for (0..3) |query| {
+        var cached = try findSiblingParentAlloc(io, dir, allocator, "brain", child_id, &cache);
+        defer cached.deinit(allocator);
+        try expectSameSiblingMatch(expected, cached);
+        const index = try cache.siblingIndex(io, dir, allocator, "brain");
+        try std.testing.expect(query == 0 or index != null);
+    }
+}
+
+fn expectSameSiblingMatch(expected: SiblingMatch, actual: SiblingMatch) !void {
     try std.testing.expectEqual(expected.kind, actual.kind);
     try std.testing.expectEqual(expected.worker_evidence, actual.worker_evidence);
     try std.testing.expectEqual(expected.saw_unreadable, actual.saw_unreadable);

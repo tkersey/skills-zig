@@ -1300,6 +1300,7 @@ const GraphObservationContext = struct {
 const MaterializedGraphScans = struct {
     rows: []GraphScanRows,
     relations: std.ArrayList(seq.physical.Relation) = .empty,
+    fields: std.ArrayList(seq.trace_adapter.ScanFields) = .empty,
 
     fn init(
         graph: *const GraphObservationContext,
@@ -1324,6 +1325,10 @@ const MaterializedGraphScans = struct {
                 .relation = scan.relation,
                 .field_indices = scan.field_indices,
             };
+            try result.fields.append(graph.allocator, .{
+                .relation = scan.relation,
+                .fields = scan.field_indices,
+            });
             const existing = std.mem.indexOfScalar(
                 seq.physical.Relation,
                 result.relations.items,
@@ -1340,6 +1345,7 @@ const MaterializedGraphScans = struct {
         for (self.rows) |*rows| rows.values.deinit(graph.table_allocator);
         graph.allocator.free(self.rows);
         self.relations.deinit(graph.allocator);
+        self.fields.deinit(graph.allocator);
         self.* = undefined;
     }
 
@@ -1763,6 +1769,7 @@ const MaterializedGraphStep = struct {
         const graph = self.graph;
         const selectors = graph.args.selectors;
         var options = graph.traceOptions(limit);
+        options.scan_fields = self.rows.fields.items;
         if (selectors.repo != null) options.repo_probe_max_input_bytes = self.inputBound();
         return seq.trace_adapter.parseRelationsFileSelected(
             graph.io,

@@ -25,3 +25,8 @@ checksum and requires failure. The smaller
 `apps/seq/testdata/rollout.jsonl.zst` fixture decodes exactly to
 `apps/seq/src/v1/fixtures/rollout.jsonl` and exercises mixed plain/compressed
 archive discovery and aggregate decoded-byte limits.
+
+`compressed_mixed_text.jsonl.zst` holds two checksummed Zstd frames of the same
+900 synthetic records, compressed at levels 3 and 19. The words, escapes and
+random punctuation are generated. Decoder tests compare it, and damaged copies
+of it, with the standard library's decoder.

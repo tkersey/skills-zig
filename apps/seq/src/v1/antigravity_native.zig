@@ -1015,8 +1015,40 @@ fn isSessionSourcePath(path: []const u8) bool {
     return std.mem.endsWith(u8, path, ".jsonl") or std.mem.endsWith(u8, path, ".jsonl.zst");
 }
 
-fn lessThanPath(_: void, left: []u8, right: []u8) bool {
-    return std.mem.order(u8, left, right) == .lt;
+/// Byte order, skipping the long prefix that paths under one root share.
+pub fn lessThanPath(_: void, left: []const u8, right: []const u8) bool {
+    const Block = @Vector(16, u8);
+    const shared = @min(left.len, right.len);
+    var index: usize = 0;
+    while (index + 16 <= shared) : (index += 16) {
+        const left_block: Block = left[index..][0..16].*;
+        const right_block: Block = right[index..][0..16].*;
+        if (@reduce(.Or, left_block != right_block)) break;
+    }
+    return std.mem.order(u8, left[index..], right[index..]) == .lt;
+}
+
+test "path order matches byte order across block boundaries" {
+    var left: [70]u8 = @splat('a');
+    for (0..left.len + 1) |left_len| {
+        for (0..left.len + 1) |right_len| {
+            const right: [70]u8 = @splat('a');
+            const want = std.mem.order(u8, left[0..left_len], right[0..right_len]) == .lt;
+            try std.testing.expectEqual(
+                want,
+                lessThanPath({}, left[0..left_len], right[0..right_len]),
+            );
+        }
+    }
+    const right: [70]u8 = @splat('a');
+    for (0..left.len) |index| {
+        for ([_]u8{ 0, 'b', 0xff }) |byte| {
+            left[index] = byte;
+            defer left[index] = 'a';
+            try std.testing.expectEqual(byte < 'a', lessThanPath({}, &left, &right));
+            try std.testing.expectEqual(byte > 'a', lessThanPath({}, &right, &left));
+        }
+    }
 }
 
 pub fn collectPrunedJsonlPaths(
@@ -1044,7 +1076,7 @@ pub fn collectPrunedJsonlPaths(
         &visited,
         &paths,
     );
-    std.mem.sort([]u8, paths.items, {}, lessThanPath);
+    std.mem.sortUnstable([]u8, paths.items, {}, lessThanPath);
     if (prune_mode != .none) try dedupTranscriptVariants(allocator, &paths);
     return paths;
 }

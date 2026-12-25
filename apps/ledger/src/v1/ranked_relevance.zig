@@ -1465,6 +1465,17 @@ fn readSignedNumber(
     return number;
 }
 
+const token_block_bytes = 64;
+
+fn tokenByteMask(block: *const [token_block_bytes]u8) u64 {
+    const Bytes = @Vector(token_block_bytes, u8);
+    const bytes: Bytes = block.*;
+    const lowered = bytes | @as(Bytes, @splat(0x20));
+    const letters = (lowered -% @as(Bytes, @splat('a'))) < @as(Bytes, @splat(26));
+    const digits = (bytes -% @as(Bytes, @splat('0'))) < @as(Bytes, @splat(10));
+    return @bitCast(letters | digits);
+}
+
 fn tokenizeSet(
     allocator: std.mem.Allocator,
     tokenizer: Tokenizer,
@@ -1472,59 +1483,73 @@ fn tokenizeSet(
 ) !std.StringHashMap(void) {
     var output = std.StringHashMap(void).init(allocator);
     errdefer deinitOwnedStringSet(allocator, &output);
-    var token_buf: [max_token_bytes]u8 = undefined;
-    var token_len: usize = 0;
-    var overflowed = false;
-    for (text) |raw| {
-        const char = asciiLower(raw);
-        if (std.ascii.isLower(char) or std.ascii.isDigit(char)) {
-            if (token_len < max_token_bytes) {
-                token_buf[token_len] = char;
-                token_len += 1;
+    var token_start: ?usize = null;
+    var previous_bit: u64 = 0;
+    var base: usize = 0;
+    while (base < text.len) : (base += token_block_bytes) {
+        var block: [token_block_bytes]u8 = @splat(0);
+        const available = @min(token_block_bytes, text.len - base);
+        @memcpy(block[0..available], text[base..][0..available]);
+        const mask = tokenByteMask(&block);
+        var edges = mask ^ ((mask << 1) | previous_bit);
+        previous_bit = mask >> 63;
+        while (edges != 0) : (edges &= edges - 1) {
+            const position = base + @ctz(edges);
+            if (token_start) |start| {
+                try flushToken(allocator, tokenizer, &output, text[start..position]);
+                token_start = null;
             } else {
-                overflowed = true;
+                token_start = position;
             }
-            continue;
-        }
-        if (overflowed) {
-            token_len = 0;
-            overflowed = false;
-        } else if (token_len != 0) {
-            try flushToken(allocator, tokenizer, &output, token_buf[0..token_len]);
-            token_len = 0;
         }
     }
-    if (!overflowed and token_len != 0) {
-        try flushToken(allocator, tokenizer, &output, token_buf[0..token_len]);
+    if (token_start) |start| {
+        try flushToken(allocator, tokenizer, &output, text[start..]);
     }
     return output;
 }
+
+const HashedToken = struct {
+    value: u64,
+
+    pub fn hash(self: HashedToken, _: []const u8) u64 {
+        return self.value;
+    }
+
+    pub fn eql(_: HashedToken, left: []const u8, right: []const u8) bool {
+        return std.mem.eql(u8, left, right);
+    }
+};
 
 fn flushToken(
     allocator: std.mem.Allocator,
     tokenizer: Tokenizer,
     output: *std.StringHashMap(void),
-    token: []const u8,
+    raw_token: []const u8,
 ) !void {
+    std.debug.assert(raw_token.len != 0);
+    if (raw_token.len > max_token_bytes) return;
+    var token_buf: [max_token_bytes]u8 = undefined;
+    const token = token_buf[0..raw_token.len];
+    for (token, raw_token) |*slot, raw| slot.* = raw | 0x20;
     var length = token.len;
     for (tokenizer.suffixes) |suffix| {
         if (length >= suffix.minimum_length and
-            std.mem.endsWith(u8, token[0..length], suffix.value))
+            token[length - 1] == suffix.value[suffix.value.len - 1] and
+            std.mem.endsWith(u8, token, suffix.value))
         {
             length -= suffix.value.len;
             break;
         }
     }
     const stemmed = token[0..length];
-    if (stemmed.len < tokenizer.minimum_length or
-        tokenizer.stopword_set.contains(stemmed) or
-        output.contains(stemmed))
-    {
-        return;
-    }
-    const owned = try allocator.dupe(u8, stemmed);
-    errdefer allocator.free(owned);
-    try output.put(owned, {});
+    if (stemmed.len < tokenizer.minimum_length) return;
+    const hashed: HashedToken = .{ .value = std.hash_map.hashString(stemmed) };
+    if (tokenizer.stopword_set.containsAdapted(stemmed, hashed)) return;
+    const slot = try output.getOrPutAdapted(stemmed, hashed);
+    if (slot.found_existing) return;
+    errdefer output.removeByPtr(slot.key_ptr);
+    slot.key_ptr.* = try allocator.dupe(u8, stemmed);
 }
 
 const ArrayFrame = struct {
@@ -1929,6 +1954,78 @@ test "ranked tokenizer preserves exact query terms" {
     try std.testing.expect(tokens.contains("cache"));
     try std.testing.expect(tokens.contains("ledger"));
     try std.testing.expect(!tokens.contains("ci"));
+}
+
+fn expectTokensMatchByteScan(tokenizer: Tokenizer, text: []const u8) !void {
+    const allocator = std.testing.allocator;
+    var expected: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var keys = expected.keyIterator();
+        while (keys.next()) |key| allocator.free(key.*);
+        expected.deinit(allocator);
+    }
+    var start: usize = 0;
+    for (0..text.len + 1) |index| {
+        if (index < text.len and std.ascii.isAlphanumeric(text[index])) continue;
+        defer start = index + 1;
+        if (start == index or index - start > max_token_bytes) continue;
+        const token = try std.ascii.allocLowerString(allocator, text[start..index]);
+        defer allocator.free(token);
+        var stemmed: []const u8 = token;
+        for (tokenizer.suffixes) |suffix| {
+            if (token.len < suffix.minimum_length) continue;
+            if (!std.mem.endsWith(u8, token, suffix.value)) continue;
+            stemmed = token[0 .. token.len - suffix.value.len];
+            break;
+        }
+        if (stemmed.len < tokenizer.minimum_length) continue;
+        if (stringListContains(tokenizer.stopwords, stemmed)) continue;
+        if (expected.contains(stemmed)) continue;
+        const owned = try allocator.dupe(u8, stemmed);
+        errdefer allocator.free(owned);
+        try expected.put(allocator, owned, {});
+    }
+    var actual = try tokenizeSet(allocator, tokenizer, text);
+    defer deinitOwnedStringSet(allocator, &actual);
+    try std.testing.expectEqual(expected.count(), actual.count());
+    var keys = expected.keyIterator();
+    while (keys.next()) |key| try std.testing.expect(actual.contains(key.*));
+}
+
+test "ranked tokenizer matches a byte scan at every block boundary" {
+    var stopwords: [2][]u8 = .{ @constCast("the"), @constCast("cach") };
+    var suffixes: [2]Suffix = .{
+        .{ .value = @constCast("es"), .minimum_length = 5 },
+        .{ .value = @constCast("s"), .minimum_length = 4 },
+    };
+    var tokenizer: Tokenizer = .{
+        .minimum_length = 3,
+        .stopwords = &stopwords,
+        .suffixes = &suffixes,
+    };
+    tokenizer.stopword_set = try buildStopwordSet(std.testing.allocator, &stopwords);
+    defer tokenizer.stopword_set.deinit(std.testing.allocator);
+
+    var run: [200]u8 = undefined;
+    for (0..run.len) |start| {
+        for ([_]usize{ 1, 3, 63, 64, 65, 127, 128, 129 }) |length| {
+            @memset(&run, ' ');
+            @memset(run[start..@min(run.len, start + length)], 'Q');
+            try expectTokensMatchByteScan(tokenizer, &run);
+        }
+    }
+    var prng = std.Random.DefaultPrng.init(0x7061);
+    const random = prng.random();
+    const alphabet = "aAzZ09sSeE the caches @[`{/:\x00\x7f\x80\xc1\xe1\xff";
+    for (0..2_000) |_| {
+        const text = run[0..random.uintAtMost(usize, run.len)];
+        for (text) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+        try expectTokensMatchByteScan(tokenizer, text);
+    }
+    for (0..256) |byte| {
+        @memset(&run, @intCast(byte));
+        try expectTokensMatchByteScan(tokenizer, run[0..100]);
+    }
 }
 
 const ranked_parameter_json =

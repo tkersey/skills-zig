@@ -9,6 +9,7 @@ const parallel = @import("parallel.zig");
 const physical = @import("physical.zig");
 const seq_time = @import("seq_time");
 const session_index = @import("session_index.zig");
+const window_starts = @import("window_starts.zig");
 const structured = @import("structured.zig");
 const trace_adapter = @import("trace_adapter.zig");
 
@@ -267,7 +268,7 @@ pub const Options = struct {
     diagnostic: ?*SourceDiagnostic = null,
     antigravity_summary_cache: ?*trace_core.antigravity_discovery.SummaryDbCache = null,
     repo_matcher: ?*const trace_core.git_repo.RepoMatcher = null,
-    session_index: ?*const SessionIndexContext = null,
+    session_index: ?*SessionIndexContext = null,
     seq_version: []const u8 = std.mem.trim(u8, @embedFile("VERSION"), " \t\r\n"),
 
     pub fn excludesPath(self: Options, io: std.Io, dir: std.Io.Dir, path: []const u8) !bool {
@@ -844,6 +845,7 @@ fn runRelation(
         &admitted,
     );
     defer freePaths(allocator, &paths);
+    if (idx_ctx) |*ctx| ctx.setAdmission(&admitted);
 
     try writer.writeByte('[');
     var first = true;
@@ -871,6 +873,9 @@ fn runRelation(
     try writer.writeAll("]\n");
     if (idx_ctx) |*ctx| try ctx.saveDirtyBuckets(io, dir, allocator);
 }
+
+/// Readability checks contend inside the kernel, so more workers cost more than they save.
+const path_check_workers_max: usize = 4;
 
 const RelationStep = struct {
     pub const window_max = parallel.TranscriptWindow.max;
@@ -902,6 +907,15 @@ const RelationStep = struct {
         const paths = self.paths[first..][0..offered];
         const budget = self.trace_options.max_input_bytes;
         return parallel.TranscriptWindow.plan(self.io, self.dir, paths, budget, allowance);
+    }
+
+    pub fn workersMax(self: *const RelationStep, first: usize, count: usize) usize {
+        const ctx: *const SessionIndexContext = self.idx_ctx orelse return parallel.workers_max;
+        for (self.paths[first..][0..count]) |path| {
+            const bucket = ctx.bucketForPathConst(path) orelse return parallel.workers_max;
+            if (!bucket.index.entries.contains(path)) return parallel.workers_max;
+        }
+        return path_check_workers_max;
     }
 
     pub fn speculate(
@@ -1336,6 +1350,7 @@ fn runFindSession(
     defer admitted.deinit(allocator);
     var paths = try resolveAdmittedTargets(allocator, io, dir, target_options, false, &admitted);
     defer freePaths(allocator, &paths);
+    idx_ctx.setAdmission(&admitted);
 
     try writer.writeByte('[');
     var first = true;
@@ -2715,6 +2730,7 @@ fn executeIndexAction(
     defer admitted.deinit(allocator);
     var paths = try resolveAdmittedTargets(allocator, io, dir, target_options, false, &admitted);
     defer freePaths(allocator, &paths);
+    idx_ctx.setAdmission(&admitted);
     var out = IndexStats{ .root = root_buf.root, .archive_root = root_buf.archive_root };
     const summary_opts = traceOptions(.sessions, &admitted, target_options);
     var step = IndexStep{
@@ -3047,7 +3063,7 @@ fn collectAntigravityDefaultPaths(
             &paths,
         );
     }
-    std.mem.sort([]u8, paths.items, {}, lessThanPath);
+    std.mem.sortUnstable([]u8, paths.items, {}, lessThanPath);
     try antigravity_native.dedupTranscriptVariants(allocator, &paths);
     return paths;
 }
@@ -3419,7 +3435,7 @@ fn appendArchivedPaths(
     }
     try paths.appendSlice(allocator, archived.items);
     archived.items.len = 0;
-    std.mem.sort([]u8, paths.items, {}, lessThanPath);
+    std.mem.sortUnstable([]u8, paths.items, {}, lessThanPath);
 }
 
 const DiscoveryCounts = struct {
@@ -3455,7 +3471,8 @@ fn initWorkerDiscoveryReads(src: *const DiscoveryReads) DiscoveryReads {
 
 const PathWindowStep = struct {
     pub const window_max: usize = 512;
-    pub const Result = struct { keep: bool, counts: DiscoveryCounts = .{} };
+    pub const Result = struct { verdict: Verdict, counts: DiscoveryCounts = .{} };
+    const Verdict = struct { keep: bool, probed: ?window_starts.Start = null };
     const Rule = union(enum) { canonical: struct { archive: ?[]const u8 }, antigravity };
 
     allocator: std.mem.Allocator,
@@ -3465,7 +3482,11 @@ const PathWindowStep = struct {
     options: Options,
     facts: RootFacts,
     rule: Rule,
-    keep: []bool,
+    verdicts: []Verdict,
+
+    pub fn workersMax(_: *const PathWindowStep, _: usize, _: usize) usize {
+        return path_check_workers_max;
+    }
 
     pub fn window(_: *PathWindowStep, _: usize, offered: usize, _: usize) !parallel.Window {
         return .{ .items = offered };
@@ -3478,25 +3499,36 @@ const PathWindowStep = struct {
         _: usize,
     ) !Result {
         const shared = self.options.discovery_reads orelse
-            return .{ .keep = try self.passes(allocator, index, self.options) };
+            return .{ .verdict = try self.judge(allocator, index, self.options) };
         var reads = initWorkerDiscoveryReads(shared);
         var options = self.options;
         options.discovery_reads = &reads;
-        const keep = try self.passes(allocator, index, options);
-        return .{ .keep = keep, .counts = try DiscoveryCounts.of(&reads) };
+        const verdict = try self.judge(allocator, index, options);
+        return .{ .verdict = verdict, .counts = try DiscoveryCounts.of(&reads) };
     }
 
     pub fn discard(_: std.mem.Allocator, _: *Result) void {}
 
     pub fn adopt(self: *PathWindowStep, index: usize, result: *Result) !parallel.Adoption {
         if (self.options.discovery_reads) |reads| try result.counts.mergeInto(reads);
-        self.keep[index] = result.keep;
+        self.verdicts[index] = result.verdict;
         return .next;
     }
 
     pub fn direct(self: *PathWindowStep, index: usize) !parallel.Feed {
-        self.keep[index] = try self.passes(self.allocator, index, self.options);
+        self.verdicts[index] = try self.judge(self.allocator, index, self.options);
         return .next;
+    }
+
+    fn judge(
+        self: *const PathWindowStep,
+        allocator: std.mem.Allocator,
+        index: usize,
+        options: Options,
+    ) !Verdict {
+        var probed: ?window_starts.Start = null;
+        const keep = try self.passes(allocator, index, options, &probed);
+        return .{ .keep = keep, .probed = probed };
     }
 
     fn passes(
@@ -3504,6 +3536,7 @@ const PathWindowStep = struct {
         allocator: std.mem.Allocator,
         index: usize,
         options: Options,
+        probed: *?window_starts.Start,
     ) !bool {
         const path = self.paths[index];
         const canonical = switch (self.rule) {
@@ -3515,6 +3548,7 @@ const PathWindowStep = struct {
                 path,
                 options,
                 self.facts,
+                probed,
             ),
         };
         const modified_ms: ?i64 = if (self.facts.live_codex_root and options.since_ms != null)
@@ -3523,8 +3557,9 @@ const PathWindowStep = struct {
             null;
         const archived = canonical.archive != null and
             std.mem.eql(u8, std.fs.path.dirname(path) orelse "", canonical.archive.?);
-        return canonicalRolloutPathPassesWindow(path, options, modified_ms, archived) and
-            try claudePathPassesWindow(allocator, self.io, self.dir, path, options, self.facts);
+        if (!canonicalRolloutPathPassesWindow(path, options, modified_ms, archived)) return false;
+        const facts = self.facts;
+        return claudePathPassesWindow(allocator, self.io, self.dir, path, options, facts, probed);
     }
 };
 
@@ -3537,8 +3572,8 @@ fn retainPathWindow(
     facts: RootFacts,
     rule: PathWindowStep.Rule,
 ) !void {
-    const keep = try allocator.alloc(bool, paths.items.len);
-    defer allocator.free(keep);
+    const verdicts = try allocator.alloc(PathWindowStep.Verdict, paths.items.len);
+    defer allocator.free(verdicts);
     var step = PathWindowStep{
         .allocator = allocator,
         .io = io,
@@ -3547,12 +3582,15 @@ fn retainPathWindow(
         .options = options,
         .facts = facts,
         .rule = rule,
-        .keep = keep,
+        .verdicts = verdicts,
     };
-    try parallel.ordered(io, allocator, keep.len, .exhaustive, &step);
+    try parallel.ordered(io, allocator, verdicts.len, .exhaustive, &step);
+    if (options.session_index) |index| for (paths.items, verdicts) |path, verdict| {
+        if (verdict.probed) |start| try index.window_starts.put(allocator, path, start);
+    };
     var write_index: usize = 0;
-    for (paths.items, keep) |path, kept| {
-        if (kept) {
+    for (paths.items, verdicts) |path, verdict| {
+        if (verdict.keep) {
             paths.items[write_index] = path;
             write_index += 1;
         } else {
@@ -3606,13 +3644,29 @@ fn cachedWindowStart(
     options: Options,
     stat: ?std.Io.File.Stat,
     source: trace_core.TraceSource,
-) !?[]const u8 {
+) !?i64 {
     const index = options.session_index orelse return null;
     const current = stat orelse return null;
-    const fresh = try index.freshEntry(io, dir, allocator, path, current, options);
-    const entry = fresh orelse return null;
-    if (entry.source != source) return null;
-    return entry.start_time;
+    if (try index.freshEntry(io, dir, allocator, path, current, options)) |entry| {
+        if (entry.source == source) if (entry.start_time) |start| {
+            if (seq_time.parseIsoTimestampMillis(start)) |start_ms| return start_ms;
+        };
+    }
+    return index.window_starts.get(io, dir, path, current);
+}
+
+fn probedWindowStart(
+    identity: *const trace_adapter.SessionIdentity,
+    probed: *?window_starts.Start,
+) ?i64 {
+    const start_ms = seq_time.parseIsoTimestampMillis(identity.start_time orelse return null) orelse
+        return null;
+    probed.* = .{
+        .file_size = identity.file_size,
+        .mtime_ns = identity.source_mtime_ns,
+        .start_ms = start_ms,
+    };
+    return start_ms;
 }
 
 fn claudePathPassesWindow(
@@ -3622,6 +3676,7 @@ fn claudePathPassesWindow(
     path: []const u8,
     options: Options,
     facts: RootFacts,
+    probed: *?window_starts.Start,
 ) !bool {
     if (!facts.claude_candidates or !isClaudeLayoutPath(path)) return true;
     if (isCanonicalRolloutBasename(std.fs.path.basename(path))) return true;
@@ -3644,11 +3699,13 @@ fn claudePathPassesWindow(
     else
         null;
     defer if (identity) |*value| value.deinit(allocator);
-    const start = cached orelse (identity orelse return true).start_time orelse return true;
+    const start_ms = cached orelse start: {
+        const found = &(identity orelse return true);
+        if (found.start_time == null) return true;
+        break :start probedWindowStart(found, probed) orelse return !since_rejects;
+    };
     if (since_rejects) return false;
-    const limit = upper orelse return true;
-    const start_ms = seq_time.parseIsoTimestampMillis(start) orelse return true;
-    return start_ms <= limit;
+    return start_ms <= (upper orelse return true);
 }
 
 fn antigravityPathPassesWindow(
@@ -3658,6 +3715,7 @@ fn antigravityPathPassesWindow(
     path: []const u8,
     options: Options,
     facts: RootFacts,
+    probed: *?window_starts.Start,
 ) !bool {
     if (!facts.antigravity_candidates or options.row_time_filter) return true;
     if (!trace_core.antigravity_parser.PathIdentity.read(path).canonical_layout) return true;
@@ -3685,8 +3743,10 @@ fn antigravityPathPassesWindow(
     else
         null;
     defer if (identity) |*value| value.deinit(allocator);
-    const start = cached orelse (identity orelse return true).start_time orelse return true;
-    const start_ms = seq_time.parseIsoTimestampMillis(start) orelse return true;
+    const start_ms = cached orelse start: {
+        const found = &(identity orelse return true);
+        break :start probedWindowStart(found, probed) orelse return true;
+    };
     if (since_rejects and start_ms < options.since_ms.?) return false;
     const limit = upper orelse return true;
     return start_ms <= limit;
@@ -4197,9 +4257,7 @@ fn collectTargetJsonlPaths(
     );
 }
 
-fn lessThanPath(_: void, left: []u8, right: []u8) bool {
-    return std.mem.order(u8, left, right) == .lt;
-}
+const lessThanPath = antigravity_native.lessThanPath;
 
 pub fn freePaths(
     allocator: std.mem.Allocator,
@@ -5740,14 +5798,14 @@ pub fn claudeFamilyPathsAlloc(
     try appendClaudeWorkers(allocator, io, dir, workers, null, &paths, discovery);
     try appendClaudeWorkflowWorkers(allocator, io, dir, workers, &paths, discovery);
     try appendClaudeWorkers(allocator, io, dir, layout.base, root, &paths, discovery);
-    std.mem.sort([]u8, paths.items, {}, lessThanPath);
+    std.mem.sortUnstable([]u8, paths.items, {}, lessThanPath);
     for (paths.items) |path| {
         if (std.mem.eql(u8, path, selected)) return paths;
     }
     const owned = try allocator.dupe(u8, selected);
     errdefer allocator.free(owned);
     try paths.append(allocator, owned);
-    std.mem.sort([]u8, paths.items, {}, lessThanPath);
+    std.mem.sortUnstable([]u8, paths.items, {}, lessThanPath);
     return paths;
 }
 
@@ -5928,7 +5986,7 @@ fn resolveMultiSourceTargets(
     }
     for (&corpora) |*corpus| corpus.items.len = 0;
     errdefer for (combined.items) |path| allocator.free(path);
-    std.mem.sort([]u8, combined.items, {}, lessThanPath);
+    std.mem.sortUnstable([]u8, combined.items, {}, lessThanPath);
     dedupSortedPaths(allocator, &combined);
     if (require_single or options.session_id != null) {
         if (combined.items.len == 0 and excluded and !require_single) return combined;
@@ -6053,9 +6111,13 @@ fn pathHasPrefix(path: []const u8, prefix: []const u8) bool {
     return path.len == trimmed.len or std.fs.path.isSep(path[trimmed.len]);
 }
 
+const WindowStarts = window_starts.WindowStarts;
+
 const SessionIndexContext = struct {
     cache_dir: ?[]u8 = null,
     buckets: std.ArrayList(IndexBucket) = .empty,
+    window_starts: WindowStarts = .{},
+    seq_version: []const u8 = "",
     save_attempted: bool = false,
     require_full_warnings_clean: bool = false,
 
@@ -6072,8 +6134,13 @@ const SessionIndexContext = struct {
             allocator,
             options.environment,
         )) orelse return .{};
-        var out = SessionIndexContext{ .cache_dir = cache_dir };
+        var out = SessionIndexContext{
+            .cache_dir = cache_dir,
+            .seq_version = options.seq_version,
+        };
         errdefer out.deinit(allocator);
+        out.window_starts =
+            try WindowStarts.load(io, dir, allocator, cache_dir, options.seq_version);
         if (options.sources.isMulti() and options.root == null) {
             try out.openMultiBuckets(io, dir, allocator, options, agy_roots);
             return out;
@@ -6122,6 +6189,10 @@ const SessionIndexContext = struct {
         }
     }
 
+    fn setAdmission(self: *SessionIndexContext, admission: *const trace_core.Admission) void {
+        for (self.buckets.items) |*bucket| bucket.index.admission = admission;
+    }
+
     fn bucketIndexForPath(self: *const SessionIndexContext, path: []const u8) ?usize {
         const buckets = self.buckets.items;
         if (buckets.len == 0) return null;
@@ -6152,6 +6223,7 @@ const SessionIndexContext = struct {
         if (self.cache_dir) |d| allocator.free(d);
         for (self.buckets.items) |*b| b.deinit(allocator);
         self.buckets.deinit(allocator);
+        self.window_starts.deinit(allocator);
         self.* = undefined;
     }
 
@@ -6163,6 +6235,11 @@ const SessionIndexContext = struct {
     ) !void {
         const cache_dir = self.cache_dir orelse return;
         self.save_attempted = true;
+        const starts = &self.window_starts;
+        const version = self.seq_version;
+        if (starts.isDirty()) starts.save(io, dir, allocator, cache_dir, version) catch |err| {
+            if (!isExpectedCachePersistenceFailure(err)) return err;
+        };
         for (self.buckets.items) |*b| {
             if (!b.index.dirty) continue;
             b.index.save(io, dir, allocator, cache_dir, b.cache_key) catch |err| {
@@ -6702,14 +6779,32 @@ test "Claude window pruning rechecks eligibility before using a cached start tim
         .until_ms = seq_time.parseIsoTimestampMillis("2027-01-01T00:00:00Z"),
         .session_index = &ctx,
     };
-    const facts = buildRootFacts(.claude_code, opts, false);
-    try std.testing.expect(!try claudePathPassesWindow(allocator, io, tmp.dir, path, opts, facts));
+    const fixture = struct {
+        io: std.Io,
+        dir: std.Io.Dir,
+        options: Options,
+
+        fn passes(self: @This()) !bool {
+            var probed: ?window_starts.Start = null;
+            const facts = buildRootFacts(.claude_code, self.options, false);
+            return claudePathPassesWindow(
+                std.testing.allocator,
+                self.io,
+                self.dir,
+                path,
+                self.options,
+                facts,
+                &probed,
+            );
+        }
+    }{ .io = io, .dir = tmp.dir, .options = opts };
+    try std.testing.expect(!try fixture.passes());
     ctx.require_full_warnings_clean = true;
-    try std.testing.expect(try claudePathPassesWindow(allocator, io, tmp.dir, path, opts, facts));
+    try std.testing.expect(try fixture.passes());
     entry.full_warnings_clean = true;
-    try std.testing.expect(!try claudePathPassesWindow(allocator, io, tmp.dir, path, opts, facts));
+    try std.testing.expect(!try fixture.passes());
     entry.was_ongoing_open = true;
-    try std.testing.expect(try claudePathPassesWindow(allocator, io, tmp.dir, path, opts, facts));
+    try std.testing.expect(try fixture.passes());
 }
 
 test "session id lookup probes each named Claude candidate once" {
@@ -7551,13 +7646,14 @@ test "Claude and Antigravity window probes propagate stat cancellation" {
     const opts = Options{ .since_ms = 1 };
     const claude = buildRootFacts(.claude_code, opts, false);
     const agy = buildRootFacts(.antigravity, opts, false);
+    var probed: ?window_starts.Start = null;
     try std.testing.expectError(
         error.Canceled,
-        claudePathPassesWindow(allocator, io, dir, regression_parent_path, opts, claude),
+        claudePathPassesWindow(allocator, io, dir, regression_parent_path, opts, claude, &probed),
     );
     try std.testing.expectError(
         error.Canceled,
-        antigravityPathPassesWindow(allocator, io, dir, id_fixture_path, opts, agy),
+        antigravityPathPassesWindow(allocator, io, dir, id_fixture_path, opts, agy, &probed),
     );
 }
 
