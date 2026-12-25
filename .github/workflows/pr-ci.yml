@@ -214,15 +214,19 @@ jobs:
     needs: changes
     if: contains(needs.changes.outputs.*, 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - name: Cross-compile all Darwin release binaries and unit tests
+      - name: Cross-compile all Darwin unit tests
         run: >-
-          zig build build-seq build-ledger build-siwc compile-tests
+          zig build compile-tests
+          -Dtarget=aarch64-macos.15.0 -Dcpu=baseline -Doptimize=debug -j2 --summary all
+      - name: Cross-compile all Darwin release binaries
+        run: >-
+          zig build build-seq build-ledger build-siwc
           -Dtarget=aarch64-macos.15.0 -Dcpu=baseline -Doptimize=fast -j2 --summary all
       - name: Verify Darwin Mach-O headers, minOS 15.0, and ad-hoc SHA-256 signatures
         run: |
