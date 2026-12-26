@@ -7,9 +7,9 @@ Ledger 1.12.5). The candidate is the source alongside this report (Seq 1.10.8
 and Ledger 1.12.6). Both use Zig 0.17.1 on the same Apple M2 Pro running
 macOS 27.4. The baseline binaries matched the installed versions byte for byte.
 
-Both suites cut elapsed time and peak RSS by at least 50% in all 11 paired
-rounds. The four 512-turn queries and all ten exports of 65,536 or more rows
-also cleared both thresholds individually by median.
+Both suites cut elapsed time and peak RSS by at least 50% in each of the
+11 paired rounds reported below. The four 512-turn queries and all ten exports
+of 65,536 or more rows also cleared both thresholds individually by median.
 
 ## What changed
 
@@ -28,10 +28,12 @@ also cleared both thresholds individually by median.
   full log. The source size no longer sets the initial allocation. Sorted,
   ranked and single-result projections keep their selection rules.
 - JSON output borrows the finished array. Text only decodes string projections.
-  JSONL and both table formats reuse row storage. Tables look up only the
-  keys present in each row and leave missing cells blank. A wider schema,
-  mixed shapes or a parsing error invokes the original whole-payload renderer
-  before any bytes reach stdout.
+  JSONL and both table formats validate the array one row at a time before
+  allocating output. JSONL and mixed tables then render in a second pass.
+  For object tables, a pass between validation and rendering collects each
+  distinct key once and sorts the keys. A row fills only the cells for its
+  own keys. Missing cells stay blank. Ambiguous parse errors and unsupported
+  nesting still go through the standard parser.
 
 ## Method
 
@@ -42,7 +44,15 @@ validation, serialization and writing to the null device. Each process starts
 fresh with a warm filesystem and its own build's warmed definition cache.
 The two suites ran separately with `--only seq` and `--only ledger`. The
 raw file combines the two reports by case and preserves each round as
-recorded. Unrelated builds and tests were running during measurement.
+recorded. The Seq binary and inputs were unchanged by the final Ledger
+edits, so the Seq measurements are unchanged. Seq ran alongside other
+work. The Ledger measurements below started after local builds and tests
+finished.
+
+A separate 11-round Ledger run during builds used the same binaries and
+inputs. Median elapsed time fell 57.3% and peak RSS fell 60.7%. Ten rounds
+cleared both targets. The sixth saved 48.8% in elapsed time. These results
+do not establish a guaranteed minimum under load.
 
 The runner checks complete output bytes on both builds before timing. It
 masks only cache hits, compile and execution times, the Seq version and
@@ -62,7 +72,7 @@ show the minimum and maximum over the 11 rounds.
 | Case | Time in ms, before → after | Time saved | Peak RSS in MiB, before → after | RSS saved |
 | --- | ---: | ---: | ---: | ---: |
 | `seq-suite` | 173.89 [164.24–179.30] → 78.29 [75.66–84.19] | 55.0% | 41.47 [40.20–42.77] → 6.83 [6.70–7.69] | 83.5% |
-| `ledger-suite` | 2763.30 [2725.25–3145.61] → 971.04 [952.73–1231.86] | 64.9% | 198.38 [197.09–200.78] → 78.50 [76.70–80.06] | 60.4% |
+| `ledger-suite` | 2741.11 [2628.83–3554.10] → 1038.75 [985.18–1594.40] | 62.1% | 198.11 [196.67–199.78] → 77.59 [76.47–79.80] | 60.8% |
 
 ## Seq
 
@@ -93,44 +103,45 @@ or select the last value (`latest`).
 
 | Case | Time in ms, before → after | Time saved | Peak RSS in MiB, before → after | RSS saved |
 | --- | ---: | ---: | ---: | ---: |
-| `doctor-16384` | 7.48 → 7.50 | -0.3% | 5.50 → 5.44 | 1.1% |
-| `all-16384` | 7.36 → 7.31 | 0.6% | 5.64 → 5.61 | 0.6% |
-| `latest-16384` | 7.34 → 7.19 | 2.1% | 5.44 → 5.41 | 0.6% |
-| `export-json-16384` | 22.18 → 8.79 | 60.4% | 9.70 → 6.30 | 35.1% |
-| `export-text-16384` | 24.87 → 9.17 | 63.1% | 14.77 → 6.23 | 57.8% |
-| `export-jsonl-16384` | 26.43 → 10.87 | 58.9% | 15.34 → 6.22 | 59.5% |
-| `export-table-16384` | 26.44 → 10.62 | 59.8% | 14.06 → 6.20 | 55.9% |
-| `export-markdown-16384` | 26.58 → 10.95 | 58.8% | 14.41 → 6.30 | 56.3% |
-| `doctor-65536` | 35.32 → 35.78 | -1.3% | 6.56 → 6.45 | 1.7% |
-| `all-65536` | 37.37 → 36.60 | 2.0% | 6.77 → 6.62 | 2.1% |
-| `latest-65536` | 59.53 → 59.41 | 0.2% | 40.28 → 40.28 | 0.0% |
-| `export-json-65536` | 127.80 → 48.76 | 61.8% | 145.08 → 43.05 | 70.3% |
-| `export-text-65536` | 190.75 → 48.82 | 74.4% | 160.72 → 42.97 | 73.3% |
-| `export-jsonl-65536` | 203.62 → 64.26 | 68.4% | 197.09 → 77.44 | 60.7% |
-| `export-table-65536` | 256.72 → 63.31 | 75.3% | 197.16 → 76.64 | 61.1% |
-| `export-markdown-65536` | 257.55 → 63.51 | 75.3% | 195.89 → 77.09 | 60.6% |
-| `doctor-131072` | 37.87 → 38.93 | -2.8% | 6.14 → 6.03 | 1.8% |
-| `all-131072` | 40.65 → 40.32 | 0.8% | 6.33 → 6.28 | 0.7% |
-| `latest-131072` | 74.32 → 73.47 | 1.1% | 27.61 → 27.66 | -0.2% |
-| `export-json-131072` | 203.15 → 54.91 | 73.0% | 105.70 → 28.08 | 73.4% |
-| `export-text-131072` | 248.47 → 55.69 | 77.6% | 141.83 → 28.06 | 80.2% |
-| `export-jsonl-131072` | 263.69 → 73.38 | 72.2% | 163.81 → 48.16 | 70.6% |
-| `export-table-131072` | 289.79 → 75.51 | 73.9% | 160.89 → 46.27 | 71.2% |
-| `export-markdown-131072` | 291.42 → 75.10 | 74.2% | 161.30 → 46.14 | 71.4% |
+| `doctor-16384` | 7.00 → 7.02 | -0.4% | 5.39 → 5.39 | 0.0% |
+| `all-16384` | 7.13 → 6.60 | 7.4% | 5.55 → 5.44 | 2.0% |
+| `latest-16384` | 6.59 → 6.76 | -2.6% | 5.33 → 5.28 | 0.9% |
+| `export-json-16384` | 21.24 → 8.28 | 61.0% | 9.77 → 6.14 | 37.1% |
+| `export-text-16384` | 24.18 → 8.31 | 65.6% | 14.94 → 6.16 | 58.8% |
+| `export-jsonl-16384` | 26.11 → 10.71 | 59.0% | 14.95 → 6.14 | 58.9% |
+| `export-table-16384` | 25.62 → 11.79 | 54.0% | 14.56 → 6.31 | 56.7% |
+| `export-markdown-16384` | 25.50 → 11.89 | 53.4% | 14.03 → 6.12 | 56.3% |
+| `doctor-65536` | 34.86 → 34.53 | 1.0% | 6.38 → 6.34 | 0.5% |
+| `all-65536` | 35.49 → 34.94 | 1.6% | 6.53 → 6.45 | 1.2% |
+| `latest-65536` | 57.00 → 57.46 | -0.8% | 39.95 → 39.95 | 0.0% |
+| `export-json-65536` | 124.15 → 48.00 | 61.3% | 145.05 → 42.72 | 70.5% |
+| `export-text-65536` | 187.05 → 47.52 | 74.6% | 161.33 → 42.88 | 73.4% |
+| `export-jsonl-65536` | 198.00 → 66.28 | 66.5% | 197.42 → 77.41 | 60.8% |
+| `export-table-65536` | 252.71 → 72.89 | 71.2% | 195.70 → 75.70 | 61.3% |
+| `export-markdown-65536` | 252.23 → 73.40 | 70.9% | 196.12 → 76.34 | 61.1% |
+| `doctor-131072` | 37.76 → 38.91 | -3.1% | 5.88 → 6.12 | -4.3% |
+| `all-131072` | 40.65 → 39.05 | 3.9% | 6.06 → 5.97 | 1.5% |
+| `latest-131072` | 72.26 → 73.06 | -1.1% | 27.50 → 27.73 | -0.9% |
+| `export-json-131072` | 196.42 → 54.14 | 72.4% | 105.66 → 28.12 | 73.4% |
+| `export-text-131072` | 245.70 → 53.03 | 78.4% | 141.05 → 28.08 | 80.1% |
+| `export-jsonl-131072` | 257.86 → 79.33 | 69.2% | 163.25 → 48.77 | 70.1% |
+| `export-table-131072` | 281.74 → 91.56 | 67.5% | 160.30 → 45.30 | 71.7% |
+| `export-markdown-131072` | 285.02 → 90.34 | 68.3% | 161.14 → 46.45 | 71.2% |
 
 ## Where the gains stop
 
 At 32 turns Seq saved 16.0–27.7% in elapsed time and 29.5–40.3% in peak RSS.
 It still reads each record. Turn counts require distinct IDs during parsing.
 The first 100 Ledger rows still require validating the entire log.
-The smallest JSON export saved 35.1% in peak RSS. The largest control
-increases were 2.8% for `doctor-131072` in elapsed time and 0.2% for
-`latest-131072` in peak RSS.
+The smallest JSON export saved 37.1% in peak RSS. The largest control
+increases were 3.1% for `doctor-131072` in elapsed time and 4.3% for
+`doctor-131072` in peak RSS.
 
-Wall time varies with background load. Heterogeneous tables can require
-a second pass. The results cover synthetic logs and tool-heavy sessions
-from Codex. Other transcript formats, arbitrary queries and writes may
-behave differently.
+Wall time varies with background load. The extra passes trade parsing time
+for bounded row storage and avoid building a table that a later row would
+invalidate. The results cover synthetic logs and tool-heavy sessions from
+Codex. Other transcript formats, arbitrary queries and writes may behave
+differently.
 
 ## Reproduce
 

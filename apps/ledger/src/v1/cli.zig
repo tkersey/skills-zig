@@ -1989,21 +1989,23 @@ fn renderProjection(
     payload: []const u8,
     max_output_bytes: usize,
 ) !void {
-    if (ledger.fast_json.ArrayIterator.init(payload)) |rows| {
-        // A later row may change a table's schema. Keep speculative bytes private and
-        // let the full parser decide errors (including duplicate keys) before rendering.
-        const complete = renderArrayRows(
-            allocator,
-            output,
-            format,
-            rows,
-            max_output_bytes,
-        ) catch |err| switch (err) {
-            error.OutOfMemory, error.WriteFailed => return err,
-            else => false,
+    if (ledger.fast_json.ArrayIterator.init(payload)) |array| {
+        const rows: ProjectionRows = .{ .encoded = array };
+        const result = switch (format) {
+            .table, .markdown => writeProjectionArrayTable(
+                allocator,
+                output,
+                rows,
+                format == .markdown,
+                max_output_bytes,
+            ),
+            .jsonl => writeJsonlRows(allocator, output, rows, max_output_bytes),
+            else => return error.InvalidFormat,
         };
-        if (complete) return;
-        output.clearRetainingCapacity();
+        if (result) |_| return else |err| switch (err) {
+            error.NeedsFullParser => {},
+            else => return err,
+        }
     }
     var parsed = try std.json.parseFromSlice(
         std.json.Value,
@@ -2032,46 +2034,28 @@ fn renderProjection(
     }
 }
 
-fn renderArrayRows(
+fn writeJsonlRows(
     allocator: std.mem.Allocator,
     output: *std.Io.Writer.Allocating,
-    format: ProjectionFormat,
-    rows: ledger.fast_json.ArrayIterator,
+    rows: ProjectionRows,
     max_output_bytes: usize,
-) !bool {
+) !void {
     var iterator = rows;
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    if (format == .jsonl) {
-        while (try iterator.next(arena)) |row| {
-            defer _ = scratch.reset(.retain_capacity);
-            try ledger.fast_json.writeCanonicalJsonFast(arena, &output.writer, row);
-            try writeBoundedByte(output, '\n', max_output_bytes);
-        }
-        return true;
-    }
-    if (format != .table and format != .markdown) return error.InvalidFormat;
-    const markdown = format == .markdown;
-    // The header borrows the first row, including any keys decoded from escapes.
-    var header = std.heap.ArenaAllocator.init(allocator);
-    defer header.deinit();
-    const first = try iterator.next(header.allocator()) orelse return true;
-    if (first != .object) return false;
-    var columns = try collectTableColumns(header.allocator(), &.{first});
-    const keys = columns.keys();
-    try validateTableCellCount(1, keys.len);
-    try writeTableHeader(output, keys, markdown, max_output_bytes);
-    try writeObjectTableRow(arena, output, first.object, &columns, markdown, max_output_bytes);
-    var count: usize = 1;
+    _ = try rows.inspect(&scratch);
+    var discard: std.Io.Writer.Discarding = .init(&.{});
     while (try iterator.next(arena)) |row| {
         defer _ = scratch.reset(.retain_capacity);
-        if (row != .object) return false;
-        count += 1;
-        try validateTableCellCount(count, keys.len);
-        try writeObjectTableRow(arena, output, row.object, &columns, markdown, max_output_bytes);
+        const writer = if (output.written().len > max_output_bytes)
+            &discard.writer
+        else
+            &output.writer;
+        try ledger.fast_json.writeCanonicalJsonFast(arena, writer, row);
+        try writer.writeByte('\n');
     }
-    return true;
+    if (output.written().len > max_output_bytes) return error.OutputBytesExceeded;
 }
 
 fn writeProjectionJsonl(
@@ -2109,7 +2093,7 @@ fn writeProjectionTable(
         .array => |array| return writeProjectionArrayTable(
             allocator,
             output,
-            array.items,
+            .{ .parsed = array.items },
             markdown,
             max_output_bytes,
         ),
@@ -2139,50 +2123,86 @@ fn writeProjectionTable(
     }
 }
 
+const ProjectionRows = union(enum) {
+    encoded: ledger.fast_json.ArrayIterator,
+    parsed: []const std.json.Value,
+
+    fn next(self: *ProjectionRows, scratch: std.mem.Allocator) !?std.json.Value {
+        switch (self.*) {
+            .encoded => |*rows| return rows.next(scratch),
+            .parsed => |*items| {
+                if (items.len == 0) return null;
+                const row = items.*[0];
+                items.* = items.*[1..];
+                return row;
+            },
+        }
+    }
+
+    const Shape = struct { count: usize = 0, objects: bool = true };
+
+    fn inspect(self: ProjectionRows, scratch: *std.heap.ArenaAllocator) !Shape {
+        var iterator = self;
+        var shape: Shape = .{};
+        while (iterator.next(scratch.allocator()) catch |err| switch (err) {
+            error.OutOfMemory, error.DuplicateField => return err,
+            else => return error.NeedsFullParser,
+        }) |row| {
+            defer _ = scratch.reset(.retain_capacity);
+            shape.count += 1;
+            if (row != .object) shape.objects = false;
+        }
+        return shape;
+    }
+
+    fn retainKey(self: ProjectionRows, arena: std.mem.Allocator, key: []const u8) ![]const u8 {
+        if (self == .parsed) return key;
+        if (key.len == 0) return "";
+        const input = self.encoded.remaining;
+        const offset = @intFromPtr(key.ptr) -% @intFromPtr(input.ptr);
+        if (offset < input.len and key.len <= input.len - offset) {
+            return input[offset..][0..key.len];
+        }
+        return arena.dupe(u8, key);
+    }
+};
+
 fn writeProjectionArrayTable(
     allocator: std.mem.Allocator,
     output: *std.Io.Writer.Allocating,
-    items: []const std.json.Value,
+    rows: ProjectionRows,
     markdown: bool,
     max_output_bytes: usize,
 ) !void {
-    if (items.len == 0) return;
-    const object_rows = for (items) |item| {
-        if (item != .object) break false;
-    } else true;
-    if (!object_rows) {
-        try validateTableCellCount(items.len, 1);
-        try writeTableHeader(
-            output,
-            &.{"value"},
-            markdown,
-            max_output_bytes,
-        );
-        for (items) |item| {
-            try writeTableRow(
-                allocator,
+    var header = std.heap.ArenaAllocator.init(allocator);
+    defer header.deinit();
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const shape = try rows.inspect(&scratch);
+    if (shape.count == 0) return;
+    var columns: ?TableColumns = if (shape.objects)
+        try collectTableColumns(header.allocator(), &scratch, rows)
+    else
+        null;
+    const keys: []const []const u8 = if (columns) |map| map.keys() else &.{"value"};
+    try validateTableCellCount(shape.count, keys.len);
+    try writeTableHeader(output, keys, markdown, max_output_bytes);
+    var iterator = rows;
+    const arena = scratch.allocator();
+    while (try iterator.next(arena)) |item| {
+        defer _ = scratch.reset(.retain_capacity);
+        if (columns) |*map| {
+            try writeObjectTableRow(
+                arena,
                 output,
-                &.{item},
+                item.object,
+                map,
                 markdown,
                 max_output_bytes,
             );
+        } else {
+            try writeTableRow(arena, output, &.{item}, markdown, max_output_bytes);
         }
-        return;
-    }
-    var columns = try collectTableColumns(allocator, items);
-    defer columns.deinit(allocator);
-    const keys = columns.keys();
-    try validateTableCellCount(items.len, keys.len);
-    try writeTableHeader(output, keys, markdown, max_output_bytes);
-    for (items) |item| {
-        try writeObjectTableRow(
-            allocator,
-            output,
-            item.object,
-            &columns,
-            markdown,
-            max_output_bytes,
-        );
     }
 }
 
@@ -2194,8 +2214,12 @@ fn writeProjectionObjectTable(
     markdown: bool,
     max_output_bytes: usize,
 ) !void {
-    var columns = try collectTableColumns(allocator, &.{value});
-    defer columns.deinit(allocator);
+    var header = std.heap.ArenaAllocator.init(allocator);
+    defer header.deinit();
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const rows: ProjectionRows = .{ .parsed = &.{value} };
+    const columns = try collectTableColumns(header.allocator(), &scratch, rows);
     const keys = columns.keys();
     try validateTableCellCount(keys.len, 2);
     try writeTableHeader(
@@ -2233,17 +2257,22 @@ fn validateTableCellCount(rows: usize, columns: usize) !void {
 const TableColumns = std.array_hash_map.String(?*const std.json.Value);
 
 fn collectTableColumns(
-    allocator: std.mem.Allocator,
-    rows: []const std.json.Value,
+    header: std.mem.Allocator,
+    scratch: *std.heap.ArenaAllocator,
+    rows: ProjectionRows,
 ) !TableColumns {
     var columns: TableColumns = .empty;
-    errdefer columns.deinit(allocator);
-    for (rows) |row| {
+    var iterator = rows;
+    while (try iterator.next(scratch.allocator())) |row| {
+        defer _ = scratch.reset(.retain_capacity);
         for (row.object.keys()) |key| {
-            try columns.put(allocator, key, null);
+            const slot = try columns.getOrPut(header, key);
+            if (slot.found_existing) continue;
             if (columns.count() > max_projection_table_columns) {
                 return error.ProjectionTableColumnBoundExceeded;
             }
+            slot.key_ptr.* = try rows.retainKey(header, key);
+            slot.value_ptr.* = null;
         }
     }
     const Order = struct {
@@ -2253,7 +2282,7 @@ fn collectTableColumns(
             return std.mem.lessThan(u8, self.keys[left], self.keys[right]);
         }
     };
-    columns.sort(Order{ .keys = columns.keys() });
+    columns.sortUnstable(Order{ .keys = columns.keys() });
     return columns;
 }
 
@@ -2298,7 +2327,7 @@ fn writeObjectTableRow(
     defer @memset(columns.values(), null);
     var iterator = object.iterator();
     while (iterator.next()) |entry| {
-        const cell = columns.getPtr(entry.key_ptr.*) orelse return error.TableSchemaChanged;
+        const cell = columns.getPtr(entry.key_ptr.*).?;
         cell.* = entry.value_ptr;
     }
     if (markdown) try writeBoundedAll(output, "| ", max_output_bytes);
@@ -3136,6 +3165,36 @@ test "sparse table columns distinguish missing values from null across rows" {
     try std.testing.expectEqualStrings(expected, output.written());
 }
 
+test "mixed tables allocate only the final shape even after a wide sparse prefix" {
+    const allocator = std.testing.allocator;
+    var payload: std.Io.Writer.Allocating = .init(allocator);
+    defer payload.deinit();
+    try payload.writer.writeAll("[{");
+    for (0..128) |key| {
+        if (key != 0) try payload.writer.writeByte(',');
+        try payload.writer.print("\"k{d:0>3}\":0", .{key});
+    }
+    try payload.writer.writeByte('}');
+    const end = payload.written().len;
+    for (0..1500) |_| try payload.writer.writeAll(",{}");
+    try payload.writer.writeAll(",42]");
+
+    var expected: std.Io.Writer.Allocating = .init(allocator);
+    defer expected.deinit();
+    try expected.writer.writeAll("| value |\n| --- |\n| ");
+    try expected.writer.writeAll(payload.written()[1..end]);
+    try expected.writer.writeAll(" |\n");
+    for (0..1500) |_| try expected.writer.writeAll("| {} |\n");
+    try expected.writer.writeAll("| 42 |\n");
+
+    var space: [256 * 1024]u8 = undefined;
+    var buffer = std.heap.FixedBufferAllocator.init(&space);
+    var output: std.Io.Writer.Allocating = .init(buffer.allocator());
+    defer output.deinit();
+    try renderProjection(buffer.allocator(), &output, .markdown, payload.written(), 1024 * 1024);
+    try std.testing.expectEqualStrings(expected.written(), output.written());
+}
+
 test "a compact projection need not reserve its input length" {
     const payload = "[1," ++ @as([16384]u8, @splat(' ')) ++ "2]";
     var space: [4096]u8 = undefined;
@@ -3147,7 +3206,7 @@ test "a compact projection need not reserve its input length" {
     try std.testing.expectEqualStrings("1\n2\n", output.written());
 }
 
-test "late duplicate field keeps precedence over speculative output bounds" {
+test "late duplicate field keeps precedence over output bounds" {
     const allocator = std.testing.allocator;
     const payload =
         \\[{"a":"word"},{"a":2,"\u0061":3}]
@@ -3159,5 +3218,27 @@ test "late duplicate field keeps precedence over speculative output bounds" {
             error.DuplicateField,
             renderProjection(allocator, &output, format, payload, 1),
         );
+    }
+}
+
+test "a late duplicate needs only row storage even after the output limit" {
+    const allocator = std.testing.allocator;
+    var payload: std.Io.Writer.Allocating = .init(allocator);
+    defer payload.deinit();
+    try payload.writer.writeByte('[');
+    for (0..1500) |_| try payload.writer.writeAll("{},");
+    try payload.writer.writeAll(
+        \\{"a":1,"\u0061":2}]
+    );
+    for ([_]ProjectionFormat{ .jsonl, .table, .markdown }) |format| {
+        var space: [64 * 1024]u8 = undefined;
+        var buffer = std.heap.FixedBufferAllocator.init(&space);
+        var output: std.Io.Writer.Allocating = .init(buffer.allocator());
+        defer output.deinit();
+        try std.testing.expectError(
+            error.DuplicateField,
+            renderProjection(buffer.allocator(), &output, format, payload.written(), 1),
+        );
+        try std.testing.expectEqual(0, output.written().len);
     }
 }
