@@ -505,9 +505,6 @@ fn parseNumber(cursor: *Cursor) Error!std.json.Value {
     return .{ .number_string = slice };
 }
 
-/// A quote inside the string must follow a backslash. A backslash must precede
-/// a valid escape. Check both directions together, leaving backslash pairs,
-/// less common escapes, UTF-8 and the closing quote for the scalar path.
 fn skipAsciiRuns(s: []const u8, start: usize) usize {
     var p = start;
     var prior: Vec = @splat(0);
@@ -516,26 +513,28 @@ fn skipAsciiRuns(s: []const u8, start: usize) usize {
         const previous = @shuffle(u8, prior, chunk, @Vector(16, i32){
             15, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11, -12, -13, -14, -15,
         });
-        const escaped = previous == v_slash;
+        const before_previous = @shuffle(u8, prior, chunk, @Vector(16, i32){
+            14, 15, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11, -12, -13, -14,
+        });
+        const follows_pair = (previous == v_slash) & (before_previous == v_slash);
+        const escaped = (previous == v_slash) & ~follows_pair;
         const short_escape = (chunk == @as(Vec, @splat('n'))) |
-            (chunk == @as(Vec, @splat('r'))) | (chunk == @as(Vec, @splat('t')));
+            (chunk == @as(Vec, @splat('r'))) | (chunk == @as(Vec, @splat('t'))) |
+            (chunk == v_slash);
         const exceptional = (chunk < v_space) | (chunk >= v_ascii) |
-            ((chunk == v_quote) ^ (escaped & ~short_escape));
+            (follows_pair & (chunk == v_slash)) | ((chunk == v_quote) ^ (escaped & ~short_escape));
         if (@reduce(.Or, exceptional)) break;
         prior = chunk;
     }
-    // The scalar path must see the backslash if its escape is still pending.
-    return p - @intFromBool(prior[15] == '\\');
+    return p - @intFromBool(prior[15] == '\\' and prior[14] != '\\');
 }
 
 fn skipStringStrict(cursor: *Cursor) Error!void {
     std.debug.assert(cursor.input[cursor.pos] == '"');
-    var p = cursor.pos + 1;
     const s = cursor.input;
+    var p = scanPlainAscii(s, cursor.pos + 1);
+    if (p < s.len and s[p] == '\\') p = skipAsciiRuns(s, p);
     while (p < s.len) {
-        p = skipAsciiRuns(s, p);
-        p = scanPlainAscii(s, p);
-        if (p >= s.len) return error.UnexpectedEndOfInput;
         const c = s[p];
         if (c == '"') {
             cursor.pos = p + 1;
@@ -543,13 +542,13 @@ fn skipStringStrict(cursor: *Cursor) Error!void {
         }
         if (c == '\\') {
             p = try skipEscapeStrict(s, p);
-            continue;
-        }
-        if (c >= 0x80) {
+        } else if (c >= 0x80) {
             p += try validateUtf8Char(s, p);
-            continue;
+        } else if (c < 0x20) {
+            return error.SyntaxError;
+        } else {
+            p = scanPlainAscii(s, p);
         }
-        return error.SyntaxError;
     }
     return error.UnexpectedEndOfInput;
 }
@@ -1392,15 +1391,23 @@ test "strict string skipping matches decoding across every vector boundary" {
     const pad: [40]u8 = @splat('a');
     for (0..33) |prefix| {
         for ([_][]const u8{
-            "\\\"",           "\\n\\r\\t", "\\\\",    "\\\\\\\"", "\\/", "\\b\\f", "\\u1234",
-            "\\uD800\\uDC00", "\\uD800",   "\\uDC00", "\\x",      "\"",  "\x01",   "\x80",
+            "\\\"",                "\\n\\r\\t", "\\\\",    "\\\\\\\"", "\\/", "\\b\\f", "\\u1234",
+            "\\uD800\\uDC00",      "\\uD800",   "\\uDC00", "\\x",      "\"",  "\x01",   "\x80",
             "☃",
+            "日本語🙂é",
+            "\\\\path\\\\to\\\\f", "\\\\\\\\",
+            "\\u1234\\n☃\\x",
         }) |sequence| {
-            const bytes = try allocator.print("\"{s}{s}{s}\"", .{ pad[0..prefix], sequence, pad });
-            for (prefix + 1..prefix + sequence.len + 2) |end| {
-                try expectSameStringEnd(allocator, bytes[0..end]);
+            for ([_][]const u8{ "\"", "\"\\n" }) |lead| {
+                const bytes = try allocator.print("{s}{s}{s}{s}\"", .{
+                    lead, pad[0..prefix], sequence, pad,
+                });
+                const start = lead.len + prefix;
+                for (start..start + sequence.len + 1) |end| {
+                    try expectSameStringEnd(allocator, bytes[0..end]);
+                }
+                try expectSameStringEnd(allocator, bytes);
             }
-            try expectSameStringEnd(allocator, bytes);
         }
     }
 }

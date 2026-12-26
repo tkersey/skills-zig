@@ -99,10 +99,8 @@ pub const TraceParseOptions = struct {
     /// matches the tool_lifecycle dataset's limit semantics without retaining
     /// large payloads for rows that cannot reach that result.
     max_tools: ?usize = null,
-    /// Retain only the first N Codex tools in source order. Later updates still
-    /// reach retained calls, and every turn still counts distinct tools. A
-    /// newest-turn selection (max_tools) takes precedence over this hint.
     codex_tool_prefix: ?usize = null,
+    count_omitted_tools: bool = true,
     sidecar_dir: ?std.Io.Dir = null,
     discovery_prefix: bool = false,
     discovery_prefix_exhausted: bool = false,
@@ -118,6 +116,16 @@ pub const TraceParseOptions = struct {
     fn prefixFull(self: *const TraceParseOptions, trace: *const CanonicalSessionTrace) bool {
         const limit = self.codex_tool_prefix orelse return false;
         return self.max_tools == null and trace.tools.items.len >= limit;
+    }
+
+    fn omitTool(
+        self: *const TraceParseOptions,
+        allocator: std.mem.Allocator,
+        trace: *CanonicalSessionTrace,
+        turn: usize,
+        id: []const u8,
+    ) !void {
+        if (self.count_omitted_tools) try rememberOmittedTool(allocator, trace, turn, id);
     }
 };
 
@@ -831,9 +839,6 @@ pub const CanonicalSessionTrace = struct {
     pub fn deinit(self: *CanonicalSessionTrace, allocator: std.mem.Allocator) void {
         self.releaseRecords(allocator);
         self.session.deinit(allocator);
-        var omitted_it = self.omitted_tool_call_ids.keyIterator();
-        while (omitted_it.next()) |call_id| allocator.free(call_id.*);
-        self.omitted_tool_call_ids.deinit(allocator);
         for (self.warnings.items) |warning| allocator.free(warning);
         self.warnings.deinit(allocator);
         if (self.claude_discovery) |*discovery| discovery.deinit(allocator);
@@ -841,8 +846,15 @@ pub const CanonicalSessionTrace = struct {
         if (self.antigravity_discovery) |*discovery| discovery.deinit(allocator);
     }
 
+    fn releaseOmittedTools(self: *CanonicalSessionTrace, allocator: std.mem.Allocator) void {
+        var ids = self.omitted_tool_call_ids.keyIterator();
+        while (ids.next()) |id| allocator.free(id.*);
+        self.omitted_tool_call_ids.clearAndFree(allocator);
+    }
+
     /// Frees the rows of every relation but the session, keeping what describes the transcript.
     pub fn releaseRecords(self: *CanonicalSessionTrace, allocator: std.mem.Allocator) void {
+        self.releaseOmittedTools(allocator);
         inline for (.{ "turns", "tools", "graph_edges", "occurrences", "token_events" }) |name| {
             const records = &@field(self, name);
             for (records.items) |*record| record.deinit(allocator);
@@ -1435,6 +1447,7 @@ fn finalizeCanonicalArrays(
     allocator: std.mem.Allocator,
     trace: *CanonicalSessionTrace,
 ) !void {
+    trace.releaseOmittedTools(allocator);
     const cwd = trace.session.cwd orelse "";
     const workspaces: []const []const u8 = if (trace.session.workspace_paths.items.len > 0)
         trace.session.workspace_paths.items
@@ -2663,7 +2676,7 @@ const TraceParser = struct {
                 ts,
                 scanned.payload.turn_id,
             );
-            if (omitted) |id| try rememberOmittedTool(self.allocator, self.trace, idx, id);
+            if (omitted) |id| try self.options.omitTool(self.allocator, self.trace, idx, id);
         }
         if (self.options.include_occurrences) self.trace.occurrences_omitted += 1;
         return true;
@@ -5062,7 +5075,7 @@ fn declareTool(
 ) !void {
     const call_id = stringField(payload, "call_id") orelse stringField(payload, "id") orelse return;
     if (lookup.find(trace, call_id)) |_| return;
-    if (options.prefixFull(trace)) return rememberOmittedTool(allocator, trace, turn_idx, call_id);
+    if (options.prefixFull(trace)) return options.omitTool(allocator, trace, turn_idx, call_id);
     if (trace.omitted_tool_call_ids.contains(call_id)) return;
     const name = if (std.mem.eql(u8, stringField(payload, "type") orelse "", "patch_apply_begin"))
         "apply_patch"
@@ -5164,7 +5177,7 @@ fn finalizeToolOutput(
         stringField(payload, "id") orelse event_type;
     const idx = lookup.find(trace, call_id) orelse blk: {
         if (options.prefixFull(trace))
-            return rememberOmittedTool(allocator, trace, turn_idx, call_id);
+            return options.omitTool(allocator, trace, turn_idx, call_id);
         if (trace.omitted_tool_call_ids.contains(call_id)) return;
         try inferToolRecord(
             allocator,
@@ -7457,8 +7470,12 @@ test "Codex tool prefixes preserve late updates, omitted IDs, worker and message
         try std.testing.expectEqualDeep(all.turns.items, trace.turns.items);
         try std.testing.expectEqualDeep(all.graph_edges.items, trace.graph_edges.items);
         try std.testing.expectEqualDeep(all.warnings.items, trace.warnings.items);
+        try std.testing.expectEqual(0, trace.omitted_tool_call_ids.capacity());
         const last = trace.occurrences.items[trace.occurrences.items.len - 1];
         try std.testing.expectEqualDeep(all.occurrences.items[9], last);
+        trace.releaseRecords(alloc);
+        trace.releaseRecords(alloc);
+        try std.testing.expectEqualStrings("s", trace.session.session_id.?);
     }
 }
 
@@ -7484,6 +7501,7 @@ fn checkOmittedToolAllocation(allocator: std.mem.Allocator) !void {
     defer trace.deinit(allocator);
     try std.testing.expectEqual(2, trace.turns.items[0].tool_count);
     try std.testing.expectEqual(0, trace.tools.items.len);
+    try std.testing.expectEqual(0, trace.omitted_tool_call_ids.capacity());
 }
 
 test "bounded tool retention still observes the retained call completion" {

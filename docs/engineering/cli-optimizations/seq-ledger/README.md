@@ -15,10 +15,11 @@ also cleared both thresholds individually by median.
 
 - Seq used to build tool rows and decode large escaped results even for a
   query that only reads messages. It now tracks distinct call IDs for turn
-  counts and materializes the tools that can appear in the result. Late updates
+  counts only when needed and frees them before returning the trace. Late updates
   to retained calls and worker relationships still take the full path. The
-  strict scanner checks common escapes in blocks, and the digest worker keeps
-  its running state local until it finishes.
+  strict scanner handles plain text, escaped runs and UTF-8 separately. The
+  digest worker keeps its running state local until it finishes. Token rows
+  use the original occurrence ordinal even when earlier rows are omitted.
 - Ledger used to retain each selected row separately, order the rows, and
   copy them again for output. When replay order is already the final order,
   it now builds one private array while validating the full log. Sorted,
@@ -35,7 +36,9 @@ alternates by round and the starting case rotates. Each measurement starts
 before process creation and ends after exit. It includes reading and parsing,
 validation, serialization and writing to the null device. Each process starts
 fresh with a warm filesystem and its own build's warmed definition cache.
-No build or test jobs for this change ran during timing.
+The Seq suite was rerun separately after correcting token ordinals, string
+scanning and ID lifetimes. The Ledger binaries and inputs are unchanged.
+No build or test jobs for this change ran during the reported measurements.
 
 The runner checks complete output bytes on both builds before timing. It
 masks only cache hits, compile and execution times, the Seq version and
@@ -54,7 +57,7 @@ show the minimum and maximum over the 11 rounds.
 
 | Case | Time in ms, before → after | Time saved | Peak RSS in MiB, before → after | RSS saved |
 | --- | ---: | ---: | ---: | ---: |
-| `seq-suite` | 149.89 [147.65–154.12] → 67.38 [66.79–72.34] | 55.0% | 41.61 [40.16–41.78] → 7.28 [6.95–7.36] | 82.5% |
+| `seq-suite` | 161.70 [151.98–200.70] → 76.94 [70.04–97.36] | 52.4% | 40.38 [39.39–41.81] → 7.17 [6.52–7.59] | 82.2% |
 | `ledger-suite` | 2634.18 [2609.41–2697.68] → 914.67 [904.91–934.87] | 65.3% | 196.92 [196.05–198.89] → 74.31 [74.19–74.56] | 62.3% |
 
 ## Seq
@@ -66,14 +69,14 @@ files are 1.53 and 24.98 MiB. The four commands are `turns`,
 
 | Case | Time in ms, before → after | Time saved | Peak RSS in MiB, before → after | RSS saved |
 | --- | ---: | ---: | ---: | ---: |
-| `turns-32` | 4.40 → 3.36 | 23.5% | 4.69 → 2.73 | 41.7% |
-| `tools-32` | 4.40 → 3.13 | 29.0% | 5.42 → 3.52 | 35.2% |
-| `brief-32` | 5.38 → 4.27 | 20.7% | 6.28 → 4.30 | 31.6% |
-| `messages-32` | 5.44 → 3.96 | 27.3% | 6.62 → 4.44 | 33.0% |
-| `turns-512` | 29.14 → 10.35 | 64.5% | 32.47 → 3.81 | 88.3% |
-| `tools-512` | 32.66 → 11.58 | 64.5% | 38.56 → 5.64 | 85.4% |
-| `brief-512` | 32.55 → 15.77 | 51.5% | 35.17 → 6.02 | 82.9% |
-| `messages-512` | 35.58 → 15.44 | 56.6% | 41.61 → 7.28 | 82.5% |
+| `turns-32` | 4.92 → 3.45 | 29.8% | 4.69 → 2.73 | 41.7% |
+| `tools-32` | 4.71 → 3.67 | 22.1% | 5.44 → 3.42 | 37.1% |
+| `brief-32` | 5.99 → 4.89 | 18.5% | 6.27 → 4.33 | 30.9% |
+| `messages-32` | 5.82 → 4.71 | 19.0% | 6.70 → 4.41 | 34.3% |
+| `turns-512` | 30.45 → 12.14 | 60.2% | 32.62 → 3.91 | 88.0% |
+| `tools-512` | 34.63 → 13.24 | 61.8% | 38.69 → 5.17 | 86.6% |
+| `brief-512` | 35.48 → 16.72 | 52.9% | 34.88 → 6.23 | 82.1% |
+| `messages-512` | 37.58 → 16.09 | 57.2% | 40.38 → 7.17 | 82.2% |
 
 ## Ledger
 
@@ -113,8 +116,13 @@ or select the last value (`latest`).
 
 ## Where the gains stop
 
-At 32 turns Seq saved 20.7–29.0% in elapsed time and 31.6–41.7% in peak RSS.
-It still reads each record and retains distinct IDs to count tools correctly.
+Background load affects wall time. An earlier run of the same Seq binaries
+saved 54.4% in time and 83.3% in peak RSS. Under heavier load the medians
+were 51.5% and 83.2%, with four of 11 pairs below 50% time savings. The
+table reports the subsequent run started after CPU usage subsided.
+
+At 32 turns Seq saved 18.5–29.8% in elapsed time and 30.9–41.7% in peak RSS.
+It still reads each record. Turn counts require distinct IDs during parsing.
 The smallest Ledger JSON export saved 38.9% in peak RSS. The first 100 rows
 still require validating the entire log. The largest slowdowns were 1.3%
 for `doctor` and 0.2% for `latest`, with overlapping observed ranges. The
