@@ -16,16 +16,20 @@ also cleared both thresholds individually by median.
 - Seq used to build tool rows and decode large escaped results even for a
   query that only reads messages. It now tracks distinct call IDs for turn
   counts only when needed and frees them before returning the trace. Late updates
-  to retained calls and worker relationships still take the full path. The
-  strict scanner handles plain text, escaped runs and UTF-8 separately. The
-  digest worker keeps its running state local until it finishes. Token rows
+  to retained calls and worker relationships still take the full path. If
+  a result could belong to one of them, the scanner hands it off before
+  reading its body. The strict scanner handles plain text, escaped runs
+  and UTF-8 separately. The digest worker keeps its running state local
+  until it finishes. Token rows
   use the original occurrence ordinal even when earlier rows are omitted.
 - Ledger used to retain each selected row separately, order the rows, and
   copy them again for output. When replay order is already the final order,
-  it now builds one private array while validating the full log. Sorted,
+  it grows one private array with the selected results while validating the
+  full log. The source size no longer sets the initial allocation. Sorted,
   ranked and single-result projections keep their selection rules.
 - JSON output borrows the finished array. Text only decodes string projections.
-  JSONL and both table formats reuse row storage. A wider table schema,
+  JSONL and both table formats reuse row storage. Tables look up only the
+  keys present in each row and leave missing cells blank. A wider schema,
   mixed shapes or a parsing error invokes the original whole-payload renderer
   before any bytes reach stdout.
 
@@ -36,9 +40,9 @@ alternates by round and the starting case rotates. Each measurement starts
 before process creation and ends after exit. It includes reading and parsing,
 validation, serialization and writing to the null device. Each process starts
 fresh with a warm filesystem and its own build's warmed definition cache.
-The Seq suite was rerun separately after correcting token ordinals, string
-scanning and ID lifetimes. The Ledger binaries and inputs are unchanged.
-No build or test jobs for this change ran during the reported measurements.
+The two suites ran separately with `--only seq` and `--only ledger`. The
+raw file combines the two reports by case and preserves each round as
+recorded. Unrelated builds and tests were running during measurement.
 
 The runner checks complete output bytes on both builds before timing. It
 masks only cache hits, compile and execution times, the Seq version and
@@ -57,8 +61,8 @@ show the minimum and maximum over the 11 rounds.
 
 | Case | Time in ms, before → after | Time saved | Peak RSS in MiB, before → after | RSS saved |
 | --- | ---: | ---: | ---: | ---: |
-| `seq-suite` | 161.70 [151.98–200.70] → 76.94 [70.04–97.36] | 52.4% | 40.38 [39.39–41.81] → 7.17 [6.52–7.59] | 82.2% |
-| `ledger-suite` | 2634.18 [2609.41–2697.68] → 914.67 [904.91–934.87] | 65.3% | 196.92 [196.05–198.89] → 74.31 [74.19–74.56] | 62.3% |
+| `seq-suite` | 173.89 [164.24–179.30] → 78.29 [75.66–84.19] | 55.0% | 41.47 [40.20–42.77] → 6.83 [6.70–7.69] | 83.5% |
+| `ledger-suite` | 2763.30 [2725.25–3145.61] → 971.04 [952.73–1231.86] | 64.9% | 198.38 [197.09–200.78] → 78.50 [76.70–80.06] | 60.4% |
 
 ## Seq
 
@@ -69,14 +73,14 @@ files are 1.53 and 24.98 MiB. The four commands are `turns`,
 
 | Case | Time in ms, before → after | Time saved | Peak RSS in MiB, before → after | RSS saved |
 | --- | ---: | ---: | ---: | ---: |
-| `turns-32` | 4.92 → 3.45 | 29.8% | 4.69 → 2.73 | 41.7% |
-| `tools-32` | 4.71 → 3.67 | 22.1% | 5.44 → 3.42 | 37.1% |
-| `brief-32` | 5.99 → 4.89 | 18.5% | 6.27 → 4.33 | 30.9% |
-| `messages-32` | 5.82 → 4.71 | 19.0% | 6.70 → 4.41 | 34.3% |
-| `turns-512` | 30.45 → 12.14 | 60.2% | 32.62 → 3.91 | 88.0% |
-| `tools-512` | 34.63 → 13.24 | 61.8% | 38.69 → 5.17 | 86.6% |
-| `brief-512` | 35.48 → 16.72 | 52.9% | 34.88 → 6.23 | 82.1% |
-| `messages-512` | 37.58 → 16.09 | 57.2% | 40.38 → 7.17 | 82.2% |
+| `turns-32` | 4.95 → 3.58 | 27.7% | 4.69 → 2.80 | 40.3% |
+| `tools-32` | 4.79 → 3.59 | 25.1% | 5.42 → 3.56 | 34.3% |
+| `brief-32` | 6.20 → 5.21 | 16.0% | 6.25 → 4.41 | 29.5% |
+| `messages-32` | 6.17 → 4.90 | 20.6% | 6.64 → 4.45 | 32.9% |
+| `turns-512` | 33.18 → 12.85 | 61.3% | 32.47 → 3.86 | 88.1% |
+| `tools-512` | 38.79 → 13.72 | 64.6% | 38.55 → 5.19 | 86.5% |
+| `brief-512` | 37.53 → 16.81 | 55.2% | 35.22 → 6.06 | 82.8% |
+| `messages-512` | 40.94 → 16.67 | 59.3% | 41.47 → 6.83 | 83.5% |
 
 ## Ledger
 
@@ -89,50 +93,44 @@ or select the last value (`latest`).
 
 | Case | Time in ms, before → after | Time saved | Peak RSS in MiB, before → after | RSS saved |
 | --- | ---: | ---: | ---: | ---: |
-| `doctor-16384` | 6.71 → 6.56 | 2.3% | 5.41 → 5.28 | 2.3% |
-| `all-16384` | 6.58 → 6.32 | 3.9% | 5.48 → 5.36 | 2.3% |
-| `latest-16384` | 6.31 → 6.11 | 3.3% | 5.25 → 5.12 | 2.4% |
-| `export-json-16384` | 20.54 → 7.63 | 62.9% | 9.41 → 5.75 | 38.9% |
-| `export-text-16384` | 23.56 → 7.72 | 67.2% | 14.70 → 5.69 | 61.3% |
-| `export-jsonl-16384` | 24.98 → 9.34 | 62.6% | 14.25 → 5.70 | 60.0% |
-| `export-table-16384` | 24.68 → 9.59 | 61.2% | 13.83 → 5.73 | 58.5% |
-| `export-markdown-16384` | 24.47 → 9.61 | 60.7% | 15.34 → 5.73 | 62.6% |
-| `doctor-65536` | 33.06 → 33.39 | -1.0% | 6.23 → 6.05 | 3.0% |
-| `all-65536` | 34.65 → 34.07 | 1.7% | 6.42 → 6.30 | 1.9% |
-| `latest-65536` | 54.74 → 54.78 | -0.1% | 39.89 → 39.89 | 0.0% |
-| `export-json-65536` | 120.99 → 45.94 | 62.0% | 144.92 → 40.41 | 72.1% |
-| `export-text-65536` | 181.98 → 46.11 | 74.7% | 160.23 → 40.45 | 74.8% |
-| `export-jsonl-65536` | 194.52 → 60.96 | 68.7% | 196.62 → 74.31 | 62.2% |
-| `export-table-65536` | 247.10 → 61.33 | 75.2% | 195.58 → 73.14 | 62.6% |
-| `export-markdown-65536` | 247.25 → 60.99 | 75.3% | 195.95 → 73.48 | 62.5% |
-| `doctor-131072` | 35.30 → 35.77 | -1.3% | 5.75 → 5.70 | 0.8% |
-| `all-131072` | 37.37 → 36.45 | 2.5% | 5.95 → 5.86 | 1.6% |
-| `latest-131072` | 66.69 → 66.84 | -0.2% | 27.38 → 27.45 | -0.3% |
-| `export-json-131072` | 190.00 → 50.61 | 73.4% | 105.47 → 25.61 | 75.7% |
-| `export-text-131072` | 236.80 → 51.17 | 78.4% | 140.72 → 25.58 | 81.8% |
-| `export-jsonl-131072` | 251.65 → 68.98 | 72.6% | 162.59 → 44.98 | 72.3% |
-| `export-table-131072` | 278.13 → 71.19 | 74.4% | 160.45 → 42.62 | 73.4% |
-| `export-markdown-131072` | 279.80 → 71.63 | 74.4% | 161.53 → 43.41 | 73.1% |
+| `doctor-16384` | 7.48 → 7.50 | -0.3% | 5.50 → 5.44 | 1.1% |
+| `all-16384` | 7.36 → 7.31 | 0.6% | 5.64 → 5.61 | 0.6% |
+| `latest-16384` | 7.34 → 7.19 | 2.1% | 5.44 → 5.41 | 0.6% |
+| `export-json-16384` | 22.18 → 8.79 | 60.4% | 9.70 → 6.30 | 35.1% |
+| `export-text-16384` | 24.87 → 9.17 | 63.1% | 14.77 → 6.23 | 57.8% |
+| `export-jsonl-16384` | 26.43 → 10.87 | 58.9% | 15.34 → 6.22 | 59.5% |
+| `export-table-16384` | 26.44 → 10.62 | 59.8% | 14.06 → 6.20 | 55.9% |
+| `export-markdown-16384` | 26.58 → 10.95 | 58.8% | 14.41 → 6.30 | 56.3% |
+| `doctor-65536` | 35.32 → 35.78 | -1.3% | 6.56 → 6.45 | 1.7% |
+| `all-65536` | 37.37 → 36.60 | 2.0% | 6.77 → 6.62 | 2.1% |
+| `latest-65536` | 59.53 → 59.41 | 0.2% | 40.28 → 40.28 | 0.0% |
+| `export-json-65536` | 127.80 → 48.76 | 61.8% | 145.08 → 43.05 | 70.3% |
+| `export-text-65536` | 190.75 → 48.82 | 74.4% | 160.72 → 42.97 | 73.3% |
+| `export-jsonl-65536` | 203.62 → 64.26 | 68.4% | 197.09 → 77.44 | 60.7% |
+| `export-table-65536` | 256.72 → 63.31 | 75.3% | 197.16 → 76.64 | 61.1% |
+| `export-markdown-65536` | 257.55 → 63.51 | 75.3% | 195.89 → 77.09 | 60.6% |
+| `doctor-131072` | 37.87 → 38.93 | -2.8% | 6.14 → 6.03 | 1.8% |
+| `all-131072` | 40.65 → 40.32 | 0.8% | 6.33 → 6.28 | 0.7% |
+| `latest-131072` | 74.32 → 73.47 | 1.1% | 27.61 → 27.66 | -0.2% |
+| `export-json-131072` | 203.15 → 54.91 | 73.0% | 105.70 → 28.08 | 73.4% |
+| `export-text-131072` | 248.47 → 55.69 | 77.6% | 141.83 → 28.06 | 80.2% |
+| `export-jsonl-131072` | 263.69 → 73.38 | 72.2% | 163.81 → 48.16 | 70.6% |
+| `export-table-131072` | 289.79 → 75.51 | 73.9% | 160.89 → 46.27 | 71.2% |
+| `export-markdown-131072` | 291.42 → 75.10 | 74.2% | 161.30 → 46.14 | 71.4% |
 
 ## Where the gains stop
 
-Background load affects wall time. An earlier run of the same Seq binaries
-saved 54.4% in time and 83.3% in peak RSS. Under heavier load the medians
-were 51.5% and 83.2%, with four of 11 pairs below 50% time savings. The
-table reports the subsequent run started after CPU usage subsided.
-
-At 32 turns Seq saved 18.5–29.8% in elapsed time and 30.9–41.7% in peak RSS.
+At 32 turns Seq saved 16.0–27.7% in elapsed time and 29.5–40.3% in peak RSS.
 It still reads each record. Turn counts require distinct IDs during parsing.
-The smallest Ledger JSON export saved 38.9% in peak RSS. The first 100 rows
-still require validating the entire log. The largest slowdowns were 1.3%
-for `doctor` and 0.2% for `latest`, with overlapping observed ranges. The
-largest RSS increase was 0.3% for `latest`.
+The first 100 Ledger rows still require validating the entire log.
+The smallest JSON export saved 35.1% in peak RSS. The largest control
+increases were 2.8% for `doctor-131072` in elapsed time and 0.2% for
+`latest-131072` in peak RSS.
 
-Ledger can reserve more capacity than needed for narrow projections of wide
-records, up to the smaller of the store and output limits for its initial
-hint. Heterogeneous tables can require a second pass. These results cover
-synthetic logs and tool-heavy Codex sessions. They do not predict gains for
-other transcript formats, arbitrary queries or writes.
+Wall time varies with background load. Heterogeneous tables can require
+a second pass. The results cover synthetic logs and tool-heavy sessions
+from Codex. Other transcript formats, arbitrary queries and writes may
+behave differently.
 
 ## Reproduce
 
@@ -148,10 +146,12 @@ containing `session-brief.json` and `message-search.json`. From the candidate
 root on macOS, run with Python 3.10 or newer (measured with 3.14.7).
 
 ```sh
-uv run --no-project --isolated python docs/engineering/cli-optimizations/seq-ledger/measure.py \
-  "$BASE_BIN" zig-out/bin "$SEQ_DEFINITIONS" /tmp/seq-ledger-results.json --rounds 11
+for cli in seq ledger; do
+  uv run --no-project --isolated python docs/engineering/cli-optimizations/seq-ledger/measure.py \
+    "$BASE_BIN" zig-out/bin "$SEQ_DEFINITIONS" "/tmp/$cli-results.json" --only "$cli" --rounds 11
+done
 ```
 
 The runner creates disposable traces, definitions, bound stores and caches.
-It limits each subprocess to 30 seconds. Use `--only seq` or `--only ledger`
-to inspect one suite separately.
+It limits each subprocess to 30 seconds. Omit `--only` to run both suites
+in a single invocation.

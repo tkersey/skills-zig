@@ -2617,6 +2617,45 @@ fn isToolEvent(event_type: []const u8) bool {
         std.mem.eql(u8, event_type, "patch_apply_begin");
 }
 
+const ToolPrefix = struct {
+    parser: *const TraceParser,
+    workers: *const WorkerGraphParser,
+
+    pub fn canSkipBody(self: ToolPrefix, payload: fast_json.SummaryPayload) bool {
+        const kind = payload.kind orelse return false;
+        if (std.mem.eql(u8, kind, "item_completed")) return true;
+        if (std.mem.eql(u8, kind, "reasoning")) return self.workers.pending.count() == 0;
+        return self.canOmit(kind, payload.name, payload.call_id);
+    }
+
+    fn omittedTool(
+        self: ToolPrefix,
+        payload: fast_json.SummaryPayload,
+        kind: []const u8,
+    ) ?[]const u8 {
+        const id = payload.call_id orelse payload.id orelse return null;
+        return if (self.canOmit(kind, payload.name orelse "", id)) id else null;
+    }
+
+    fn canOmit(
+        self: ToolPrefix,
+        kind: []const u8,
+        name: ?[]const u8,
+        call_id: ?[]const u8,
+    ) bool {
+        if (oneOfString(kind, &spawn_declaration_kinds)) {
+            if (kindFromName(name orelse return false) == .spawn_agent) return false;
+            if (!self.parser.options.count_omitted_tools) return true;
+        } else if (oneOfString(kind, &.{ "function_call_output", "custom_tool_call_output" })) {
+            if (self.workers.pending.count() != 0 and
+                self.workers.pending.contains(call_id orelse return false)) return false;
+        } else return false;
+        const trace = self.parser.trace;
+        const id = call_id orelse return trace.tools.items.len == 0;
+        return self.parser.tool_lookup.find(trace, id) == null;
+    }
+};
+
 const TraceParser = struct {
     allocator: std.mem.Allocator,
     trace: *CanonicalSessionTrace,
@@ -2644,10 +2683,12 @@ const TraceParser = struct {
             .codex_trace_no_occ_need_item
         else
             .codex_trace_no_occ;
-        const scanned = fast_json.scanSummaryObjectLeaky(
+        const tools = ToolPrefix{ .parser = self, .workers = workers };
+        const scanned = fast_json.scanSummaryWithToolsLeaky(
             scratch,
             line,
             filter,
+            tools,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return false,
@@ -2660,7 +2701,7 @@ const TraceParser = struct {
             workers.pending.count() == 0 and std.mem.eql(u8, kind, "reasoning");
         const omitted = if (filter == .codex_trace_tool_prefix and
             std.mem.eql(u8, entry_type, "response_item"))
-            self.omittedTool(scanned.payload, kind, workers)
+            tools.omittedTool(scanned.payload, kind)
         else
             null;
         if (!is_item_done and !is_reasoning and omitted == null) return false;
@@ -2680,24 +2721,6 @@ const TraceParser = struct {
         }
         if (self.options.include_occurrences) self.trace.occurrences_omitted += 1;
         return true;
-    }
-
-    /// Worker declarations and matching results still need the full record,
-    /// even when no caller needs their tool rows.
-    fn omittedTool(
-        self: *TraceParser,
-        payload: fast_json.SummaryPayload,
-        kind: []const u8,
-        workers: *const WorkerGraphParser,
-    ) ?[]const u8 {
-        const id = payload.call_id orelse payload.id orelse return null;
-        if (oneOfString(kind, &spawn_declaration_kinds)) {
-            if (kindFromName(payload.name orelse "") == .spawn_agent) return null;
-        } else if (oneOfString(kind, &.{ "function_call_output", "custom_tool_call_output" })) {
-            if (workers.pending.contains(id)) return null;
-        } else return null;
-        if (self.tool_lookup.find(self.trace, id) != null) return null;
-        return id;
     }
 
     fn ensure(self: *TraceParser, record: ParsedRecord, turn_id: ?[]const u8) !usize {
@@ -7430,6 +7453,48 @@ test "bytes-backed trace parsing preserves the exact assistant occurrence line" 
     try std.testing.expectEqual(
         TraceFormat.new_044_plus,
         trace.occurrences.items[2].format,
+    );
+}
+
+test "tool summaries hand retained and undecided results to the parser before their body" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\{"type":"session_meta","payload":{"id":"s"}}
+        \\{"type":"response_item","payload":{"type":"function_call","call_id":"x"}}
+    ;
+    var trace = try parseSessionTraceBytes(std.testing.io, allocator, "s.jsonl", source, 0, .{});
+    defer trace.deinit(allocator);
+    const parser = TraceParser{
+        .allocator = allocator,
+        .trace = &trace,
+        .options = .{ .codex_tool_prefix = 1 },
+        .seen_messages = MessageDigestMap.init(allocator),
+        .tool_lookup = .{ .enabled = true },
+    };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var workers = WorkerGraphParser{};
+    try workers.pending.put(scratch, "w", null);
+    const tools = ToolPrefix{ .parser = &parser, .workers = &workers };
+    const filter = fast_json.SummaryScanFilter.codex_trace_tool_prefix;
+    const start =
+        \\{"type":"response_item","payload":{"type":"function_call_output",
+    ;
+    for ([_][]const u8{
+        start ++ "\"call_\\u0069d\":\"\\u0078\",\"output\":\"\\q\"}}",
+        start ++ "\"call_id\":\"w\",\"output\":[\"\\q\"]}}",
+        start ++ "\"id\":\"y\",\"output\":\"\\q\",\"call_id\":\"x\"}}",
+        start ++ "\"stdout\":\"\\q\",\"call_id\":\"x\"}}",
+    }) |line| {
+        const summary = try fast_json.scanSummaryWithToolsLeaky(scratch, line, filter, tools);
+        try std.testing.expect(summary == null);
+        try std.testing.expectError(error.SyntaxError, fast_json.parseValueLeaky(scratch, line));
+    }
+    const omitted = start ++ "\"call_id\":\"y\",\"output\":\"\\q\"}}";
+    try std.testing.expectError(
+        error.SyntaxError,
+        fast_json.scanSummaryWithToolsLeaky(scratch, omitted, filter, tools),
     );
 }
 

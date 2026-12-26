@@ -798,22 +798,6 @@ const OrderedRows = struct {
     output: std.Io.Writer.Allocating,
     max_bytes: usize,
 
-    fn reserve(
-        self: *OrderedRows,
-        rows: []const custody.BindingRow,
-        limit: usize,
-        max_store_bytes: usize,
-    ) !void {
-        if (rows.len == 0) return;
-        const last = rows[rows.len - 1];
-        const count = last.record_end orelse return;
-        if (count > limit) return;
-        // A full export often matches the source size. Extents inform capacity
-        // only, under both declared bounds. Replay still checks the actual bytes.
-        const hint = @min(last.extent_end +| 2, max_store_bytes, self.max_bytes);
-        try self.output.ensureTotalCapacityPrecise(hint);
-    }
-
     fn append(
         self: *OrderedRows,
         projection: *const Projection,
@@ -907,18 +891,10 @@ const SortedAccumulator = struct {
         self.* = undefined;
     }
 
-    fn beginReplay(
-        self: *SortedAccumulator,
-        rows: []const custody.BindingRow,
-        max_store_bytes: usize,
-        max_output_bytes: usize,
-    ) !void {
+    fn beginReplay(self: *SortedAccumulator, max_output_bytes: usize) void {
         const plan = self.projection;
         if (plan.single or plan.sort_keys.len != 0 or plan.relevance != null) return;
         self.ordered = .{ .output = .init(self.allocator), .max_bytes = max_output_bytes };
-        if (plan.predicates.len == 0) {
-            try self.ordered.?.reserve(rows, self.retained_limit.?, max_store_bytes);
-        }
     }
 
     pub fn observe(
@@ -5657,7 +5633,7 @@ fn executeResolvedStreamProjection(
     defer snapshot.deinit(allocator);
     if (!snapshot.exists) return null;
     if (fused_sorted.*) |*acc| {
-        try acc.beginReplay(snapshot.binding.rows, slot.max_bytes, plan.max_output_bytes);
+        acc.beginReplay(plan.max_output_bytes);
     }
     const protocol_required = event_protocol != null and
         event_protocol.?.target_slot_index == compiled.slot_index;
@@ -9713,7 +9689,7 @@ test "source order survives replay, including validation past the retained prefi
     defer projection.value_path.?.deinit(allocator);
     var rows = try SortedAccumulator.init(allocator, &projection, &topk_empty_bindings, 2);
     defer rows.deinit();
-    try rows.beginReplay(&.{}, 128, 5);
+    rows.beginReplay(5);
     try topkObserveText(&rows, "{\"n\":8}");
     try topkObserveText(&rows, "{\"n\":3}");
     try topkObserveText(&rows, "{\"n\":7}");
@@ -9741,7 +9717,7 @@ test "source order checks the full array bound and retains raw bytes across scra
     for (expected.len - 1..expected.len + 2) |bound| {
         var rows = try SortedAccumulator.init(allocator, &projection, &topk_empty_bindings, 1);
         defer rows.deinit();
-        try rows.beginReplay(&.{}, 128, bound);
+        rows.beginReplay(bound);
         var text: [expected.len - 2]u8 = expected[1..][0 .. expected.len - 2].*;
         try rows.observeReplayPrecomputed(.null, &text, null, null, .{});
         @memset(&text, 'x');

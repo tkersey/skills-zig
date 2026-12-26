@@ -817,7 +817,16 @@ pub fn scanSummaryObjectLeaky(
     line: []const u8,
     filter: SummaryScanFilter,
 ) Error!?SummaryLine {
-    return scanSummaryObjectInternal(allocator, line, filter) catch |err| switch (err) {
+    return scanSummaryWithToolsLeaky(allocator, line, filter, null);
+}
+
+pub fn scanSummaryWithToolsLeaky(
+    allocator: std.mem.Allocator,
+    line: []const u8,
+    filter: SummaryScanFilter,
+    tools: anytype,
+) Error!?SummaryLine {
+    return scanSummaryObjectInternal(allocator, line, filter, tools) catch |err| switch (err) {
         error.DepthFallback => null,
         else => |e| return e,
     };
@@ -827,6 +836,7 @@ fn scanSummaryObjectInternal(
     allocator: std.mem.Allocator,
     line: []const u8,
     filter: SummaryScanFilter,
+    tools: anytype,
 ) ParseErrorInternal!?SummaryLine {
     var cursor = Cursor{ .input = line, .pos = 0 };
     cursor.skipWs();
@@ -854,6 +864,7 @@ fn scanSummaryObjectInternal(
                     allocator,
                     out.root_type,
                     filter,
+                    tools,
                 )) orelse return null;
             } else {
                 if (std.mem.eql(u8, key, "step_index") or
@@ -888,6 +899,7 @@ fn scanSummaryPayload(
     allocator: std.mem.Allocator,
     root_type: ?[]const u8,
     filter: SummaryScanFilter,
+    tools: anytype,
 ) ParseErrorInternal!?SummaryPayload {
     cursor.skipWs();
     if ((cursor.peek() orelse return error.UnexpectedEndOfInput) != '{') {
@@ -896,6 +908,7 @@ fn scanSummaryPayload(
     }
     cursor.pos += 1;
     var out = SummaryPayload{};
+    var check_body = filter == .codex_trace_tool_prefix;
     var seen = KeySet{};
     cursor.skipWs();
     if ((cursor.peek() orelse return error.UnexpectedEndOfInput) != '}') {
@@ -926,6 +939,10 @@ fn scanSummaryPayload(
             } else if (filter == .codex_trace_tool_prefix and std.mem.eql(u8, key, "id")) {
                 out.id = try scanOptionalString(cursor, allocator);
             } else {
+                if (@TypeOf(tools) != @TypeOf(null) and check_body) {
+                    if (!tools.canSkipBody(out)) return null;
+                    check_body = false;
+                }
                 try skipValueStrict(cursor, allocator);
             }
             cursor.skipWs();
