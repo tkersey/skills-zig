@@ -505,13 +505,36 @@ fn parseNumber(cursor: *Cursor) Error!std.json.Value {
     return .{ .number_string = slice };
 }
 
+fn skipAsciiRuns(s: []const u8, start: usize) usize {
+    var p = start;
+    var prior: Vec = @splat(0);
+    while (p + 16 <= s.len) : (p += 16) {
+        const chunk: Vec = s[p..][0..16].*;
+        const previous = @shuffle(u8, prior, chunk, @Vector(16, i32){
+            15, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11, -12, -13, -14, -15,
+        });
+        const before_previous = @shuffle(u8, prior, chunk, @Vector(16, i32){
+            14, 15, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11, -12, -13, -14,
+        });
+        const follows_pair = (previous == v_slash) & (before_previous == v_slash);
+        const escaped = (previous == v_slash) & ~follows_pair;
+        const short_escape = (chunk == @as(Vec, @splat('n'))) |
+            (chunk == @as(Vec, @splat('r'))) | (chunk == @as(Vec, @splat('t'))) |
+            (chunk == v_slash);
+        const exceptional = (chunk < v_space) | (chunk >= v_ascii) |
+            (follows_pair & (chunk == v_slash)) | ((chunk == v_quote) ^ (escaped & ~short_escape));
+        if (@reduce(.Or, exceptional)) break;
+        prior = chunk;
+    }
+    return p - @intFromBool(prior[15] == '\\' and prior[14] != '\\');
+}
+
 fn skipStringStrict(cursor: *Cursor) Error!void {
     std.debug.assert(cursor.input[cursor.pos] == '"');
-    var p = cursor.pos + 1;
     const s = cursor.input;
+    var p = scanPlainAscii(s, cursor.pos + 1);
+    if (p < s.len and s[p] == '\\') p = skipAsciiRuns(s, p);
     while (p < s.len) {
-        p = scanPlainAscii(s, p);
-        if (p >= s.len) return error.UnexpectedEndOfInput;
         const c = s[p];
         if (c == '"') {
             cursor.pos = p + 1;
@@ -519,13 +542,13 @@ fn skipStringStrict(cursor: *Cursor) Error!void {
         }
         if (c == '\\') {
             p = try skipEscapeStrict(s, p);
-            continue;
-        }
-        if (c >= 0x80) {
+        } else if (c >= 0x80) {
             p += try validateUtf8Char(s, p);
-            continue;
+        } else if (c < 0x20) {
+            return error.SyntaxError;
+        } else {
+            p = scanPlainAscii(s, p);
         }
-        return error.SyntaxError;
     }
     return error.UnexpectedEndOfInput;
 }
@@ -709,10 +732,13 @@ pub const SummaryScanFilter = enum {
     codex_summary_need_item,
     codex_trace_no_occ,
     codex_trace_no_occ_need_item,
+    codex_trace_tool_prefix,
 };
 
 pub const SummaryPayload = struct {
     kind: ?[]const u8 = null,
+    call_id: ?[]const u8 = null,
+    id: ?[]const u8 = null,
     name: ?[]const u8 = null,
     role: ?[]const u8 = null,
     timestamp: ?[]const u8 = null,
@@ -730,7 +756,7 @@ fn isSkippableRootType(root_type: ?[]const u8, filter: SummaryScanFilter) bool {
     if (std.mem.eql(u8, t, "event_msg")) return true;
     if (!std.mem.eql(u8, t, "response_item")) return false;
     return switch (filter) {
-        .codex_summary, .codex_trace_no_occ => true,
+        .codex_summary, .codex_trace_no_occ, .codex_trace_tool_prefix => true,
         .codex_summary_need_item, .codex_trace_no_occ_need_item => false,
     };
 }
@@ -768,11 +794,17 @@ fn payloadKindCanSkip(
             }
             return true;
         },
-        .codex_trace_no_occ, .codex_trace_no_occ_need_item => {
+        .codex_trace_no_occ, .codex_trace_no_occ_need_item, .codex_trace_tool_prefix => {
             if (std.mem.eql(u8, rt, "event_msg")) {
                 return std.mem.eql(u8, k, "item_completed");
             }
             if (std.mem.eql(u8, rt, "response_item")) {
+                if (filter == .codex_trace_tool_prefix) {
+                    if (std.mem.eql(u8, k, "function_call") or
+                        std.mem.eql(u8, k, "custom_tool_call") or
+                        std.mem.eql(u8, k, "function_call_output") or
+                        std.mem.eql(u8, k, "custom_tool_call_output")) return true;
+                }
                 return std.mem.eql(u8, k, "reasoning");
             }
             return false;
@@ -785,7 +817,16 @@ pub fn scanSummaryObjectLeaky(
     line: []const u8,
     filter: SummaryScanFilter,
 ) Error!?SummaryLine {
-    return scanSummaryObjectInternal(allocator, line, filter) catch |err| switch (err) {
+    return scanSummaryWithToolsLeaky(allocator, line, filter, null);
+}
+
+pub fn scanSummaryWithToolsLeaky(
+    allocator: std.mem.Allocator,
+    line: []const u8,
+    filter: SummaryScanFilter,
+    tools: anytype,
+) Error!?SummaryLine {
+    return scanSummaryObjectInternal(allocator, line, filter, tools) catch |err| switch (err) {
         error.DepthFallback => null,
         else => |e| return e,
     };
@@ -795,6 +836,7 @@ fn scanSummaryObjectInternal(
     allocator: std.mem.Allocator,
     line: []const u8,
     filter: SummaryScanFilter,
+    tools: anytype,
 ) ParseErrorInternal!?SummaryLine {
     var cursor = Cursor{ .input = line, .pos = 0 };
     cursor.skipWs();
@@ -822,6 +864,7 @@ fn scanSummaryObjectInternal(
                     allocator,
                     out.root_type,
                     filter,
+                    tools,
                 )) orelse return null;
             } else {
                 if (std.mem.eql(u8, key, "step_index") or
@@ -856,6 +899,7 @@ fn scanSummaryPayload(
     allocator: std.mem.Allocator,
     root_type: ?[]const u8,
     filter: SummaryScanFilter,
+    tools: anytype,
 ) ParseErrorInternal!?SummaryPayload {
     cursor.skipWs();
     if ((cursor.peek() orelse return error.UnexpectedEndOfInput) != '{') {
@@ -864,6 +908,7 @@ fn scanSummaryPayload(
     }
     cursor.pos += 1;
     var out = SummaryPayload{};
+    var check_body = filter == .codex_trace_tool_prefix;
     var seen = KeySet{};
     cursor.skipWs();
     if ((cursor.peek() orelse return error.UnexpectedEndOfInput) != '}') {
@@ -889,7 +934,15 @@ fn scanSummaryPayload(
                 out.timestamp = try scanOptionalString(cursor, allocator);
             } else if (std.mem.eql(u8, key, "turn_id")) {
                 out.turn_id = try scanOptionalString(cursor, allocator);
+            } else if (filter == .codex_trace_tool_prefix and std.mem.eql(u8, key, "call_id")) {
+                out.call_id = try scanOptionalString(cursor, allocator);
+            } else if (filter == .codex_trace_tool_prefix and std.mem.eql(u8, key, "id")) {
+                out.id = try scanOptionalString(cursor, allocator);
             } else {
+                if (@TypeOf(tools) != @TypeOf(null) and check_body) {
+                    if (!tools.canSkipBody(out)) return null;
+                    check_body = false;
+                }
                 try skipValueStrict(cursor, allocator);
             }
             cursor.skipWs();
@@ -1345,6 +1398,45 @@ test "fast_json stringifyValueAlloc matches std.json.Stringify across values" {
         const got = try stringifyValueAlloc(allocator, val);
         defer allocator.free(got);
         try std.testing.expectEqualStrings(ref, got);
+    }
+}
+
+test "strict string skipping matches decoding across every vector boundary" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const pad: [40]u8 = @splat('a');
+    for (0..33) |prefix| {
+        for ([_][]const u8{
+            "\\\"",                "\\n\\r\\t", "\\\\",    "\\\\\\\"", "\\/", "\\b\\f", "\\u1234",
+            "\\uD800\\uDC00",      "\\uD800",   "\\uDC00", "\\x",      "\"",  "\x01",   "\x80",
+            "☃",
+            "日本語🙂é",
+            "\\\\path\\\\to\\\\f", "\\\\\\\\",
+            "\\u1234\\n☃\\x",
+        }) |sequence| {
+            for ([_][]const u8{ "\"", "\"\\n" }) |lead| {
+                const bytes = try allocator.print("{s}{s}{s}{s}\"", .{
+                    lead, pad[0..prefix], sequence, pad,
+                });
+                const start = lead.len + prefix;
+                for (start..start + sequence.len + 1) |end| {
+                    try expectSameStringEnd(allocator, bytes[0..end]);
+                }
+                try expectSameStringEnd(allocator, bytes);
+            }
+        }
+    }
+}
+
+fn expectSameStringEnd(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var decoded = Cursor{ .input = bytes, .pos = 0 };
+    var skipped = decoded;
+    if (parseString(&decoded, allocator)) |_| {
+        try skipStringStrict(&skipped);
+        try std.testing.expectEqual(decoded.pos, skipped.pos);
+    } else |err| {
+        try std.testing.expectError(err, skipStringStrict(&skipped));
     }
 }
 

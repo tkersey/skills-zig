@@ -55,7 +55,7 @@ const Lane = struct {
     lengths: [slots_max]usize = @splat(0),
     published: std.atomic.Value(u32) = .init(0),
     consumed: std.atomic.Value(u32) = .init(0),
-    slots: [slots_max][slot_bytes]u8 = undefined,
+    slots: [slots_max][slot_bytes]u8 align(std.atomic.cache_line) = undefined,
 
     fn start(io: std.Io, allocator: std.mem.Allocator, hasher: Sha256) !?*Lane {
         const lane = try allocator.create(Lane);
@@ -105,13 +105,16 @@ const Lane = struct {
 
     fn run(self: *Lane) void {
         var sequence: u32 = 0;
+        // Keep the working state off the cache lines written by the producer.
+        var hasher = self.hasher;
+        defer self.hasher = hasher;
         // The owner always publishes a short final slot, which ends this loop.
         while (true) : (sequence +%= 1) { // tiger: event-loop
             while (self.published.load(.acquire) == sequence) {
                 self.io.futexWaitUncancelable(u32, &self.published.raw, sequence);
             }
             const length = self.lengths[sequence % slots_max];
-            self.hasher.update(self.slots[sequence % slots_max][0..length]);
+            hasher.update(self.slots[sequence % slots_max][0..length]);
             self.consumed.store(sequence +% 1, .release);
             self.io.futexWake(u32, &self.consumed.raw, 1);
             if (length < slot_bytes) return;

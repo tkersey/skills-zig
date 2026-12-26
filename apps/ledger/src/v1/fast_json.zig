@@ -47,6 +47,12 @@ const Parser = struct {
     }
 
     fn parse(self: *Parser) !std.json.Value {
+        const value = try self.parseOne();
+        if (self.pos != self.input.len) return error.SyntaxError;
+        return value;
+    }
+
+    fn parseOne(self: *Parser) !std.json.Value {
         var frames: [max_fast_depth]ParseFrame = undefined;
         var depth: usize = 0;
         self.skipWs();
@@ -62,7 +68,6 @@ const Parser = struct {
             }
             if (depth == 0) {
                 self.skipWs();
-                if (self.pos != self.input.len) return error.SyntaxError;
                 return value;
             }
         }
@@ -421,6 +426,31 @@ const Parser = struct {
             }
         }
         return is_float;
+    }
+};
+
+/// Decode one array element at a time. Each returned value borrows input and the
+/// caller's scratch arena. As with Parser, deeper inputs require std.json fallback.
+pub const ArrayIterator = struct {
+    remaining: []const u8,
+
+    pub fn init(input: []const u8) ?ArrayIterator {
+        const bytes = std.mem.trim(u8, input, " \t\r\n");
+        if (bytes.len < 2 or bytes[0] != '[' or bytes[bytes.len - 1] != ']') return null;
+        return .{ .remaining = std.mem.trim(u8, bytes[1 .. bytes.len - 1], " \t\r\n") };
+    }
+
+    pub fn next(self: *ArrayIterator, scratch: std.mem.Allocator) !?std.json.Value {
+        if (self.remaining.len == 0) return null;
+        var parser = Parser{ .allocator = scratch, .input = self.remaining, .options = .{} };
+        const value = try parser.parseOne();
+        var rest = self.remaining[parser.pos..];
+        if (rest.len != 0) {
+            if (rest[0] != ',' or rest.len == 1) return error.SyntaxError;
+            rest = rest[1..];
+        }
+        self.remaining = rest;
+        return value;
     }
 };
 
@@ -826,6 +856,24 @@ pub fn keysAreSorted(keys: []const []const u8) bool {
 
 fn lessThanKey(_: void, left: []const u8, right: []const u8) bool {
     return std.mem.lessThan(u8, left, right);
+}
+
+test "array cursor consumes complete elements and rejects invalid separators" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var rows = ArrayIterator.init(" [ [1,2] , {\"key\":\"x,y\"}, -3 ] ").?;
+    try std.testing.expectEqual(2, (try rows.next(allocator)).?.array.items.len);
+    const object = (try rows.next(allocator)).?.object;
+    try std.testing.expectEqualStrings("x,y", object.get("key").?.string);
+    try std.testing.expectEqual(-3, (try rows.next(allocator)).?.integer);
+    try std.testing.expect(try rows.next(allocator) == null);
+    try std.testing.expect(ArrayIterator.init("[1] trailing") == null);
+    for ([_][]const u8{ "[1 2]", "[1, ]", "[,1]", "[truefalse]", "[01]" }) |malformed| {
+        var invalid = ArrayIterator.init(malformed).?;
+        try std.testing.expectError(error.SyntaxError, invalid.next(allocator));
+    }
+    try std.testing.expectError(error.SyntaxError, parseValueLeaky(allocator, "1,2", .{}));
 }
 
 test "fast_json matches std.json on valid fixtures and edge cases" {

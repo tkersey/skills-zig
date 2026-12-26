@@ -1128,8 +1128,12 @@ pub fn relationParseOptions(
         .include_message_bodies = false,
         .include_tool_output_parts = false,
         .include_session_edges = false,
+        .codex_tool_prefix = 0,
+        .count_omitted_tools = false,
     };
     for (relations) |relation| {
+        if (readsTools(relation)) result.codex_tool_prefix = null;
+        if (relation == .turns) result.count_omitted_tools = options.demands(.turns, 19);
         const tool_parts = switch (relation) {
             .tool_results => options.demands(relation, 12),
             .tool_lifecycle => options.demands(relation, 20),
@@ -1201,12 +1205,79 @@ test "relation parsing builds only what the declared scan fields read" {
     try std.testing.expect(repeated.include_message_bodies);
 }
 
+test "tool retention considers every physical consumer, including structured documents" {
+    const turns = relationParseOptions(&.{ .turns, .messages }, .{});
+    try std.testing.expectEqual(@as(?usize, 0), turns.codex_tool_prefix);
+    try std.testing.expect(turns.count_omitted_tools);
+    try std.testing.expect(!relationParseOptions(&.{.messages}, .{}).count_omitted_tools);
+    try std.testing.expect(!traceParseOptions(.turns, &.{9}, .{}).count_omitted_tools);
+    try std.testing.expect(traceParseOptions(.turns, &.{19}, .{}).count_omitted_tools);
+    const repeated = relationParseOptions(&.{ .turns, .messages }, .{ .scan_fields = &.{
+        .{ .relation = .turns, .fields = &.{9} },
+        .{ .relation = .turns, .fields = &.{19} },
+    } });
+    try std.testing.expect(repeated.count_omitted_tools);
+    for ([_]physical.Relation{
+        .tool_invocations,
+        .tool_lifecycle,
+        .tool_results,
+        .structured_documents,
+        .structured_values,
+    }) |relation| {
+        const mixed = relationParseOptions(&.{ .turns, relation, .messages }, .{});
+        try std.testing.expect(mixed.codex_tool_prefix == null);
+        try std.testing.expect(traceParseOptions(relation, &.{}, .{}).codex_tool_prefix == null);
+    }
+}
+
 test "token event parsing omits unused occurrence payload copies" {
     const token_options = relationParseOptions(&.{.token_events}, .{});
     try std.testing.expect(token_options.include_occurrences);
     try std.testing.expect(!token_options.include_occurrence_payloads);
     const message_options = relationParseOptions(&.{.messages}, .{});
     try std.testing.expect(message_options.include_occurrence_payloads);
+}
+
+test "token rows expose the same source positions across sparse and complete scans" {
+    const source =
+        \\{"type":"session_meta","payload":{"id":"s"}}
+        \\
+        \\{"type":"response_item","payload":{"type":"function_call","call_id":"c"}}
+        \\{"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":"ok"}}
+        \\{"type":"event_msg","ordinal":73,"payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":7,"input_tokens":4,"output_tokens":3}}}}
+        \\{"type":"response_item","payload":{"type":"reasoning"}}
+        \\{"type":"event_msg","payload":{"type":"item_completed"}}
+        \\{"type":"token_usage_record","ordinal":93,"payload":{"thread_id":"s","response_id":"r","usage":{"input_tokens":21,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":23}}}
+    ;
+    const alloc = std.testing.allocator;
+    const fields = [_]u16{ 8, 23, 24, 28 };
+    var ids: [2][71]u8 = undefined;
+    for ([_]trace_core.TraceParseOptions{
+        relationParseOptions(&.{ .source_events, .token_events }, .{}),
+        relationParseOptions(&.{.token_events}, .{}),
+        traceParseOptions(.token_events, &fields, .{}),
+    }, 0..) |options, scan| {
+        var trace = try trace_core.parseSessionTraceBytes(
+            std.testing.io,
+            alloc,
+            "s.jsonl",
+            source,
+            0,
+            options,
+        );
+        defer trace.deinit(alloc);
+        try std.testing.expectEqual(2, trace.token_events.items.len);
+        for (trace.token_events.items, 0..) |event, i| {
+            const occurrence = &trace.occurrences.items[event.occurrence_index];
+            var row: [fields.len]execution.Value = undefined;
+            try fillTokenEvent(&row, &fields, trace.session, occurrence, event);
+            if (scan == 0) ids[i] = occurrence.source_event_id;
+            try std.testing.expectEqualStrings(&ids[i], row[0].string);
+            try std.testing.expectEqual(if (i == 0) @as(i64, 5) else 8, row[1].integer);
+            try std.testing.expectEqual(if (i == 0) @as(i64, 3) else 6, row[2].integer);
+            try std.testing.expectEqual(if (i == 0) @as(i64, 73) else 93, row[3].integer);
+        }
+    }
 }
 
 fn readDiscoveryPrefixAlloc(
@@ -2707,11 +2778,21 @@ pub fn traceParseOptions(
             relation == .structured_values,
         .sparse_occurrences = !readsEveryOccurrence(relation),
         .include_token_events = relation == .token_events,
+        .codex_tool_prefix = if (readsTools(relation)) null else 0,
+        .count_omitted_tools = relation == .turns and containsField(demanded_fields, 19),
         .include_tool_output_parts = include_tool_parts,
         .include_message_bodies = relation == .turns and
             (containsField(demanded_fields, 9) or
                 containsField(demanded_fields, 10)),
         .include_session_edges = relation == .session_edges,
+    };
+}
+
+fn readsTools(relation: physical.Relation) bool {
+    return switch (relation) {
+        .tool_invocations, .tool_results, .tool_lifecycle => true,
+        .structured_documents, .structured_values => true,
+        else => false,
     };
 }
 
@@ -3226,7 +3307,7 @@ fn fillTokenEvent(
             21 => .{ .boolean = event.has_last_usage },
             22 => .{ .string = tokenUsageState(event) },
             23 => try usizeInteger(occurrence.line_number),
-            24 => try usizeInteger(event.occurrence_index),
+            24 => try usizeInteger(occurrence.ordinal),
             25 => optionalString(event.model),
             26 => optionalString(event.service_tier),
             27 => if (occurrence.timestamp) |timestamp|
