@@ -4563,11 +4563,14 @@ fn traceOptions(
     admission: ?*const trace_core.Admission,
     options: Options,
 ) trace_core.TraceParseOptions {
-    return trace_adapter.relationParseOptions(&.{relation}, .{
+    var result = trace_adapter.relationParseOptions(&.{relation}, .{
         .admission = admission,
         .antigravity_summary_cache = options.antigravity_summary_cache,
         .repo_matcher = options.repo_matcher,
     });
+    // The native tool command has no row filters and emits in source order.
+    if (relation == .tool_lifecycle) result.codex_tool_prefix = options.limit;
+    return result;
 }
 
 fn environmentValue(
@@ -5448,6 +5451,55 @@ test "native demanded queries validate rejected repository sources" {
             error.PhysicalSourceWarningsPresent,
             runDemandedQueryFixture(source, query, .{ .repo = "/selected-repo" }),
         );
+    }
+}
+
+test "native tool limit keeps late updates and validates the omitted suffix" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const source =
+        \\{"type":"session_meta","payload":{"id":"s"}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"first"}}
+        \\{"type":"response_item","payload":{"type":"function_call","call_id":"x","name":"exec_command"}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"second"}}
+        \\{"type":"response_item","payload":{"type":"function_call","call_id":"y","name":"exec_command"}}
+        \\{"type":"response_item","payload":{"type":"function_call_output","call_id":"x","output":"late"}}
+        \\
+    ;
+    const invalid =
+        \\{"type":"response_item","payload":{"type":"function_call_output","call_id":"y","output":"bad\q"}}
+    ;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const args = &.{ "--path", "trace.jsonl", "--limit", "1" };
+    for ([_][]const u8{ source, source ++ invalid }) |data| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "trace.jsonl", .data = data });
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        const result = run(
+            allocator,
+            &environment,
+            .tool_lifecycle,
+            args,
+            &out.writer,
+            io,
+            tmp.dir,
+            null,
+        );
+        if (data.len != source.len) {
+            try std.testing.expectError(error.PhysicalSourceWarningsPresent, result);
+            try std.testing.expectEqual(0, out.written().len);
+            continue;
+        }
+        try std.testing.expectEqual(0, try result);
+        const rows = try std.json.parseFromSlice(std.json.Value, allocator, out.written(), .{});
+        defer rows.deinit();
+        try std.testing.expectEqual(1, rows.value.array.items.len);
+        const row = rows.value.array.items[0].object;
+        try std.testing.expectEqualStrings("x", row.get("call_id").?.string);
+        try std.testing.expectEqualStrings("late", row.get("output_text").?.string);
     }
 }
 

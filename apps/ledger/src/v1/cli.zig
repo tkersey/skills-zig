@@ -1934,15 +1934,20 @@ fn emitProjectionJson(
     result: *const ledger.projection.Result,
     compile_stats: definition_core.result.CompileStats,
 ) !void {
+    // Render both sides before the first write. The payload is already owned by the result.
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
-    try ledger.envelope.writeProjectionJson(
-        &output.writer,
-        result,
-        compile_stats,
-    );
+    try ledger.envelope.writeProjectionPrefix(&output.writer, result);
+    const split = output.written().len;
+    try ledger.envelope.writeProjectionSuffix(&output.writer, result, compile_stats);
     try output.writer.writeByte('\n');
-    try writeStdout(scope, output.written());
+    var parts = [_][]const u8{
+        output.written()[0..split],
+        result.payload,
+        output.written()[split..],
+    };
+    var stdout_writer = std.Io.File.stdout().writer(scope.fs.io, &.{});
+    try stdout_writer.interface.writeVecAll(&parts);
 }
 
 fn emitProjectionText(
@@ -1950,24 +1955,19 @@ fn emitProjectionText(
     allocator: std.mem.Allocator,
     payload: []const u8,
 ) !void {
-    var stdout_writer = std.Io.File.stdout().writer(scope.fs.io, &.{});
+    // Text unwraps string projections only. All other payload bytes pass through unchanged.
+    if (!std.mem.startsWith(u8, std.mem.trimStart(u8, payload, " \r\n\t"), "\"")) {
+        return emitProjectionPayload(scope, payload);
+    }
     var parsed = std.json.parseFromSlice(
         std.json.Value,
         allocator,
         payload,
         .{ .duplicate_field_behavior = .@"error" },
-    ) catch {
-        try stdout_writer.interface.writeAll(payload);
-        try stdout_writer.interface.writeByte('\n');
-        return;
-    };
+    ) catch return emitProjectionPayload(scope, payload);
     defer parsed.deinit();
-    const text = if (parsed.value == .string)
-        parsed.value.string
-    else
-        payload;
-    try stdout_writer.interface.writeAll(text);
-    try stdout_writer.interface.writeByte('\n');
+    const text = if (parsed.value == .string) parsed.value.string else payload;
+    return emitProjectionPayload(scope, text);
 }
 
 fn emitRenderedProjection(
@@ -1976,15 +1976,42 @@ fn emitRenderedProjection(
     format: ProjectionFormat,
     result: *const ledger.projection.Result,
 ) !void {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    try renderProjection(allocator, &output, format, result.payload, result.max_output_bytes);
+    try writeStdout(scope, output.written());
+}
+
+fn renderProjection(
+    allocator: std.mem.Allocator,
+    output: *std.Io.Writer.Allocating,
+    format: ProjectionFormat,
+    payload: []const u8,
+    max_output_bytes: usize,
+) !void {
+    if (ledger.fast_json.ArrayIterator.init(payload)) |rows| {
+        // A later row may change a table's schema. Keep speculative bytes private and
+        // let the full parser decide errors (including duplicate keys) before rendering.
+        const complete = renderArrayRows(
+            allocator,
+            output,
+            format,
+            rows,
+            max_output_bytes,
+        ) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return err,
+            else => false,
+        };
+        if (complete) return;
+        output.clearRetainingCapacity();
+    }
     var parsed = try std.json.parseFromSlice(
         std.json.Value,
         allocator,
-        result.payload,
+        payload,
         .{ .duplicate_field_behavior = .@"error" },
     );
     defer parsed.deinit();
-    var output: std.Io.Writer.Allocating = .init(allocator);
-    defer output.deinit();
     switch (format) {
         .jsonl => try writeProjectionJsonl(
             allocator,
@@ -1993,17 +2020,59 @@ fn emitRenderedProjection(
         ),
         .table, .markdown => try writeProjectionTable(
             allocator,
-            &output,
+            output,
             parsed.value,
             format == .markdown,
-            result.max_output_bytes,
+            max_output_bytes,
         ),
         else => return error.InvalidFormat,
     }
-    if (output.written().len > result.max_output_bytes) {
+    if (output.written().len > max_output_bytes) {
         return error.OutputBytesExceeded;
     }
-    try writeStdout(scope, output.written());
+}
+
+fn renderArrayRows(
+    allocator: std.mem.Allocator,
+    output: *std.Io.Writer.Allocating,
+    format: ProjectionFormat,
+    rows: ledger.fast_json.ArrayIterator,
+    max_output_bytes: usize,
+) !bool {
+    var iterator = rows;
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    try output.ensureTotalCapacityPrecise(@min(max_output_bytes, rows.remaining.len + 1));
+    if (format == .jsonl) {
+        while (try iterator.next(arena)) |row| {
+            defer _ = scratch.reset(.retain_capacity);
+            try ledger.fast_json.writeCanonicalJsonFast(arena, &output.writer, row);
+            try writeBoundedByte(output, '\n', max_output_bytes);
+        }
+        return true;
+    }
+    if (format != .table and format != .markdown) return error.InvalidFormat;
+    const markdown = format == .markdown;
+    // The header borrows the first row, including any keys decoded from escapes.
+    var header = std.heap.ArenaAllocator.init(allocator);
+    defer header.deinit();
+    const first = try iterator.next(header.allocator()) orelse return true;
+    if (first != .object) return false;
+    const keys = try collectTableKeys(header.allocator(), &.{first});
+    try validateTableCellCount(1, keys.len);
+    try writeTableHeader(output, keys, markdown, max_output_bytes);
+    try writeObjectTableRow(arena, output, first.object, keys, markdown, max_output_bytes);
+    var count: usize = 1;
+    while (try iterator.next(arena)) |row| {
+        defer _ = scratch.reset(.retain_capacity);
+        if (row != .object) return false;
+        for (row.object.keys()) |key| if (!first.object.contains(key)) return false;
+        count += 1;
+        try validateTableCellCount(count, keys.len);
+        try writeObjectTableRow(arena, output, row.object, keys, markdown, max_output_bytes);
+    }
+    return true;
 }
 
 fn writeProjectionJsonl(
@@ -2304,6 +2373,12 @@ fn writeTableTextCell(
 ) !void {
     var index: usize = 0;
     while (index < text.len) {
+        const plain = tableAsciiRun(text[index..], markdown);
+        if (plain != 0) {
+            try writeBoundedAll(output, text[index..][0..plain], max_output_bytes);
+            index += plain;
+            continue;
+        }
         const byte = text[index];
         if (markdown and byte == '|') {
             try writeBoundedAll(output, "\\|", max_output_bytes);
@@ -2347,6 +2422,19 @@ fn writeTableTextCell(
         }
         index += 1;
     }
+}
+
+fn tableAsciiRun(text: []const u8, markdown: bool) usize {
+    const Bytes = @Vector(16, u8);
+    var index: usize = 0;
+    while (text.len - index >= 16) : (index += 16) {
+        const bytes: Bytes = text[index..][0..16].*;
+        const special = (bytes < @as(Bytes, @splat(0x20))) |
+            (bytes >= @as(Bytes, @splat(0x7f))) |
+            (bytes == @as(Bytes, @splat(if (markdown) '|' else 0)));
+        if (std.simd.firstTrue(special)) |offset| return index + offset;
+    }
+    return index;
 }
 
 fn writeEscapedControl(
@@ -2980,4 +3068,66 @@ test "table renderers escape terminal control codepoints" {
     try std.testing.expect(
         std.mem.indexOf(u8, output.written(), "\xc2\x85") == null,
     );
+}
+
+test "row rendering matches whole-payload rendering at output bounds" {
+    for ([_][]const u8{
+        "[]",
+        \\[{"z":-0,"a\u0009":"a long string across blocks|\t\n\u001b\u0085é"},{"z":1.0e-80},{}]
+        ,
+        \\[{"v":{"z":9223372036854775808,"a":[1,"x,y",null]}},{"v":true}]
+        ,
+        \\[{"a":1},{"b":false}]
+        ,
+        \\[{"x":1},2,["a",false]]
+        ,
+    }) |payload| {
+        const allocator = std.testing.allocator;
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+        defer parsed.deinit();
+        for ([_]ProjectionFormat{ .jsonl, .table, .markdown }) |format| {
+            var expected: std.Io.Writer.Allocating = .init(allocator);
+            defer expected.deinit();
+            if (format == .jsonl) {
+                try writeProjectionJsonl(allocator, &expected.writer, parsed.value);
+            } else {
+                try writeProjectionTable(
+                    allocator,
+                    &expected,
+                    parsed.value,
+                    format == .markdown,
+                    4096,
+                );
+            }
+            const size = expected.written().len;
+            var actual: std.Io.Writer.Allocating = .init(allocator);
+            defer actual.deinit();
+            if (size > 0) {
+                try std.testing.expectError(
+                    error.OutputBytesExceeded,
+                    renderProjection(allocator, &actual, format, payload, size - 1),
+                );
+            }
+            for ([_]usize{ size, size + 1 }) |limit| {
+                actual.clearRetainingCapacity();
+                try renderProjection(allocator, &actual, format, payload, limit);
+                try std.testing.expectEqualStrings(expected.written(), actual.written());
+            }
+        }
+    }
+}
+
+test "late duplicate field keeps precedence over speculative output bounds" {
+    const allocator = std.testing.allocator;
+    const payload =
+        \\[{"a":"word"},{"a":2,"\u0061":3}]
+    ;
+    for ([_]ProjectionFormat{ .jsonl, .table, .markdown }) |format| {
+        var output: std.Io.Writer.Allocating = .init(allocator);
+        defer output.deinit();
+        try std.testing.expectError(
+            error.DuplicateField,
+            renderProjection(allocator, &output, format, payload, 1),
+        );
+    }
 }

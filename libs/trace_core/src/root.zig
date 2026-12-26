@@ -90,7 +90,7 @@ pub const TraceParseOptions = struct {
     /// Derived output parts are unnecessary for queries that only need wrapper
     /// fields or raw source events. Text normalization still occurs without them.
     include_tool_output_parts: bool = true,
-    /// Omits Codex occurrences that can never be a message, a token event or a tool line.
+    /// Omits Codex occurrences that cannot be messages, token events or retained tool lines.
     /// The remaining occurrences keep the ordinals and identities of a complete parse.
     sparse_occurrences: bool = false,
     /// Records whether any output part failed even when parts are not encoded.
@@ -99,6 +99,10 @@ pub const TraceParseOptions = struct {
     /// matches the tool_lifecycle dataset's limit semantics without retaining
     /// large payloads for rows that cannot reach that result.
     max_tools: ?usize = null,
+    /// Retain only the first N Codex tools in source order. Later updates still
+    /// reach retained calls, and every turn still counts distinct tools. A
+    /// newest-turn selection (max_tools) takes precedence over this hint.
+    codex_tool_prefix: ?usize = null,
     sidecar_dir: ?std.Io.Dir = null,
     discovery_prefix: bool = false,
     discovery_prefix_exhausted: bool = false,
@@ -110,6 +114,11 @@ pub const TraceParseOptions = struct {
     antigravity_edge_repo_filter: ?[]const u8 = null,
     antigravity_edge_repo_matcher: ?*const git_repo.RepoMatcher = null,
     admission: ?*const Admission = null,
+
+    fn prefixFull(self: *const TraceParseOptions, trace: *const CanonicalSessionTrace) bool {
+        const limit = self.codex_tool_prefix orelse return false;
+        return self.max_tools == null and trace.tools.items.len >= limit;
+    }
 };
 
 pub const Admission = struct {
@@ -2616,7 +2625,9 @@ const TraceParser = struct {
         workers: *const WorkerGraphParser,
     ) !bool {
         if (self.options.include_occurrences and !self.options.sparse_occurrences) return false;
-        const filter: fast_json.SummaryScanFilter = if (workers.pending.count() > 0)
+        const filter: fast_json.SummaryScanFilter = if (self.options.prefixFull(self.trace))
+            .codex_trace_tool_prefix
+        else if (workers.pending.count() > 0)
             .codex_trace_no_occ_need_item
         else
             .codex_trace_no_occ;
@@ -2634,11 +2645,16 @@ const TraceParser = struct {
             std.mem.eql(u8, kind, "item_completed");
         const is_reasoning = std.mem.eql(u8, entry_type, "response_item") and
             workers.pending.count() == 0 and std.mem.eql(u8, kind, "reasoning");
-        if (!is_item_done and !is_reasoning) return false;
+        const omitted = if (filter == .codex_trace_tool_prefix and
+            std.mem.eql(u8, entry_type, "response_item"))
+            self.omittedTool(scanned.payload, kind, workers)
+        else
+            null;
+        if (!is_item_done and !is_reasoning and omitted == null) return false;
         const ts = scanned.timestamp orelse scanned.payload.timestamp;
         try applySessionTimestamp(self.allocator, &self.trace.session, ts);
-        if (is_reasoning) {
-            _ = try ensureTurn(
+        if (!is_item_done) {
+            const idx = try ensureTurn(
                 self.allocator,
                 self.trace,
                 self.trace.session.path,
@@ -2647,9 +2663,28 @@ const TraceParser = struct {
                 ts,
                 scanned.payload.turn_id,
             );
+            if (omitted) |id| try rememberOmittedTool(self.allocator, self.trace, idx, id);
         }
         if (self.options.include_occurrences) self.trace.occurrences_omitted += 1;
         return true;
+    }
+
+    /// Worker declarations and matching results still need the full record,
+    /// even when no caller needs their tool rows.
+    fn omittedTool(
+        self: *TraceParser,
+        payload: fast_json.SummaryPayload,
+        kind: []const u8,
+        workers: *const WorkerGraphParser,
+    ) ?[]const u8 {
+        const id = payload.call_id orelse payload.id orelse return null;
+        if (oneOfString(kind, &spawn_declaration_kinds)) {
+            if (kindFromName(payload.name orelse "") == .spawn_agent) return null;
+        } else if (oneOfString(kind, &.{ "function_call_output", "custom_tool_call_output" })) {
+            if (workers.pending.contains(id)) return null;
+        } else return null;
+        if (self.tool_lookup.find(self.trace, id) != null) return null;
+        return id;
     }
 
     fn ensure(self: *TraceParser, record: ParsedRecord, turn_id: ?[]const u8) !usize {
@@ -2904,7 +2939,7 @@ const TraceParser = struct {
                 root,
                 record.timestamp,
                 record.line_number,
-                self.options.max_tools,
+                self.options,
             );
         } else {
             try finalizeToolOutput(
@@ -4534,9 +4569,8 @@ fn applyResponseItem(
         }
         return;
     }
-    const limit = options.max_tools;
     if (oneOfString(payload_type, &.{ "function_call", "custom_tool_call" })) {
-        try declareTool(allocator, trace, lookup, idx, payload, timestamp, line_number, limit);
+        try declareTool(allocator, trace, lookup, idx, payload, timestamp, line_number, options);
     } else if (oneOfString(payload_type, &.{ "function_call_output", "custom_tool_call_output" })) {
         try finalizeToolOutput(
             allocator,
@@ -4999,13 +5033,21 @@ pub fn retainNewestTools(
 
     var discarded = trace.tools.orderedRemove(discard_index);
     defer discarded.deinit(allocator);
-    if (discarded.call_id) |call_id| {
-        if (!trace.omitted_tool_call_ids.contains(call_id)) {
-            const owned_call_id = try allocator.dupe(u8, call_id);
-            errdefer allocator.free(owned_call_id);
-            try trace.omitted_tool_call_ids.put(allocator, owned_call_id, {});
-        }
-    }
+    if (discarded.call_id) |id| try rememberOmittedTool(allocator, trace, null, id);
+}
+
+/// A tool discarded after insertion already contributed to its turn's count.
+fn rememberOmittedTool(
+    allocator: std.mem.Allocator,
+    trace: *CanonicalSessionTrace,
+    uncounted_turn: ?usize,
+    call_id: []const u8,
+) !void {
+    if (trace.omitted_tool_call_ids.contains(call_id)) return;
+    const copy = try allocator.dupe(u8, call_id);
+    errdefer allocator.free(copy);
+    try trace.omitted_tool_call_ids.put(allocator, copy, {});
+    if (uncounted_turn) |idx| trace.turns.items[idx].tool_count += 1;
 }
 
 fn declareTool(
@@ -5016,10 +5058,11 @@ fn declareTool(
     payload: std.json.ObjectMap,
     timestamp: ?[]const u8,
     line_number: usize,
-    max_tools: ?usize,
+    options: TraceParseOptions,
 ) !void {
     const call_id = stringField(payload, "call_id") orelse stringField(payload, "id") orelse return;
     if (lookup.find(trace, call_id)) |_| return;
+    if (options.prefixFull(trace)) return rememberOmittedTool(allocator, trace, turn_idx, call_id);
     if (trace.omitted_tool_call_ids.contains(call_id)) return;
     const name = if (std.mem.eql(u8, stringField(payload, "type") orelse "", "patch_apply_begin"))
         "apply_patch"
@@ -5048,7 +5091,7 @@ fn declareTool(
     record_owned = false;
     try lookup.remember(allocator, trace);
     trace.turns.items[turn_idx].tool_count += 1;
-    try retainNewestTools(allocator, trace, max_tools);
+    try retainNewestTools(allocator, trace, options.max_tools);
 }
 
 fn initToolRecord(
@@ -5085,7 +5128,7 @@ fn applyToolEvent(
             payload,
             record.timestamp,
             record.line_number,
-            parser.options.max_tools,
+            parser.options,
         );
         const index = parser.tool_lookup.find(parser.trace, id) orelse return;
         const rec = &parser.trace.tools.items[index];
@@ -5120,6 +5163,8 @@ fn finalizeToolOutput(
     const call_id = stringField(payload, "call_id") orelse
         stringField(payload, "id") orelse event_type;
     const idx = lookup.find(trace, call_id) orelse blk: {
+        if (options.prefixFull(trace))
+            return rememberOmittedTool(allocator, trace, turn_idx, call_id);
         if (trace.omitted_tool_call_ids.contains(call_id)) return;
         try inferToolRecord(
             allocator,
@@ -7373,6 +7418,72 @@ test "bytes-backed trace parsing preserves the exact assistant occurrence line" 
         TraceFormat.new_044_plus,
         trace.occurrences.items[2].format,
     );
+}
+
+test "Codex tool prefixes preserve late updates, omitted IDs, worker and message evidence" {
+    const source =
+        \\{"type":"session_meta","payload":{"id":"s"}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}
+        \\{"type":"response_item","payload":{"type":"function_call","name":"exec","call_id":"x"}}
+        \\{"type":"response_item","payload":{"type":"custom_tool_call","name":"spawn_agent","call_id":"w"}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}
+        \\{"type":"response_item","payload":{"type":"function_call_output","call_\u0069d":"\u0079","output":"orphan"}}
+        \\{"type":"response_item","payload":{"type":"function_call","id":"y","name":"shell"}}
+        \\{"type":"response_item","payload":{"type":"function_call_output","call_id":"bad","output":{"a":1,"a":2}}}
+        \\{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"w","output":"{\"agent_id\":\"child\"}"}}
+        \\{"type":"response_item","payload":{"type":"function_call_output","call_id":"x","turn_id":"t1","output":"late"}}
+        \\{"type":"event_msg","payload":{"type":"agent_message","message":"answer"}}
+        \\
+    ;
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var all = try parseSessionTraceBytes(io, alloc, "s.jsonl", source, 0, .{});
+    defer all.deinit(alloc);
+    try std.testing.expectEqual(3, all.tools.items.len);
+    try std.testing.expectEqual(1, all.warnings.items.len);
+    try std.testing.expectEqual(1, all.graph_edges.items.len);
+    try std.testing.expectEqualStrings("late", all.tools.items[0].output_text.?);
+    try std.testing.expectEqualStrings("y", all.tools.items[2].call_id.?);
+    try std.testing.expectEqual(2, all.turns.items[0].tool_count);
+    try std.testing.expectEqual(1, all.turns.items[1].tool_count);
+    for (0..5) |limit| {
+        var trace = try parseSessionTraceBytes(io, alloc, "s.jsonl", source, 0, .{
+            .sparse_occurrences = true,
+            .codex_tool_prefix = limit,
+        });
+        defer trace.deinit(alloc);
+        const n = @min(limit, all.tools.items.len);
+        try std.testing.expectEqualDeep(all.tools.items[0..n], trace.tools.items);
+        try std.testing.expectEqualDeep(all.turns.items, trace.turns.items);
+        try std.testing.expectEqualDeep(all.graph_edges.items, trace.graph_edges.items);
+        try std.testing.expectEqualDeep(all.warnings.items, trace.warnings.items);
+        const last = trace.occurrences.items[trace.occurrences.items.len - 1];
+        try std.testing.expectEqualDeep(all.occurrences.items[9], last);
+    }
+}
+
+test "omitted Codex tool IDs survive line reuse and clean up on allocation failure" {
+    try @import("test_support").checkAllAllocationFailures(
+        std.testing.allocator,
+        checkOmittedToolAllocation,
+        .{},
+    );
+}
+
+fn checkOmittedToolAllocation(allocator: std.mem.Allocator) !void {
+    const source =
+        \\{"type":"session_meta","payload":{"id":"s"}}
+        \\{"type":"response_item","payload":{"type":"function_call","call_id":"\u0078"}}
+        \\{"type":"response_item","payload":{"type":"function_call","call_id":"\u0079"}}
+        \\{"type":"response_item","payload":{"type":"function_call_output","call_id":"x"}}
+    ;
+    var trace = try parseSessionTraceBytes(std.testing.io, allocator, "s.jsonl", source, 0, .{
+        .include_occurrences = false,
+        .codex_tool_prefix = 0,
+    });
+    defer trace.deinit(allocator);
+    try std.testing.expectEqual(2, trace.turns.items[0].tool_count);
+    try std.testing.expectEqual(0, trace.tools.items.len);
 }
 
 test "bounded tool retention still observes the retained call completion" {

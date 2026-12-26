@@ -1128,8 +1128,10 @@ pub fn relationParseOptions(
         .include_message_bodies = false,
         .include_tool_output_parts = false,
         .include_session_edges = false,
+        .codex_tool_prefix = 0,
     };
     for (relations) |relation| {
+        if (readsTools(relation)) result.codex_tool_prefix = null;
         const tool_parts = switch (relation) {
             .tool_results => options.demands(relation, 12),
             .tool_lifecycle => options.demands(relation, 20),
@@ -1199,6 +1201,22 @@ test "relation parsing builds only what the declared scan fields read" {
     } });
     try std.testing.expect(repeated.include_occurrences and repeated.include_tool_output_parts);
     try std.testing.expect(repeated.include_message_bodies);
+}
+
+test "tool retention considers every physical consumer, including structured documents" {
+    const turns = relationParseOptions(&.{ .turns, .messages }, .{});
+    try std.testing.expectEqual(@as(?usize, 0), turns.codex_tool_prefix);
+    for ([_]physical.Relation{
+        .tool_invocations,
+        .tool_lifecycle,
+        .tool_results,
+        .structured_documents,
+        .structured_values,
+    }) |relation| {
+        const mixed = relationParseOptions(&.{ .turns, relation, .messages }, .{});
+        try std.testing.expect(mixed.codex_tool_prefix == null);
+        try std.testing.expect(traceParseOptions(relation, &.{}, .{}).codex_tool_prefix == null);
+    }
 }
 
 test "token event parsing omits unused occurrence payload copies" {
@@ -2707,11 +2725,20 @@ pub fn traceParseOptions(
             relation == .structured_values,
         .sparse_occurrences = !readsEveryOccurrence(relation),
         .include_token_events = relation == .token_events,
+        .codex_tool_prefix = if (readsTools(relation)) null else 0,
         .include_tool_output_parts = include_tool_parts,
         .include_message_bodies = relation == .turns and
             (containsField(demanded_fields, 9) or
                 containsField(demanded_fields, 10)),
         .include_session_edges = relation == .session_edges,
+    };
+}
+
+fn readsTools(relation: physical.Relation) bool {
+    return switch (relation) {
+        .tool_invocations, .tool_results, .tool_lifecycle => true,
+        .structured_documents, .structured_values => true,
+        else => false,
     };
 }
 

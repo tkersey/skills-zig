@@ -792,11 +792,60 @@ const PayloadValidator = struct {
     }
 };
 
+// With no ordering or ranking step, replay already supplies the final order.
+// Hold one private output buffer until the entire history has passed replay.
+const OrderedRows = struct {
+    output: std.Io.Writer.Allocating,
+    max_bytes: usize,
+
+    fn reserve(
+        self: *OrderedRows,
+        rows: []const custody.BindingRow,
+        limit: usize,
+        max_store_bytes: usize,
+    ) !void {
+        if (rows.len == 0) return;
+        const last = rows[rows.len - 1];
+        const count = last.record_end orelse return;
+        if (count > limit) return;
+        // A full export often matches the source size. Extents inform capacity
+        // only, under both declared bounds. Replay still checks the actual bytes.
+        const hint = @min(last.extent_end +| 2, max_store_bytes, self.max_bytes);
+        try self.output.ensureTotalCapacityPrecise(hint);
+    }
+
+    fn append(
+        self: *OrderedRows,
+        projection: *const Projection,
+        value: std.json.Value,
+        raw: []const u8,
+    ) !void {
+        const writer = &self.output.writer;
+        const start = writer.end;
+        errdefer writer.end = start;
+        try writer.writeByte(if (start == 0) '[' else ',');
+        try writeJsonlValue(self.output.allocator, writer, projection, value, raw);
+    }
+
+    fn finish(
+        self: *OrderedRows,
+        output: *std.Io.Writer.Allocating,
+    ) !void {
+        if (self.max_bytes < 2 or self.output.written().len >= self.max_bytes)
+            return error.ProjectionOutputBoundsExceeded;
+        if (self.output.written().len == 0) try self.output.writer.writeByte('[');
+        try self.output.writer.writeByte(']');
+        std.debug.assert(output.written().len == 0);
+        std.mem.swap(std.Io.Writer.Allocating, output, &self.output);
+    }
+};
+
 const SortedAccumulator = struct {
     allocator: std.mem.Allocator,
     projection: *const Projection,
     parameters: *const definition_core.parameters.Bindings,
     rows: std.ArrayList(SortedRow) = .empty,
+    ordered: ?OrderedRows = null,
     prepared_relevance: ?PreparedRelevance,
     referenced_ids: std.StringHashMap(void),
     retained_limit: ?usize,
@@ -845,6 +894,7 @@ const SortedAccumulator = struct {
     }
 
     fn deinit(self: *SortedAccumulator) void {
+        if (self.ordered) |*rows| rows.output.deinit();
         for (self.rows.items) |*row| row.deinit(self.allocator);
         self.rows.deinit(self.allocator);
         self.allocator.free(self.sort_key_scratch);
@@ -855,6 +905,20 @@ const SortedAccumulator = struct {
         while (iterator.next()) |key| self.allocator.free(key.*);
         self.referenced_ids.deinit();
         self.* = undefined;
+    }
+
+    fn beginReplay(
+        self: *SortedAccumulator,
+        rows: []const custody.BindingRow,
+        max_store_bytes: usize,
+        max_output_bytes: usize,
+    ) !void {
+        const plan = self.projection;
+        if (plan.single or plan.sort_keys.len != 0 or plan.relevance != null) return;
+        self.ordered = .{ .output = .init(self.allocator), .max_bytes = max_output_bytes };
+        if (plan.predicates.len == 0) {
+            try self.ordered.?.reserve(rows, self.retained_limit.?, max_store_bytes);
+        }
     }
 
     pub fn observe(
@@ -872,6 +936,32 @@ const SortedAccumulator = struct {
         _: ?*const protocol.Plan,
     ) !void {
         return self.observeRaw(value, raw);
+    }
+
+    fn observeOrdered(
+        self: *SortedAccumulator,
+        value: std.json.Value,
+        raw: []const u8,
+        pre: replay.PrecomputedObservation,
+    ) !void {
+        const rows = &self.ordered.?;
+        const matched = if (pre.valid)
+            pre.filter_matches
+        else
+            matches(self.projection, value, self.parameters);
+        if (matched) {
+            if (self.records_matched < self.retained_limit.? and
+                rows.output.written().len < rows.max_bytes)
+            {
+                try rows.append(self.projection, value, raw);
+            } else {
+                // A later invalid row still fails even after the limit is reached.
+                if (pre.payload_err) |err| return err;
+                if (!pre.payload_ok) try self.validatePayload(value, raw);
+            }
+            self.records_matched += 1;
+        }
+        self.records_seen += 1;
     }
 
     pub fn precomputeReplay(
@@ -937,6 +1027,7 @@ const SortedAccumulator = struct {
         pre: replay.PrecomputedObservation,
     ) !void {
         if (!pre.valid) return self.observeRaw(value, raw);
+        if (self.ordered != null) return self.observeOrdered(value, raw, pre);
         const next_seen = std.math.add(usize, self.records_seen, 1) catch
             return error.ProjectionRecordBoundsExceeded;
         const reference = try self.prepareReference(value);
@@ -1013,6 +1104,7 @@ const SortedAccumulator = struct {
         value: std.json.Value,
         raw: []const u8,
     ) !void {
+        if (self.ordered != null) return self.observeOrdered(value, raw, .{});
         return self.observeValue(value, raw);
     }
 
@@ -5564,6 +5656,9 @@ fn executeResolvedStreamProjection(
     );
     defer snapshot.deinit(allocator);
     if (!snapshot.exists) return null;
+    if (fused_sorted.*) |*acc| {
+        try acc.beginReplay(snapshot.binding.rows, slot.max_bytes, plan.max_output_bytes);
+    }
     const protocol_required = event_protocol != null and
         event_protocol.?.target_slot_index == compiled.slot_index;
     const current_plans: replay.CurrentPlans = .{
@@ -5732,6 +5827,11 @@ fn writeStreamProjection(
             return error.StreamProjectionAccumulatorMissing;
         if (accumulator.records_seen != replay_stats.records_validated) {
             return error.StreamProjectionRecordCountMismatch;
+        }
+        if (accumulator.ordered) |*rows| {
+            stats.records_matched = accumulator.records_matched;
+            stats.records_emitted = @min(effective_limit, accumulator.records_matched);
+            return rows.finish(output);
         }
         try accumulator.reserveOutput(output, effective_limit, max_output_bytes);
         try accumulator.write(
@@ -9604,6 +9704,60 @@ fn topkObserveText(accumulator: *SortedAccumulator, text: []const u8) !void {
     );
     defer parsed.deinit();
     try accumulator.observeRaw(parsed.value, text);
+}
+
+test "source order survives replay, including validation past the retained prefix" {
+    const allocator = std.testing.allocator;
+    var projection = topkTestProjection(&.{});
+    projection.value_path = try definition_core.json_pointer.compile(allocator, "/n");
+    defer projection.value_path.?.deinit(allocator);
+    var rows = try SortedAccumulator.init(allocator, &projection, &topk_empty_bindings, 2);
+    defer rows.deinit();
+    try rows.beginReplay(&.{}, 128, 5);
+    try topkObserveText(&rows, "{\"n\":8}");
+    try topkObserveText(&rows, "{\"n\":3}");
+    try topkObserveText(&rows, "{\"n\":7}");
+    try std.testing.expectError(error.ProjectionFieldMissing, topkObserveText(&rows, "{}"));
+    const empty: std.json.Value = .{ .object = .empty };
+    const pre = try rows.precomputeReplay(allocator, empty, "{}");
+    try std.testing.expectError(
+        error.ProjectionFieldMissing,
+        rows.observeReplayPrecomputed(empty, "{}", null, null, pre),
+    );
+    try std.testing.expectEqual(3, rows.records_matched);
+    try std.testing.expectEqual(3, rows.records_seen);
+    try std.testing.expectEqual(0, rows.rows.items.len);
+    var result: std.Io.Writer.Allocating = .init(allocator);
+    defer result.deinit();
+    try rows.ordered.?.finish(&result);
+    try std.testing.expectEqualStrings("[8,3]", result.written());
+}
+
+test "source order checks the full array bound and retains raw bytes across scratch resets" {
+    const allocator = std.testing.allocator;
+    const expected = "[{ \"n\":1e+2 }]";
+    var projection = topkTestProjection(&.{});
+    projection.raw = true;
+    for (expected.len - 1..expected.len + 2) |bound| {
+        var rows = try SortedAccumulator.init(allocator, &projection, &topk_empty_bindings, 1);
+        defer rows.deinit();
+        try rows.beginReplay(&.{}, 128, bound);
+        var text: [expected.len - 2]u8 = expected[1..][0 .. expected.len - 2].*;
+        try rows.observeReplayPrecomputed(.null, &text, null, null, .{});
+        @memset(&text, 'x');
+        var result: std.Io.Writer.Allocating = .init(allocator);
+        defer result.deinit();
+        if (bound < expected.len) {
+            try std.testing.expectError(
+                error.ProjectionOutputBoundsExceeded,
+                rows.ordered.?.finish(&result),
+            );
+            try std.testing.expectEqual(0, result.written().len);
+        } else {
+            try rows.ordered.?.finish(&result);
+            try std.testing.expectEqualStrings(expected, result.written());
+        }
+    }
 }
 
 fn topkRenderedAlloc(accumulator: *SortedAccumulator, limit: usize) ![]u8 {

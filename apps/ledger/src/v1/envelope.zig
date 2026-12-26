@@ -350,6 +350,15 @@ pub fn writeProjectionJson(
     result: *const projection_runtime.Result,
     compile_stats: definition_core.result.CompileStats,
 ) !void {
+    try writeProjectionPrefix(writer, result);
+    try writer.writeAll(result.payload);
+    try writeProjectionSuffix(writer, result, compile_stats);
+}
+
+pub fn writeProjectionPrefix(
+    writer: *std.Io.Writer,
+    result: *const projection_runtime.Result,
+) !void {
     try writer.writeAll(
         "{\"schema\":\"ledger-projection-result/v1\",\"definition\":{\"id\":",
     );
@@ -380,7 +389,13 @@ pub fn writeProjectionJson(
         result.projection,
     );
     try writer.writeAll(",\"data\":");
-    try writer.writeAll(result.payload);
+}
+
+pub fn writeProjectionSuffix(
+    writer: *std.Io.Writer,
+    result: *const projection_runtime.Result,
+    compile_stats: definition_core.result.CompileStats,
+) !void {
     try writer.print(
         ",\"exit_code\":{d},\"stats\":{{\"records_scanned\":{d}," ++
             "\"records_matched\":{d},\"records_emitted\":{d}," ++
