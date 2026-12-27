@@ -1,4 +1,5 @@
 const std = @import("std");
+const invariant = @import("core_invariant");
 
 pub const PublicationFailure = struct {
     cause: anyerror,
@@ -117,6 +118,7 @@ fn createStage(
         // The handles can name the same directory, including through aliases.
         // Never make the destination itself visible as an unfinished stage.
         if (std.ascii.eqlIgnoreCase(&name, leaf)) continue;
+        invariant.check(name.len == 32);
         const file = directory.createFile(io, &name, .{
             .exclusive = true,
             .truncate = false,

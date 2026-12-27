@@ -67,7 +67,10 @@ error into `unreachable`.
 
 Assertions should cover both sides of important boundaries. Validate an event
 before persistence and validate it again after loading. Assert relationships
-between compile-time constants where one limit depends on another.
+between compile-time constants where one limit depends on another. Because
+shipped CLIs build in `fast` mode where `std.debug.assert` is stripped, use
+`libs/core/src/invariant.zig` (`invariant.check`) for critical boundary
+invariants that must trap cleanly in release builds instead of becoming UB.
 
 ### Keep capabilities explicit
 
@@ -155,8 +158,10 @@ surface. A faster path without equivalent proof is a different feature.
 
 ## Developer experience
 
-Use descriptive `snake_case` names. Avoid abbreviations unless the domain uses
-them as stable public terminology. Put units and qualifiers last. Prefer long
+Use descriptive `camelCase` for functions (matching the Zig standard library)
+and `snake_case` for files, variables, and constants. Avoid abbreviations unless
+the domain uses them as stable public terminology. Put units and qualifiers
+last, such as `output_bytes_max` and `timeout_ms_review`. Prefer long
 command-line flags in documentation and automation.
 
 Comments explain why a constraint exists and how the code preserves it. They
@@ -179,26 +184,36 @@ measure correctness or replace this document's limits.
 
 `tools/tiger_style/main.zig` enforces the mechanical subset of this contract:
 
-- 100-column lines.
+- 100-column lines (excluding `\\` multiline string data).
 - No tabs or trailing whitespace.
 - No unresolved `TODO`, `FIXME`, or `HACK` comments.
-- No discarded errors through `catch {}` or `catch unreachable`.
-- No unmarked `while (true)` loops.
-- No direct runtime recursion, including calls through a `self` receiver, in fully
+- No discarded errors (`catch {}`, `catch |_| {}`, `catch |err| { _ = err; }`,
+  `catch unreachable`, or multiline equivalents), parsed via the Zig AST.
+- No unmarked `while (true)` loops (including multiline spellings), parsed via
+  the Zig AST.
+- No direct runtime recursion—including calls through `self` or through a
+  typed first parameter matching `@This()` or the enclosing container—in fully
   audited files. Functions returning `type`, including optional and error-union
-  wrappers, construct compile-time types; their
-  nested runtime methods remain independently checked. Explicitly `inline`
-  functions rely on the compiler's mandatory expansion check.
+  wrappers, construct compile-time types; their nested runtime methods remain
+  independently checked. Explicitly `inline` functions rely on the compiler's
+  mandatory expansion check.
 - No function or test block longer than 70 lines in fully audited files.
+- Optional `--forbid-global-capabilities` (with `--allow-global-path PREFIX`)
+  to reject production uses of `std.heap.page_allocator`, `smp_allocator`, and
+  `std.Io.Threaded.global_single_threaded`.
 
-Pull request CI audits every tracked Zig file, including tests and build tools.
-The separate repository-mapping check verifies CI and release ownership; it does
-not audit source. Mechanical checks cannot prove the absence of indirect or
-mutual recursion, or establish ownership and operating-error correctness; those
+Pull request CI runs `audit-commit --head HEAD`, which audits raw Git blobs for
+every tracked Zig file in a clean commit (rejecting dirty index/worktree edits,
+symlinks, and binary-classified Zig files). `audit-diff` audits added lines and
+structurally audits both new and modified Zig files. The separate
+repository-mapping check verifies CI and release ownership; it does not audit
+source. Mechanical checks cannot prove the absence of indirect or mutual
+recursion, or establish ownership and operating-error correctness; those
 obligations also require source review and behavioral tests.
 
 ```bash
 zig test tools/tiger_style/main.zig
+zig run tools/tiger_style/main.zig -- audit-commit --head HEAD
 zig run tools/tiger_style/main.zig -- audit-files path/to/file.zig
 zig run tools/tiger_style/main.zig -- audit-diff --base <base> --head <head>
 ```

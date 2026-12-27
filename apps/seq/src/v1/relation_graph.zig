@@ -1846,22 +1846,26 @@ fn distinctTable(
         for (distinct.field_indices) |field| hashValue(&hasher, row[field]);
         const key_hash = hasher.final();
         var duplicate = false;
-        var prior = heads.get(key_hash);
-        while (prior) |candidate_index| {
-            const candidate = values.items[candidate_index * input.width ..][0..input.width];
-            var same = true;
-            for (distinct.field_indices) |field| {
-                if (!valuesEqual(row[field], candidate[field], false)) {
-                    same = false;
+        {
+            var prior = heads.get(key_hash);
+            values.lockPointers();
+            defer values.unlockPointers();
+            while (prior) |candidate_index| {
+                const candidate = values.items[candidate_index * input.width ..][0..input.width];
+                var same = true;
+                for (distinct.field_indices) |field| {
+                    if (!valuesEqual(row[field], candidate[field], false)) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) {
+                    duplicate = true;
                     break;
                 }
+                const following = next.items[candidate_index];
+                prior = if (following == std.math.maxInt(usize)) null else following;
             }
-            if (same) {
-                duplicate = true;
-                break;
-            }
-            const following = next.items[candidate_index];
-            prior = if (following == std.math.maxInt(usize)) null else following;
         }
         if (!duplicate) {
             const retained_index = values.items.len / input.width;

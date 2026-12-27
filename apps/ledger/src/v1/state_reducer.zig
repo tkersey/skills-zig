@@ -619,7 +619,7 @@ pub fn compile(
         .admissions = admissions,
         .layout_digest = retainedLayoutDigest(registers, sets),
     };
-    try validatePlan(&result, definition_plan, event_max_bytes);
+    try validatePlan(allocator, &result, definition_plan, event_max_bytes);
     return result;
 }
 
@@ -1009,6 +1009,7 @@ fn decodeStablePointers(
 }
 
 pub fn validatePlan(
+    allocator: std.mem.Allocator,
     plan: *const Plan,
     definition_plan: *const definition.Plan,
     event_max_bytes: usize,
@@ -1027,6 +1028,7 @@ pub fn validatePlan(
     try validateSetPlans(plan, definition_plan);
     for (plan.admissions, 0..) |*admission, index| {
         try validateAdmissionPlan(
+            allocator,
             plan,
             definition_plan,
             admission,
@@ -1092,6 +1094,7 @@ fn validateSetPlans(
 }
 
 fn validateAdmissionPlan(
+    allocator: std.mem.Allocator,
     plan: *const Plan,
     definition_plan: *const definition.Plan,
     admission: *const Admission,
@@ -1106,11 +1109,12 @@ fn validateAdmissionPlan(
     }
     try validateSetGuards(plan, admission);
     try validation.validateEmbeddedCachePlan(
+        allocator,
         &admission.validation_plan,
         definition_plan,
     );
     if (admission.replay_validation_plan) |*replay| {
-        try validation.validateEmbeddedCachePlan(replay, definition_plan);
+        try validation.validateEmbeddedCachePlan(allocator, replay, definition_plan);
     }
     try validateAdmissionInputs(plan, admission, event_max_bytes);
     try validateActions(plan, definition_plan, admission);
@@ -2774,6 +2778,7 @@ fn mergeIncomingEntry(
     result.value_ptr.* = key;
     if (existing.positions.get(digest)) |position| {
         return replaceExistingUpsert(
+            allocator,
             action,
             incoming,
             key,
@@ -2788,6 +2793,7 @@ fn mergeIncomingEntry(
 }
 
 fn replaceExistingUpsert(
+    allocator: std.mem.Allocator,
     action: UpsertAction,
     incoming: std.json.Value,
     key: []const u8,
@@ -2812,7 +2818,7 @@ fn replaceExistingUpsert(
             incoming,
             pointer,
         ) orelse return error.RetainedUpsertStableValueMissing;
-        if (!validation.valuesEqual(old, new)) {
+        if (!try validation.valuesEqual(allocator, old, new)) {
             return error.RetainedUpsertStableValueChanged;
         }
     }
@@ -3863,7 +3869,7 @@ const TestPlan = struct {
         var reducer = try decodeCache(std.testing.allocator, &decoder);
         errdefer reducer.deinit(std.testing.allocator);
         try decoder.finish();
-        try validatePlan(&reducer, &artifact, 4096);
+        try validatePlan(std.testing.allocator, &reducer, &artifact, 4096);
         return .{
             .closure = closure,
             .artifact = artifact,
@@ -4449,7 +4455,7 @@ test "retained reducer cache binds event bounds and actions commit atomically" {
     }
     try std.testing.expectError(
         error.CacheRetainedAdmissionInputsMismatch,
-        validatePlan(&test_plan.reducer, &test_plan.artifact, 4096),
+        validatePlan(std.testing.allocator, &test_plan.reducer, &test_plan.artifact, 4096),
     );
     for (test_plan.reducer.admissions[0].validation_plan.inputs) |*input| {
         if (std.mem.eql(u8, input.name, "event")) {

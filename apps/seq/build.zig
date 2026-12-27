@@ -152,12 +152,18 @@ fn createDurableStoreModule(
         .target = target,
         .optimize = optimize,
     });
+    const core_invariant = b.createModule(.{
+        .root_source_file = b.path("../../libs/core/src/invariant.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     return b.createModule(.{
         .root_source_file = b.path("../../libs/durable_store/src/lib.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
             .{ .name = "core_io", .module = core_io },
+            .{ .name = "core_invariant", .module = core_invariant },
             .{ .name = "jsonl_core", .module = jsonl_core },
         },
     });

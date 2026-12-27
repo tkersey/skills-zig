@@ -202,7 +202,7 @@ fn compileFromSource(
     errdefer result.deinit(allocator);
     try compileRoutePlans(allocator, &result, route);
     try requireAdmittedRules(allocator, &result, route);
-    try validatePlanSet(&result, route);
+    try validatePlanSet(allocator, &result, route);
     return result;
 }
 
@@ -576,7 +576,7 @@ fn decodePlanSet(
     errdefer result.deinit(cache_allocator);
     try decodeOptionalPlans(cache_allocator, &decoder, &result);
     try decoder.finish();
-    try validatePlanSet(&result, route);
+    try validatePlanSet(allocator, &result, route);
     result.cache_arena = cache_arena;
     cache_arena_owned = false;
     return result;
@@ -755,7 +755,11 @@ fn decodeLocator(
     return source_cache.decodeLocatorBody(allocator, &decoder, .{});
 }
 
-fn validatePlanSet(plan_set: *const PlanSet, route: Route) !void {
+fn validatePlanSet(
+    allocator: std.mem.Allocator,
+    plan_set: *const PlanSet,
+    route: Route,
+) !void {
     try route.validate();
     if (!std.mem.eql(
         u8,
@@ -770,7 +774,7 @@ fn validatePlanSet(plan_set: *const PlanSet, route: Route) !void {
         }
     }
     try validatePlanShape(plan_set, route);
-    try validateNestedPlans(plan_set);
+    try validateNestedPlans(allocator, plan_set);
     try validateRouteTarget(plan_set, route);
 }
 
@@ -801,9 +805,9 @@ fn validatePlanShape(plan_set: *const PlanSet, route: Route) !void {
     }
 }
 
-fn validateNestedPlans(plan_set: *const PlanSet) !void {
+fn validateNestedPlans(allocator: std.mem.Allocator, plan_set: *const PlanSet) !void {
     if (plan_set.validation_plan) |*plan| {
-        try validation.validateCachePlan(plan, &plan_set.definition_plan);
+        try validation.validateCachePlan(allocator, plan, &plan_set.definition_plan);
     }
     if (plan_set.materialization_plan) |*plan| {
         try materialization.validateCachePlan(
@@ -816,6 +820,7 @@ fn validateNestedPlans(plan_set: *const PlanSet) !void {
     }
     if (plan_set.protocol_plan) |*plan| {
         try protocol.validateCachePlan(
+            allocator,
             plan,
             &plan_set.definition_plan,
             &plan_set.storage_plan.?,

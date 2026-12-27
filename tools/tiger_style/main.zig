@@ -1,19 +1,60 @@
 const std = @import("std");
 const audit_module = @import("audit.zig");
+const commit = @import("commit.zig");
 const diff = @import("diff.zig");
+const lex = @import("lex.zig");
 const limits = @import("limits.zig");
 const repository = @import("repository.zig");
+const structure = @import("structure.zig");
 
 const usage =
     \\tiger_style
     \\
     \\Usage:
-    \\  tiger_style audit-diff --base SHA --head SHA
-    \\  tiger_style audit-files PATH...
+    \\  tiger_style audit-commit [--head SHA] [FLAGS]
+    \\  tiger_style audit-diff --base SHA --head SHA [FLAGS]
+    \\  tiger_style audit-files [FLAGS] PATH...
     \\  tiger_style audit-repository
     \\
-    \\The diff mode audits all added Zig lines and fully audits new Zig files.
+    \\Flags:
+    \\  --forbid-global-capabilities
+    \\  --allow-global-path PREFIX
+    \\
+    \\audit-commit reads raw Git blobs for every tracked Zig file in a clean commit.
+    \\audit-diff audits added Zig lines and structurally audits new and modified Zig files.
 ;
+
+const ParsedFlags = struct {
+    forbid_global_capabilities: bool = false,
+    allow_global_paths: [limits.allow_global_paths_max][]const u8 = undefined,
+    allow_global_count: usize = 0,
+
+    fn toStructureOptions(self: *const ParsedFlags) structure.Options {
+        return .{
+            .forbid_global_capabilities = self.forbid_global_capabilities,
+            .allow_global_paths = self.allow_global_paths[0..self.allow_global_count],
+        };
+    }
+
+    fn consume(self: *ParsedFlags, argv: []const []const u8, index: *usize) !bool {
+        const argument = argv[index.*];
+        if (std.mem.eql(u8, argument, "--forbid-global-capabilities")) {
+            self.forbid_global_capabilities = true;
+            return true;
+        }
+        if (std.mem.eql(u8, argument, "--allow-global-path")) {
+            index.* += 1;
+            if (index.* >= argv.len) return error.MissingAllowGlobalPath;
+            if (self.allow_global_count == limits.allow_global_paths_max) {
+                return error.AllowGlobalPathLimitExceeded;
+            }
+            self.allow_global_paths[self.allow_global_count] = argv[index.*];
+            self.allow_global_count += 1;
+            return true;
+        }
+        return false;
+    }
+};
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
@@ -32,18 +73,30 @@ pub fn main(init: std.process.Init) !void {
     const dir = try std.Io.Dir.cwd().openDir(init.io, ".", .{});
     defer dir.close(init.io);
 
+    var flags: ParsedFlags = .{};
     var audit = audit_module.Audit{};
     if (std.mem.eql(u8, argv[1], "audit-diff")) {
-        const options = parseDiffOptions(argv) catch |err| {
+        const options = parseDiffOptions(argv, &flags) catch |err| {
             try stderr.print(
                 "invalid audit-diff arguments: {s}\n\n{s}",
                 .{ @errorName(err), usage },
             );
             std.process.exit(64);
         };
-        try diff.run(allocator, init.io, dir, stderr, options, &audit);
+        audit.options = flags.toStructureOptions();
+        try diff.run(allocator, init.io, dir, init.environ_map, stderr, options, &audit);
+    } else if (std.mem.eql(u8, argv[1], "audit-commit")) {
+        const head = parseCommitOptions(argv, &flags) catch |err| {
+            try stderr.print(
+                "invalid audit-commit arguments: {s}\n\n{s}",
+                .{ @errorName(err), usage },
+            );
+            std.process.exit(64);
+        };
+        audit.options = flags.toStructureOptions();
+        try commit.run(allocator, init.io, dir, init.environ_map, stderr, head, &audit);
     } else if (std.mem.eql(u8, argv[1], "audit-files")) {
-        try runAuditFiles(allocator, init.io, dir, stderr, argv, &audit);
+        try runAuditFiles(allocator, init.io, dir, stderr, argv, &flags, &audit);
     } else if (std.mem.eql(u8, argv[1], "audit-repository")) {
         if (argv.len != 2) {
             try stderr.writeAll("audit-repository accepts no arguments\n\n");
@@ -86,14 +139,26 @@ fn runAuditFiles(
     dir: std.Io.Dir,
     writer: anytype,
     argv: []const []const u8,
+    flags: *ParsedFlags,
     audit: *audit_module.Audit,
 ) !void {
-    if (argv.len < 3) {
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer paths.deinit(allocator);
+    var index: usize = 2;
+    while (index < argv.len) : (index += 1) {
+        const consumed = flags.consume(argv, &index) catch |err| {
+            try writer.print("invalid audit-files flag: {s}\n\n{s}", .{ @errorName(err), usage });
+            std.process.exit(64);
+        };
+        if (!consumed) try paths.append(allocator, argv[index]);
+    }
+    if (paths.items.len == 0) {
         try writer.writeAll("audit-files requires at least one path\n\n");
         try writer.writeAll(usage);
         std.process.exit(64);
     }
-    for (argv[2..]) |path| {
+    audit.options = flags.toStructureOptions();
+    for (paths.items) |path| {
         try audit_module.file(allocator, io, dir, writer, path, audit, true);
     }
 }
@@ -104,12 +169,32 @@ fn isHelp(argument: []const u8) bool {
         std.mem.eql(u8, argument, "help");
 }
 
-fn parseDiffOptions(argv: []const []const u8) !diff.Options {
+fn parseCommitOptions(argv: []const []const u8, flags: *ParsedFlags) ![]const u8 {
+    var head: ?[]const u8 = null;
+    var index: usize = 2;
+    while (index < argv.len) : (index += 1) {
+        if (try flags.consume(argv, &index)) continue;
+        const argument = argv[index];
+        if (std.mem.eql(u8, argument, "--head")) {
+            index += 1;
+            if (index >= argv.len or head != null) return error.InvalidHead;
+            head = argv[index];
+        } else {
+            return error.UnknownArgument;
+        }
+    }
+    const selected = head orelse "HEAD";
+    if (!revisionValid(selected)) return error.InvalidHead;
+    return selected;
+}
+
+fn parseDiffOptions(argv: []const []const u8, flags: *ParsedFlags) !diff.Options {
     var base: ?[]const u8 = null;
     var head: ?[]const u8 = null;
     var index: usize = 2;
 
-    while (index < argv.len) {
+    while (index < argv.len) : (index += 1) {
+        if (try flags.consume(argv, &index)) continue;
         const argument = argv[index];
         if (std.mem.eql(u8, argument, "--base")) {
             index += 1;
@@ -122,7 +207,6 @@ fn parseDiffOptions(argv: []const []const u8) !diff.Options {
         } else {
             return error.UnknownArgument;
         }
-        index += 1;
     }
 
     if (base == null) return error.MissingBase;
@@ -156,14 +240,26 @@ fn writeSummary(writer: anytype, audit: audit_module.Audit) !void {
 }
 
 test "diff options require one base and one head" {
-    const valid = [_][]const u8{ "tiger_style", "audit-diff", "--base", "a", "--head", "b" };
-    const options = try parseDiffOptions(&valid);
+    var flags: ParsedFlags = .{};
+    const valid = [_][]const u8{
+        "tiger_style",
+        "audit-diff",
+        "--base",
+        "a",
+        "--head",
+        "b",
+        "--forbid-global-capabilities",
+    };
+    const options = try parseDiffOptions(&valid, &flags);
     try std.testing.expectEqualStrings("a", options.base);
     try std.testing.expectEqualStrings("b", options.head);
+    try std.testing.expect(flags.forbid_global_capabilities);
 
+    var missing_flags: ParsedFlags = .{};
     const missing = [_][]const u8{ "tiger_style", "audit-diff", "--base", "a" };
-    try std.testing.expectError(error.MissingHead, parseDiffOptions(&missing));
+    try std.testing.expectError(error.MissingHead, parseDiffOptions(&missing, &missing_flags));
 
+    var option_flags: ParsedFlags = .{};
     const option = [_][]const u8{
         "tiger_style",
         "audit-diff",
@@ -172,7 +268,16 @@ test "diff options require one base and one head" {
         "--head",
         "b",
     };
-    try std.testing.expectError(error.InvalidBase, parseDiffOptions(&option));
+    try std.testing.expectError(error.InvalidBase, parseDiffOptions(&option, &option_flags));
+}
+
+test "commit options default to HEAD and validate revisions" {
+    var flags: ParsedFlags = .{};
+    const defaults = [_][]const u8{ "tiger_style", "audit-commit" };
+    try std.testing.expectEqualStrings("HEAD", try parseCommitOptions(&defaults, &flags));
+
+    const bad = [_][]const u8{ "tiger_style", "audit-commit", "--head", "--bad" };
+    try std.testing.expectError(error.InvalidHead, parseCommitOptions(&bad, &flags));
 }
 
 test "revision validation covers the byte boundary" {
@@ -185,5 +290,10 @@ test "revision validation covers the byte boundary" {
 }
 
 test {
+    _ = audit_module;
+    _ = commit;
+    _ = diff;
+    _ = lex;
     _ = repository;
+    _ = structure;
 }

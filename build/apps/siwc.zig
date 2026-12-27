@@ -11,6 +11,7 @@ pub fn build(ctx: BuildContext, shared: SharedModules) AppSurface {
         .optimize = ctx.optimize,
         .imports = &.{
             .{ .name = "core_io", .module = shared.io },
+            .{ .name = "core_invariant", .module = shared.invariant },
             .{ .name = "durable_store", .module = shared.durable },
             .{ .name = "test_support", .module = ctx.test_support },
         },

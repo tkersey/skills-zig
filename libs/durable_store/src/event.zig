@@ -1,4 +1,5 @@
 const std = @import("std");
+const invariant = @import("core_invariant");
 const jsonl_core = @import("jsonl_core");
 
 pub const EventRecord = struct {
@@ -99,11 +100,13 @@ pub const EventAppendContext = struct {
     pub fn fromBytes(bytes: []const u8) EventAppendContext {
         var raw_hash = EventHash.init(.{});
         raw_hash.update(bytes);
+        const separator_bytes: usize = if (bytes.len != 0 and
+            bytes[bytes.len - 1] != '\n') 1 else 0;
+        invariant.check(separator_bytes <= 1);
         return .{
             .raw_hash = raw_hash,
             .extent_bytes = bytes.len,
-            .separator_bytes = if (bytes.len != 0 and
-                bytes[bytes.len - 1] != '\n') 1 else 0,
+            .separator_bytes = separator_bytes,
         };
     }
 

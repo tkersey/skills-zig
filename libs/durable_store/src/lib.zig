@@ -1,4 +1,5 @@
 //! Durable storage public interface; implementation owners remain private.
+pub const invariant = @import("core_invariant");
 const event = @import("event.zig");
 const memory = @import("memory.zig");
 const jsonl = @import("jsonl.zig");
