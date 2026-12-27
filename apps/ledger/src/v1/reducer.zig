@@ -1346,12 +1346,14 @@ pub fn validatePlan(plan: *const Plan) !void {
 }
 
 pub fn validateCachePlan(
+    allocator: std.mem.Allocator,
     plan: *const Plan,
     definition_plan: *const definition.Plan,
 ) !void {
     try validatePlan(plan);
     for (plan.guards) |*guard| {
         try validation.validateEmbeddedCachePlan(
+            allocator,
             &guard.validation_plan,
             definition_plan,
         );

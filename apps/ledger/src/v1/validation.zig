@@ -2641,7 +2641,7 @@ fn encodeCachePlan(
     encoder: *definition_core.cache.Encoder,
     depth: usize,
 ) anyerror!void {
-    const allocator = std.heap.page_allocator;
+    const allocator = encoder.allocator;
     var tasks: std.ArrayList(CacheEncodeTask) = .empty;
     defer tasks.deinit(allocator);
     try pushCacheEncodeTask(
@@ -3107,11 +3107,12 @@ fn emptyCompiledRule() CompiledRule {
 }
 
 pub fn validateCachePlan(
+    allocator: std.mem.Allocator,
     plan: *const Plan,
     definition_plan: *const definition.Plan,
 ) anyerror!void {
     try validateCachePlanHeader(plan, definition_plan);
-    try validateRuleGraph(plan.rules, definition_plan);
+    try validateRuleGraph(allocator, plan.rules, definition_plan);
 }
 
 fn validateCachePlanHeader(
@@ -3137,6 +3138,7 @@ fn validateCachePlanHeader(
 }
 
 pub fn validateEmbeddedCachePlan(
+    allocator: std.mem.Allocator,
     plan: *const Plan,
     definition_plan: *const definition.Plan,
 ) !void {
@@ -3162,7 +3164,7 @@ pub fn validateEmbeddedCachePlan(
             return error.CacheValidationPlanMismatch;
         }
     }
-    try validateRuleGraph(plan.rules, definition_plan);
+    try validateRuleGraph(allocator, plan.rules, definition_plan);
 }
 
 const CacheRuleTask = struct {
@@ -3171,12 +3173,13 @@ const CacheRuleTask = struct {
 };
 
 fn validateRuleGraph(
+    backing_allocator: std.mem.Allocator,
     root_rules: []const CompiledRule,
     definition_plan: *const definition.Plan,
 ) !void {
     const scratch_bytes = 4 * 1024;
     var scratch_buffer: [scratch_bytes]u8 align(@alignOf(CacheRuleTask)) = undefined;
-    var scratch: std.heap.BufferFirstAllocator = .init(&scratch_buffer, std.heap.page_allocator);
+    var scratch: std.heap.BufferFirstAllocator = .init(&scratch_buffer, backing_allocator);
     const allocator = scratch.allocator();
     var tasks: std.ArrayList(CacheRuleTask) = .empty;
     defer tasks.deinit(allocator);
@@ -8915,9 +8918,20 @@ fn pathWithinScope(path: []const u8, scope: []const u8) bool {
             std.mem.eql(u8, path[0..scope.len], scope));
 }
 
-const ValuePair = struct {
-    left: std.json.Value,
-    right: std.json.Value,
+const value_equality_depth_max: usize = 256;
+
+const EqualityFrame = union(enum) {
+    array: struct {
+        left: []const std.json.Value,
+        right: []const std.json.Value,
+        index: usize,
+    },
+    object: struct {
+        keys: []const []const u8,
+        values: []const std.json.Value,
+        right: std.json.ObjectMap,
+        index: usize,
+    },
 };
 
 pub fn valuesEqual(left: std.json.Value, right: std.json.Value) bool {
@@ -8928,113 +8942,104 @@ pub fn valuesEqual(left: std.json.Value, right: std.json.Value) bool {
         .integer => |v| if (right == .integer) return v == right.integer,
         else => {},
     }
-    var scratch_buffer: [4096]u8 align(@alignOf(ValuePair)) = undefined;
-    var stack: std.heap.BufferFirstAllocator = .init(&scratch_buffer, std.heap.page_allocator);
-    const allocator = stack.allocator();
-    var pending: std.ArrayList(ValuePair) = .empty;
-    defer pending.deinit(allocator);
-    pending.append(allocator, .{
-        .left = left,
-        .right = right,
-    }) catch return false;
-    var visited: usize = 0;
-    while (pending.pop()) |pair| {
+    // Cursor-based traversal uses O(depth) stack space rather than O(width) heap memory.
+    var frames: [value_equality_depth_max]EqualityFrame = undefined;
+    var depth: usize = 0;
+    if (!pushOrCompareValues(left, right, &frames, &depth)) return false;
+    var visited: usize = 1;
+    while (depth > 0) {
+        const frame = &frames[depth - 1];
+        const next_pair = nextFramePair(frame) orelse {
+            depth -= 1;
+            continue;
+        };
+        if (!next_pair.found) return false;
         visited = std.math.add(usize, visited, 1) catch return false;
         if (visited > max_value_equality_pairs) return false;
-        if (!valuePairEqualOrExpanded(
-            allocator,
-            pair,
-            &pending,
-        )) return false;
+        if (!pushOrCompareValues(next_pair.left, next_pair.right, &frames, &depth)) {
+            return false;
+        }
     }
     return true;
 }
 
-fn valuePairEqualOrExpanded(
-    allocator: std.mem.Allocator,
-    pair: ValuePair,
-    pending: *std.ArrayList(ValuePair),
-) bool {
-    if (isJsonNumber(pair.left) or isJsonNumber(pair.right)) {
-        return exactNumbersEqual(pair.left, pair.right);
+const NextPair = struct {
+    found: bool,
+    left: std.json.Value = .null,
+    right: std.json.Value = .null,
+};
+
+fn nextFramePair(frame: *EqualityFrame) ?NextPair {
+    switch (frame.*) {
+        .array => |*cursor| {
+            if (cursor.index >= cursor.left.len) return null;
+            const index = cursor.index;
+            cursor.index += 1;
+            return .{
+                .found = true,
+                .left = cursor.left[index],
+                .right = cursor.right[index],
+            };
+        },
+        .object => |*cursor| {
+            if (cursor.index >= cursor.keys.len) return null;
+            const index = cursor.index;
+            cursor.index += 1;
+            const other = cursor.right.get(cursor.keys[index]) orelse return .{ .found = false };
+            return .{
+                .found = true,
+                .left = cursor.values[index],
+                .right = other,
+            };
+        },
     }
-    if (std.meta.activeTag(pair.left) != std.meta.activeTag(pair.right)) {
+}
+
+fn pushOrCompareValues(
+    left: std.json.Value,
+    right: std.json.Value,
+    frames: *[value_equality_depth_max]EqualityFrame,
+    depth: *usize,
+) bool {
+    if (isJsonNumber(left) or isJsonNumber(right)) {
+        return exactNumbersEqual(left, right);
+    }
+    if (std.meta.activeTag(left) != std.meta.activeTag(right)) {
         return false;
     }
-    return switch (pair.left) {
+    return switch (left) {
         .null => true,
-        .bool => |value| value == pair.right.bool,
-        .integer => |value| value == pair.right.integer,
-        .float => |value| value == pair.right.float,
-        .number_string => |value| std.mem.eql(
-            u8,
-            value,
-            pair.right.number_string,
-        ),
-        .string => |value| std.mem.eql(u8, value, pair.right.string),
-        .array => |array| appendArrayPairs(
-            allocator,
-            array.items,
-            pair.right.array.items,
-            pending,
-        ),
-        .object => |object| appendObjectPairs(
-            allocator,
-            object,
-            pair.right.object,
-            pending,
-        ),
+        .bool => |value| value == right.bool,
+        .integer => |value| value == right.integer,
+        .float => |value| value == right.float,
+        .number_string => |value| std.mem.eql(u8, value, right.number_string),
+        .string => |value| std.mem.eql(u8, value, right.string),
+        .array => |array| blk: {
+            if (array.items.len != right.array.items.len) break :blk false;
+            if (array.items.len == 0) break :blk true;
+            if (depth.* == value_equality_depth_max) break :blk false;
+            frames[depth.*] = .{ .array = .{
+                .left = array.items,
+                .right = right.array.items,
+                .index = 0,
+            } };
+            depth.* += 1;
+            break :blk true;
+        },
+        .object => |object| blk: {
+            if (object.count() != right.object.count()) break :blk false;
+            if (object.count() == 0) break :blk true;
+            if (depth.* == value_equality_depth_max) break :blk false;
+            frames[depth.*] = .{ .object = .{
+                .keys = object.keys(),
+                .values = object.values(),
+                .right = right.object,
+                .index = 0,
+            } };
+            depth.* += 1;
+            break :blk true;
+        },
     };
-}
-
-fn appendArrayPairs(
-    allocator: std.mem.Allocator,
-    left: []const std.json.Value,
-    right: []const std.json.Value,
-    pending: *std.ArrayList(ValuePair),
-) bool {
-    if (left.len != right.len) return false;
-    const pending_count = std.math.add(
-        usize,
-        pending.items.len,
-        left.len,
-    ) catch return false;
-    if (pending_count > max_value_equality_pairs) {
-        return false;
-    }
-    for (left, right) |left_value, right_value| {
-        pending.append(allocator, .{
-            .left = left_value,
-            .right = right_value,
-        }) catch return false;
-    }
-    return true;
-}
-
-fn appendObjectPairs(
-    allocator: std.mem.Allocator,
-    left: std.json.ObjectMap,
-    right: std.json.ObjectMap,
-    pending: *std.ArrayList(ValuePair),
-) bool {
-    if (left.count() != right.count()) return false;
-    const pending_count = std.math.add(
-        usize,
-        pending.items.len,
-        left.count(),
-    ) catch return false;
-    if (pending_count > max_value_equality_pairs) {
-        return false;
-    }
-    var iterator = left.iterator();
-    while (iterator.next()) |entry| {
-        const other = right.get(entry.key_ptr.*) orelse return false;
-        pending.append(allocator, .{
-            .left = entry.value_ptr.*,
-            .right = other,
-        }) catch return false;
-    }
-    return true;
 }
 
 fn valueOrder(left: std.json.Value, right: std.json.Value) std.math.Order {
@@ -10576,7 +10581,7 @@ const ValidationTestPlan = struct {
         var cached = try decodeCache(allocator, &decoder);
         errdefer cached.deinit(allocator);
         try decoder.finish();
-        try validateCachePlan(&cached, &definition_plan);
+        try validateCachePlan(allocator, &cached, &definition_plan);
         return .{
             .allocator = allocator,
             .closure = closure,
@@ -10698,7 +10703,7 @@ const DefinitionReferenceTestPlan = struct {
         var cached = try decodeCache(allocator, &decoder);
         errdefer cached.deinit(allocator);
         try decoder.finish();
-        try validateCachePlan(&cached, &cached_definition);
+        try validateCachePlan(allocator, &cached, &cached_definition);
         return .{
             .allocator = allocator,
             .closure = closure,
@@ -11731,7 +11736,7 @@ test "count rules apply predicates across declared fields and survive cache" {
     var cached = try decodeCache(std.testing.allocator, &decoder);
     defer cached.deinit(std.testing.allocator);
     try decoder.finish();
-    try validateCachePlan(&cached, &definition_plan);
+    try validateCachePlan(std.testing.allocator, &cached, &definition_plan);
 
     const cases = [_]struct { bytes: []const u8, valid: bool }{
         .{
@@ -11833,7 +11838,7 @@ test "compiled namespace uniqueness and nested reference coverage survive cache"
     var cached = try decodeCache(std.testing.allocator, &decoder);
     defer cached.deinit(std.testing.allocator);
     try decoder.finish();
-    try validateCachePlan(&cached, &definition_plan);
+    try validateCachePlan(std.testing.allocator, &cached, &definition_plan);
 
     const cases = [_]struct { bytes: []const u8, valid: bool }{
         .{
@@ -12108,7 +12113,7 @@ test "collection item rules reuse one imported scalar definition" {
     var cached = try decodeCache(std.testing.allocator, &decoder);
     defer cached.deinit(std.testing.allocator);
     try decoder.finish();
-    try validateCachePlan(&cached, &definition_plan);
+    try validateCachePlan(std.testing.allocator, &cached, &definition_plan);
     var valid = try validate(
         std.testing.allocator,
         &definition_plan,
@@ -12321,7 +12326,7 @@ test "embedded validation compares borrowed event and retained state values" {
     var cached = try decodeCache(std.testing.allocator, &decoder);
     defer cached.deinit(std.testing.allocator);
     try decoder.finish();
-    try validateEmbeddedCachePlan(&cached, &definition_plan);
+    try validateEmbeddedCachePlan(std.testing.allocator, &cached, &definition_plan);
     try checkEmbeddedValidationCases(&plan, &cached);
 }
 

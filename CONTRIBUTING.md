@@ -16,7 +16,13 @@ zig test tools/tiger_style/main.zig
 zig run tools/tiger_style/main.zig -- audit-diff --base <base> --head <head>
 ```
 
-For a new file or a substantial refactor, also run:
+From a clean commit, run the exact CI gate:
+
+```bash
+zig run tools/tiger_style/main.zig -- audit-commit --head HEAD
+```
+
+For a single file or uncommitted work, run:
 
 ```bash
 zig run tools/tiger_style/main.zig -- audit-files path/to/file.zig

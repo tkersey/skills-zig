@@ -109,11 +109,13 @@ fn canonicalPackageRoot(
 }
 
 fn hasRegularPackageManifest(io: std.Io, definitions_root: []const u8) !bool {
-    const manifest_path = std.fs.path.join(
-        std.heap.page_allocator,
-        &.{ definitions_root, "manifest.json" },
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const trimmed = std.mem.trimEnd(u8, definitions_root, &.{std.fs.path.sep});
+    const manifest_path = std.fmt.bufPrint(
+        &path_buffer,
+        "{s}{c}manifest.json",
+        .{ trimmed, std.fs.path.sep },
     ) catch return false;
-    defer std.heap.page_allocator.free(manifest_path);
     const stat = std.Io.Dir.cwd().statFile(
         io,
         manifest_path,

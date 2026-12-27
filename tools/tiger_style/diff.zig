@@ -20,10 +20,15 @@ pub fn run(
 
     var new_files: std.ArrayList([]const u8) = .empty;
     defer new_files.deinit(allocator);
+    var modified_files: std.ArrayList([]const u8) = .empty;
+    defer modified_files.deinit(allocator);
 
-    try text(allocator, writer, input, audit, &new_files);
+    try text(allocator, writer, input, audit, &new_files, &modified_files, false);
     for (new_files.items) |path| {
         try audit_module.file(allocator, io, dir, writer, path, audit, false);
+    }
+    for (modified_files.items) |path| {
+        try audit_module.structureFile(allocator, io, dir, writer, path, audit);
     }
 }
 
@@ -75,6 +80,8 @@ fn text(
     input: []const u8,
     audit: *audit_module.Audit,
     new_files: *std.ArrayList([]const u8),
+    modified_files: *std.ArrayList([]const u8),
+    check_line_semantics: bool,
 ) !void {
     var current_path: []const u8 = "";
     var current_new_file = false;
@@ -98,12 +105,17 @@ fn text(
                 source_line,
                 &line_number_new,
                 audit,
+                check_line_semantics,
             );
         } else if (std.mem.startsWith(u8, source_line, "new file mode ")) {
             current_new_file = true;
         } else if (std.mem.startsWith(u8, source_line, "+++ b/")) {
             current_path = std.mem.trimEnd(u8, source_line[6..], "\t");
-            if (current_new_file) try new_files.append(allocator, current_path);
+            if (current_new_file) {
+                try new_files.append(allocator, current_path);
+            } else {
+                try modified_files.append(allocator, current_path);
+            }
         } else if (std.mem.startsWith(u8, source_line, "+++ ")) {
             return error.UnsupportedPathEncoding;
         } else if (std.mem.startsWith(u8, source_line, "@@ ")) {
@@ -134,6 +146,7 @@ fn hunkLine(
     source_line: []const u8,
     line_number_new: *u32,
     audit: *audit_module.Audit,
+    check_line_semantics: bool,
 ) !void {
     if (std.mem.startsWith(u8, source_line, "+")) {
         if (!new_file) {
@@ -143,6 +156,7 @@ fn hunkLine(
                 line_number_new.*,
                 source_line[1..],
                 audit,
+                check_line_semantics,
             );
         }
         line_number_new.* += 1;
@@ -176,10 +190,20 @@ test "quoted patch paths fail closed" {
     var audit = audit_module.Audit{};
     var new_files: std.ArrayList([]const u8) = .empty;
     defer new_files.deinit(std.testing.allocator);
+    var modified_files: std.ArrayList([]const u8) = .empty;
+    defer modified_files.deinit(std.testing.allocator);
 
     try std.testing.expectError(
         error.UnsupportedPathEncoding,
-        text(std.testing.allocator, &output.writer, input, &audit, &new_files),
+        text(
+            std.testing.allocator,
+            &output.writer,
+            input,
+            &audit,
+            &new_files,
+            &modified_files,
+            true,
+        ),
     );
 }
 
@@ -188,7 +212,7 @@ test "hunk parser tracks the new-side line number" {
     try std.testing.expectError(error.InvalidDiff, hunkLineNumber("@@ -1 -2 @@"));
 }
 
-test "modified diff lines are audited at their new line number" {
+test "modified diff lines are audited and queued for structural checks" {
     const input =
         \\diff --git a/example.zig b/example.zig
         \\index 111..222 100644
@@ -204,10 +228,22 @@ test "modified diff lines are audited at their new line number" {
     var audit = audit_module.Audit{};
     var new_files: std.ArrayList([]const u8) = .empty;
     defer new_files.deinit(std.testing.allocator);
+    var modified_files: std.ArrayList([]const u8) = .empty;
+    defer modified_files.deinit(std.testing.allocator);
 
-    try text(std.testing.allocator, &output.writer, input, &audit, &new_files);
+    try text(
+        std.testing.allocator,
+        &output.writer,
+        input,
+        &audit,
+        &new_files,
+        &modified_files,
+        true,
+    );
     try std.testing.expectEqual(@as(u32, 1), audit.files);
     try std.testing.expectEqual(@as(u32, 1), audit.diagnostics);
+    try std.testing.expectEqual(@as(usize, 1), modified_files.items.len);
+    try std.testing.expectEqualStrings("example.zig", modified_files.items[0]);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "example.zig:7") != null);
 }
 
@@ -227,9 +263,65 @@ test "added concatenation operator remains hunk content" {
     var audit = audit_module.Audit{};
     var new_files: std.ArrayList([]const u8) = .empty;
     defer new_files.deinit(std.testing.allocator);
+    var modified_files: std.ArrayList([]const u8) = .empty;
+    defer modified_files.deinit(std.testing.allocator);
 
-    try text(std.testing.allocator, &output.writer, input, &audit, &new_files);
+    try text(
+        std.testing.allocator,
+        &output.writer,
+        input,
+        &audit,
+        &new_files,
+        &modified_files,
+        true,
+    );
     try std.testing.expectEqual(@as(u32, 1), audit.files);
     try std.testing.expectEqual(@as(u64, 2), audit.lines);
     try std.testing.expectEqual(@as(u32, 0), audit.diagnostics);
+}
+
+test "diff run structurally audits modified existing files" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const runGit = struct {
+        fn exec(dir: std.Io.Dir, argv: []const []const u8) !void {
+            const res = try std.process.run(std.testing.allocator, std.testing.io, .{
+                .argv = argv,
+                .cwd = .{ .dir = dir },
+                .stdout_limit = .limited(64 * 1024),
+                .stderr_limit = .limited(64 * 1024),
+            });
+            defer std.testing.allocator.free(res.stdout);
+            defer std.testing.allocator.free(res.stderr);
+            try std.testing.expect(res.term == .exited and res.term.exited == 0);
+        }
+    }.exec;
+    try runGit(tmp.dir, &.{ "git", "init", "--quiet" });
+    try runGit(tmp.dir, &.{ "git", "config", "user.name", "Test" });
+    try runGit(tmp.dir, &.{ "git", "config", "user.email", "test@example.com" });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "existing.zig",
+        .data = "pub fn f() void {}\n",
+    });
+    try runGit(tmp.dir, &.{ "git", "add", "existing.zig" });
+    try runGit(tmp.dir, &.{ "git", "commit", "--quiet", "-m", "base" });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "existing.zig",
+        .data = "pub fn f() void {\n    f();\n}\n",
+    });
+    try runGit(tmp.dir, &.{ "git", "add", "existing.zig" });
+    try runGit(tmp.dir, &.{ "git", "commit", "--quiet", "-m", "recurse" });
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    var audit = audit_module.Audit{};
+    try run(
+        std.testing.allocator,
+        std.testing.io,
+        tmp.dir,
+        &output.writer,
+        .{ .base = "HEAD~1", .head = "HEAD" },
+        &audit,
+    );
+    try std.testing.expectEqual(@as(u32, 1), audit.diagnostics);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "tiger-style/recursion") != null);
 }

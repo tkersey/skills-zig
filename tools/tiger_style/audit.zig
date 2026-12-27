@@ -1,11 +1,13 @@
 const std = @import("std");
 const lex = @import("lex.zig");
 const limits = @import("limits.zig");
+const structure = @import("structure.zig");
 
 pub const Audit = struct {
     diagnostics: u32 = 0,
     files: u32 = 0,
     lines: u64 = 0,
+    options: structure.Options = .{},
 
     pub fn record(
         audit: *Audit,
@@ -52,28 +54,23 @@ pub fn file(
     try source(allocator, writer, path, input, audit);
 }
 
-test "file auditing uses the supplied directory" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "supplied.zig",
-        .data = "fn run() void { while (true) {} }\n",
-    });
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var audit = Audit{};
-    try file(
-        std.testing.allocator,
-        std.testing.io,
-        tmp.dir,
-        &output.writer,
-        "supplied.zig",
-        &audit,
-        true,
+pub fn structureFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    writer: anytype,
+    path: []const u8,
+    audit: *Audit,
+) !void {
+    const input = try dir.readFileAlloc(
+        io,
+        path,
+        allocator,
+        .limited(limits.file_bytes_max),
     );
-    try std.testing.expectEqual(@as(u32, 1), audit.files);
-    try std.testing.expectEqual(@as(u32, 1), audit.diagnostics);
-    try std.testing.expect(std.mem.startsWith(u8, output.written(), "supplied.zig:1:"));
+    defer allocator.free(input);
+
+    try structure.run(allocator, writer, path, input, audit);
 }
 
 pub fn source(
@@ -90,10 +87,11 @@ pub fn source(
         if (line_number == limits.lines_per_file_max) return error.LineLimitExceeded;
         line_number += 1;
         audit.lines += 1;
-        try line(writer, path, line_number, source_line, audit);
+        try lineLayout(writer, path, line_number, source_line, audit);
+        try lineDebt(writer, path, line_number, source_line, audit);
     }
 
-    try @import("structure.zig").run(allocator, writer, path, input, audit);
+    try structure.run(allocator, writer, path, input, audit);
 }
 
 pub fn addedLine(
@@ -102,20 +100,14 @@ pub fn addedLine(
     line_number: u32,
     source_line: []const u8,
     audit: *Audit,
+    check_semantics: bool,
 ) !void {
     audit.lines += 1;
-    try line(writer, path, line_number, source_line, audit);
-}
-
-fn line(
-    writer: anytype,
-    path: []const u8,
-    line_number: u32,
-    source_line: []const u8,
-    audit: *Audit,
-) !void {
     try lineLayout(writer, path, line_number, source_line, audit);
-    try lineSemantics(writer, path, line_number, source_line, audit);
+    try lineDebt(writer, path, line_number, source_line, audit);
+    if (check_semantics) {
+        try lineSemantics(writer, path, line_number, source_line, audit);
+    }
 }
 
 fn lineLayout(
@@ -144,7 +136,7 @@ fn lineLayout(
     }
 }
 
-fn lineSemantics(
+fn lineDebt(
     writer: anytype,
     path: []const u8,
     line_number: u32,
@@ -160,6 +152,15 @@ fn lineSemantics(
             "resolve TODO/FIXME/HACK before merge",
         );
     }
+}
+
+fn lineSemantics(
+    writer: anytype,
+    path: []const u8,
+    line_number: u32,
+    source_line: []const u8,
+    audit: *Audit,
+) !void {
     if (lex.codeContains(source_line, "catch {}") or
         lex.codeContains(source_line, "catch unreachable"))
     {
@@ -184,6 +185,30 @@ fn lineSemantics(
     }
 }
 
+test "file auditing uses the supplied directory" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "supplied.zig",
+        .data = "fn run() void { while (true) {} }\n",
+    });
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    var audit = Audit{};
+    try file(
+        std.testing.allocator,
+        std.testing.io,
+        tmp.dir,
+        &output.writer,
+        "supplied.zig",
+        &audit,
+        true,
+    );
+    try std.testing.expectEqual(@as(u32, 1), audit.files);
+    try std.testing.expectEqual(@as(u32, 1), audit.diagnostics);
+    try std.testing.expect(std.mem.startsWith(u8, output.written(), "supplied.zig:1:"));
+}
+
 test "line audit covers expected and unexpected space" {
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -205,6 +230,33 @@ test "line audit covers expected and unexpected space" {
         \\}
     , &result);
     try std.testing.expectEqual(@as(u32, 3), result.diagnostics);
+}
+
+test "ast checks reject multiline discarded catches and unbounded loops" {
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    var result = Audit{};
+
+    try source(std.testing.allocator, &output.writer, "multiline.zig",
+        \\fn bad() void {
+        \\    action() catch
+        \\        unreachable;
+        \\    action() catch |_| {};
+        \\    action() catch |err| {
+        \\        _ = err;
+        \\    };
+        \\    action() catch {
+        \\        unreachable;
+        \\    };
+        \\    while (
+        \\        true
+        \\    ) {}
+        \\    while (
+        \\        true // tiger: event-loop
+        \\    ) {}
+        \\}
+    , &result);
+    try std.testing.expectEqual(@as(u32, 5), result.diagnostics);
 }
 
 test "strings and justified event loops do not trigger code rules" {
@@ -267,24 +319,24 @@ test "full file audit rejects long functions and direct recursion" {
     try std.testing.expectEqual(@as(u32, 2), result.diagnostics);
 }
 
-test "receiver recursion is rejected across multiline declarations and calls" {
+test "receiver recursion covers self and typed enclosing receivers" {
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
     var result = Audit{};
     try source(std.testing.allocator, &output.writer, "receiver.zig",
-        \\fn visit(
-        \\    self: *Builder,
-        \\    child: Child,
-        \\) !void {
-        \\    try self.visit(
-        \\        child,
-        \\    );
-        \\}
+        \\const Builder = struct {
+        \\    const Self = @This();
+        \\    fn visit(self: *Builder, child: Child) !void { try self.visit(child); }
+        \\    fn walk(builder: *Builder) void { builder.walk(); }
+        \\    fn step(node: *const Self) void { node.step(); }
+        \\    fn descend(ptr: *@This()) void { ptr.descend(); }
+        \\    fn delegate(map: *Map) void { map.delegate(); }
+        \\};
         \\fn run(self: *Runner) void { other.run(); }
         \\fn get(map: *Map) void { map.get(); }
         \\fn run(other: *Other, self: *Runner) void { self.run(); }
     , &result);
-    try std.testing.expectEqual(@as(u32, 1), result.diagnostics);
+    try std.testing.expectEqual(@as(u32, 4), result.diagnostics);
 }
 
 test "receiver recursion is rejected with comptime and noalias parameters" {
@@ -306,6 +358,33 @@ test "receiver recursion is rejected with comptime and noalias parameters" {
         \\}
     , &result);
     try std.testing.expectEqual(@as(u32, 2), result.diagnostics);
+}
+
+test "optional global capability check flags production globals and skips tests" {
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    var result: Audit = .{ .options = .{ .forbid_global_capabilities = true } };
+    try source(std.testing.allocator, &output.writer, "src/app.zig",
+        \\fn prod() void {
+        \\    _ = std.heap.page_allocator;
+        \\    _ = std.heap.smp_allocator;
+        \\    _ = std.Io.Threaded.global_single_threaded;
+        \\}
+        \\test "tests may construct safety allocators" {
+        \\    _ = std.heap.page_allocator;
+        \\}
+    , &result);
+    try std.testing.expectEqual(@as(u32, 3), result.diagnostics);
+
+    const allowed = [_][]const u8{"tools/"};
+    var allow_result: Audit = .{ .options = .{
+        .forbid_global_capabilities = true,
+        .allow_global_paths = &allowed,
+    } };
+    try source(std.testing.allocator, &output.writer, "tools/bench.zig",
+        \\fn prod() void { _ = std.heap.page_allocator; }
+    , &allow_result);
+    try std.testing.expectEqual(@as(u32, 0), allow_result.diagnostics);
 }
 
 test "generic factories and nested methods have independent structural limits" {

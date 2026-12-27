@@ -167,11 +167,7 @@ fn compilePlainPlansFrom(bytes: []const u8) !PlainPlans {
     defer compiled_protocol.deinit(std.testing.allocator);
     var protocol_plan = try roundTripPlainProtocol(&compiled_protocol);
     errdefer protocol_plan.deinit(std.testing.allocator);
-    try protocol.validateCachePlan(
-        &protocol_plan,
-        &artifact,
-        &store,
-    );
+    try protocol.validateCachePlan(std.testing.allocator, &protocol_plan, &artifact, &store);
     try std.testing.expectEqual(protocol.Mode.plain, protocol_plan.mode);
     try std.testing.expect(protocol_plan.reducer_plan != null);
     try std.testing.expect(protocol_plan.state_reducer_plan == null);

@@ -135,6 +135,12 @@ fn addCoreTests(ctx: BuildContext, shared: SharedModules, routine: *std.Build.St
     ).step);
     core.dependOn(&support.addTestStep(
         b,
+        shared.invariant,
+        "test-core-invariant",
+        "Run shared release-active invariant tests",
+    ).step);
+    core.dependOn(&support.addTestStep(
+        b,
         shared.path,
         "test-core-path",
         "Run shared path helper tests",

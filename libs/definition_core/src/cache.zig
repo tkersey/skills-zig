@@ -1,4 +1,5 @@
 const std = @import("std");
+const invariant = @import("durable_store").invariant;
 
 pub const format_version: u16 = 1;
 pub const magic = "DFNCCH1\x00";
@@ -210,6 +211,7 @@ pub const Encoder = struct {
     pub fn writeFixed(self: *Encoder, value: []const u8) !void {
         try self.ensureCapacity(value.len);
         try self.output.writer.writeAll(value);
+        invariant.check(self.output.written().len <= self.max_bytes);
     }
 
     fn ensureCapacity(self: *Encoder, additional: usize) !void {
@@ -324,6 +326,7 @@ pub const Decoder = struct {
         if (end > self.bytes.len) return error.CachePayloadTruncated;
         const value = self.bytes[self.cursor..end];
         self.cursor = end;
+        invariant.check(self.cursor <= self.bytes.len);
         return value;
     }
 };

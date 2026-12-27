@@ -967,6 +967,7 @@ fn decodeCacheReducers(
 }
 
 pub fn validateCachePlan(
+    allocator: std.mem.Allocator,
     plan: *const Plan,
     definition_plan: *const definition.Plan,
     storage_plan: *const storage.Plan,
@@ -1000,7 +1001,7 @@ pub fn validateCachePlan(
     {
         return error.CacheProtocolPlanMismatch;
     }
-    try validateCachedReducers(plan, definition_plan);
+    try validateCachedReducers(allocator, plan, definition_plan);
     if (plan.mode == .chained) {
         try validatePartitionBindingsAgainstDefinition(
             plan.envelope.partition_bindings,
@@ -1013,7 +1014,11 @@ pub fn validateCachePlan(
     try validateSegmentedSupport(definition_plan, storage_plan, plan);
 }
 
-fn validateCachedReducers(plan: *const Plan, definition_plan: *const definition.Plan) !void {
+fn validateCachedReducers(
+    allocator: std.mem.Allocator,
+    plan: *const Plan,
+    definition_plan: *const definition.Plan,
+) !void {
     if (plan.reducer_plan) |*compiled| {
         if (compiled.max_entries !=
             definition_plan.bounds.max_reducer_states or
@@ -1024,11 +1029,12 @@ fn validateCachedReducers(plan: *const Plan, definition_plan: *const definition.
         {
             return error.CacheProtocolPlanMismatch;
         }
-        try reducer.validateCachePlan(compiled, definition_plan);
+        try reducer.validateCachePlan(allocator, compiled, definition_plan);
         try reducer.validateEventKinds(compiled, plan.event_kinds);
     }
     if (plan.state_reducer_plan) |*compiled| {
         try state_reducer.validatePlan(
+            allocator,
             compiled,
             definition_plan,
             definition_plan.bounds.max_input_bytes,
@@ -6528,6 +6534,7 @@ const ProtocolTestPlans = struct {
         errdefer cached.deinit(std.testing.allocator);
         try decoder.finish();
         try validateCachePlan(
+            std.testing.allocator,
             &cached,
             &self.definition_plan,
             &self.storage_plan,

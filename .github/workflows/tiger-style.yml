@@ -34,8 +34,7 @@ jobs:
         run: |
           set -euo pipefail
           git ls-files -z '*.zig' | xargs -0 zig fmt --check
-      - name: Audit all tracked Zig code
+      - name: Audit all tracked Zig code from raw commit blobs
         run: |
           set -euo pipefail
-          git ls-files -z '*.zig' |
-            xargs -0 zig run tools/tiger_style/main.zig -- audit-files
+          zig run tools/tiger_style/main.zig -- audit-commit --head HEAD

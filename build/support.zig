@@ -33,6 +33,7 @@ pub const SharedModules = struct {
     calendar: *std.Build.Module,
     json: *std.Build.Module,
     io: *std.Build.Module,
+    invariant: *std.Build.Module,
     path: *std.Build.Module,
     cli: *std.Build.Module,
     process: *std.Build.Module,
@@ -52,6 +53,7 @@ pub const SharedModules = struct {
         const core_calendar = ctx.module("libs/core/src/calendar.zig", &.{});
         const core_json = ctx.module("libs/core/src/json_helpers.zig", &.{});
         const core_io = ctx.module("libs/core/src/io_helpers.zig", &.{});
+        const core_invariant = ctx.module("libs/core/src/invariant.zig", &.{});
         const core_path = ctx.module("libs/core/src/path_helpers.zig", &.{});
         const core_cli = ctx.module("libs/core/src/cli_helpers.zig", &.{});
         const core_process = ctx.module("libs/core/src/process_helpers.zig", &.{});
@@ -61,6 +63,7 @@ pub const SharedModules = struct {
         const jsonl_core = ctx.module("libs/jsonl_core/src/lib.zig", &.{});
         const durable_store = ctx.module("libs/durable_store/src/lib.zig", &.{
             .{ .name = "core_io", .module = core_io },
+            .{ .name = "core_invariant", .module = core_invariant },
             .{ .name = "jsonl_core", .module = jsonl_core },
         });
         const definition_compat = ctx.module("libs/definition_compat/src/root.zig", &.{});
@@ -73,8 +76,10 @@ pub const SharedModules = struct {
         });
         const jsonl_fast = ctx.fast().module("libs/jsonl_core/src/lib.zig", &.{});
         const core_io_fast = ctx.fast().module("libs/core/src/io_helpers.zig", &.{});
+        const core_invariant_fast = ctx.fast().module("libs/core/src/invariant.zig", &.{});
         const durable_fast = ctx.fast().module("libs/durable_store/src/lib.zig", &.{
             .{ .name = "core_io", .module = core_io_fast },
+            .{ .name = "core_invariant", .module = core_invariant_fast },
             .{ .name = "jsonl_core", .module = jsonl_fast },
         });
         const canonical_fast = ctx.fast().module(
@@ -88,6 +93,7 @@ pub const SharedModules = struct {
             .calendar = core_calendar,
             .json = core_json,
             .io = core_io,
+            .invariant = core_invariant,
             .path = core_path,
             .cli = core_cli,
             .process = core_process,

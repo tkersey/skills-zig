@@ -1,4 +1,5 @@
 const std = @import("std");
+const invariant = @import("core_invariant");
 const oauth = @import("oauth.zig");
 
 const header_bytes_max = 16 * 1024;
@@ -30,7 +31,7 @@ pub const Listener = struct {
         });
         errdefer server.deinit(io);
         const port = server.socket.address.getPort();
-        std.debug.assert(port != 0);
+        invariant.check(port != 0);
         return .{
             .io = io,
             .allocator = allocator,
@@ -59,8 +60,8 @@ pub const Listener = struct {
         existing_client_id: ?[]const u8,
         limits: Limits,
     ) !oauth.Callback {
-        std.debug.assert(limits.wait_ms > 0 and limits.wait_ms <= wait_timeout_ms);
-        std.debug.assert(limits.client_ms > 0 and limits.client_ms <= client_timeout_ms);
+        invariant.check(limits.wait_ms > 0 and limits.wait_ms <= wait_timeout_ms);
+        invariant.check(limits.client_ms > 0 and limits.client_ms <= client_timeout_ms);
         var job = Job{
             .listener = self,
             .expected_state = expected_state,
