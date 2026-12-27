@@ -84,7 +84,7 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(64);
         };
         audit.options = flags.toStructureOptions();
-        try diff.run(allocator, init.io, dir, stderr, options, &audit);
+        try diff.run(allocator, init.io, dir, init.environ_map, stderr, options, &audit);
     } else if (std.mem.eql(u8, argv[1], "audit-commit")) {
         const head = parseCommitOptions(argv, &flags) catch |err| {
             try stderr.print(

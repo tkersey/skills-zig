@@ -39,6 +39,16 @@ const ContainerScope = struct {
     name: []const u8,
 };
 
+const ContainerIndex = struct {
+    spans: std.ArrayList(Span),
+    named: std.ArrayList(ContainerScope),
+
+    fn deinit(self: *ContainerIndex, allocator: std.mem.Allocator) void {
+        self.spans.deinit(allocator);
+        self.named.deinit(allocator);
+    }
+};
+
 pub fn run(
     allocator: std.mem.Allocator,
     writer: anytype,
@@ -73,7 +83,7 @@ pub fn run(
         names.allocator(),
         tree,
         lines,
-        containers.items,
+        &containers,
     );
     defer functions.deinit(allocator);
     establishParents(functions.items);
@@ -168,21 +178,21 @@ fn collectContainers(
     allocator: std.mem.Allocator,
     names: std.mem.Allocator,
     tree: Ast,
-) !std.ArrayList(ContainerScope) {
-    var raw: std.ArrayList(Span) = .empty;
-    defer raw.deinit(allocator);
-    try raw.append(allocator, .{ .start = 0, .end = @intCast(tree.source.len) });
+) !ContainerIndex {
+    var spans: std.ArrayList(Span) = .empty;
+    errdefer spans.deinit(allocator);
+    try spans.append(allocator, .{ .start = 0, .end = @intCast(tree.source.len) });
     for (0..tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@as(u32, @intCast(i)));
         if (tree.nodeTag(node) == .root) continue;
         var buffer: [2]Ast.Node.Index = undefined;
         if (tree.fullContainerDecl(&buffer, node) != null) {
-            try raw.append(allocator, nodeSpan(tree, node));
+            try spans.append(allocator, nodeSpan(tree, node));
         }
     }
 
-    var result: std.ArrayList(ContainerScope) = .empty;
-    errdefer result.deinit(allocator);
+    var named: std.ArrayList(ContainerScope) = .empty;
+    errdefer named.deinit(allocator);
     for (0..tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@as(u32, @intCast(i)));
         const decl = tree.fullVarDecl(node) orelse continue;
@@ -193,22 +203,22 @@ fn collectContainers(
         var buffer: [2]Ast.Node.Index = undefined;
         if (tree.fullContainerDecl(&buffer, target) != null) {
             const span = nodeSpan(tree, target);
-            try result.append(allocator, .{
+            try named.append(allocator, .{
                 .start = span.start,
                 .end = span.end,
                 .name = try identifier(names, tree, name_token),
             });
         } else if (isThisBuiltin(tree, target)) {
             const decl_offset = tree.tokenStart(decl.firstToken());
-            const enclosing = smallestSpanContaining(raw.items, decl_offset);
-            try result.append(allocator, .{
+            const enclosing = smallestSpanContaining(spans.items, decl_offset);
+            try named.append(allocator, .{
                 .start = enclosing.start,
                 .end = enclosing.end,
                 .name = try identifier(names, tree, name_token),
             });
         }
     }
-    return result;
+    return .{ .spans = spans, .named = named };
 }
 
 fn nodeSpan(tree: Ast, node: Ast.Node.Index) Span {
@@ -244,7 +254,7 @@ fn declarations(
     names: std.mem.Allocator,
     tree: Ast,
     lines: []const u32,
-    containers: []const ContainerScope,
+    containers: *const ContainerIndex,
 ) !std.ArrayList(Function) {
     var result: std.ArrayList(Function) = .empty;
     errdefer result.deinit(allocator);
@@ -280,7 +290,7 @@ fn setSignature(
     function: *Function,
     tree: Ast,
     proto: Ast.full.FnProto,
-    containers: []const ContainerScope,
+    containers: *const ContainerIndex,
 ) !void {
     if (proto.name_token) |token| function.name = try identifier(allocator, tree, token);
     if (proto.extern_export_inline_token) |token| {
@@ -308,7 +318,7 @@ fn isReceiverType(
     tree: Ast,
     root: Ast.Node.Index,
     function_start: u32,
-    containers: []const ContainerScope,
+    containers: *const ContainerIndex,
 ) !bool {
     var node = ungroup(tree, root);
     if (tree.fullPtrType(node)) |ptr| {
@@ -318,8 +328,11 @@ fn isReceiverType(
     if (isThisBuiltin(tree, node)) return true;
     if (tree.nodeTag(node) != .identifier) return false;
     const type_name = try identifier(allocator, tree, tree.nodeMainToken(node));
-    for (containers) |scope| {
-        if (scope.start <= function_start and function_start < scope.end) {
+    // Match only the immediate enclosing container (and its @This() aliases) so
+    // Inner.run(outer: *Outer) delegating to outer.run() is not misclassified.
+    const enclosing = smallestSpanContaining(containers.spans.items, function_start);
+    for (containers.named.items) |scope| {
+        if (scope.start == enclosing.start and scope.end == enclosing.end) {
             if (std.mem.eql(u8, scope.name, type_name)) return true;
         }
     }

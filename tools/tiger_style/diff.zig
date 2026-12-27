@@ -1,5 +1,6 @@
 const std = @import("std");
 const audit_module = @import("audit.zig");
+const commit = @import("commit.zig");
 const limits = @import("limits.zig");
 
 pub const Options = struct {
@@ -11,11 +12,18 @@ pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
+    environment: *const std.process.Environ.Map,
     writer: anytype,
     options: Options,
     audit: *audit_module.Audit,
 ) !void {
-    const input = try gitDiffAlloc(allocator, io, dir, writer, options);
+    var env = try commit.sanitizeEnvironment(allocator, environment);
+    defer env.deinit();
+
+    const head_sha = try commit.resolveCommitSha(allocator, io, dir, &env, writer, options.head);
+    defer allocator.free(head_sha);
+
+    const input = try gitDiffAlloc(allocator, io, dir, &env, writer, options.base, head_sha);
     defer allocator.free(input);
 
     var new_files: std.ArrayList([]const u8) = .empty;
@@ -25,10 +33,14 @@ pub fn run(
 
     try text(allocator, writer, input, audit, &new_files, &modified_files, false);
     for (new_files.items) |path| {
-        try audit_module.file(allocator, io, dir, writer, path, audit, false);
+        const blob = try commit.readHeadBlob(allocator, io, dir, &env, writer, head_sha, path);
+        defer allocator.free(blob);
+        try audit_module.source(allocator, writer, path, blob, audit);
     }
     for (modified_files.items) |path| {
-        try audit_module.structureFile(allocator, io, dir, writer, path, audit);
+        const blob = try commit.readHeadBlob(allocator, io, dir, &env, writer, head_sha, path);
+        defer allocator.free(blob);
+        try audit_module.structureSource(allocator, writer, path, blob, audit);
     }
 }
 
@@ -36,8 +48,10 @@ fn gitDiffAlloc(
     allocator: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
+    env: *const std.process.Environ.Map,
     writer: anytype,
-    options: Options,
+    base: []const u8,
+    head: []const u8,
 ) ![]u8 {
     var arguments = [_][]const u8{
         "git",
@@ -54,14 +68,15 @@ fn gitDiffAlloc(
         "--unified=0",
         "--diff-filter=ACMR",
         "--end-of-options",
-        options.base,
-        options.head,
+        base,
+        head,
         "--",
         ":(glob)**/*.zig",
     };
     const result = try std.process.run(allocator, io, .{
         .argv = &arguments,
         .cwd = .{ .dir = dir },
+        .environ_map = env,
         .stdout_limit = .limited(limits.diff_bytes_max),
         .stderr_limit = .limited(1024 * 1024),
     });
@@ -311,6 +326,8 @@ test "diff run structurally audits modified existing files" {
     });
     try runGit(tmp.dir, &.{ "git", "add", "existing.zig" });
     try runGit(tmp.dir, &.{ "git", "commit", "--quiet", "-m", "recurse" });
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
     var audit = audit_module.Audit{};
@@ -318,10 +335,38 @@ test "diff run structurally audits modified existing files" {
         std.testing.allocator,
         std.testing.io,
         tmp.dir,
+        &env,
         &output.writer,
         .{ .base = "HEAD~1", .head = "HEAD" },
         &audit,
     );
     try std.testing.expectEqual(@as(u32, 1), audit.diagnostics);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "tiger-style/recursion") != null);
+
+    // Move HEAD forward to clean code and delete the file locally; auditing
+    // HEAD~2..HEAD~1 must still inspect the historical blobs at HEAD~1.
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "existing.zig",
+        .data = "pub fn f() void {}\n",
+    });
+    try runGit(tmp.dir, &.{ "git", "add", "existing.zig" });
+    try runGit(tmp.dir, &.{ "git", "commit", "--quiet", "-m", "clean" });
+    try tmp.dir.deleteFile(std.testing.io, "existing.zig");
+
+    var historical_out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer historical_out.deinit();
+    var historical_audit = audit_module.Audit{};
+    try run(
+        std.testing.allocator,
+        std.testing.io,
+        tmp.dir,
+        &env,
+        &historical_out.writer,
+        .{ .base = "HEAD~2", .head = "HEAD~1" },
+        &historical_audit,
+    );
+    try std.testing.expectEqual(@as(u32, 1), historical_audit.diagnostics);
+    try std.testing.expect(
+        std.mem.indexOf(u8, historical_out.written(), "tiger-style/recursion") != null,
+    );
 }

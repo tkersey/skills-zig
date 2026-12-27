@@ -73,6 +73,16 @@ pub fn structureFile(
     try structure.run(allocator, writer, path, input, audit);
 }
 
+pub fn structureSource(
+    allocator: std.mem.Allocator,
+    writer: anytype,
+    path: []const u8,
+    input: []const u8,
+    audit: *Audit,
+) !void {
+    try structure.run(allocator, writer, path, input, audit);
+}
+
 pub fn source(
     allocator: std.mem.Allocator,
     writer: anytype,
@@ -620,4 +630,35 @@ test "quoted primitive spelling does not imply a compiler-only result" {
         \\fn run(n: u32) @"type" { return if (n == 0) 0 else run(n - 1); }
     , &result);
     try std.testing.expectEqual(@as(u32, 1), result.diagnostics);
+}
+
+test "nested container methods only treat their immediate container as receiver" {
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    var result: Audit = .{};
+    try source(std.testing.allocator, &output.writer, "nested-receiver.zig",
+        \\const Outer = struct {
+        \\    const Self = @This();
+        \\    fn run(_: *Outer) void {}
+        \\    const Inner = struct {
+        \\        const This = @This();
+        \\        fn run(outer: *Outer) void { outer.run(); }
+        \\        fn delegate(outer: *Self) void { outer.delegate(); }
+        \\        fn recurse(inner: *Inner) void { inner.recurse(); }
+        \\        fn aliasRecurse(this: *This) void { this.aliasRecurse(); }
+        \\    };
+        \\    fn anon() type {
+        \\        return struct {
+        \\            fn run(outer: *Outer) void { outer.run(); }
+        \\        };
+        \\    }
+        \\};
+    , &result);
+    try std.testing.expectEqual(@as(u32, 2), result.diagnostics);
+    try std.testing.expect(
+        std.mem.indexOf(u8, output.written(), ":8: tiger-style/recursion") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, output.written(), ":9: tiger-style/recursion") != null,
+    );
 }

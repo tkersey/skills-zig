@@ -2778,6 +2778,7 @@ fn mergeIncomingEntry(
     result.value_ptr.* = key;
     if (existing.positions.get(digest)) |position| {
         return replaceExistingUpsert(
+            allocator,
             action,
             incoming,
             key,
@@ -2792,6 +2793,7 @@ fn mergeIncomingEntry(
 }
 
 fn replaceExistingUpsert(
+    allocator: std.mem.Allocator,
     action: UpsertAction,
     incoming: std.json.Value,
     key: []const u8,
@@ -2816,7 +2818,7 @@ fn replaceExistingUpsert(
             incoming,
             pointer,
         ) orelse return error.RetainedUpsertStableValueMissing;
-        if (!validation.valuesEqual(old, new)) {
+        if (!try validation.valuesEqual(allocator, old, new)) {
             return error.RetainedUpsertStableValueChanged;
         }
     }

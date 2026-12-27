@@ -146,7 +146,7 @@ fn verifyCleanHead(
     return actual_sha;
 }
 
-fn resolveCommitSha(
+pub fn resolveCommitSha(
     allocator: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
@@ -287,7 +287,60 @@ fn collectRegularZigEntries(
     return entries;
 }
 
-fn runGitChecked(
+pub fn readHeadBlob(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    env: *const std.process.Environ.Map,
+    writer: anytype,
+    head_sha: []const u8,
+    path: []const u8,
+) ![]u8 {
+    const listing = try runGitChecked(
+        allocator,
+        io,
+        dir,
+        env,
+        writer,
+        &.{ "git", "--literal-pathspecs", "ls-tree", "-z", "--full-tree", head_sha, "--", path },
+        limits.tree_bytes_max,
+    );
+    defer allocator.free(listing);
+
+    var records = std.mem.splitScalar(u8, listing, 0);
+    const record = records.next() orelse return error.MissingHeadBlob;
+    if (record.len == 0) return error.MissingHeadBlob;
+    const tab = std.mem.indexOfScalar(u8, record, '\t') orelse return error.InvalidTreeEntry;
+    const metadata = record[0..tab];
+    const entry_path = record[tab + 1 ..];
+    if (!std.mem.eql(u8, entry_path, path)) return error.MissingHeadBlob;
+
+    const first_space = std.mem.indexOfScalar(u8, metadata, ' ') orelse {
+        return error.InvalidTreeEntry;
+    };
+    const last_space = std.mem.lastIndexOfScalar(u8, metadata, ' ') orelse {
+        return error.InvalidTreeEntry;
+    };
+    const mode = metadata[0..first_space];
+    const oid = metadata[last_space + 1 ..];
+    const regular_mode = std.mem.eql(u8, mode, "100644") or std.mem.eql(u8, mode, "100755");
+    if (!regular_mode) {
+        try writer.print("TigerStyle requires regular tracked Zig files: {s}\n", .{path});
+        return error.NonRegularZigFile;
+    }
+
+    return runGitChecked(
+        allocator,
+        io,
+        dir,
+        env,
+        writer,
+        &.{ "git", "cat-file", "blob", oid },
+        limits.file_bytes_max,
+    );
+}
+
+pub fn runGitChecked(
     allocator: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,

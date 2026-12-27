@@ -6073,7 +6073,7 @@ const KeyedJoinEvaluation = struct {
     selection: KeyedJoinSelection,
     waiting: bool = false,
 
-    fn advance(self: *KeyedJoinEvaluation, result: ?bool) EvaluationStep {
+    fn advance(self: *KeyedJoinEvaluation, result: ?bool) !EvaluationStep {
         const rule = self.context.rule;
         if (self.waiting) {
             if (!result.?) return .{ .done = false };
@@ -6089,7 +6089,11 @@ const KeyedJoinEvaluation = struct {
             self.selection.selected,
             self.context.plan.pointers[rule.path_ids[2]],
         ) orelse return .{ .done = false };
-        return .{ .done = valuesEqual(actual, self.selection.expected) };
+        return .{ .done = try valuesEqual(
+            self.context.allocator,
+            actual,
+            self.selection.expected,
+        ) };
     }
 };
 
@@ -6411,6 +6415,7 @@ const ReferenceEvaluation = struct {
         else
             rule.reference_sources[self.row.group];
         if (!try markReferenceItem(
+            self.context.allocator,
             self.context.plan,
             rule,
             self.row.item,
@@ -6438,6 +6443,7 @@ fn startReferenceEvaluation(
 }
 
 fn markReferenceItem(
+    allocator: std.mem.Allocator,
     plan: *const Plan,
     rule: *const CompiledRule,
     item: std.json.Value,
@@ -6459,9 +6465,15 @@ fn markReferenceItem(
         const reference = values.get(position);
         if (rule.ignore_null_references and reference == .null) continue;
         reference_count.* = std.math.add(usize, reference_count.*, 1) catch return false;
-        if (reference_count.* > plan.max_records or
-            !try markSourceReference(plan, index, item, reference, source_key, format_parts))
-        {
+        if (reference_count.* > plan.max_records or !try markSourceReference(
+            allocator,
+            plan,
+            index,
+            item,
+            reference,
+            source_key,
+            format_parts,
+        )) {
             return false;
         }
     }
@@ -6501,9 +6513,15 @@ fn evaluateLeafRule(context: RuleEvaluationContext) anyerror!?bool {
         => try evaluateProtocolRule(context),
         else => if (isComparisonExecutionOperator(context.rule.operator))
             if (context.item)
-                compareRuleRoots(context.plan, context.rule, context.root, context.root)
+                try compareRuleRoots(
+                    context.allocator,
+                    context.plan,
+                    context.rule,
+                    context.root,
+                    context.root,
+                )
             else
-                compareRule(context.plan, context.loaded, context.rule)
+                try compareRule(context.allocator, context.plan, context.loaded, context.rule)
         else
             true,
     };
@@ -6582,7 +6600,7 @@ inline fn evaluateBoundedPrimitiveRule(context: RuleEvaluationContext) anyerror!
             try forbiddenObjectKeysHold(context.allocator, value, rule)
         else
             false,
-        .unique => if (target) |value| arrayUnique(context.allocator, value) else false,
+        .unique => if (target) |value| try arrayUnique(context.allocator, value) else false,
         .sorted => if (target) |value|
             arraySorted(value, if (rule.other_pointer_id) |pointer_id|
                 context.plan.pointers[pointer_id]
@@ -6932,21 +6950,23 @@ fn isComparisonExecutionOperator(operator: definition.Operator) bool {
     };
 }
 fn compareRule(
+    allocator: std.mem.Allocator,
     plan: *const Plan,
     loaded: []const LoadedInput,
     rule: *const CompiledRule,
-) bool {
+) !bool {
     const left_root = loaded[rule.input_index].json() orelse return false;
     const right_root = loaded[rule.other_input_index.?].json() orelse return false;
-    return compareRuleRoots(plan, rule, left_root, right_root);
+    return compareRuleRoots(allocator, plan, rule, left_root, right_root);
 }
 
 fn compareRuleRoots(
+    allocator: std.mem.Allocator,
     plan: *const Plan,
     rule: *const CompiledRule,
     left_root: std.json.Value,
     right_root: std.json.Value,
-) bool {
+) !bool {
     if (rule.path_ids.len == 1) {
         const items = switch (resolve(
             left_root,
@@ -6965,7 +6985,8 @@ fn compareRuleRoots(
                 item,
                 plan.pointers[rule.other_pointer_id.?],
             ) orelse return false;
-            if (!compareValues(
+            if (!try compareValues(
+                allocator,
                 rule.operator,
                 left,
                 right,
@@ -6977,6 +6998,7 @@ fn compareRuleRoots(
     const left = resolve(left_root, plan.pointers[rule.pointer_id.?]) orelse return false;
     const right = resolve(right_root, plan.pointers[rule.other_pointer_id.?]) orelse return false;
     return compareValues(
+        allocator,
         rule.operator,
         left,
         right,
@@ -6985,19 +7007,20 @@ fn compareRuleRoots(
 }
 
 fn compareValues(
+    allocator: std.mem.Allocator,
     operator: definition.Operator,
     left: std.json.Value,
     right: std.json.Value,
     max_records: usize,
-) bool {
+) !bool {
     return switch (operator) {
-        .field_equal, .cross_input_equal => valuesEqual(left, right),
-        .field_not_equal => !valuesEqual(left, right),
-        .set_equality => setSubset(left, right, max_records) and
-            setSubset(right, left, max_records),
-        .subset => setSubset(left, right, max_records),
-        .superset => setSubset(right, left, max_records),
-        .disjoint => setsDisjoint(left, right, max_records),
+        .field_equal, .cross_input_equal => valuesEqual(allocator, left, right),
+        .field_not_equal => !try valuesEqual(allocator, left, right),
+        .set_equality => try setSubset(allocator, left, right, max_records) and
+            try setSubset(allocator, right, left, max_records),
+        .subset => setSubset(allocator, left, right, max_records),
+        .superset => setSubset(allocator, right, left, max_records),
+        .disjoint => setsDisjoint(allocator, left, right, max_records),
         .path_scope_subset => pathScopesContain(
             left,
             right,
@@ -7008,8 +7031,8 @@ fn compareValues(
             right,
             max_records,
         ),
-        .member_of => valueMemberOf(left, right, max_records),
-        .not_member_of => !valueMemberOf(left, right, max_records),
+        .member_of => valueMemberOf(allocator, left, right, max_records),
+        .not_member_of => !try valueMemberOf(allocator, left, right, max_records),
         else => false,
     };
 }
@@ -7101,7 +7124,7 @@ fn totalPartition(
         const digest = scalarKeyDigest(value) orelse return false;
         const result = try index.getOrPut(allocator, digest);
         if (result.found_existing) {
-            if (!valuesEqual(result.value_ptr.value, value)) {
+            if (!try valuesEqual(allocator, result.value_ptr.value, value)) {
                 return error.TotalPartitionDigestCollision;
             }
             return false;
@@ -7128,7 +7151,7 @@ fn totalPartition(
             if (admitted_count > plan.max_records) return false;
             const digest = scalarKeyDigest(value) orelse return false;
             const entry = index.getPtr(digest) orelse return false;
-            if (!valuesEqual(entry.value, value)) {
+            if (!try valuesEqual(allocator, entry.value, value)) {
                 return error.TotalPartitionDigestCollision;
             }
             if (entry.admitted) return false;
@@ -7188,6 +7211,7 @@ fn totalMapping(
         &target_index,
     )) return false;
     if (!try mappingsHold(
+        allocator,
         collections.mappings,
         plan,
         rule,
@@ -7250,7 +7274,7 @@ fn indexMappingSources(
         const digest = scalarKeyDigest(value) orelse return false;
         const result = try index.getOrPut(allocator, digest);
         if (result.found_existing) {
-            if (!valuesEqual(result.value_ptr.value, value)) {
+            if (!try valuesEqual(allocator, result.value_ptr.value, value)) {
                 return error.TotalMappingDigestCollision;
             }
             return false;
@@ -7269,7 +7293,7 @@ fn indexMappingTargets(
         const digest = scalarKeyDigest(value) orelse return false;
         const result = try index.getOrPut(allocator, digest);
         if (result.found_existing) {
-            if (!valuesEqual(result.value_ptr.*, value)) {
+            if (!try valuesEqual(allocator, result.value_ptr.*, value)) {
                 return error.TotalMappingDigestCollision;
             }
             return false;
@@ -7280,6 +7304,7 @@ fn indexMappingTargets(
 }
 
 fn mappingsHold(
+    allocator: std.mem.Allocator,
     mappings: []const std.json.Value,
     plan: *const Plan,
     rule: *const CompiledRule,
@@ -7297,7 +7322,7 @@ fn mappingsHold(
         ) orelse return false;
         const from_digest = scalarKeyDigest(from) orelse return false;
         const source = source_index.getPtr(from_digest) orelse return false;
-        if (!valuesEqual(source.value, from)) {
+        if (!try valuesEqual(allocator, source.value, from)) {
             return error.TotalMappingDigestCollision;
         }
         if (source.mapped) return false;
@@ -7305,7 +7330,7 @@ fn mappingsHold(
 
         const to_digest = scalarKeyDigest(to) orelse return false;
         const target = target_index.get(to_digest) orelse return false;
-        if (!valuesEqual(target, to)) {
+        if (!try valuesEqual(allocator, target, to)) {
             return error.TotalMappingDigestCollision;
         }
     }
@@ -7948,7 +7973,7 @@ fn safeRelativePath(value: std.json.Value, rule: *const CompiledRule) bool {
     return true;
 }
 
-fn arrayUnique(allocator: std.mem.Allocator, value: std.json.Value) bool {
+fn arrayUnique(allocator: std.mem.Allocator, value: std.json.Value) !bool {
     const items = switch (value) {
         .array => |array| array.items,
         else => return false,
@@ -7957,7 +7982,9 @@ fn arrayUnique(allocator: std.mem.Allocator, value: std.json.Value) bool {
         if (allStringsUniqueFast(allocator, items)) |unique| return unique;
     }
     for (items, 0..) |left, index| {
-        for (items[index + 1 ..]) |right| if (valuesEqual(left, right)) return false;
+        for (items[index + 1 ..]) |right| {
+            if (try valuesEqual(allocator, left, right)) return false;
+        }
     }
     return true;
 }
@@ -8028,7 +8055,7 @@ fn keyedUnique(
         const digest = scalarKeyDigest(key) orelse return false;
         const result = try seen.getOrPut(allocator, digest);
         if (result.found_existing) {
-            if (valuesEqual(result.value_ptr.*, key)) return false;
+            if (try valuesEqual(allocator, result.value_ptr.*, key)) return false;
             return error.KeyedUniqueDigestCollision;
         }
         result.value_ptr.* = key;
@@ -8067,7 +8094,7 @@ fn keyedUniqueSources(
             const digest = scalarKeyDigest(key) orelse return false;
             const result = try seen.getOrPut(allocator, digest);
             if (result.found_existing) {
-                if (valuesEqual(result.value_ptr.*, key)) return false;
+                if (try valuesEqual(allocator, result.value_ptr.*, key)) return false;
                 return error.KeyedUniqueDigestCollision;
             }
             result.value_ptr.* = key;
@@ -8114,7 +8141,7 @@ fn selectKeyedJoin(
                 result.value_ptr.*,
                 plan.pointers[rule.path_ids[0]],
             ) orelse return null;
-            if (valuesEqual(prior_key, key)) return null;
+            if (try valuesEqual(allocator, prior_key, key)) return null;
             return error.KeyedJoinDigestCollision;
         }
         result.value_ptr.* = item;
@@ -8124,7 +8151,7 @@ fn selectKeyedJoin(
         selected,
         plan.pointers[rule.path_ids[0]],
     ) orelse return null;
-    if (!valuesEqual(selected_key, selector)) {
+    if (!try valuesEqual(allocator, selected_key, selector)) {
         return error.KeyedJoinDigestCollision;
     }
     return .{ .selected = selected, .expected = expected };
@@ -8171,6 +8198,7 @@ fn predecessorSuccessorHolds(
     var reference_count: usize = 0;
     const max_reference_count = plan.max_records *| 8;
     if (!try markDirectCorrespondence(
+        allocator,
         plan,
         root,
         rule,
@@ -8180,6 +8208,7 @@ fn predecessorSuccessorHolds(
         max_reference_count,
     )) return false;
     if (!try markMappedCorrespondence(
+        allocator,
         plan,
         root,
         rule,
@@ -8193,6 +8222,7 @@ fn predecessorSuccessorHolds(
 }
 
 fn markDirectCorrespondence(
+    allocator: std.mem.Allocator,
     plan: *const Plan,
     root: std.json.Value,
     rule: *const CompiledRule,
@@ -8207,6 +8237,7 @@ fn markDirectCorrespondence(
         rule.path_ids[2],
     ) orelse return false;
     if (!try markPreservedCorrespondence(
+        allocator,
         preserved,
         predecessors,
         successors,
@@ -8219,6 +8250,7 @@ fn markDirectCorrespondence(
         rule.path_ids[3],
     ) orelse return false;
     if (!try markCorrespondenceReferences(
+        allocator,
         retired,
         predecessors,
         reference_count,
@@ -8230,6 +8262,7 @@ fn markDirectCorrespondence(
         rule.path_ids[4],
     ) orelse return false;
     if (!try markCorrespondenceReferences(
+        allocator,
         introduced,
         successors,
         reference_count,
@@ -8239,6 +8272,7 @@ fn markDirectCorrespondence(
 }
 
 fn markMappedCorrespondence(
+    allocator: std.mem.Allocator,
     plan: *const Plan,
     root: std.json.Value,
     rule: *const CompiledRule,
@@ -8273,11 +8307,13 @@ fn markMappedCorrespondence(
         if (predecessor_refs.len > plan.max_records or
             successor_refs.len > plan.max_records or
             !try markCorrespondenceReferences(
+                allocator,
                 predecessor_refs,
                 predecessors,
                 reference_count,
                 max_reference_count,
             ) or !try markCorrespondenceReferences(
+            allocator,
             successor_refs,
             successors,
             reference_count,
@@ -8313,7 +8349,7 @@ fn indexCorrespondenceCollection(
         const digest = scalarKeyDigest(key) orelse return false;
         const result = try index.getOrPut(allocator, digest);
         if (result.found_existing) {
-            if (valuesEqual(result.value_ptr.key, key)) return false;
+            if (try valuesEqual(allocator, result.value_ptr.key, key)) return false;
             return error.PredecessorSuccessorDigestCollision;
         }
         result.value_ptr.* = .{ .key = key, .value = item };
@@ -8336,6 +8372,7 @@ fn correspondenceReferences(
 }
 
 fn markPreservedCorrespondence(
+    allocator: std.mem.Allocator,
     references: []const std.json.Value,
     predecessors: *std.AutoHashMapUnmanaged([32]u8, CorrespondenceEntry),
     successors: *std.AutoHashMapUnmanaged([32]u8, CorrespondenceEntry),
@@ -8352,13 +8389,13 @@ fn markPreservedCorrespondence(
         const digest = scalarKeyDigest(reference) orelse return false;
         const predecessor = predecessors.getPtr(digest) orelse return false;
         const successor = successors.getPtr(digest) orelse return false;
-        if (!valuesEqual(predecessor.key, reference) or
-            !valuesEqual(successor.key, reference))
+        if (!try valuesEqual(allocator, predecessor.key, reference) or
+            !try valuesEqual(allocator, successor.key, reference))
         {
             return error.PredecessorSuccessorDigestCollision;
         }
         if (predecessor.classified or successor.classified or
-            !valuesEqual(predecessor.value, successor.value))
+            !try valuesEqual(allocator, predecessor.value, successor.value))
         {
             return false;
         }
@@ -8369,6 +8406,7 @@ fn markPreservedCorrespondence(
 }
 
 fn markCorrespondenceReferences(
+    allocator: std.mem.Allocator,
     references: []const std.json.Value,
     index: *std.AutoHashMapUnmanaged([32]u8, CorrespondenceEntry),
     reference_count: *usize,
@@ -8383,7 +8421,7 @@ fn markCorrespondenceReferences(
         if (reference_count.* > max_reference_count) return false;
         const digest = scalarKeyDigest(reference) orelse return false;
         const entry = index.getPtr(digest) orelse return false;
-        if (!valuesEqual(entry.key, reference)) {
+        if (!try valuesEqual(allocator, entry.key, reference)) {
             return error.PredecessorSuccessorDigestCollision;
         }
         if (entry.classified) return false;
@@ -8428,6 +8466,7 @@ const ReferenceCoverageAlias = struct {
 };
 
 fn markSourceReference(
+    allocator: std.mem.Allocator,
     plan: *const Plan,
     index: *std.AutoHashMapUnmanaged([32]u8, ReferenceTarget),
     source_item: std.json.Value,
@@ -8437,6 +8476,7 @@ fn markSourceReference(
 ) !bool {
     if (format_parts.len == 0) {
         return markScalarReference(
+            allocator,
             plan,
             index,
             reference,
@@ -8445,6 +8485,7 @@ fn markSourceReference(
     }
     if (self_key != null) return false;
     return markReferenceKey(
+        allocator,
         plan,
         index,
         .{ .formatted = .{
@@ -8469,7 +8510,7 @@ fn indexReferenceKey(
     const digest = referenceKeyDigest(plan, key) orelse return false;
     const result = try index.getOrPut(allocator, digest);
     if (result.found_existing) {
-        if (!referenceKeysEqual(plan, result.value_ptr.key, key)) {
+        if (!try referenceKeysEqual(allocator, plan, result.value_ptr.key, key)) {
             return error.ReferenceKeyDigestCollision;
         }
         result.value_ptr.match_allowed =
@@ -8519,7 +8560,7 @@ fn referenceCoverageComplete(
         const digest = scalarKeyDigest(alias.group) orelse return false;
         const result = try covered_groups.getOrPut(allocator, digest);
         if (result.found_existing) {
-            if (!valuesEqual(result.value_ptr.*, alias.group)) {
+            if (!try valuesEqual(allocator, result.value_ptr.*, alias.group)) {
                 return error.ReferenceCoverageDigestCollision;
             }
         } else {
@@ -8529,7 +8570,7 @@ fn referenceCoverageComplete(
     for (coverage_aliases) |alias| {
         const digest = scalarKeyDigest(alias.group) orelse return false;
         const covered = covered_groups.get(digest) orelse return false;
-        if (!valuesEqual(covered, alias.group)) {
+        if (!try valuesEqual(allocator, covered, alias.group)) {
             return error.ReferenceCoverageDigestCollision;
         }
     }
@@ -8537,15 +8578,17 @@ fn referenceCoverageComplete(
 }
 
 fn markScalarReference(
+    allocator: std.mem.Allocator,
     plan: *const Plan,
     index: *std.AutoHashMapUnmanaged([32]u8, ReferenceTarget),
     key: std.json.Value,
     self_key: ?std.json.Value,
 ) !bool {
     if (self_key) |value| {
-        if (valuesEqual(value, key)) return false;
+        if (try valuesEqual(allocator, value, key)) return false;
     }
     return markReferenceKey(
+        allocator,
         plan,
         index,
         .{ .scalar = key },
@@ -8553,13 +8596,14 @@ fn markScalarReference(
 }
 
 fn markReferenceKey(
+    allocator: std.mem.Allocator,
     plan: *const Plan,
     index: *std.AutoHashMapUnmanaged([32]u8, ReferenceTarget),
     key: ReferenceKey,
 ) !bool {
     const digest = referenceKeyDigest(plan, key) orelse return false;
     const indexed = index.getPtr(digest) orelse return false;
-    if (!referenceKeysEqual(plan, indexed.key, key)) {
+    if (!try referenceKeysEqual(allocator, plan, indexed.key, key)) {
         return error.ReferenceKeyDigestCollision;
     }
     if (!indexed.match_allowed) return false;
@@ -8581,13 +8625,14 @@ fn referenceKeyDigest(
 }
 
 fn referenceKeysEqual(
+    allocator: std.mem.Allocator,
     plan: *const Plan,
     left: ReferenceKey,
     right: ReferenceKey,
-) bool {
+) !bool {
     return switch (left) {
         .scalar => |left_value| switch (right) {
-            .scalar => |right_value| valuesEqual(left_value, right_value),
+            .scalar => |right_value| valuesEqual(allocator, left_value, right_value),
             .formatted => |formatted| formattedReferenceMatches(
                 plan,
                 formatted,
@@ -8774,10 +8819,11 @@ fn scalarKeyDigest(value: std.json.Value) ?[32]u8 {
 }
 
 fn setSubset(
+    allocator: std.mem.Allocator,
     left: std.json.Value,
     right: std.json.Value,
     max_records: usize,
-) bool {
+) !bool {
     const left_items = switch (left) {
         .array => |array| array.items,
         else => return false,
@@ -8792,7 +8838,7 @@ fn setSubset(
     for (left_items) |item| {
         var found = false;
         for (right_items) |candidate| {
-            if (valuesEqual(item, candidate)) {
+            if (try valuesEqual(allocator, item, candidate)) {
                 found = true;
                 break;
             }
@@ -8803,10 +8849,11 @@ fn setSubset(
 }
 
 fn setsDisjoint(
+    allocator: std.mem.Allocator,
     left: std.json.Value,
     right: std.json.Value,
     max_records: usize,
-) bool {
+) !bool {
     const left_items = switch (left) {
         .array => |array| array.items,
         else => return false,
@@ -8819,16 +8866,19 @@ fn setsDisjoint(
         return false;
     }
     for (left_items) |item| {
-        for (right_items) |candidate| if (valuesEqual(item, candidate)) return false;
+        for (right_items) |candidate| {
+            if (try valuesEqual(allocator, item, candidate)) return false;
+        }
     }
     return true;
 }
 
 fn valueMemberOf(
+    allocator: std.mem.Allocator,
     value: std.json.Value,
     collection: std.json.Value,
     max_records: usize,
-) bool {
+) !bool {
     if (scalarKeyDigest(value) == null) return false;
     const items = switch (collection) {
         .array => |array| array.items,
@@ -8838,7 +8888,7 @@ fn valueMemberOf(
     var found = false;
     for (items) |item| {
         if (scalarKeyDigest(item) == null) return false;
-        found = found or valuesEqual(value, item);
+        found = found or try valuesEqual(allocator, value, item);
     }
     return found;
 }
@@ -8918,7 +8968,7 @@ fn pathWithinScope(path: []const u8, scope: []const u8) bool {
             std.mem.eql(u8, path[0..scope.len], scope));
 }
 
-const value_equality_depth_max: usize = 256;
+const value_equality_inline_depth: usize = 256;
 
 const EqualityFrame = union(enum) {
     array: struct {
@@ -8934,7 +8984,49 @@ const EqualityFrame = union(enum) {
     },
 };
 
-pub fn valuesEqual(left: std.json.Value, right: std.json.Value) bool {
+const EqualityStack = struct {
+    inline_frames: [value_equality_inline_depth]EqualityFrame = undefined,
+    inline_len: usize = 0,
+    overflow: std.ArrayList(EqualityFrame) = .empty,
+
+    fn deinit(self: *EqualityStack, allocator: std.mem.Allocator) void {
+        self.overflow.deinit(allocator);
+    }
+
+    fn isEmpty(self: *const EqualityStack) bool {
+        return self.inline_len == 0 and self.overflow.items.len == 0;
+    }
+
+    fn top(self: *EqualityStack) *EqualityFrame {
+        if (self.overflow.items.len > 0) {
+            return &self.overflow.items[self.overflow.items.len - 1];
+        }
+        return &self.inline_frames[self.inline_len - 1];
+    }
+
+    fn push(self: *EqualityStack, allocator: std.mem.Allocator, frame: EqualityFrame) !void {
+        if (self.inline_len < value_equality_inline_depth and self.overflow.items.len == 0) {
+            self.inline_frames[self.inline_len] = frame;
+            self.inline_len += 1;
+            return;
+        }
+        try self.overflow.append(allocator, frame);
+    }
+
+    fn pop(self: *EqualityStack) void {
+        if (self.overflow.items.len > 0) {
+            _ = self.overflow.pop();
+            return;
+        }
+        self.inline_len -= 1;
+    }
+};
+
+pub fn valuesEqual(
+    allocator: std.mem.Allocator,
+    left: std.json.Value,
+    right: std.json.Value,
+) !bool {
     switch (left) {
         .null => return right == .null,
         .bool => |v| return right == .bool and v == right.bool,
@@ -8942,21 +9034,21 @@ pub fn valuesEqual(left: std.json.Value, right: std.json.Value) bool {
         .integer => |v| if (right == .integer) return v == right.integer,
         else => {},
     }
-    // Cursor-based traversal uses O(depth) stack space rather than O(width) heap memory.
-    var frames: [value_equality_depth_max]EqualityFrame = undefined;
-    var depth: usize = 0;
-    if (!pushOrCompareValues(left, right, &frames, &depth)) return false;
+    // Cursor traversal uses an inline stack for common depths and spills to the
+    // caller's allocator past 256 levels so deep equal values preserve semantics.
+    var stack: EqualityStack = .{};
+    defer stack.deinit(allocator);
+    if (!try pushOrCompareValues(allocator, left, right, &stack)) return false;
     var visited: usize = 1;
-    while (depth > 0) {
-        const frame = &frames[depth - 1];
-        const next_pair = nextFramePair(frame) orelse {
-            depth -= 1;
+    while (!stack.isEmpty()) {
+        const next_pair = nextFramePair(stack.top()) orelse {
+            stack.pop();
             continue;
         };
         if (!next_pair.found) return false;
         visited = std.math.add(usize, visited, 1) catch return false;
         if (visited > max_value_equality_pairs) return false;
-        if (!pushOrCompareValues(next_pair.left, next_pair.right, &frames, &depth)) {
+        if (!try pushOrCompareValues(allocator, next_pair.left, next_pair.right, &stack)) {
             return false;
         }
     }
@@ -8996,11 +9088,11 @@ fn nextFramePair(frame: *EqualityFrame) ?NextPair {
 }
 
 fn pushOrCompareValues(
+    allocator: std.mem.Allocator,
     left: std.json.Value,
     right: std.json.Value,
-    frames: *[value_equality_depth_max]EqualityFrame,
-    depth: *usize,
-) bool {
+    stack: *EqualityStack,
+) !bool {
     if (isJsonNumber(left) or isJsonNumber(right)) {
         return exactNumbersEqual(left, right);
     }
@@ -9017,26 +9109,22 @@ fn pushOrCompareValues(
         .array => |array| blk: {
             if (array.items.len != right.array.items.len) break :blk false;
             if (array.items.len == 0) break :blk true;
-            if (depth.* == value_equality_depth_max) break :blk false;
-            frames[depth.*] = .{ .array = .{
+            try stack.push(allocator, .{ .array = .{
                 .left = array.items,
                 .right = right.array.items,
                 .index = 0,
-            } };
-            depth.* += 1;
+            } });
             break :blk true;
         },
         .object => |object| blk: {
             if (object.count() != right.object.count()) break :blk false;
             if (object.count() == 0) break :blk true;
-            if (depth.* == value_equality_depth_max) break :blk false;
-            frames[depth.*] = .{ .object = .{
+            try stack.push(allocator, .{ .object = .{
                 .keys = object.keys(),
                 .values = object.values(),
                 .right = right.object,
                 .index = 0,
-            } };
-            depth.* += 1;
+            } });
             break :blk true;
         },
     };
@@ -9076,7 +9164,7 @@ test "relational numbers preserve exact JSON values" {
     );
     defer parsed.deinit();
     const values = parsed.value.array.items;
-    try std.testing.expect(!valuesEqual(values[0], values[1]));
+    try std.testing.expect(!try valuesEqual(std.testing.allocator, values[0], values[1]));
     try std.testing.expect(
         !std.mem.eql(
             u8,
@@ -9088,9 +9176,9 @@ test "relational numbers preserve exact JSON values" {
         std.math.Order.lt,
         valueOrder(values[0], values[1]),
     );
-    try std.testing.expect(valuesEqual(values[2], values[3]));
-    try std.testing.expect(valuesEqual(values[3], values[4]));
-    try std.testing.expect(valuesEqual(values[5], values[6]));
+    try std.testing.expect(try valuesEqual(std.testing.allocator, values[2], values[3]));
+    try std.testing.expect(try valuesEqual(std.testing.allocator, values[3], values[4]));
+    try std.testing.expect(try valuesEqual(std.testing.allocator, values[5], values[6]));
     try std.testing.expectEqual(
         scalarKeyDigest(values[2]).?,
         scalarKeyDigest(values[4]).?,
@@ -9114,7 +9202,48 @@ test "parsed-number normalization preserves exact integral decimals" {
         @as(i64, 9_007_199_254_740_993),
         values[1].integer,
     );
-    try std.testing.expect(valuesEqual(values[2], .{ .integer = 1 }));
+    try std.testing.expect(try valuesEqual(std.testing.allocator, values[2], .{ .integer = 1 }));
+}
+
+test "value equality preserves exact semantics beyond inline depth limit" {
+    const depth: usize = value_equality_inline_depth + 44;
+    var left_buf: std.ArrayList(u8) = .empty;
+    defer left_buf.deinit(std.testing.allocator);
+    var right_buf: std.ArrayList(u8) = .empty;
+    defer right_buf.deinit(std.testing.allocator);
+    for (0..depth) |_| {
+        try left_buf.append(std.testing.allocator, '[');
+        try right_buf.append(std.testing.allocator, '[');
+    }
+    try left_buf.appendSlice(std.testing.allocator, "1");
+    try right_buf.appendSlice(std.testing.allocator, "2");
+    for (0..depth) |_| {
+        try left_buf.append(std.testing.allocator, ']');
+        try right_buf.append(std.testing.allocator, ']');
+    }
+    var left_a = try std.json.parseFromSlice(
+        std.json.Value,
+        std.testing.allocator,
+        left_buf.items,
+        .{},
+    );
+    defer left_a.deinit();
+    var left_b = try std.json.parseFromSlice(
+        std.json.Value,
+        std.testing.allocator,
+        left_buf.items,
+        .{},
+    );
+    defer left_b.deinit();
+    var right = try std.json.parseFromSlice(
+        std.json.Value,
+        std.testing.allocator,
+        right_buf.items,
+        .{},
+    );
+    defer right.deinit();
+    try std.testing.expect(try valuesEqual(std.testing.allocator, left_a.value, left_b.value));
+    try std.testing.expect(!try valuesEqual(std.testing.allocator, left_a.value, right.value));
 }
 
 test "compiled uniqueness distinguishes adjacent large JSON numbers" {
