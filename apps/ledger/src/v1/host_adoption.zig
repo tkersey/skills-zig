@@ -42,15 +42,7 @@ const Owners = struct {
         errdefer result.deinit(allocator);
         var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
         for (definitions) |path| {
-            const checked = if (std.fs.path.isAbsolute(path))
-                try allocator.dupe(u8, path)
-            else blk: {
-                const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
-                defer allocator.free(cwd);
-                break :blk try std.fmt.allocPrint(allocator, "{s}/{s}", .{ cwd, path });
-            };
-            defer allocator.free(checked);
-            try host.catalog.noSymlinksObserved(io, checked, diagnostic);
+            try host.catalog.checkDefinitionPath(allocator, io, path, diagnostic);
             var plan = cli.loadDefinitionWithCache(
                 &scope,
                 allocator,
@@ -58,7 +50,7 @@ const Owners = struct {
                 path,
                 .{ .kind = .doctor },
                 false,
-            ) catch |err| return host.catalog.failPath(diagnostic, path, err);
+            ) catch |err| return host.catalog.failDefinitionError(diagnostic, path, err);
             errdefer plan.deinit(allocator);
             var bindings = try cli.bindParameters(
                 allocator,
@@ -1044,6 +1036,17 @@ test "cold adoption reports SymlinkComponent and diagnostic path for definition 
     try std.testing.expectError(
         error.SymlinkComponent,
         executeObserved(allocator, io, &environment, opts, repo, &.{linked_def}, true, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(linked_dir, diagnostic.path.?);
+    const missing_def = try std.fmt.allocPrint(
+        owned,
+        "{s}/missing/../linked-dir/definition.json",
+        .{root},
+    );
+    const missing_defs = [_][]const u8{missing_def};
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        executeObserved(allocator, io, &environment, opts, repo, &missing_defs, true, &diagnostic),
     );
     try std.testing.expectEqualStrings(linked_dir, diagnostic.path.?);
     try tmp.dir.deleteTree(io, "other/.ledger");

@@ -4,6 +4,7 @@ const definition_core = @import("definition_core");
 const storage_root = @import("storage_root");
 const durable_store = @import("durable_store");
 const cli = @import("cli.zig");
+const host_catalog = @import("host_catalog.zig");
 const legacy = @import("host_legacy.zig");
 const History = engine.preparation.History;
 const limits: engine.preparation.HistoryBounds = .{
@@ -111,6 +112,7 @@ fn capture(
     owner: Owner,
     slot: engine.storage.Slot,
     retain_image: bool,
+    diagnostic: ?*host_catalog.Diagnostic,
 ) !Observation {
     const history = engine.preparation.captureHistoryBounded(
         scope,
@@ -135,6 +137,7 @@ fn capture(
             slot,
             operation,
             retain_image,
+            diagnostic,
         );
     };
     return .{ .original = history };
@@ -189,16 +192,18 @@ fn captureRepair(
     slot: engine.storage.Slot,
     operation: []const u8,
     retain_image: bool,
+    diagnostic: ?*host_catalog.Diagnostic,
 ) !Observation {
     var input_scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
-    var plan = try cli.loadDefinitionWithCache(
+    try host_catalog.checkDefinitionPath(allocator, io, owner.definition, diagnostic);
+    var plan = cli.loadDefinitionWithCache(
         &input_scope,
         allocator,
         environment,
         owner.definition,
         .{ .kind = .transact, .name = operation, .admission = .archived },
         false,
-    );
+    ) catch |err| return host_catalog.failDefinitionError(diagnostic, owner.definition, err);
     defer plan.deinit(allocator);
     try checkMaintenanceOperation(&plan, owner, operation);
     const after = try engine.transaction.previewExistingBinding(
@@ -255,8 +260,7 @@ fn captureBefore(
         &.{ root, storage_root.controlComponent(scope), slot.relative_path },
     );
     defer allocator.free(path);
-    const content = try durable_store.readRegularFileNoSymlink(
-        scope.fs,
+    const content = try scope.readFile(
         allocator,
         path,
         resolved(slot).max_bytes,
@@ -372,13 +376,22 @@ pub fn selectSource(
     snapshot: *const legacy.Inventory,
     owners: []const Owner,
 ) !?usize {
+    return selectSourceObserved(allocator, io, environment, snapshot, owners, null);
+}
+
+pub fn selectSourceObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    snapshot: *const legacy.Inventory,
+    owners: []const Owner,
+    diagnostic: ?*host_catalog.Diagnostic,
+) !?usize {
     const count = snapshot.sources.map.count();
     if (count == 0 or count > 128) return error.MigrationInventoryBoundExceeded;
     var covering: [128]bool = @splat(true);
     var present: [128]bool = @splat(false);
     for (owners) |owner| for (owner.plan.storage_plan.?.slots) |slot| {
-        // Compare one slot's bounded source observations in memory, then release
-        // their shared metadata before inspecting another slot or owner.
         var observations: std.ArrayList(Observation) = .empty;
         defer {
             for (observations.items) |*observation| observation.deinit(allocator);
@@ -397,6 +410,7 @@ pub fn selectSource(
                 owner,
                 slot,
                 false,
+                diagnostic,
             );
             errdefer observed.deinit(allocator);
             if (observed.original.bytes > limits.max_bytes - bytes or
@@ -439,74 +453,129 @@ pub fn requireCovered(
     partial: bool,
     repair: bool,
 ) !void {
-    const control = try storage_root.checkedRoot(allocator, io, root, id);
+    return requireCoveredObserved(
+        allocator,
+        io,
+        environment,
+        owners,
+        source,
+        root,
+        id,
+        partial,
+        repair,
+        null,
+    );
+}
+
+pub fn requireCoveredObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    owners: []const Owner,
+    source: ?[]const u8,
+    root: []const u8,
+    id: []const u8,
+    partial: bool,
+    repair: bool,
+    diagnostic: ?*host_catalog.Diagnostic,
+) !void {
+    const control = storage_root.checkedRoot(allocator, io, root, id) catch |err|
+        return host_catalog.failPath(diagnostic, root, err);
     defer control.close(io);
+    const control_path = try std.fs.path.join(allocator, &.{ root, ".ledger" });
+    defer allocator.free(control_path);
     for (owners) |owner| for (owner.plan.storage_plan.?.slots) |slot| {
-        var input_scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
-        var expected = if (source) |path|
-            try capture(allocator, io, environment, &input_scope, path, owner, slot, true)
-        else
-            Observation{};
-        defer expected.deinit(allocator);
-        var scope = storage_root.Scope.init(.anchored(io, control));
-        var actual = capture(
+        try checkCoveredSlot(
             allocator,
             io,
             environment,
-            &scope,
-            ".",
+            control,
+            control_path,
+            source,
             owner,
             slot,
-            true,
-        ) catch |err| {
-            if (!partial or !expected.original.exists) return err;
-            switch (err) {
-                error.FileNotFound,
-                error.StoreSlotWithoutBinding,
-                error.StoreBindingWithoutSlot,
-                error.InvalidStoreBinding,
-                error.StoreBindingRevisionMismatch,
-                error.StoreBindingRecordCountMismatch,
-                => {},
-                else => return err,
-            }
-            // Interrupted copying may not yet form a valid native history. Only
-            // exact existing members of the admitted original are resumable.
-            try requirePartial(allocator, &scope, &expected.original);
-            continue;
-        };
-        defer actual.deinit(allocator);
-        if (partial and expected.original.exists and
-            (!actual.original.exists or actual.binding_after != null))
-        {
-            try requirePartial(allocator, &scope, &expected.original);
-            continue;
-        }
-        var expected_files: [3]engine.preparation.File = undefined;
-        var actual_files: [3]engine.preparation.File = undefined;
-        const expected_image = expected.image(&expected_files);
-        const actual_image = actual.image(&actual_files);
-        if (actual.binding_after != null and
-            (!repair or !coversOriginal(&actual.original, &expected.original)))
-            return error.AdditionalOrDivergentHistory;
-        if (!actual_image.covers(&expected_image)) return error.AdditionalOrDivergentHistory;
+            partial,
+            repair,
+            diagnostic,
+        );
     };
+}
+
+fn checkCoveredSlot(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    control: std.Io.Dir,
+    control_path: []const u8,
+    source: ?[]const u8,
+    owner: Owner,
+    slot: engine.storage.Slot,
+    partial: bool,
+    repair: bool,
+    diagnostic: ?*host_catalog.Diagnostic,
+) !void {
+    var input_scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
+    var expected = if (source) |path|
+        try capture(allocator, io, environment, &input_scope, path, owner, slot, true, diagnostic)
+    else
+        Observation{};
+    defer expected.deinit(allocator);
+    var scope = storage_root.Scope.init(.anchored(io, control));
+    var actual = capture(
+        allocator,
+        io,
+        environment,
+        &scope,
+        ".",
+        owner,
+        slot,
+        true,
+        diagnostic,
+    ) catch |err| {
+        if (!partial or !expected.original.exists) return err;
+        switch (err) {
+            error.FileNotFound,
+            error.StoreSlotWithoutBinding,
+            error.StoreBindingWithoutSlot,
+            error.InvalidStoreBinding,
+            error.StoreBindingRevisionMismatch,
+            error.StoreBindingRecordCountMismatch,
+            => {},
+            else => return err,
+        }
+        return requirePartial(allocator, &scope, &expected.original, control_path, diagnostic);
+    };
+    defer actual.deinit(allocator);
+    if (partial and expected.original.exists and
+        (!actual.original.exists or actual.binding_after != null))
+    {
+        return requirePartial(allocator, &scope, &expected.original, control_path, diagnostic);
+    }
+    var expected_files: [3]engine.preparation.File = undefined;
+    var actual_files: [3]engine.preparation.File = undefined;
+    const expected_image = expected.image(&expected_files);
+    const actual_image = actual.image(&actual_files);
+    if (actual.binding_after != null and
+        (!repair or !coversOriginal(&actual.original, &expected.original)))
+        return error.AdditionalOrDivergentHistory;
+    if (!actual_image.covers(&expected_image)) return error.AdditionalOrDivergentHistory;
 }
 
 fn requirePartial(
     allocator: std.mem.Allocator,
     scope: *storage_root.Scope,
     expected: *const History,
+    control_path: []const u8,
+    diagnostic: ?*host_catalog.Diagnostic,
 ) !void {
     for (expected.files.items) |file| {
-        const bytes = durable_store.readRegularFileNoSymlink(
-            scope.fs,
+        const bytes = scope.readFile(
             allocator,
             file.path,
             file.bytes.len,
         ) catch |err| switch (err) {
             error.FileNotFound => continue,
-            else => return err,
+            else => return host_catalog.failChild(diagnostic, control_path, file.path, err),
         };
         defer allocator.free(bytes);
         if (!std.mem.eql(u8, bytes, file.bytes)) return error.AdditionalOrDivergentHistory;

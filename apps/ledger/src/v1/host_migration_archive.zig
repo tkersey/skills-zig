@@ -126,24 +126,29 @@ pub const Scratch = struct {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const owned = arena.allocator();
+        const stage_path: ?[]const u8 = if (root_path) |root|
+            try std.fs.path.join(owned, &.{ root, directory_name })
+        else
+            null;
         var iterator = stage.iterate();
         const first = try iterator.next(io);
         if (first == null or
             (std.mem.eql(u8, first.?.name, "manifest.json") and try iterator.next(io) == null))
         {
-            if (first != null) {
-                const stat = try stage.statFile(io, "manifest.json", .{ .follow_symlinks = false });
-                if (stat.kind != .file or stat.nlink != 1 or stat.size > bytes_max)
-                    return error.UnknownMigrationArchive;
-                try catalog.sync(io, stage);
-                try stage.deleteFile(io, "manifest.json");
-            }
+            if (first != null) try removeSingleManifest(io, stage, stage_path, diagnostic);
             try self.root.deleteDir(io, directory_name);
             try catalog.sync(io, self.root);
             return;
         }
-        const expected = try expectedMembers(@TypeOf(snapshot.sources), owned, io, stage);
-        const members = try inspect(owned, io, stage, &expected);
+        const expected = try expectedMembers(
+            @TypeOf(snapshot.sources),
+            owned,
+            io,
+            stage,
+            stage_path,
+            diagnostic,
+        );
+        const members = try inspect(owned, io, stage, &expected, stage_path, diagnostic);
         var remaining = members.len;
         while (remaining > 0) {
             remaining -= 1;
@@ -161,6 +166,34 @@ pub const Scratch = struct {
         try catalog.sync(io, self.root);
     }
 };
+
+fn removeSingleManifest(
+    io: std.Io,
+    stage: std.Io.Dir,
+    stage_path: ?[]const u8,
+    diagnostic: ?*catalog.Diagnostic,
+) !void {
+    const stat = stage.statFile(
+        io,
+        "manifest.json",
+        .{ .follow_symlinks = false },
+    ) catch |err| {
+        return catalog.failChild(diagnostic, stage_path, "manifest.json", err);
+    };
+    if (stat.kind == .sym_link) {
+        return catalog.failChild(diagnostic, stage_path, "manifest.json", error.SymlinkComponent);
+    }
+    if (stat.kind != .file or stat.nlink != 1 or stat.size > bytes_max) {
+        return catalog.failChild(
+            diagnostic,
+            stage_path,
+            "manifest.json",
+            error.UnknownMigrationArchive,
+        );
+    }
+    try catalog.sync(io, stage);
+    try stage.deleteFile(io, "manifest.json");
+}
 
 fn verifyDeclaration(
     allocator: std.mem.Allocator,
@@ -195,12 +228,20 @@ fn expectedMembers(
     allocator: std.mem.Allocator,
     io: std.Io,
     stage: std.Io.Dir,
+    stage_path: ?[]const u8,
+    diagnostic: ?*catalog.Diagnostic,
 ) !std.StringHashMap(Expected) {
     const Manifest = struct { schema: []const u8, sources: Sources };
-    const bytes = try catalog.readBytes(allocator, io, stage, "manifest.json", manifest_bytes_max);
-    const prior = try std.json.parseFromSlice(Manifest, allocator, bytes, .{
+    const bytes = catalog.readBytes(
+        allocator,
+        io,
+        stage,
+        "manifest.json",
+        manifest_bytes_max,
+    ) catch |err| return catalog.failChild(diagnostic, stage_path, "manifest.json", err);
+    const prior = std.json.parseFromSlice(Manifest, allocator, bytes, .{
         .duplicate_field_behavior = .@"error",
-    });
+    }) catch |err| return catalog.failChild(diagnostic, stage_path, "manifest.json", err);
     if (!std.mem.eql(u8, prior.value.schema, "ledger-legacy-archive/v1") or
         prior.value.sources.map.count() > 128)
         return error.UnknownMigrationArchive;
@@ -258,6 +299,8 @@ fn inspect(
     io: std.Io,
     stage: std.Io.Dir,
     expected: *const std.StringHashMap(Expected),
+    stage_path: ?[]const u8,
+    diagnostic: ?*catalog.Diagnostic,
 ) ![]const Member {
     var directories: std.ArrayList([]const u8) = .empty;
     try directories.append(allocator, ".");
@@ -265,7 +308,8 @@ fn inspect(
     var cursor: usize = 0;
     while (cursor < directories.items.len) : (cursor += 1) {
         const prefix = directories.items[cursor];
-        const dir = try catalog.openChildDirectory(io, stage, prefix, false);
+        const dir = catalog.openChildDirectory(io, stage, prefix, false) catch |err|
+            return catalog.failChild(diagnostic, stage_path, prefix, err);
         defer dir.close(io);
         var iterator = dir.iterate();
         while (try iterator.next(io)) |entry| {

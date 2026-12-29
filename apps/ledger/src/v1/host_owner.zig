@@ -213,14 +213,15 @@ fn run(
     );
     defer manifest.deinit();
     var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
-    var plan = try cli.loadDefinitionWithCache(
+    try host.catalog.checkDefinitionPath(allocator, io, options.definition, result.diag());
+    var plan = cli.loadDefinitionWithCache(
         &scope,
         allocator,
         environment,
         options.definition,
         .{ .kind = .doctor },
         false,
-    );
+    ) catch |err| return host.catalog.failDefinitionError(result.diag(), options.definition, err);
     defer plan.deinit(allocator);
     const store = &(plan.storage_plan orelse return error.OwnerRequiresStorage);
     if (store.slots.len != 1 or store.slots[0].kind != .event_log or
@@ -657,7 +658,7 @@ fn discoverSources(
 ) !discovery.Sources {
     var diagnostic: discovery.Diagnostic = .{};
     defer diagnostic.deinit(allocator);
-    return discovery.discoverObserved(
+    return discovery.discoverWithDiagnostics(
         allocator,
         io,
         environment,
@@ -667,6 +668,7 @@ fn discoverSources(
         retired,
         archives,
         &diagnostic,
+        result.diag(),
     ) catch |err| {
         try result.putDiscoveryFailure(diagnostic);
         return err;
@@ -968,6 +970,7 @@ fn registerCoveredSources(
 const SourceCoordination = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+    diagnostic: ?*host.catalog.Diagnostic = null,
     held: std.ArrayList(Held) = .empty,
 
     const Failure = struct {
@@ -1030,13 +1033,22 @@ const SourceCoordination = struct {
         confirmed: bool,
         failure: *?Failure,
     ) !SourceCoordination {
-        var guards: SourceCoordination = .{ .allocator = result.arena.child_allocator, .io = io };
+        var guards: SourceCoordination = .{
+            .allocator = result.arena.child_allocator,
+            .io = io,
+            .diagnostic = result.diag(),
+        };
         errdefer guards.deinit();
         if (confirmed or plan.storage_plan.?.slots[0].layout == .segmented) return guards;
         for (sources) |source| {
             if (source.archive) continue;
             if (target) |target_control| {
-                if (try openCoverageSource(guards.allocator, io, source)) |source_control| {
+                if (try openCoverageSource(
+                    guards.allocator,
+                    io,
+                    source,
+                    guards.diagnostic,
+                )) |source_control| {
                     defer source_control.close(io);
                     if (try durable.sameDirectoryObject(io, source_control, target_control))
                         continue;
@@ -1074,9 +1086,14 @@ const SourceCoordination = struct {
     ) !Held {
         const io = self.io;
         const allocator = self.allocator;
-        const root = try host.catalog.openDirectory(io, source.root, false);
+        const root = try host.catalog.openDirectoryObserved(
+            io,
+            source.root,
+            false,
+            self.diagnostic,
+        );
         errdefer root.close(io);
-        var control = try openCoverageSource(allocator, io, source);
+        var control = try openCoverageSource(allocator, io, source, self.diagnostic);
         if (control == null) {
             const fs = durable.Fs.anchored(io, root);
             try durable.ensureDirectoryPathNoSymlinksObserved(fs, ".ledger", mutated);
@@ -1190,12 +1207,21 @@ const SourceCoordination = struct {
     }
 
     fn revalidateOne(self: *const SourceCoordination, held: Held) !void {
-        const root = try host.catalog.openDirectory(self.io, held.source.root, false);
+        const root = try host.catalog.openDirectoryObserved(
+            self.io,
+            held.source.root,
+            false,
+            self.diagnostic,
+        );
         defer root.close(self.io);
         if (!try durable.sameDirectoryObject(self.io, held.root, root))
             return error.SourceChangedDuringPreparation;
-        const control = (try openCoverageSource(self.allocator, self.io, held.source)) orelse
-            return error.SourceChangedDuringPreparation;
+        const control = (try openCoverageSource(
+            self.allocator,
+            self.io,
+            held.source,
+            self.diagnostic,
+        )) orelse return error.SourceChangedDuringPreparation;
         defer control.close(self.io);
         if (!try durable.sameDirectoryObject(self.io, held.control, control))
             return error.SourceChangedDuringPreparation;
@@ -1236,7 +1262,7 @@ fn captureCoverageSources(
     for ([_]bool{ true, false }) |archive| {
         for (sources, controls, histories) |source, *control, *history| {
             if (source.archive != archive) continue;
-            control.* = try openCoverageSource(allocator, io, source);
+            control.* = try openCoverageSource(allocator, io, source, result.diag());
             const coordinate = !source.archive and !confirm_no_writers and
                 (if (control.*) |dir| !try durable.sameDirectoryObject(io, dir, target) else true);
             if (coordinate) {
@@ -1352,14 +1378,22 @@ fn openCoverageSource(
     allocator: std.mem.Allocator,
     io: std.Io,
     source: preparation.Source,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !?std.Io.Dir {
-    if (source.store_id) |id| return try storage_root.checkedRoot(allocator, io, source.root, id);
+    if (source.store_id) |id| {
+        return storage_root.checkedRoot(allocator, io, source.root, id) catch |err|
+            return host.catalog.failPath(diagnostic, source.root, err);
+    }
     const path = try std.fs.path.join(allocator, &.{ source.root, ".ledger" });
     defer allocator.free(path);
-    return host.catalog.openDirectory(io, path, false) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
+    return host.catalog.openDirectoryObserved(io, path, false, diagnostic) catch |err|
+        switch (err) {
+            error.FileNotFound => {
+                host.catalog.clearDiagnostic(diagnostic);
+                return null;
+            },
+            else => return err,
+        };
 }
 
 fn recheckCoverage(
@@ -1401,7 +1435,7 @@ fn recheckCoverage(
         if (!std.mem.eql(u8, now.root, before.root) or
             !host.catalog.optionalEqual(now.store_id, before.store_id))
             return error.WorkspaceCoverageChangedAfterPreparation;
-        const control = try openCoverageSource(allocator, io, now);
+        const control = try openCoverageSource(allocator, io, now, result.diag());
         defer if (control) |dir| dir.close(io);
         if ((control == null) != (previous == null)) return error.SourceChangedDuringPreparation;
         if (control) |dir| {
@@ -1453,7 +1487,7 @@ fn registerSegmentedCoverage(
     defer for (guards) |*pair| for (pair) |*guard| if (guard.*) |*held| held.deinit();
     for (sources.sources, controls, guards) |source, *control, *pair| {
         if (source.archive) return error.SegmentedLocalCoverageRequiresMigration;
-        control.* = try openCoverageSource(allocator, io, source);
+        control.* = try openCoverageSource(allocator, io, source, result.diag());
         const directory = control.* orelse {
             if (!confirm_no_writers) return error.PreparationRequiresQuiescence;
             continue;
@@ -1556,7 +1590,7 @@ fn tryInitializeEmptyOwner(
     @memset(controls, null);
     defer for (controls) |control| if (control) |dir| dir.close(io);
     for (sources.sources, controls) |source, *control| {
-        control.* = try openCoverageSource(allocator, io, source);
+        control.* = try openCoverageSource(allocator, io, source, result.diag());
     }
     const history: EmptyOwnerHistory = .{
         .result = result,
@@ -1690,7 +1724,7 @@ const EmptyOwnerHistory = struct {
             if (!std.mem.eql(u8, now.root, before.root) or
                 !host.catalog.optionalEqual(now.store_id, before.store_id))
                 return error.WorkspaceCoverageChangedAfterPreparation;
-            const control = try openCoverageSource(allocator, io, now);
+            const control = try openCoverageSource(allocator, io, now, self.result.diag());
             defer if (control) |dir| dir.close(io);
             if ((control == null) != (previous == null))
                 return error.SourceChangedDuringPreparation;

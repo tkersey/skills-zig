@@ -327,7 +327,34 @@ pub fn discoverObserved(
     discover_archives: bool,
     diagnostic: ?*Diagnostic,
 ) !Sources {
+    return discoverWithDiagnostics(
+        allocator,
+        io,
+        environment,
+        selected,
+        target,
+        slot,
+        retired,
+        discover_archives,
+        diagnostic,
+        null,
+    );
+}
+
+pub fn discoverWithDiagnostics(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    selected: ?[]const u8,
+    target: ?host.ContextValue,
+    slot: []const u8,
+    retired: []const []const u8,
+    discover_archives: bool,
+    diagnostic: ?*Diagnostic,
+    catalog_diagnostic: ?*catalog.Diagnostic,
+) !Sources {
     if (diagnostic) |value| value.deinit(allocator);
+    catalog.clearDiagnostic(catalog_diagnostic);
     try legacy.relative(slot);
     for (retired) |path| try legacy.relative(path);
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -350,18 +377,7 @@ pub fn discoverObserved(
     }
     var result: std.ArrayList(preparation.Source) = .empty;
     for (roots) |root| {
-        for (retired) |path| {
-            const full = try std.fs.path.join(owned, &.{ root, path });
-            const exists = existsWithoutFollowing(io, full) catch |err|
-                return diagnosticError(allocator, diagnostic, root, err);
-            if (exists)
-                return diagnosticError(
-                    allocator,
-                    diagnostic,
-                    root,
-                    error.RetiredSourceRequiresOwnerImporter,
-                );
-        }
+        try rejectRetiredRoot(allocator, owned, io, root, retired, diagnostic);
         const source = try sourceForRoot(
             allocator,
             owned,
@@ -380,10 +396,34 @@ pub fn discoverObserved(
             current.store_root,
             slot,
             &result,
+            catalog_diagnostic,
         );
     }
     const source_slice = try result.toOwnedSlice(owned);
     return .{ .arena = arena, .trees = roots, .sources = source_slice };
+}
+
+fn rejectRetiredRoot(
+    allocator: std.mem.Allocator,
+    owned: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    retired: []const []const u8,
+    diagnostic: ?*Diagnostic,
+) !void {
+    for (retired) |path| {
+        const full = try std.fs.path.join(owned, &.{ root, path });
+        const exists = existsWithoutFollowing(io, full) catch |err|
+            return diagnosticError(allocator, diagnostic, root, err);
+        if (exists) {
+            return diagnosticError(
+                allocator,
+                diagnostic,
+                root,
+                error.RetiredSourceRequiresOwnerImporter,
+            );
+        }
+    }
 }
 
 fn sourceForRoot(
@@ -464,12 +504,17 @@ fn appendArchives(
     root: []const u8,
     slot: []const u8,
     sources: *std.ArrayList(preparation.Source),
+    diagnostic: ?*catalog.Diagnostic,
 ) !void {
     const path = try std.fs.path.join(allocator, &.{ root, "legacy-archive" });
-    const archive_dir = catalog.openDirectory(io, path, false) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return err,
-    };
+    const archive_dir = catalog.openDirectoryObserved(io, path, false, diagnostic) catch |err|
+        switch (err) {
+            error.FileNotFound => {
+                catalog.clearDiagnostic(diagnostic);
+                return;
+            },
+            else => return err,
+        };
     defer archive_dir.close(io);
     const selected_slot = try std.fmt.allocPrint(allocator, ".ledger/{s}", .{slot});
     var hash: [32]u8 = undefined;
@@ -485,7 +530,7 @@ fn appendArchives(
     defer if (flat_manifest) |parsed| parsed.deinit();
     var flat: ?[]const preparation.ArchiveTree = null;
     if (try catalog.existsAt(io, archive_dir, "manifest.json")) {
-        flat_manifest = try readArchiveManifest(scratch, io, archive_dir, &total);
+        flat_manifest = try readArchiveManifest(scratch, io, archive_dir, path, &total, diagnostic);
         flat = try selectArchiveTrees(
             allocator,
             io,
@@ -495,26 +540,23 @@ fn appendArchives(
             binding,
             path,
             &selected,
+            diagnostic,
         );
     }
-    const generations = try archiveGenerations(allocator, io, archive_dir, flat);
-    for (generations) |name| {
-        const generation = try catalog.openChildDirectory(io, archive_dir, name, false);
-        defer generation.close(io);
-        const parsed = try readArchiveManifest(scratch, io, generation, &total);
-        defer parsed.deinit();
-        const trees_root = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ path, name });
-        _ = try selectArchiveTrees(
-            allocator,
-            io,
-            parsed.value,
-            .generation,
-            selected_slot,
-            binding,
-            trees_root,
-            &selected,
-        );
-    }
+    const generations = try archiveGenerations(allocator, io, archive_dir, path, flat, diagnostic);
+    try appendArchiveGenerations(
+        allocator,
+        scratch,
+        io,
+        archive_dir,
+        path,
+        generations,
+        selected_slot,
+        binding,
+        &total,
+        &selected,
+        diagnostic,
+    );
     const ordered = try allocator.alloc([]const u8, selected.count());
     var keys = selected.keyIterator();
     var index: usize = 0;
@@ -523,20 +565,69 @@ fn appendArchives(
     for (ordered) |original| try sources.append(allocator, .{ .root = original, .archive = true });
 }
 
+fn appendArchiveGenerations(
+    allocator: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    io: std.Io,
+    archive_dir: std.Io.Dir,
+    path: []const u8,
+    generations: []const []const u8,
+    selected_slot: []const u8,
+    binding: []const u8,
+    total: *u64,
+    selected: *std.StringHashMapUnmanaged(void),
+    diagnostic: ?*catalog.Diagnostic,
+) !void {
+    for (generations) |name| {
+        const generation = catalog.openChildDirectory(io, archive_dir, name, false) catch |err|
+            return catalog.failChild(diagnostic, path, name, err);
+        defer generation.close(io);
+        const trees_root = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ path, name });
+        const parsed = try readArchiveManifest(
+            scratch,
+            io,
+            generation,
+            trees_root,
+            total,
+            diagnostic,
+        );
+        defer parsed.deinit();
+        _ = try selectArchiveTrees(
+            allocator,
+            io,
+            parsed.value,
+            .generation,
+            selected_slot,
+            binding,
+            trees_root,
+            selected,
+            diagnostic,
+        );
+    }
+}
+
 fn readArchiveManifest(
     scratch: std.mem.Allocator,
     io: std.Io,
     directory: std.Io.Dir,
+    dir_path: []const u8,
     total: *u64,
+    diagnostic: ?*catalog.Diagnostic,
 ) !std.json.Parsed(std.json.Value) {
-    const bytes = try catalog.readBytes(scratch, io, directory, "manifest.json", 32 * 1024 * 1024);
+    const bytes = catalog.readBytes(
+        scratch,
+        io,
+        directory,
+        "manifest.json",
+        32 * 1024 * 1024,
+    ) catch |err| return catalog.failChild(diagnostic, dir_path, "manifest.json", err);
     defer scratch.free(bytes);
     total.* += bytes.len;
     if (total.* > 2 * 1024 * 1024 * 1024) return error.ArchiveManifestByteBoundExceeded;
     return std.json.parseFromSlice(std.json.Value, scratch, bytes, .{
         .duplicate_field_behavior = .@"error",
         .allocate = .alloc_always,
-    });
+    }) catch |err| return catalog.failChild(diagnostic, dir_path, "manifest.json", err);
 }
 
 fn noSymlinks(io: std.Io, path: []const u8) !bool {
@@ -588,6 +679,7 @@ fn selectArchiveTrees(
     binding: []const u8,
     trees_root: []const u8,
     selected: *std.StringHashMapUnmanaged(void),
+    diagnostic: ?*catalog.Diagnostic,
 ) ![]const preparation.ArchiveTree {
     const inventory = try preparation.archiveTrees(allocator, value, layout);
     for (inventory) |tree| {
@@ -597,7 +689,7 @@ fn selectArchiveTrees(
             "{s}/worktree-{s}",
             .{ trees_root, tree.index },
         );
-        try admitArchiveTree(allocator, io, original, selected);
+        try admitArchiveTree(allocator, io, original, selected, diagnostic);
     }
     return inventory;
 }
@@ -615,8 +707,12 @@ fn admitArchiveTree(
     io: std.Io,
     original: []const u8,
     selected: *std.StringHashMapUnmanaged(void),
+    diagnostic: ?*catalog.Diagnostic,
 ) !void {
-    _ = try noSymlinks(io, original);
+    try catalog.noSymlinksObserved(io, original, diagnostic);
+    const control_path = try std.fs.path.join(allocator, &.{ original, ".ledger" });
+    defer allocator.free(control_path);
+    try catalog.noSymlinksObserved(io, control_path, diagnostic);
     try selected.put(allocator, original, {});
     if (selected.count() > archive_sources_max) return error.PreparationSourceBoundExceeded;
 }
@@ -726,10 +822,10 @@ test "selected archive capacity is independent of live worktree discovery" {
         if (index == archive_sources_max) {
             try std.testing.expectError(
                 error.PreparationSourceBoundExceeded,
-                admitArchiveTree(allocator, io, path, &selected),
+                admitArchiveTree(allocator, io, path, &selected, null),
             );
         } else {
-            try admitArchiveTree(allocator, io, path, &selected);
+            try admitArchiveTree(allocator, io, path, &selected, null);
             try std.testing.expectEqual(index + 1, selected.count());
         }
     }
@@ -1189,7 +1285,9 @@ fn archiveGenerations(
     allocator: std.mem.Allocator,
     io: std.Io,
     archive_dir: std.Io.Dir,
+    archive_path: []const u8,
     flat: ?[]const preparation.ArchiveTree,
+    diagnostic: ?*catalog.Diagnostic,
 ) ![]const []const u8 {
     var generations: std.ArrayList([]const u8) = .empty;
     var iterator = archive_dir.iterate();
@@ -1202,7 +1300,8 @@ fn archiveGenerations(
             if (flatArchiveMember(inventory, entry.name)) continue;
         }
         if (generations.items.len == archive_sources_max) return error.ArchiveManifestBoundExceeded;
-        const generation = try catalog.openChildDirectory(io, archive_dir, entry.name, false);
+        const generation = catalog.openChildDirectory(io, archive_dir, entry.name, false) catch |e|
+            return catalog.failChild(diagnostic, archive_path, entry.name, e);
         generation.close(io);
         try generations.append(allocator, try allocator.dupe(u8, entry.name));
     }
@@ -1476,7 +1575,29 @@ test "archive discovery classifies symlinked generation directories as SymlinkCo
         "legacy-archive/linked-gen",
         .{ .is_directory = true },
     );
-    try std.testing.expectError(error.SymlinkComponent, archive.discover(true));
+    var diagnostic = catalog.Diagnostic.init(std.testing.allocator);
+    defer diagnostic.deinit();
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        discoverWithDiagnostics(
+            std.testing.allocator,
+            io,
+            &archive.environment,
+            null,
+            archive.target.value,
+            TestArchive.slot,
+            &.{},
+            true,
+            null,
+            &diagnostic,
+        ),
+    );
+    const bad_gen = try std.fs.path.join(
+        std.testing.allocator,
+        &.{ archive.root, "legacy-archive", "linked-gen" },
+    );
+    defer std.testing.allocator.free(bad_gen);
+    try std.testing.expectEqualStrings(bad_gen, diagnostic.path.?);
     try archive.tmp.dir.deleteFile(io, "legacy-archive/linked-gen");
     try archive.tmp.dir.writeFile(
         io,

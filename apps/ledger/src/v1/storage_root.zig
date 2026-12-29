@@ -22,6 +22,7 @@ pub const Scope = struct {
         path: []const u8,
         max_bytes: usize,
     ) ![]u8 {
+        if (self.fs.read_budget == null) try durable_store.rejectSymlinkComponents(self.fs, path);
         return durable_store.readRegularFileNoSymlink(self.fs, allocator, path, max_bytes);
     }
 };
@@ -258,6 +259,22 @@ pub fn openRoot(io: std.Io, supplied_root: []const u8) !std.Io.Dir {
         root_dir = next;
     }
     return root_dir;
+}
+
+pub fn openChildDirectory(io: std.Io, dir: std.Io.Dir, name: []const u8) !std.Io.Dir {
+    return dir.openDir(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.SymLinkLoop => return error.SymlinkComponent,
+        error.NotDir => {
+            const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |stat_err| {
+                return switch (stat_err) {
+                    error.FileNotFound, error.NotDir => err,
+                    else => stat_err,
+                };
+            };
+            return if (stat.kind == .sym_link) error.SymlinkComponent else err;
+        },
+        else => return err,
+    };
 }
 
 fn classifyNotDir(io: std.Io, dir: std.Io.Dir, name: []const u8) anyerror {

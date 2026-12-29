@@ -681,7 +681,7 @@ pub fn migrationScratchObserved(
     );
     if (!std.mem.eql(u8, value.store_id, selected.store_id) or
         !std.mem.eql(u8, value.store_root, selected.store_root))
-        return error.PendingCustodyConflictsWithCatalog;
+        return catalog.failPath(diagnostic, locator, error.PendingCustodyConflictsWithCatalog);
     var checked = host.checkedRoot(
         allocator,
         io,
@@ -884,9 +884,19 @@ fn clearMigrationCopyScratch(
         );
         defer dir.close(io);
         const scratch: migration_copy.Scratch = .{ .dir = dir };
-        try scratch.clear(io);
+        scratch.clear(io) catch |err| return catalog.failChild(
+            diagnostic,
+            selected.store_root,
+            migration_copy.directory_name,
+            err,
+        );
         try catalog.sync(io, dir);
-        try root.deleteDir(io, migration_copy.directory_name);
+        root.deleteDir(io, migration_copy.directory_name) catch |err| return catalog.failChild(
+            diagnostic,
+            selected.store_root,
+            migration_copy.directory_name,
+            err,
+        );
     }
     try catalog.sync(io, root);
 }
@@ -956,8 +966,14 @@ fn archiveIdentity(
     var registered = try catalog.readObserved(allocator, io, home, diagnostic);
     defer registered.deinit();
     if (registered.value.stores.map.get(selected.store_id)) |path| {
-        if (!std.mem.eql(u8, path, selected.store_root))
-            return error.PendingCustodyConflictsWithCatalog;
+        if (!std.mem.eql(u8, path, selected.store_root)) {
+            return catalog.failChild(
+                diagnostic,
+                home,
+                catalog.filename,
+                error.PendingCustodyConflictsWithCatalog,
+            );
+        }
         _ = try registered.select(associations.aliases, selected.store_id, false);
         return;
     }
@@ -969,7 +985,7 @@ fn archiveIdentity(
             defer registration.deinit();
             if (!std.mem.eql(u8, registration.value.store_root, selected.store_root) or
                 !std.mem.eql(u8, registration.value.store_id, selected.store_id))
-                return error.ConflictingLegacyRegistration;
+                return catalog.failPath(diagnostic, path, error.ConflictingLegacyRegistration);
             return;
         }
     }
@@ -992,7 +1008,14 @@ fn archiveIdentity(
     defer pending.deinit();
     if (!std.mem.eql(u8, pending.value.store_root, selected.store_root) or
         !std.mem.eql(u8, pending.value.store_id, selected.store_id))
-        return error.PendingCustodyConflictsWithCatalog;
+    {
+        return catalog.failChild(
+            diagnostic,
+            path,
+            "registration.json",
+            error.PendingCustodyConflictsWithCatalog,
+        );
+    }
 }
 
 fn declareMigrationCopy(
@@ -1078,8 +1101,10 @@ pub const Guard = struct {
         const file = catalog.openLock(io, dir, basename) catch |err|
             return catalog.failPath(diagnostic, path, err);
         errdefer file.close(io);
-        const stat = try file.stat(io);
-        if (stat.kind != .file or stat.nlink != 1) return error.InvalidRegistrationLock;
+        const stat = file.stat(io) catch |err| return catalog.failPath(diagnostic, path, err);
+        if (stat.kind != .file or stat.nlink != 1) {
+            return catalog.failPath(diagnostic, path, error.InvalidRegistrationLock);
+        }
         catalog.lockExclusive(io, file) catch |err| switch (err) {
             error.LockBusy => return error.RegistrationLockBusy,
             else => return err,
@@ -1413,7 +1438,7 @@ fn admitPendingContext(
     if (!std.mem.eql(u8, value.store_id, selected.store_id) or
         !std.mem.eql(u8, value.store_root, selected.store_root))
     {
-        return error.PendingCustodyConflictsWithCatalog;
+        return catalog.failPath(diagnostic, locator, error.PendingCustodyConflictsWithCatalog);
     }
     if (lock != null) try syncRegistration(io, controls, diagnostic);
     var pending = try materializePending(

@@ -267,6 +267,7 @@ pub fn registerRootObservedDiagnostic(
     if (options.store_id) |selected| {
         if (!std.mem.eql(u8, selected, id)) return error.ConflictingStoreIdentity;
     }
+    try catalog.validStoreId(id);
     var associations = try workspace.resolve(allocator, io, environment, options.workspace);
     defer associations.deinit();
     const control = catalog.checkedRoot(allocator, io, root, id) catch |err|

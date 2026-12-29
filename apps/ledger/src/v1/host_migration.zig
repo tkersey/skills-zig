@@ -380,6 +380,7 @@ fn finishOwnerLoad(
     diagnostic: ?*host.catalog.Diagnostic,
 ) !Owner {
     var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
+    try host.catalog.checkDefinitionPath(scratch, io, definition, diagnostic);
     var plan = cli.loadDefinitionWithCache(
         &scope,
         scratch,
@@ -387,7 +388,7 @@ fn finishOwnerLoad(
         definition,
         .{ .kind = .doctor },
         false,
-    ) catch |err| return host.catalog.failPath(diagnostic, definition, err);
+    ) catch |err| return host.catalog.failDefinitionError(diagnostic, definition, err);
     errdefer plan.deinit(scratch);
     var bindings = try cli.bindParameters(
         scratch,
@@ -481,6 +482,7 @@ fn inspectOwner(
     diagnostic: ?*host.catalog.Diagnostic,
 ) !engine.doctor.Result {
     if (id) |identity| {
+        try checkCustodySymlinks(allocator, io, root, owner.descriptor.slots, true, diagnostic);
         const control = storage_root.checkedRoot(allocator, io, root, identity) catch |err|
             return host.catalog.failPath(diagnostic, root, err);
         defer control.close(io);
@@ -507,6 +509,61 @@ fn inspectOwner(
     );
 }
 
+fn checkCustodySymlinks(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    slots: []const []const u8,
+    include_controls: bool,
+    diagnostic: ?*host.catalog.Diagnostic,
+) !void {
+    const tx_dir = try std.fs.path.join(allocator, &.{ root, ".ledger", ".transactions" });
+    defer allocator.free(tx_dir);
+    try scanDirChildSymlinks(io, tx_dir, diagnostic);
+    for (slots) |slot| {
+        const slot_path = try std.fs.path.join(allocator, &.{ root, ".ledger", slot });
+        defer allocator.free(slot_path);
+        try host.catalog.noSymlinksObserved(io, slot_path, diagnostic);
+        const lock_path = try std.fmt.allocPrint(allocator, "{s}.cas.lock.advisory", .{slot_path});
+        defer allocator.free(lock_path);
+        try host.catalog.noSymlinksObserved(io, lock_path, diagnostic);
+    }
+    if (!include_controls) return;
+    for ([_][]const u8{ ".bindings", ".definitions", ".revisions" }) |name| {
+        const dir_path = try std.fs.path.join(allocator, &.{ root, ".ledger", name });
+        defer allocator.free(dir_path);
+        try scanDirChildSymlinks(io, dir_path, diagnostic);
+    }
+}
+
+fn scanDirChildSymlinks(
+    io: std.Io,
+    dir_path: []const u8,
+    diagnostic: ?*host.catalog.Diagnostic,
+) !void {
+    try host.catalog.noSymlinksObserved(io, dir_path, diagnostic);
+    const dir = host.catalog.openDirectoryObserved(io, dir_path, false, diagnostic) catch |err|
+        switch (err) {
+            error.FileNotFound => {
+                host.catalog.clearDiagnostic(diagnostic);
+                return;
+            },
+            else => return err,
+        };
+    defer dir.close(io);
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| {
+        const stat = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err|
+            switch (err) {
+                error.FileNotFound => continue,
+                else => return host.catalog.failChild(diagnostic, dir_path, entry.name, err),
+            };
+        if (stat.kind == .sym_link) {
+            return host.catalog.failChild(diagnostic, dir_path, entry.name, error.SymlinkComponent);
+        }
+    }
+}
+
 fn inspectSources(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -525,14 +582,7 @@ fn inspectSources(
                 }
             }
         }
-        for (owners.slots) |slot| {
-            const slot_path = try std.fs.path.join(
-                allocator,
-                &.{ source.workspace, ".ledger", slot },
-            );
-            defer allocator.free(slot_path);
-            try host.catalog.noSymlinksObserved(io, slot_path, diagnostic);
-        }
+        try checkCustodySymlinks(allocator, io, source.workspace, owners.slots, false, diagnostic);
         for (source.entries.map.keys(), source.entries.map.values()) |name, entry| {
             if (std.mem.endsWith(u8, name, ".cas.lock")) return error.LegacyLeaseRequiresRecovery;
             if (!std.mem.startsWith(
@@ -756,12 +806,13 @@ fn selectMigrationSource(
 ) !?usize {
     try inspectSources(scratch, io, snapshot, owners, diagnostic);
     var owner_histories: [128]migration_history.Owner = undefined;
-    return migration_history.selectSource(
+    return migration_history.selectSourceObserved(
         scratch,
         io,
         environment,
         snapshot,
         owners.histories(&owner_histories),
+        diagnostic,
     );
 }
 
@@ -1052,11 +1103,11 @@ const Migration = struct {
             self.result,
             self.diagnostic,
         );
+        const retired = try self.retireCopy(selected, guard);
         self.result.value = saved;
         var published = selected;
         published.cataloged = true;
         try self.result.put("context", published);
-        const retired = try self.retireCopy(selected, guard);
         try self.result.put("storage_mutated", changed or retired);
     }
 
@@ -1176,8 +1227,16 @@ const Migration = struct {
         partial: bool,
         repair: bool,
     ) !void {
+        try checkCustodySymlinks(
+            self.scratch,
+            self.io,
+            selected.store_root,
+            self.owners.slots,
+            true,
+            self.diagnostic,
+        );
         var owner_histories: [128]migration_history.Owner = undefined;
-        try migration_history.requireCovered(
+        try migration_history.requireCoveredObserved(
             self.scratch,
             self.io,
             self.environment,
@@ -1187,6 +1246,7 @@ const Migration = struct {
             selected.store_id,
             partial,
             repair,
+            self.diagnostic,
         );
     }
 
@@ -1379,6 +1439,7 @@ fn repairBinding(
     const before = try digestPathObserved(allocator, io, event_path, diagnostic);
     defer allocator.free(before);
     var input_scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
+    try host.catalog.checkDefinitionPath(allocator, io, owner.descriptor.definition, diagnostic);
     var plan = cli.loadDefinitionWithCache(
         &input_scope,
         allocator,
@@ -1386,7 +1447,11 @@ fn repairBinding(
         owner.descriptor.definition,
         .{ .kind = .transact, .name = operation, .admission = .archived },
         false,
-    ) catch |err| return host.catalog.failPath(diagnostic, owner.descriptor.definition, err);
+    ) catch |err| return host.catalog.failDefinitionError(
+        diagnostic,
+        owner.descriptor.definition,
+        err,
+    );
     defer plan.deinit(allocator);
     try migration_history.checkMaintenanceOperation(&plan, owner.history(), operation);
     const control = storage_root.checkedRoot(
@@ -1859,6 +1924,7 @@ fn reusableReceipt(
             selected.store_id,
         ) or !equalField(saved, "fingerprint", digest)) return null;
     const prefixes = saved.object.get("destination_prefixes") orelse return null;
+    try checkCustodySymlinks(scratch, io, selected.store_root, owners.slots, true, diagnostic);
     if (!try preservedPrefixes(scratch, io, selected, owners.slots, prefixes, diagnostic)) {
         return null;
     }
@@ -1879,7 +1945,7 @@ fn reusableReceipt(
         }
     }
     var owner_histories: [128]migration_history.Owner = undefined;
-    try migration_history.requireCovered(
+    try migration_history.requireCoveredObserved(
         scratch,
         io,
         environment,
@@ -1889,6 +1955,7 @@ fn reusableReceipt(
         selected.store_id,
         false,
         false,
+        diagnostic,
     );
     const archive = try std.fs.path.join(
         scratch,
@@ -1923,7 +1990,7 @@ fn checkOwnerInputs(
             try digestPathObserved(allocator, io, path, diagnostic),
             owner.importer_sha256.?,
         )) return error.OwnerImporterChanged;
-        try host.catalog.noSymlinksObserved(io, owner.descriptor.definition, diagnostic);
+        try host.catalog.checkDefinitionPath(scratch, io, owner.descriptor.definition, diagnostic);
         var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
         var current = cli.loadDefinitionWithCache(
             &scope,
@@ -1932,7 +1999,11 @@ fn checkOwnerInputs(
             owner.descriptor.definition,
             .{ .kind = .doctor },
             false,
-        ) catch |err| return host.catalog.failPath(diagnostic, owner.descriptor.definition, err);
+        ) catch |err| return host.catalog.failDefinitionError(
+            diagnostic,
+            owner.descriptor.definition,
+            err,
+        );
         defer current.deinit(scratch);
         if (!std.mem.eql(
             u8,
@@ -3496,5 +3567,40 @@ test "host migration reports diagnostic path for symlinked receipt slot and copy
     try std.testing.expectEqualStrings(
         bad_scratch,
         try string(blocked_scratch.value.object.get("diagnostic").?, "path"),
+    );
+    try std.testing.expect(blocked_scratch.value.object.get("storage_mutated").? == .null);
+}
+
+test "host migration rejects symlinked target .bindings directory with diagnostic path" {
+    var fixture = try Fixture.init(false);
+    defer fixture.deinit();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const owned = fixture.arena.allocator();
+    var applied = try execute(allocator, io, &fixture.environment, fixture.options(true));
+    defer applied.deinit();
+    try expectStatus(applied, "verified");
+    const store_root = try string(applied.value.object.get("context").?, "store_root");
+    const store_dir = try host.catalog.openDirectory(io, store_root, false);
+    defer store_dir.close(io);
+    const ledger_dir = try host.catalog.openDirectory(
+        io,
+        try std.fs.path.join(owned, &.{ store_root, ".ledger" }),
+        false,
+    );
+    defer ledger_dir.close(io);
+    try ledger_dir.renamePreserve(".bindings", store_dir, "moved-bindings", io);
+    try ledger_dir.symLink(io, "../moved-bindings", ".bindings", .{ .is_directory = true });
+    const bad_bindings = try std.fs.path.join(owned, &.{ store_root, ".ledger", ".bindings" });
+    var blocked_bindings = try execute(allocator, io, &fixture.environment, fixture.options(false));
+    defer blocked_bindings.deinit();
+    try expectStatus(blocked_bindings, "blocked");
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        try string(blocked_bindings.value, "error_code"),
+    );
+    try std.testing.expectEqualStrings(
+        bad_bindings,
+        try string(blocked_bindings.value.object.get("diagnostic").?, "path"),
     );
 }

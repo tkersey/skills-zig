@@ -94,6 +94,40 @@ pub fn failChild(
     return failPath(diagnostic, joined, err);
 }
 
+pub fn failDefinitionError(
+    diagnostic: ?*Diagnostic,
+    path: []const u8,
+    err: anyerror,
+) anyerror {
+    const mapped = switch (err) {
+        error.SymlinkDefinitionPath, error.SymLinkLoop => error.SymlinkComponent,
+        else => err,
+    };
+    return failPath(diagnostic, path, mapped);
+}
+
+pub fn checkDefinitionPath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    diagnostic: ?*Diagnostic,
+) !void {
+    const checked = if (std.fs.path.isAbsolute(path))
+        try allocator.dupe(u8, path)
+    else blk: {
+        const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
+        defer allocator.free(cwd);
+        break :blk try std.fmt.allocPrint(allocator, "{s}/{s}", .{ cwd, path });
+    };
+    defer allocator.free(checked);
+    try noSymlinksObserved(io, checked, diagnostic);
+    const resolved = try std.fs.path.resolve(allocator, &.{checked});
+    defer allocator.free(resolved);
+    if (!std.mem.eql(u8, resolved, checked)) {
+        try noSymlinksObserved(io, resolved, diagnostic);
+    }
+}
+
 pub fn failBound(
     diagnostic: ?*Diagnostic,
     path: []const u8,
