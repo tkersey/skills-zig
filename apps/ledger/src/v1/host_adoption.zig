@@ -85,7 +85,16 @@ const Owners = struct {
         io: std.Io,
         root: []const u8,
         control: ?std.Io.Dir,
+        diagnostic: ?*host.catalog.Diagnostic,
     ) !void {
+        try host.catalog.checkCustodySymlinks(
+            allocator,
+            io,
+            root,
+            self.slots.items,
+            true,
+            diagnostic,
+        );
         var scope = storage_root.Scope.init(if (control) |directory|
             .anchored(io, directory)
         else
@@ -182,7 +191,7 @@ pub fn executeObserved(
     }
     var owners = try Owners.load(allocator, io, environment, definitions, diagnostic);
     defer owners.deinit(allocator);
-    try owners.inspect(allocator, io, source_git.root, null);
+    try owners.inspect(allocator, io, source_git.root, null, diagnostic);
     var before = try legacy.coldInventory(allocator, io, trees, owners.slots.items, .{});
     defer before.deinit();
     const index = try selectedSource(allocator, io, &before, &owners, source_git.root);
@@ -296,7 +305,7 @@ fn finishAdoption(
     defer current.close(io);
     if (!try durable_store.sameDirectoryObject(io, control, current))
         return error.AdoptionTargetChanged;
-    try owners.inspect(allocator, io, custody, current);
+    try owners.inspect(allocator, io, custody, current, diagnostic);
     try reinspectFamily(
         allocator,
         io,
@@ -351,7 +360,7 @@ fn stageAdoption(
         stage_path,
         owners.slots.items,
     );
-    try owners.inspect(allocator, io, stage_path, null);
+    try owners.inspect(allocator, io, stage_path, null, diagnostic);
     try host.catalog.writeJson(allocator, io, stage, ".ledger-root.json", .{
         .schema = "ledger-storage-root/v1",
         .store_id = id,
@@ -1057,4 +1066,59 @@ test "cold adoption reports SymlinkComponent and diagnostic path for definition 
     );
     const bad_control = try std.fs.path.join(owned, &.{ other, ".ledger" });
     try std.testing.expectEqualStrings(bad_control, diagnostic.path.?);
+}
+
+test "cold adoption classifies source custody and nested tx symlinks with diagnostic path" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", owned);
+    const repo = try std.fs.path.join(owned, &.{ root, "repo" });
+    const other = try std.fs.path.join(owned, &.{ root, "other" });
+    const home = try std.fs.path.join(owned, &.{ root, "catalog" });
+    const definition = try std.fs.path.join(owned, &.{ root, "definition.json" });
+    try tmp.dir.writeFile(
+        io,
+        .{ .sub_path = "definition.json", .data = @embedFile("fixtures/event-definition.json") },
+    );
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    try testBuildFamily(tmp.dir, &environment, root, repo, other, definition);
+    const opts: host.Options = .{ .catalog_root = home, .workspace = repo };
+    var diagnostic = host.catalog.Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    try tmp.dir.createDirPath(io, "repo/.ledger/.transactions/tx-bad");
+    try tmp.dir.symLink(
+        io,
+        "../../../../definition.json",
+        "repo/.ledger/.transactions/tx-bad/commit.json",
+        .{},
+    );
+    const bad_tx = try std.fs.path.join(
+        owned,
+        &.{ repo, ".ledger/.transactions/tx-bad/commit.json" },
+    );
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        executeObserved(allocator, io, &environment, opts, repo, &.{definition}, true, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(bad_tx, diagnostic.path.?);
+    try tmp.dir.deleteTree(io, "repo/.ledger/.transactions/tx-bad");
+    try tmp.dir.rename("repo/.ledger/.bindings", tmp.dir, "moved-bindings", io);
+    try tmp.dir.symLink(
+        io,
+        "../../moved-bindings",
+        "repo/.ledger/.bindings",
+        .{ .is_directory = true },
+    );
+    const bad_bindings = try std.fs.path.join(owned, &.{ repo, ".ledger/.bindings" });
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        executeObserved(allocator, io, &environment, opts, repo, &.{definition}, true, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(bad_bindings, diagnostic.path.?);
 }

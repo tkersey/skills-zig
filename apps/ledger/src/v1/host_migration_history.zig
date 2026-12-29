@@ -203,7 +203,11 @@ fn captureRepair(
         owner.definition,
         .{ .kind = .transact, .name = operation, .admission = .archived },
         false,
-    ) catch |err| return host_catalog.failDefinitionError(diagnostic, owner.definition, err);
+    ) catch |err| return host_catalog.failDefinitionError(
+        diagnostic,
+        owner.definition,
+        if (err == error.FileNotFound) error.OwnerDefinitionChanged else err,
+    );
     defer plan.deinit(allocator);
     try checkMaintenanceOperation(&plan, owner, operation);
     const after = try engine.transaction.previewExistingBinding(
@@ -543,6 +547,7 @@ fn checkCoveredSlot(
             => {},
             else => return err,
         }
+        host_catalog.clearDiagnostic(diagnostic);
         return requirePartial(allocator, &scope, &expected.original, control_path, diagnostic);
     };
     defer actual.deinit(allocator);
@@ -615,4 +620,90 @@ test "migration unbound evidence cannot cover or connect distinct native admissi
     try std.testing.expect(coversOriginal(&bound, &unbound));
     try std.testing.expect(!coversOriginal(&unbound, &bound));
     try std.testing.expect(coversOriginal(&unbound, &unbound));
+}
+
+fn testWritePartialFixture(dir: std.Io.Dir, io: std.Io, id: []const u8) !void {
+    try dir.writeFile(io, .{
+        .sub_path = "definition.json",
+        .data = @embedFile("fixtures/plain-event-definition.json"),
+    });
+    try dir.createDirPath(io, "src/.ledger/example");
+    try dir.writeFile(io, .{
+        .sub_path = "src/.ledger/example/plain.jsonl",
+        .data = "{\"kind\":\"created\",\"value\":{\"id\":\"one\",\"revision\":1}}\n",
+    });
+    try dir.createDirPath(io, "dst/.ledger/example");
+    try dir.writeFile(io, .{
+        .sub_path = "dst/.ledger-root.json",
+        .data = "{\"schema\":\"ledger-storage-root/v1\"," ++
+            "\"store_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n",
+    });
+    _ = id;
+    try dir.writeFile(io, .{
+        .sub_path = "dst/.ledger/example/plain.jsonl",
+        .data = "{\"kind\":\"created\",\"value\":{\"id\":\"two\",\"revision\":1}}\n",
+    });
+}
+
+test "partial coverage reports missing owner definition and clears stale diagnostic path" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", owned);
+    const id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    try testWritePartialFixture(tmp.dir, io, id);
+    const def_path = try std.fs.path.join(owned, &.{ root, "definition.json" });
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
+    var plan = try cli.loadDefinitionWithCache(
+        &scope,
+        allocator,
+        &environment,
+        def_path,
+        .{ .kind = .doctor },
+        false,
+    );
+    defer plan.deinit(allocator);
+    var bindings = try cli.bindParameters(
+        allocator,
+        &plan.definition_plan.parameter_declarations,
+        &.{},
+    );
+    defer bindings.deinit(allocator);
+    const src = try std.fs.path.join(owned, &.{ root, "src" });
+    const dst = try std.fs.path.join(owned, &.{ root, "dst" });
+    const owners = [_]Owner{.{ .definition = def_path, .plan = &plan, .parameters = &bindings }};
+    var diagnostic = host_catalog.Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    try std.testing.expectError(error.AdditionalOrDivergentHistory, requireCoveredObserved(
+        allocator,
+        io,
+        &environment,
+        &owners,
+        src,
+        dst,
+        id,
+        true,
+        true,
+        &diagnostic,
+    ));
+    try std.testing.expect(diagnostic.path == null);
+    try tmp.dir.deleteFile(io, "definition.json");
+    try std.testing.expectError(error.OwnerDefinitionChanged, requireCoveredObserved(
+        allocator,
+        io,
+        &environment,
+        &owners,
+        src,
+        dst,
+        id,
+        true,
+        true,
+        &diagnostic,
+    ));
 }

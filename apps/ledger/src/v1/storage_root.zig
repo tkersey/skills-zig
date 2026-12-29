@@ -277,6 +277,36 @@ pub fn openChildDirectory(io: std.Io, dir: std.Io.Dir, name: []const u8) !std.Io
     };
 }
 
+pub fn openDirNoFollow(
+    fs: durable_store.Fs,
+    path: []const u8,
+    iterate: bool,
+) !std.Io.Dir {
+    try durable_store.rejectSymlinkComponents(fs, path);
+    const io = fs.io;
+    const options: std.Io.Dir.OpenOptions = .{ .iterate = iterate, .follow_symlinks = false };
+    return (if (std.fs.path.isAbsolute(path))
+        std.Io.Dir.openDirAbsolute(io, path, options)
+    else
+        fs.directory().openDir(io, path, options)) catch |err| switch (err) {
+        error.SymLinkLoop => return error.SymlinkComponent,
+        error.NotDir => {
+            const stat = fs.directory().statFile(
+                io,
+                path,
+                .{ .follow_symlinks = false },
+            ) catch |stat_err| {
+                return switch (stat_err) {
+                    error.FileNotFound, error.NotDir => err,
+                    else => stat_err,
+                };
+            };
+            return if (stat.kind == .sym_link) error.SymlinkComponent else err;
+        },
+        else => return err,
+    };
+}
+
 fn classifyNotDir(io: std.Io, dir: std.Io.Dir, name: []const u8) anyerror {
     const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| {
         return switch (err) {

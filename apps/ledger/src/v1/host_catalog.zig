@@ -779,6 +779,161 @@ pub fn noSymlinksObserved(
         if (stat.kind == .sym_link) {
             return failPath(diagnostic, component.path, error.SymlinkComponent);
         }
+        if (stat.kind != .directory and it.peekNext() != null) {
+            return failPath(diagnostic, component.path, error.NotDir);
+        }
+    }
+}
+
+pub const max_transaction_scan_entries: usize = 32768;
+pub const max_control_entries: usize = 100000;
+
+const ScanFrame = struct {
+    dir: std.Io.Dir,
+    iter: std.Io.Dir.Iterator,
+    path: []const u8,
+};
+
+pub fn openCheckedCustody(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    id: []const u8,
+    slots: []const []const u8,
+    diagnostic: ?*Diagnostic,
+) !std.Io.Dir {
+    const control = storage_root.checkedRoot(allocator, io, root, id) catch |err|
+        return failPath(diagnostic, root, err);
+    errdefer control.close(io);
+    try checkCustodySymlinks(allocator, io, root, slots, true, diagnostic);
+    return control;
+}
+
+pub fn checkCustodySymlinks(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    slots: []const []const u8,
+    include_controls: bool,
+    diagnostic: ?*Diagnostic,
+) !void {
+    const tx_dir = try std.fs.path.join(allocator, &.{ root, ".ledger", ".transactions" });
+    defer allocator.free(tx_dir);
+    var tx_remaining: usize = max_transaction_scan_entries;
+    try scanDirSymlinks(allocator, io, tx_dir, 2, &tx_remaining, diagnostic);
+    for (slots) |slot| {
+        const slot_path = try std.fs.path.join(allocator, &.{ root, ".ledger", slot });
+        defer allocator.free(slot_path);
+        try noSymlinksObserved(io, slot_path, diagnostic);
+        const advisory = try std.fmt.allocPrint(allocator, "{s}.cas.lock.advisory", .{slot_path});
+        defer allocator.free(advisory);
+        try noSymlinksObserved(io, advisory, diagnostic);
+        const lease = try std.fmt.allocPrint(allocator, "{s}.cas.lock", .{slot_path});
+        defer allocator.free(lease);
+        try noSymlinksObserved(io, lease, diagnostic);
+    }
+    var seg_remaining: usize = max_control_entries;
+    const segments = try std.fs.path.join(allocator, &.{ root, ".ledger", ".segments" });
+    defer allocator.free(segments);
+    try scanDirSymlinks(allocator, io, segments, 3, &seg_remaining, diagnostic);
+    if (!include_controls) return;
+    try checkCustodyControls(allocator, io, root, diagnostic);
+}
+
+fn checkCustodyControls(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    diagnostic: ?*Diagnostic,
+) !void {
+    const files = [_][]const u8{
+        ".preparation",
+        ".preparation.json",
+        ".preparation.cas.lock.advisory",
+        ".preparation.cas.lock",
+        ".fencing.counter",
+        ".fencing.counter.lock",
+        ".fencing.counter.lock.advisory",
+    };
+    for (files) |name| {
+        const path = try std.fs.path.join(allocator, &.{ root, ".ledger", name });
+        defer allocator.free(path);
+        try noSymlinksObserved(io, path, diagnostic);
+    }
+    var remaining: usize = max_control_entries;
+    for ([_][]const u8{ ".bindings", ".definitions", ".revisions" }) |name| {
+        const dir_path = try std.fs.path.join(allocator, &.{ root, ".ledger", name });
+        defer allocator.free(dir_path);
+        try scanDirSymlinks(allocator, io, dir_path, 2, &remaining, diagnostic);
+    }
+}
+
+fn scanDirSymlinks(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+    max_depth: usize,
+    remaining: *usize,
+    diagnostic: ?*Diagnostic,
+) !void {
+    std.debug.assert(max_depth >= 1 and max_depth <= 3);
+    try noSymlinksObserved(io, dir_path, diagnostic);
+    const root_stat = std.Io.Dir.cwd().statFile(
+        io,
+        dir_path,
+        .{ .follow_symlinks = false },
+    ) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return failPath(diagnostic, dir_path, err),
+    };
+    if (root_stat.kind == .sym_link) return failPath(diagnostic, dir_path, error.SymlinkComponent);
+    if (root_stat.kind != .directory) return;
+    const root_dir = openDirectoryObserved(io, dir_path, false, diagnostic) catch |err|
+        switch (err) {
+            error.FileNotFound => {
+                clearDiagnostic(diagnostic);
+                return;
+            },
+            else => return err,
+        };
+    var stack: [3]ScanFrame = undefined;
+    stack[0] = .{ .dir = root_dir, .iter = root_dir.iterate(), .path = dir_path };
+    var depth: usize = 1;
+    defer while (depth > 0) {
+        depth -= 1;
+        stack[depth].dir.close(io);
+        if (depth > 0) allocator.free(stack[depth].path);
+    };
+    while (depth > 0) {
+        const frame = &stack[depth - 1];
+        const entry = (frame.iter.next(io) catch |err|
+            return failPath(diagnostic, frame.path, err)) orelse {
+            depth -= 1;
+            frame.dir.close(io);
+            if (depth > 0) allocator.free(frame.path);
+            continue;
+        };
+        if (remaining.* == 0) return failPath(diagnostic, frame.path, error.TooManyFiles);
+        remaining.* -= 1;
+        const stat = frame.dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err|
+            switch (err) {
+                error.FileNotFound => continue,
+                else => return failChild(diagnostic, frame.path, entry.name, err),
+            };
+        if (stat.kind == .sym_link) {
+            return failChild(diagnostic, frame.path, entry.name, error.SymlinkComponent);
+        }
+        if (stat.kind == .directory and depth < max_depth) {
+            const child = openChildDirectory(io, frame.dir, entry.name, false) catch |err|
+                switch (err) {
+                    error.FileNotFound => continue,
+                    else => return failChild(diagnostic, frame.path, entry.name, err),
+                };
+            errdefer child.close(io);
+            const child_path = try std.fs.path.join(allocator, &.{ frame.path, entry.name });
+            stack[depth] = .{ .dir = child, .iter = child.iterate(), .path = child_path };
+            depth += 1;
+        }
     }
 }
 
@@ -1158,4 +1313,67 @@ test "Lock.acquireObserved maps symlinked catalog.lock to SymlinkComponent with 
         Lock.acquireObserved(io, home, &diagnostic),
     );
     try std.testing.expectEqualStrings(lock_path, diagnostic.path.?);
+}
+
+test "noSymlinksObserved attributes NotDir to the blocking regular file" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "regular", .data = "file\n" });
+    const regular = try std.fs.path.join(allocator, &.{ root, "regular" });
+    defer allocator.free(regular);
+    const nested = try std.fs.path.join(allocator, &.{ root, "regular", "child", "leaf.json" });
+    defer allocator.free(nested);
+    var diagnostic = Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    try std.testing.expectError(error.NotDir, noSymlinksObserved(io, nested, &diagnostic));
+    try std.testing.expectEqualStrings(regular, diagnostic.path.?);
+    try noSymlinksObserved(io, regular, &diagnostic);
+    try std.testing.expect(diagnostic.path == null);
+}
+
+test "checkCustodySymlinks catches nested transaction, preparation, fencing, and segment symlinks" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.json", .data = "{}\n" });
+    try tmp.dir.createDirPath(io, ".ledger/.transactions/tx-1");
+    try tmp.dir.createDirPath(io, ".ledger/.segments/abc/events");
+    var diagnostic = Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    const cases = [_]struct { rel: []const u8, target: []const u8 }{
+        .{ .rel = ".ledger/.transactions/tx-1/commit.json", .target = "../../../outside.json" },
+        .{ .rel = ".ledger/.preparation.json", .target = "../outside.json" },
+        .{ .rel = ".ledger/.fencing.counter.lock", .target = "../outside.json" },
+        .{
+            .rel = ".ledger/.segments/abc/events/0000000000000000.jsonl",
+            .target = "../../../../outside.json",
+        },
+    };
+    for (cases) |case| {
+        try tmp.dir.symLink(io, case.target, case.rel, .{});
+        const expected = try std.fs.path.join(allocator, &.{ root, case.rel });
+        defer allocator.free(expected);
+        try std.testing.expectError(
+            error.SymlinkComponent,
+            checkCustodySymlinks(
+                allocator,
+                io,
+                root,
+                &.{"example/events.jsonl"},
+                true,
+                &diagnostic,
+            ),
+        );
+        try std.testing.expectEqualStrings(expected, diagnostic.path.?);
+        try tmp.dir.deleteFile(io, case.rel);
+    }
+    try checkCustodySymlinks(allocator, io, root, &.{"example/events.jsonl"}, true, &diagnostic);
 }

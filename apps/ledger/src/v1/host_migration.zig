@@ -482,9 +482,14 @@ fn inspectOwner(
     diagnostic: ?*host.catalog.Diagnostic,
 ) !engine.doctor.Result {
     if (id) |identity| {
-        try checkCustodySymlinks(allocator, io, root, owner.descriptor.slots, true, diagnostic);
-        const control = storage_root.checkedRoot(allocator, io, root, identity) catch |err|
-            return host.catalog.failPath(diagnostic, root, err);
+        const control = try host.catalog.openCheckedCustody(
+            allocator,
+            io,
+            root,
+            identity,
+            owner.descriptor.slots,
+            diagnostic,
+        );
         defer control.close(io);
         var scope = storage_root.Scope.init(.anchored(io, control));
         return engine.doctor.execute(
@@ -509,61 +514,6 @@ fn inspectOwner(
     );
 }
 
-fn checkCustodySymlinks(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    root: []const u8,
-    slots: []const []const u8,
-    include_controls: bool,
-    diagnostic: ?*host.catalog.Diagnostic,
-) !void {
-    const tx_dir = try std.fs.path.join(allocator, &.{ root, ".ledger", ".transactions" });
-    defer allocator.free(tx_dir);
-    try scanDirChildSymlinks(io, tx_dir, diagnostic);
-    for (slots) |slot| {
-        const slot_path = try std.fs.path.join(allocator, &.{ root, ".ledger", slot });
-        defer allocator.free(slot_path);
-        try host.catalog.noSymlinksObserved(io, slot_path, diagnostic);
-        const lock_path = try std.fmt.allocPrint(allocator, "{s}.cas.lock.advisory", .{slot_path});
-        defer allocator.free(lock_path);
-        try host.catalog.noSymlinksObserved(io, lock_path, diagnostic);
-    }
-    if (!include_controls) return;
-    for ([_][]const u8{ ".bindings", ".definitions", ".revisions" }) |name| {
-        const dir_path = try std.fs.path.join(allocator, &.{ root, ".ledger", name });
-        defer allocator.free(dir_path);
-        try scanDirChildSymlinks(io, dir_path, diagnostic);
-    }
-}
-
-fn scanDirChildSymlinks(
-    io: std.Io,
-    dir_path: []const u8,
-    diagnostic: ?*host.catalog.Diagnostic,
-) !void {
-    try host.catalog.noSymlinksObserved(io, dir_path, diagnostic);
-    const dir = host.catalog.openDirectoryObserved(io, dir_path, false, diagnostic) catch |err|
-        switch (err) {
-            error.FileNotFound => {
-                host.catalog.clearDiagnostic(diagnostic);
-                return;
-            },
-            else => return err,
-        };
-    defer dir.close(io);
-    var entries = dir.iterate();
-    while (try entries.next(io)) |entry| {
-        const stat = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err|
-            switch (err) {
-                error.FileNotFound => continue,
-                else => return host.catalog.failChild(diagnostic, dir_path, entry.name, err),
-            };
-        if (stat.kind == .sym_link) {
-            return host.catalog.failChild(diagnostic, dir_path, entry.name, error.SymlinkComponent);
-        }
-    }
-}
-
 fn inspectSources(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -582,7 +532,14 @@ fn inspectSources(
                 }
             }
         }
-        try checkCustodySymlinks(allocator, io, source.workspace, owners.slots, false, diagnostic);
+        try host.catalog.checkCustodySymlinks(
+            allocator,
+            io,
+            source.workspace,
+            owners.slots,
+            false,
+            diagnostic,
+        );
         for (source.entries.map.keys(), source.entries.map.values()) |name, entry| {
             if (std.mem.endsWith(u8, name, ".cas.lock")) return error.LegacyLeaseRequiresRecovery;
             if (!std.mem.startsWith(
@@ -648,12 +605,13 @@ fn reinspectObserved(
     source_diagnostic: ?*discovery.Diagnostic,
     diagnostic: ?*host.catalog.Diagnostic,
 ) !void {
-    var current = try discovery.treesObserved(
+    var current = try discovery.treesWithDiagnostics(
         allocator,
         io,
         environment,
         workspace_path,
         source_diagnostic,
+        diagnostic,
     );
     defer current.deinit();
     if (!std.mem.eql(u8, current.workspace_root, coverage.workspace_root) or
@@ -757,15 +715,17 @@ fn discoverMigrationTrees(
     io: std.Io,
     environment: *const std.process.Environ.Map,
     workspace_path: []const u8,
+    diagnostic: *host.catalog.Diagnostic,
 ) !discovery.Trees {
     var source_diagnostic: discovery.Diagnostic = .{};
     defer source_diagnostic.deinit(scratch);
-    return discovery.treesObserved(
+    return discovery.treesWithDiagnostics(
         scratch,
         io,
         environment,
         workspace_path,
         &source_diagnostic,
+        diagnostic,
     ) catch |err| {
         try result.putDiscoveryFailure(source_diagnostic);
         return err;
@@ -835,7 +795,14 @@ fn run(
         diagnostic,
     );
     defer owners.deinit(scratch);
-    var trees = try discoverMigrationTrees(scratch, result, io, environment, workspace_path);
+    var trees = try discoverMigrationTrees(
+        scratch,
+        result,
+        io,
+        environment,
+        workspace_path,
+        diagnostic,
+    );
     defer trees.deinit();
     var snapshot = try legacy.inventoryObserved(
         scratch,
@@ -1227,14 +1194,15 @@ const Migration = struct {
         partial: bool,
         repair: bool,
     ) !void {
-        try checkCustodySymlinks(
+        const control = try host.catalog.openCheckedCustody(
             self.scratch,
             self.io,
             selected.store_root,
+            selected.store_id,
             self.owners.slots,
-            true,
             self.diagnostic,
         );
+        control.close(self.io);
         var owner_histories: [128]migration_history.Owner = undefined;
         try migration_history.requireCoveredObserved(
             self.scratch,
@@ -1924,26 +1892,7 @@ fn reusableReceipt(
             selected.store_id,
         ) or !equalField(saved, "fingerprint", digest)) return null;
     const prefixes = saved.object.get("destination_prefixes") orelse return null;
-    try checkCustodySymlinks(scratch, io, selected.store_root, owners.slots, true, diagnostic);
-    if (!try preservedPrefixes(scratch, io, selected, owners.slots, prefixes, diagnostic)) {
-        return null;
-    }
-    for (owners.entries) |*owner| {
-        var health = try inspectOwner(
-            scratch,
-            io,
-            owner,
-            selected.store_root,
-            selected.store_id,
-            diagnostic,
-        );
-        defer health.deinit(scratch);
-        if (!health.healthy or health.pending_transactions != 0 or
-            health.preparation_pending or health.storage_mutated)
-        {
-            return error.OwnerCustodyRequiresMaintenance;
-        }
-    }
+    if (!try verifyReusableTarget(scratch, io, selected, owners, prefixes, diagnostic)) return null;
     var owner_histories: [128]migration_history.Owner = undefined;
     try migration_history.requireCoveredObserved(
         scratch,
@@ -1964,6 +1913,45 @@ fn reusableReceipt(
     defer scratch.free(archive);
     try legacy.verifyArchiveObserved(scratch, io, snapshot, archive, diagnostic);
     return saved;
+}
+
+fn verifyReusableTarget(
+    scratch: std.mem.Allocator,
+    io: std.Io,
+    selected: host.ContextValue,
+    owners: Owners,
+    prefixes: std.json.Value,
+    diagnostic: ?*host.catalog.Diagnostic,
+) !bool {
+    const control = try host.catalog.openCheckedCustody(
+        scratch,
+        io,
+        selected.store_root,
+        selected.store_id,
+        owners.slots,
+        diagnostic,
+    );
+    control.close(io);
+    if (!try preservedPrefixes(scratch, io, selected, owners.slots, prefixes, diagnostic)) {
+        return false;
+    }
+    for (owners.entries) |*owner| {
+        var health = try inspectOwner(
+            scratch,
+            io,
+            owner,
+            selected.store_root,
+            selected.store_id,
+            diagnostic,
+        );
+        defer health.deinit(scratch);
+        if (!health.healthy or health.pending_transactions != 0 or
+            health.preparation_pending or health.storage_mutated)
+        {
+            return error.OwnerCustodyRequiresMaintenance;
+        }
+    }
+    return true;
 }
 
 fn checkOwnerInputs(
@@ -3602,5 +3590,86 @@ test "host migration rejects symlinked target .bindings directory with diagnosti
     try std.testing.expectEqualStrings(
         bad_bindings,
         try string(blocked_bindings.value.object.get("diagnostic").?, "path"),
+    );
+}
+
+test "host migration catches workspace symlink ancestor with diagnostic path" {
+    var fixture = try Fixture.init(false);
+    defer fixture.deinit();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const owned = fixture.arena.allocator();
+    const root_dir = try host.catalog.openDirectory(io, fixture.root, false);
+    defer root_dir.close(io);
+    try root_dir.symLink(io, "source", "linked-ws", .{ .is_directory = true });
+    var linked_opts = fixture.options(false);
+    linked_opts.context.workspace = try std.fs.path.join(owned, &.{ fixture.root, "linked-ws" });
+    var ws_blocked = try execute(allocator, io, &fixture.environment, linked_opts);
+    defer ws_blocked.deinit();
+    try expectStatus(ws_blocked, "blocked");
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        try string(ws_blocked.value, "error_code"),
+    );
+    try std.testing.expectEqualStrings(
+        linked_opts.context.workspace.?,
+        try string(ws_blocked.value.object.get("diagnostic").?, "path"),
+    );
+}
+
+test "host migration catches preparation, nested tx symlinks, and regular .ledger" {
+    var fixture = try Fixture.init(false);
+    defer fixture.deinit();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const owned = fixture.arena.allocator();
+    var applied = try execute(allocator, io, &fixture.environment, fixture.options(true));
+    defer applied.deinit();
+    try expectStatus(applied, "verified");
+    const store_root = try string(applied.value.object.get("context").?, "store_root");
+    const store_dir = try host.catalog.openDirectory(io, store_root, false);
+    defer store_dir.close(io);
+    const ledger_dir = try host.catalog.openDirectory(
+        io,
+        try std.fs.path.join(owned, &.{ store_root, ".ledger" }),
+        false,
+    );
+    defer ledger_dir.close(io);
+    try ledger_dir.symLink(io, fixture.manifest, ".preparation.json", .{});
+    var prep_blocked = try execute(allocator, io, &fixture.environment, fixture.options(false));
+    defer prep_blocked.deinit();
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        try string(prep_blocked.value, "error_code"),
+    );
+    const bad_prep = try std.fs.path.join(owned, &.{ store_root, ".ledger", ".preparation.json" });
+    try std.testing.expectEqualStrings(
+        bad_prep,
+        try string(prep_blocked.value.object.get("diagnostic").?, "path"),
+    );
+    try ledger_dir.deleteFile(io, ".preparation.json");
+    try ledger_dir.createDirPath(io, ".transactions/tx-bad");
+    try ledger_dir.symLink(io, fixture.manifest, ".transactions/tx-bad/commit.json", .{});
+    var tx_blocked = try execute(allocator, io, &fixture.environment, fixture.options(false));
+    defer tx_blocked.deinit();
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        try string(tx_blocked.value, "error_code"),
+    );
+    const bad_tx = try std.fs.path.join(
+        owned,
+        &.{ store_root, ".ledger", ".transactions", "tx-bad", "commit.json" },
+    );
+    try std.testing.expectEqualStrings(
+        bad_tx,
+        try string(tx_blocked.value.object.get("diagnostic").?, "path"),
+    );
+    try store_dir.deleteTree(io, ".ledger");
+    try store_dir.writeFile(io, .{ .sub_path = ".ledger", .data = "not-a-dir\n" });
+    var reg_blocked = try execute(allocator, io, &fixture.environment, fixture.options(false));
+    defer reg_blocked.deinit();
+    try std.testing.expectEqualStrings(
+        "StorageRootNotDirectory",
+        try string(reg_blocked.value, "error_code"),
     );
 }
