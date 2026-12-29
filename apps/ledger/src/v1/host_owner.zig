@@ -804,7 +804,7 @@ fn resolveExisting(
         registration.value.store_root,
         diagnostic,
     );
-    return host.checkedRoot(
+    return try host.checkedRootObserved(
         allocator,
         io,
         registration.value.store_root,
@@ -813,7 +813,8 @@ fn resolveExisting(
         common,
         false,
         cataloged,
-    ) catch |err| return host.catalog.failPath(diagnostic, registration.value.store_root, err);
+        diagnostic,
+    );
 }
 
 fn inspect(
@@ -1292,12 +1293,13 @@ fn recheckTarget(
     previous: std.Io.Dir,
     diagnostic: ?*host.catalog.Diagnostic,
 ) !void {
-    const current = storage_root.checkedRoot(
+    const current = try host.catalog.checkedRootObserved(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
-    ) catch |err| return host.catalog.failPath(diagnostic, selected.store_root, err);
+        diagnostic,
+    );
     defer current.close(io);
     if (!try @import("durable_store").sameDirectoryObject(io, previous, current))
         return error.StorageRootChanged;
@@ -1465,8 +1467,7 @@ fn openCoverageSource(
     diagnostic: ?*host.catalog.Diagnostic,
 ) !?std.Io.Dir {
     if (source.store_id) |id| {
-        return storage_root.checkedRoot(allocator, io, source.root, id) catch |err|
-            return host.catalog.failPath(diagnostic, source.root, err);
+        return try host.catalog.checkedRootObserved(allocator, io, source.root, id, diagnostic);
     }
     const path = try std.fs.path.join(allocator, &.{ source.root, ".ledger" });
     defer allocator.free(path);
@@ -1954,6 +1955,7 @@ fn prepareSelected(
         options.confirm_no_writers,
     );
     defer coordination.deinit();
+    try checkUncoordinatedSources(result, allocator, io, options, plan, sources.sources);
     coordination.lendDirectories(sources.sources);
     try prepareNative(
         result,
@@ -1975,6 +1977,20 @@ fn prepareSelected(
         "source_coverage",
         if (options.context.workspace != null) "checked" else "not_checked",
     );
+}
+
+fn checkUncoordinatedSources(
+    result: *Result,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    options: Options,
+    plan: *const compiled.PlanSet,
+    sources: []const preparation.Source,
+) !void {
+    if (!options.confirm_no_writers and plan.storage_plan.?.slots[0].layout != .segmented) return;
+    for (sources) |source| {
+        if (!source.archive) try checkSourceCustody(result, allocator, io, source, plan);
+    }
 }
 
 fn requireArchiveEvidence(sources: []const preparation.Source) !void {
@@ -3969,5 +3985,105 @@ test "owner reconcile reports diagnostic path and source_failure on inner source
     try std.testing.expectEqualStrings(
         reconcile_opts.context.workspace.?,
         src_blocked.value.object.get("source_failure").?.object.get("source_root").?.string,
+    );
+}
+
+test "owner ensure rejects uncataloged workspace inner custody symlink without pending mutation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = try host.workspace.testPlainDirectory();
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try temporary.dir.realPathFileAlloc(io, ".", owned);
+    try testOwnerInputs(temporary.dir);
+    try temporary.dir.createDirPath(io, "workspace/.ledger/example");
+    try temporary.dir.writeFile(io, .{ .sub_path = "outside.jsonl", .data = "{}\n" });
+    try temporary.dir.symLink(
+        io,
+        "../../../outside.jsonl",
+        "workspace/.ledger/example/events.jsonl",
+        .{},
+    );
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var ensure_opts = try testOwnerOptions(owned, root);
+    ensure_opts.ensure = true;
+    ensure_opts.confirm_no_writers = true;
+    var blocked = try execute(allocator, io, &environment, ensure_opts);
+    defer blocked.deinit();
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        blocked.value.object.get("error_code").?.string,
+    );
+    const bad_slot = try std.fs.path.join(
+        owned,
+        &.{ root, "workspace/.ledger/example/events.jsonl" },
+    );
+    try std.testing.expectEqualStrings(
+        bad_slot,
+        blocked.value.object.get("diagnostic").?.object.get("path").?.string,
+    );
+    try std.testing.expectEqualStrings(
+        ensure_opts.context.workspace.?,
+        blocked.value.object.get("source_failure").?.object.get("source_root").?.string,
+    );
+    try std.testing.expect(!try host.catalog.exists(io, ensure_opts.context.catalog_root));
+}
+
+test "owner recovery rejects live-source custody symlinks under confirm-no-legacy-writers" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = try host.workspace.testPlainDirectory();
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try temporary.dir.realPathFileAlloc(io, ".", owned);
+    try testOwnerInputs(temporary.dir);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var ensure_opts = try testOwnerOptions(owned, root);
+    ensure_opts.ensure = true;
+    ensure_opts.confirm_no_writers = true;
+    var seed = try execute(allocator, io, &environment, ensure_opts);
+    defer seed.deinit();
+    try std.testing.expectEqual(@as(u8, 0), seed.exit_code);
+    const store_root = seed.value.object.get("store_root").?.string;
+    try testAppendOwnerInput(
+        &environment,
+        ensure_opts.definition,
+        store_root,
+        @embedFile("fixtures/event-one.json"),
+    );
+    const store_dir = try host.catalog.openDirectory(io, store_root, false);
+    defer store_dir.close(io);
+    try store_dir.deleteFile(io, ".ledger/example/events.jsonl");
+    try temporary.dir.createDirPath(io, "workspace/.ledger/example");
+    try temporary.dir.writeFile(io, .{ .sub_path = "outside.jsonl", .data = "{}\n" });
+    try temporary.dir.symLink(
+        io,
+        "../../../outside.jsonl",
+        "workspace/.ledger/example/events.jsonl",
+        .{},
+    );
+    var blocked = try execute(allocator, io, &environment, ensure_opts);
+    defer blocked.deinit();
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        blocked.value.object.get("error_code").?.string,
+    );
+    const bad_slot = try std.fs.path.join(
+        owned,
+        &.{ root, "workspace/.ledger/example/events.jsonl" },
+    );
+    try std.testing.expectEqualStrings(
+        bad_slot,
+        blocked.value.object.get("diagnostic").?.object.get("path").?.string,
+    );
+    try std.testing.expectEqualStrings(
+        ensure_opts.context.workspace.?,
+        blocked.value.object.get("source_failure").?.object.get("source_root").?.string,
     );
 }

@@ -267,8 +267,13 @@ fn admitSelectedRoot(
 ) !void {
     if (!try catalog.existsAt(io, directory, ".ledger-root.json")) return;
     const current = target orelse return error.ManagedRootRequiresRegistration;
-    const control = catalog.checkedRoot(allocator, io, path, current.store_id) catch |err|
-        return catalog.failPath(catalog_diagnostic, path, err);
+    const control = try catalog.checkedRootObserved(
+        allocator,
+        io,
+        path,
+        current.store_id,
+        catalog_diagnostic,
+    );
     defer control.close(io);
     if (!try targetOwnsControl(allocator, io, target, control, catalog_diagnostic))
         return error.ManagedRootRequiresRegistration;
@@ -282,12 +287,13 @@ fn targetOwnsControl(
     catalog_diagnostic: ?*catalog.Diagnostic,
 ) !bool {
     const current = target orelse return false;
-    const control = catalog.checkedRoot(
+    const control = try catalog.checkedRootObserved(
         allocator,
         io,
         current.store_root,
         current.store_id,
-    ) catch |err| return catalog.failPath(catalog_diagnostic, current.store_root, err);
+        catalog_diagnostic,
+    );
     defer control.close(io);
     return @import("durable_store").sameDirectoryObject(io, control, source);
 }
@@ -508,6 +514,7 @@ pub fn discoverWithDiagnostics(
         io,
         roots,
         target,
+        slot,
         retired,
         &result,
         diagnostic,
@@ -534,6 +541,7 @@ fn collectSourcesForRoots(
     io: std.Io,
     roots: []const []const u8,
     target: ?host.ContextValue,
+    slot: []const u8,
     retired: []const []const u8,
     result: *std.ArrayList(preparation.Source),
     diagnostic: ?*Diagnostic,
@@ -547,6 +555,7 @@ fn collectSourcesForRoots(
             io,
             root,
             target,
+            slot,
             diagnostic,
             catalog_diagnostic,
         ) orelse continue;
@@ -565,7 +574,7 @@ fn rejectRetiredRoot(
 ) !void {
     for (retired) |path| {
         const full = try std.fs.path.join(owned, &.{ root, path });
-        const exists = existsWithoutFollowing(io, full, catalog_diagnostic) catch |err|
+        const exists = catalog.existsObserved(io, full, catalog_diagnostic) catch |err|
             return diagnosticError(allocator, diagnostic, root, err);
         if (exists) {
             return diagnosticError(
@@ -584,6 +593,7 @@ fn sourceForRoot(
     io: std.Io,
     root: []const u8,
     target: ?host.ContextValue,
+    slot: []const u8,
     diagnostic: ?*Diagnostic,
     catalog_diagnostic: ?*catalog.Diagnostic,
 ) !?preparation.Source {
@@ -605,10 +615,13 @@ fn sourceForRoot(
         defer marker.deinit();
         if (!std.mem.eql(u8, marker.value.schema, "ledger-storage-root/v1"))
             return diagnosticError(allocator, diagnostic, root, error.InvalidSourceRootIdentity);
-        control = catalog.checkedRoot(allocator, io, root, marker.value.store_id) catch |err| {
-            const failed = catalog.failPath(catalog_diagnostic, root, err);
-            return diagnosticError(allocator, diagnostic, root, failed);
-        };
+        control = catalog.checkedRootObserved(
+            allocator,
+            io,
+            root,
+            marker.value.store_id,
+            catalog_diagnostic,
+        ) catch |err| return diagnosticError(allocator, diagnostic, root, err);
         source.store_id = try owned.dupe(u8, marker.value.store_id);
     } else if (target != null) {
         const path = try std.fs.path.join(owned, &.{ root, ".ledger" });
@@ -631,6 +644,14 @@ fn sourceForRoot(
         ) catch |err| return diagnosticError(allocator, diagnostic, target.?.store_root, err);
         if (is_target) return null;
     }
+    catalog.checkCustodySymlinks(
+        allocator,
+        io,
+        root,
+        &.{slot},
+        true,
+        catalog_diagnostic,
+    ) catch |err| return diagnosticError(allocator, diagnostic, root, err);
     return source;
 }
 
@@ -1876,4 +1897,58 @@ test "archive tree admission rejects symlinked archived slot and binding with di
         &diagnostic,
     ));
     try std.testing.expectEqualStrings(bad_binding, diagnostic.path.?);
+}
+
+test "live source discovery rejects retired leaf symlinks and inner custody symlinks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = try workspace.testPlainDirectory();
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(io, "ws/.ledger/owner");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.jsonl", .data = "{}\n" });
+    try tmp.dir.symLink(io, "../outside.jsonl", "ws/.retired.jsonl", .{});
+    const ws = try std.fs.path.join(allocator, &.{ root, "ws" });
+    defer allocator.free(ws);
+    const bad_retired = try std.fs.path.join(allocator, &.{ ws, ".retired.jsonl" });
+    defer allocator.free(bad_retired);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var source_diag: Diagnostic = .{};
+    defer source_diag.deinit(allocator);
+    var cat_diag = catalog.Diagnostic.init(allocator);
+    defer cat_diag.deinit();
+    try std.testing.expectError(error.SymlinkComponent, discoverWithDiagnostics(
+        allocator,
+        io,
+        &environment,
+        ws,
+        null,
+        "owner/events.jsonl",
+        &.{".retired.jsonl"},
+        false,
+        &source_diag,
+        &cat_diag,
+    ));
+    try std.testing.expectEqualStrings(bad_retired, cat_diag.path.?);
+    try std.testing.expectEqualStrings(ws, source_diag.source_root.?);
+    try tmp.dir.deleteFile(io, "ws/.retired.jsonl");
+    try tmp.dir.symLink(io, "../../../outside.jsonl", "ws/.ledger/owner/events.jsonl", .{});
+    const bad_slot = try std.fs.path.join(allocator, &.{ ws, ".ledger/owner/events.jsonl" });
+    defer allocator.free(bad_slot);
+    try std.testing.expectError(error.SymlinkComponent, discoverWithDiagnostics(
+        allocator,
+        io,
+        &environment,
+        ws,
+        null,
+        "owner/events.jsonl",
+        &.{},
+        false,
+        &source_diag,
+        &cat_diag,
+    ));
+    try std.testing.expectEqualStrings(bad_slot, cat_diag.path.?);
+    try std.testing.expectEqualStrings(ws, source_diag.source_root.?);
 }

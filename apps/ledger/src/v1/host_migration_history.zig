@@ -483,8 +483,7 @@ pub fn requireCoveredObserved(
     repair: bool,
     diagnostic: ?*host_catalog.Diagnostic,
 ) !void {
-    const control = storage_root.checkedRoot(allocator, io, root, id) catch |err|
-        return host_catalog.failPath(diagnostic, root, err);
+    const control = try host_catalog.checkedRootObserved(allocator, io, root, id, diagnostic);
     defer control.close(io);
     const control_path = try std.fs.path.join(allocator, &.{ root, ".ledger" });
     defer allocator.free(control_path);

@@ -675,7 +675,7 @@ fn currentContext(
                 registration.value.store_root,
                 diagnostic,
             );
-            var old = host.checkedRoot(
+            var old = try host.checkedRootObserved(
                 allocator,
                 io,
                 registration.value.store_root,
@@ -684,10 +684,7 @@ fn currentContext(
                 common,
                 false,
                 cataloged,
-            ) catch |err| return host.catalog.failPath(
                 diagnostic,
-                registration.value.store_root,
-                err,
             );
             if (selected) |current| {
                 defer old.deinit();
@@ -1422,23 +1419,25 @@ fn repairBinding(
     );
     defer plan.deinit(allocator);
     try migration_history.checkMaintenanceOperation(&plan, owner.history(), operation);
-    const control = storage_root.checkedRoot(
+    const control = try host.catalog.checkedRootObserved(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
-    ) catch |err| return host.catalog.failPath(diagnostic, selected.store_root, err);
+        diagnostic,
+    );
     defer control.close(io);
     try transactMaintenance(allocator, io, &plan, control, operation);
     const after = try digestPathObserved(allocator, io, event_path, diagnostic);
     defer allocator.free(after);
     if (!std.mem.eql(u8, before, after)) return error.BindingMaintenanceChangedEvents;
-    const current = storage_root.checkedRoot(
+    const current = try host.catalog.checkedRootObserved(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
-    ) catch |err| return host.catalog.failPath(diagnostic, selected.store_root, err);
+        diagnostic,
+    );
     defer current.close(io);
     if (!try @import("durable_store").sameDirectoryObject(io, control, current)) {
         return error.StorageRootChanged;
@@ -2016,12 +2015,13 @@ fn publish(
         const retained_context = result.value.object.getPtr("context").?;
         retained_context.object.getPtr("cataloged").?.* = .{ .bool = cataloged };
     }
-    const control = host.catalog.checkedRoot(
+    const control = try host.catalog.checkedRootObserved(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
-    ) catch |err| return host.catalog.failPath(diagnostic, selected.store_root, err);
+        diagnostic,
+    );
     defer control.close(io);
     return host.associateRootLockedObserved(
         allocator,

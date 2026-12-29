@@ -163,12 +163,13 @@ fn appendRetainedEntry(
     const marker = try std.fs.path.join(allocator, &.{ value.store_root, marker_name });
     const materialized = try catalog.existsObserved(io, marker, diagnostic);
     if (materialized) {
-        const control = catalog.checkedRoot(
+        const control = try catalog.checkedRootObserved(
             allocator,
             io,
             value.store_root,
             value.store_id,
-        ) catch |err| return catalog.failPath(diagnostic, value.store_root, err);
+            diagnostic,
+        );
         control.close(io);
     } else try checkSkeletonObserved(io, value.store_root, diagnostic);
     try values.append(allocator, .{
@@ -227,14 +228,23 @@ pub fn readByIdObserved(
     defer registered.deinit();
     // Publication can complete after the caller's first catalog lookup.
     if (registered.value.stores.map.get(id)) |root| {
-        return host.checkedRoot(allocator, io, root, id, null, null, false, true) catch |err|
-            return catalog.failPath(diagnostic, root, err);
+        return host.checkedRootObserved(
+            allocator,
+            io,
+            root,
+            id,
+            null,
+            null,
+            false,
+            true,
+            diagnostic,
+        );
     }
     const values = try scanRetained(arena.allocator(), io, home, &registered, id, diagnostic);
     for (values) |value| {
         if (!std.mem.eql(u8, value.registration.store_id, id)) continue;
         if (value.state == .allocated) return error.PendingInitializationRequiresPreparation;
-        return host.checkedRoot(
+        return host.checkedRootObserved(
             allocator,
             io,
             value.registration.store_root,
@@ -243,7 +253,8 @@ pub fn readByIdObserved(
             null,
             false,
             false,
-        ) catch |err| return catalog.failPath(diagnostic, value.registration.store_root, err);
+            diagnostic,
+        );
     }
     return error.SelectedStoreNotCataloged;
 }
@@ -682,7 +693,7 @@ pub fn migrationScratchObserved(
     if (!std.mem.eql(u8, value.store_id, selected.store_id) or
         !std.mem.eql(u8, value.store_root, selected.store_root))
         return catalog.failPath(diagnostic, locator, error.PendingCustodyConflictsWithCatalog);
-    var checked = host.checkedRoot(
+    var checked = try host.checkedRootObserved(
         allocator,
         io,
         value.store_root,
@@ -691,7 +702,8 @@ pub fn migrationScratchObserved(
         associations.git_common_dir,
         false,
         selected.cataloged,
-    ) catch |err| return catalog.failPath(diagnostic, value.store_root, err);
+        diagnostic,
+    );
     defer checked.deinit();
     const root = try catalog.openDirectoryObserved(io, checked.value.store_root, false, diagnostic);
     defer root.close(io);
@@ -856,12 +868,13 @@ fn clearMigrationCopyScratch(
     selected: host.ContextValue,
     diagnostic: ?*catalog.Diagnostic,
 ) !void {
-    const control = catalog.checkedRoot(
+    const control = try catalog.checkedRootObserved(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
-    ) catch |err| return catalog.failPath(diagnostic, selected.store_root, err);
+        diagnostic,
+    );
     defer control.close(io);
     const root = try catalog.openDirectoryObserved(io, selected.store_root, false, diagnostic);
     defer root.close(io);
@@ -925,12 +938,13 @@ pub fn archiveScratchObserved(
     catalog.clearDiagnostic(diagnostic);
     try checkPendingContextObserved(allocator, io, associations, home, selected, diagnostic);
     try archiveIdentity(allocator, io, associations, home, selected, diagnostic);
-    const control = catalog.checkedRoot(
+    const control = try catalog.checkedRootObserved(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
-    ) catch |err| return catalog.failPath(diagnostic, selected.store_root, err);
+        diagnostic,
+    );
     defer control.close(io);
     const root = try catalog.openDirectoryObserved(io, selected.store_root, false, diagnostic);
     defer root.close(io);
@@ -1724,7 +1738,7 @@ fn pendingTargetObserved(
     if (publication_lock != null) {
         if (try selected.select(associations.aliases, null, false)) |id| {
             const store_root = selected.value.stores.map.get(id).?;
-            return host.checkedRoot(
+            return host.checkedRootObserved(
                 allocator,
                 io,
                 store_root,
@@ -1733,7 +1747,8 @@ fn pendingTargetObserved(
                 associations.git_common_dir,
                 false,
                 true,
-            ) catch |err| return catalog.failPath(diagnostic, store_root, err);
+                diagnostic,
+            );
         }
     }
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -1891,7 +1906,7 @@ fn materializePending(
     const marker_path = try std.fs.path.join(allocator, &.{ value.store_root, marker_name });
     defer allocator.free(marker_path);
     if (try catalog.existsObserved(io, marker_path, diagnostic)) {
-        var checked = host.checkedRoot(
+        var checked = try host.checkedRootObserved(
             allocator,
             io,
             value.store_root,
@@ -1900,7 +1915,8 @@ fn materializePending(
             associations.git_common_dir,
             false,
             cataloged,
-        ) catch |err| return catalog.failPath(diagnostic, value.store_root, err);
+            diagnostic,
+        );
         errdefer checked.deinit();
         if (publication_lock != null) {
             try syncPending(io, value.store_root, controls_path, diagnostic);
@@ -1921,7 +1937,7 @@ fn materializePending(
     try prepareMarker(allocator, io, controls, controls_path, value.store_id, diagnostic);
     try controls.renamePreserve(candidate_name, custody, marker_name, io);
     try syncPending(io, value.store_root, controls_path, diagnostic);
-    return host.checkedRoot(
+    return host.checkedRootObserved(
         allocator,
         io,
         value.store_root,
@@ -1930,7 +1946,8 @@ fn materializePending(
         associations.git_common_dir,
         true,
         cataloged,
-    ) catch |err| return catalog.failPath(diagnostic, value.store_root, err);
+        diagnostic,
+    );
 }
 
 fn syncPending(

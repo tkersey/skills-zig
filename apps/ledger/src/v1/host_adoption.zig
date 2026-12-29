@@ -191,6 +191,7 @@ pub fn executeObserved(
     }
     var owners = try Owners.load(allocator, io, environment, definitions, diagnostic);
     defer owners.deinit(allocator);
+    try checkFamilySymlinks(allocator, io, trees, owners.slots.items, diagnostic);
     try owners.inspect(allocator, io, source_git.root, null, diagnostic);
     var before = try legacy.coldInventory(allocator, io, trees, owners.slots.items, .{});
     defer before.deinit();
@@ -300,8 +301,7 @@ fn finishAdoption(
     defer allocator.free(home);
     const custody = try std.fs.path.join(allocator, &.{ home, "repos", id });
     defer allocator.free(custody);
-    const current = host.catalog.checkedRoot(allocator, io, custody, id) catch |err|
-        return host.catalog.failPath(diagnostic, custody, err);
+    const current = try host.catalog.checkedRootObserved(allocator, io, custody, id, diagnostic);
     defer current.close(io);
     if (!try durable_store.sameDirectoryObject(io, control, current))
         return error.AdoptionTargetChanged;
@@ -467,6 +467,18 @@ fn verifyCopy(
     if (!std.mem.eql(u8, expected, actual)) return error.SourceChangedDuringAdoption;
 }
 
+fn checkFamilySymlinks(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    trees: []const []const u8,
+    slots: []const []const u8,
+    diagnostic: ?*host.catalog.Diagnostic,
+) !void {
+    for (trees) |tree| {
+        try host.catalog.checkCustodySymlinks(allocator, io, tree, slots, true, diagnostic);
+    }
+}
+
 fn reinspectFamily(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -498,6 +510,7 @@ fn reinspectFamily(
             diagnostic,
         );
     }
+    try checkFamilySymlinks(allocator, io, trees, slots, diagnostic);
     var after = try legacy.coldInventory(allocator, io, trees, slots, .{});
     defer after.deinit();
     const expected = try before.json(allocator);
@@ -1121,4 +1134,19 @@ test "cold adoption classifies source custody and nested tx symlinks with diagno
         executeObserved(allocator, io, &environment, opts, repo, &.{definition}, true, &diagnostic),
     );
     try std.testing.expectEqualStrings(bad_bindings, diagnostic.path.?);
+    try tmp.dir.deleteFile(io, "repo/.ledger/.bindings");
+    try tmp.dir.rename("moved-bindings", tmp.dir, "repo/.ledger/.bindings", io);
+    try tmp.dir.rename("other/.ledger/.bindings", tmp.dir, "moved-other-bindings", io);
+    try tmp.dir.symLink(
+        io,
+        "../../moved-other-bindings",
+        "other/.ledger/.bindings",
+        .{ .is_directory = true },
+    );
+    const bad_other = try std.fs.path.join(owned, &.{ other, ".ledger/.bindings" });
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        executeObserved(allocator, io, &environment, opts, repo, &.{definition}, true, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(bad_other, diagnostic.path.?);
 }

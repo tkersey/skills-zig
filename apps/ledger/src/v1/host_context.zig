@@ -100,7 +100,31 @@ pub fn checkedRoot(
     mutated: bool,
     cataloged: bool,
 ) !Context {
-    const control = try catalog.checkedRoot(allocator, io, root, id);
+    return checkedRootObserved(
+        allocator,
+        io,
+        root,
+        id,
+        workspace_root,
+        common,
+        mutated,
+        cataloged,
+        null,
+    );
+}
+
+pub fn checkedRootObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    id: []const u8,
+    workspace_root: ?[]const u8,
+    common: ?[]const u8,
+    mutated: bool,
+    cataloged: bool,
+    diagnostic: ?*catalog.Diagnostic,
+) !Context {
+    const control = try catalog.checkedRootObserved(allocator, io, root, id, diagnostic);
     defer control.close(io);
     return context(allocator, root, id, workspace_root, common, mutated, cataloged);
 }
@@ -129,7 +153,7 @@ pub fn resolveObserved(
     const id = (try selected.select(associations.aliases, options.store_id, false)) orelse
         return error.UnregisteredContext;
     const root = selected.value.stores.map.get(id).?;
-    return checkedRoot(
+    return checkedRootObserved(
         allocator,
         io,
         root,
@@ -138,7 +162,8 @@ pub fn resolveObserved(
         associations.git_common_dir,
         false,
         true,
-    ) catch |err| return catalog.failPath(diagnostic, root, err);
+        diagnostic,
+    );
 }
 
 pub fn ensure(
@@ -270,8 +295,7 @@ pub fn registerRootObservedDiagnostic(
     try catalog.validStoreId(id);
     var associations = try workspace.resolve(allocator, io, environment, options.workspace);
     defer associations.deinit();
-    const control = catalog.checkedRoot(allocator, io, root, id) catch |err|
-        return catalog.failPath(diagnostic, root, err);
+    const control = try catalog.checkedRootObserved(allocator, io, root, id, diagnostic);
     defer control.close(io);
     const canonical = try std.Io.Dir.cwd().realPathFileAlloc(io, root, allocator);
     defer allocator.free(canonical);
@@ -364,8 +388,7 @@ pub fn associateRootLockedObserved(
     _ = try selected.select(associations.aliases, null, true);
     var changed = try selected.register(id, root);
     changed = (try selected.associate(associations.aliases, id)) or changed;
-    const current = catalog.checkedRoot(allocator, io, root, id) catch |err|
-        return catalog.failPath(diagnostic, root, err);
+    const current = try catalog.checkedRootObserved(allocator, io, root, id, diagnostic);
     defer current.close(io);
     if (!try @import("durable_store").sameDirectoryObject(
         io,
@@ -498,12 +521,13 @@ fn checkLegacyRegistration(
     if (!try catalog.existsObserved(io, path, diagnostic)) return;
     var registration = try readRegistrationObserved(allocator, io, path, diagnostic);
     defer registration.deinit();
-    const control = catalog.checkedRoot(
+    const control = try catalog.checkedRootObserved(
         allocator,
         io,
         registration.value.store_root,
         registration.value.store_id,
-    ) catch |err| return catalog.failPath(diagnostic, registration.value.store_root, err);
+        diagnostic,
+    );
     defer control.close(io);
     const canonical = try std.Io.Dir.cwd().realPathFileAlloc(
         io,
@@ -664,7 +688,7 @@ pub fn initializeCheckedObserved(
         defer initial.deinit();
         if (try initial.select(associations.aliases, options.store_id, false)) |id| {
             const root = initial.value.stores.map.get(id).?;
-            return checkedRoot(
+            return checkedRootObserved(
                 allocator,
                 io,
                 root,
@@ -673,7 +697,8 @@ pub fn initializeCheckedObserved(
                 associations.git_common_dir,
                 false,
                 true,
-            ) catch |err| return catalog.failPath(diagnostic, root, err);
+                diagnostic,
+            );
         }
     }
     try history.check(allocator, io, environment, &associations, options.legacy_paths);
@@ -683,7 +708,7 @@ pub fn initializeCheckedObserved(
     defer selected.deinit();
     if (try selected.select(associations.aliases, options.store_id, false)) |id| {
         const root = selected.value.stores.map.get(id).?;
-        return checkedRoot(
+        return checkedRootObserved(
             allocator,
             io,
             root,
@@ -692,7 +717,8 @@ pub fn initializeCheckedObserved(
             associations.git_common_dir,
             false,
             true,
-        ) catch |err| return catalog.failPath(diagnostic, root, err);
+            diagnostic,
+        );
     }
     try admitInitialization(
         allocator,
@@ -831,8 +857,7 @@ fn publishInitialization(
     defer allocator.free(home);
     const root = try std.fs.path.join(allocator, &.{ home, "repos", &id });
     defer allocator.free(root);
-    const final_control = catalog.checkedRoot(allocator, io, root, &id) catch |err|
-        return catalog.failPath(diagnostic, root, err);
+    const final_control = try catalog.checkedRootObserved(allocator, io, root, &id, diagnostic);
     defer final_control.close(io);
     _ = try selected.register(&id, root);
     _ = try selected.associate(associations.aliases, &id);
