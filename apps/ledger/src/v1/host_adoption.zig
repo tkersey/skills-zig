@@ -42,6 +42,15 @@ const Owners = struct {
         errdefer result.deinit(allocator);
         var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
         for (definitions) |path| {
+            const checked = if (std.fs.path.isAbsolute(path))
+                try allocator.dupe(u8, path)
+            else blk: {
+                const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
+                defer allocator.free(cwd);
+                break :blk try std.fmt.allocPrint(allocator, "{s}/{s}", .{ cwd, path });
+            };
+            defer allocator.free(checked);
+            try host.catalog.noSymlinksObserved(io, checked, diagnostic);
             var plan = cli.loadDefinitionWithCache(
                 &scope,
                 allocator,
@@ -140,6 +149,7 @@ pub fn executeObserved(
     confirm_no_writers: bool,
     diagnostic: ?*host.catalog.Diagnostic,
 ) !host.Context {
+    host.catalog.clearDiagnostic(diagnostic);
     if (!confirm_no_writers) return error.ColdAdoptionRequiresWriterQuiescence;
     const selected_workspace = options.workspace orelse return error.ColdAdoptionRequiresWorkspace;
     if (!std.fs.path.isAbsolute(source)) return error.WorkspaceNotAbsolute;
@@ -161,13 +171,20 @@ pub fn executeObserved(
     defer host.workspace.freeWorktrees(allocator, trees);
     if (!contains(trees, source_git.root)) return error.AdoptionSourceOutsideGitFamily;
     for (trees) |tree| {
-        _ = try host.workspace.hasLegacyHistory(allocator, io, tree, options.legacy_paths);
+        _ = try host.workspace.hasLegacyHistoryObserved(
+            allocator,
+            io,
+            tree,
+            options.legacy_paths,
+            diagnostic,
+        );
     }
-    if (!try host.workspace.hasLegacyHistory(
+    if (!try host.workspace.hasLegacyHistoryObserved(
         allocator,
         io,
         source_git.root,
         options.legacy_paths,
+        diagnostic,
     )) {
         return error.AdoptionSourceHasNoLegacyCustody;
     }
@@ -213,20 +230,20 @@ fn publishAdoption(
     }
     try rejectRegistrationObserved(allocator, io, common, diagnostic);
     try host.admitAllocationObserved(allocator, io, options, associations, &lock, diagnostic);
-    lock.dir.createDir(io, "repos", .fromMode(0o700)) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return err,
-    };
-    const repos = try lock.dir.openDir(io, "repos", .{ .follow_symlinks = false, .iterate = true });
+    const repos = host.catalog.openChildDirectory(io, lock.dir, "repos", true) catch |err|
+        return host.catalog.failChild(diagnostic, options.catalog_root, "repos", err);
     defer repos.close(io);
     const id = try host.newStoreId(io);
     const stage_name = try std.fmt.allocPrint(allocator, ".initializing-{s}", .{id});
     defer allocator.free(stage_name);
+    const repos_path = try std.fs.path.join(allocator, &.{ options.catalog_root, "repos" });
+    defer allocator.free(repos_path);
     try repos.createDir(io, stage_name, .fromMode(0o700));
     defer repos.deleteTree(io, stage_name) catch |err| {
         std.log.warn("adoption staging cleanup failed: {s}", .{@errorName(err)});
     };
-    const stage = try repos.openDir(io, stage_name, .{ .follow_symlinks = false });
+    const stage = host.catalog.openChildDirectory(io, repos, stage_name, false) catch |err|
+        return host.catalog.failChild(diagnostic, repos_path, stage_name, err);
     defer stage.close(io);
     const control = try stageAdoption(
         allocator,
@@ -240,6 +257,7 @@ fn publishAdoption(
         index,
         stage,
         &id,
+        diagnostic,
     );
     defer control.close(io);
     try repos.renamePreserve(stage_name, repos, &id, io);
@@ -296,6 +314,7 @@ fn finishAdoption(
         trees,
         before,
         owners.slots.items,
+        diagnostic,
     );
     try rejectRegistrationObserved(allocator, io, common, diagnostic);
     _ = try catalog.register(id, custody);
@@ -316,6 +335,7 @@ fn stageAdoption(
     index: usize,
     stage: std.Io.Dir,
     id: []const u8,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !std.Io.Dir {
     try stage.createDir(io, ".ledger", .fromMode(0o700));
     const stage_path = try stage.realPathFileAlloc(io, ".", allocator);
@@ -330,6 +350,7 @@ fn stageAdoption(
         trees,
         before,
         owners.slots.items,
+        diagnostic,
     );
     try verifyCopy(
         allocator,
@@ -343,7 +364,8 @@ fn stageAdoption(
         .schema = "ledger-storage-root/v1",
         .store_id = id,
     }, 4096);
-    const control = try stage.openDir(io, ".ledger", .{ .follow_symlinks = false });
+    const control = host.catalog.openChildDirectory(io, stage, ".ledger", false) catch |err|
+        return host.catalog.failChild(diagnostic, stage_path, ".ledger", err);
     errdefer control.close(io);
     try host.catalog.sync(io, control);
     try host.catalog.sync(io, stage);
@@ -453,6 +475,7 @@ fn reinspectFamily(
     trees: []const []const u8,
     before: *const legacy.Inventory,
     slots: []const []const u8,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !void {
     var current = try host.workspace.resolve(allocator, io, environment, options.workspace);
     defer current.deinit();
@@ -466,7 +489,13 @@ fn reinspectFamily(
     if (now.len != trees.len) return error.WorktreeCoverageChangedDuringAdoption;
     for (now) |actual| {
         if (!contains(trees, actual)) return error.WorktreeCoverageChangedDuringAdoption;
-        _ = try host.workspace.hasLegacyHistory(allocator, io, actual, options.legacy_paths);
+        _ = try host.workspace.hasLegacyHistoryObserved(
+            allocator,
+            io,
+            actual,
+            options.legacy_paths,
+            diagnostic,
+        );
     }
     var after = try legacy.coldInventory(allocator, io, trees, slots, .{});
     defer after.deinit();
@@ -983,4 +1012,46 @@ fn testSelectedPending(
     const after = try host.catalog.readBytes(owned, io, controls, "registration.json", 4096);
     try std.testing.expectEqualStrings(before, after);
     try std.testing.expect(!try host.catalog.exists(io, target));
+}
+
+test "cold adoption reports SymlinkComponent and diagnostic path for definition and worktree" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", owned);
+    const repo = try std.fs.path.join(owned, &.{ root, "repo" });
+    const other = try std.fs.path.join(owned, &.{ root, "other" });
+    const home = try std.fs.path.join(owned, &.{ root, "catalog" });
+    const definition = try std.fs.path.join(owned, &.{ root, "definition.json" });
+    try tmp.dir.writeFile(
+        io,
+        .{ .sub_path = "definition.json", .data = @embedFile("fixtures/event-definition.json") },
+    );
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    try testBuildFamily(tmp.dir, &environment, root, repo, other, definition);
+    try tmp.dir.createDir(io, "real-dir", .default_dir);
+    try tmp.dir.symLink(io, "real-dir", "linked-dir", .{ .is_directory = true });
+    const linked_def = try std.fmt.allocPrint(owned, "{s}/linked-dir/../definition.json", .{root});
+    const linked_dir = try std.fs.path.join(owned, &.{ root, "linked-dir" });
+    var diagnostic = host.catalog.Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    const opts: host.Options = .{ .catalog_root = home, .workspace = repo };
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        executeObserved(allocator, io, &environment, opts, repo, &.{linked_def}, true, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(linked_dir, diagnostic.path.?);
+    try tmp.dir.deleteTree(io, "other/.ledger");
+    try tmp.dir.symLink(io, "../real-dir", "other/.ledger", .{ .is_directory = true });
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        executeObserved(allocator, io, &environment, opts, repo, &.{definition}, true, &diagnostic),
+    );
+    const bad_control = try std.fs.path.join(owned, &.{ other, ".ledger" });
+    try std.testing.expectEqualStrings(bad_control, diagnostic.path.?);
 }

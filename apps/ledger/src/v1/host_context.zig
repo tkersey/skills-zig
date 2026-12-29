@@ -121,6 +121,7 @@ pub fn resolveObserved(
     options: Options,
     diagnostic: ?*catalog.Diagnostic,
 ) !Context {
+    catalog.clearDiagnostic(diagnostic);
     var associations = try workspace.resolve(allocator, io, environment, options.workspace);
     defer associations.deinit();
     var selected = try catalog.readObserved(allocator, io, options.catalog_root, diagnostic);
@@ -156,6 +157,7 @@ pub fn ensureObserved(
     options: Options,
     diagnostic: ?*catalog.Diagnostic,
 ) !Context {
+    catalog.clearDiagnostic(diagnostic);
     return resolveObserved(
         allocator,
         io,
@@ -261,6 +263,7 @@ pub fn registerRootObservedDiagnostic(
     cataloged: *bool,
     diagnostic: ?*catalog.Diagnostic,
 ) !Context {
+    catalog.clearDiagnostic(diagnostic);
     if (options.store_id) |selected| {
         if (!std.mem.eql(u8, selected, id)) return error.ConflictingStoreIdentity;
     }
@@ -321,7 +324,7 @@ pub fn associateRootLocked(
     );
 }
 
-fn associateRootLockedObserved(
+pub fn associateRootLockedObserved(
     allocator: std.mem.Allocator,
     io: std.Io,
     lock: *const catalog.Lock,
@@ -333,6 +336,7 @@ fn associateRootLockedObserved(
     cataloged: *bool,
     diagnostic: ?*catalog.Diagnostic,
 ) !bool {
+    catalog.clearDiagnostic(diagnostic);
     try checkLegacyRegistration(allocator, io, associations.git_common_dir, root, id, diagnostic);
     var selected = try lock.readObserved(allocator, home, diagnostic);
     defer selected.deinit();
@@ -387,6 +391,7 @@ pub fn attachObserved(
     options: Options,
     diagnostic: ?*catalog.Diagnostic,
 ) !Context {
+    catalog.clearDiagnostic(diagnostic);
     if (options.workspace == null or options.store_id == null) {
         return error.AttachmentRequiresWorkspaceAndStoreId;
     }
@@ -424,6 +429,7 @@ pub fn readRegistrationObserved(
 ) !std.json.Parsed(
     Registration,
 ) {
+    catalog.clearDiagnostic(diagnostic);
     var registration = try catalog.readJsonObserved(
         Registration,
         allocator,
@@ -434,10 +440,13 @@ pub fn readRegistrationObserved(
     );
     errdefer registration.deinit();
     if (!std.mem.eql(u8, registration.value.schema, catalog.registration_schema)) {
-        return error.InvalidRegistrationSchema;
+        return catalog.failPath(diagnostic, path, error.InvalidRegistrationSchema);
     }
-    try catalog.validStoreId(registration.value.store_id);
-    if (!std.fs.path.isAbsolute(registration.value.store_root)) return error.StorageRootNotAbsolute;
+    catalog.validStoreId(registration.value.store_id) catch |err|
+        return catalog.failPath(diagnostic, path, err);
+    if (!std.fs.path.isAbsolute(registration.value.store_root)) {
+        return catalog.failPath(diagnostic, path, error.StorageRootNotAbsolute);
+    }
     return registration;
 }
 
@@ -459,6 +468,7 @@ pub fn importRegistrationObserved(
     path: []const u8,
     diagnostic: ?*catalog.Diagnostic,
 ) !Context {
+    catalog.clearDiagnostic(diagnostic);
     if (options.store_id != null) return error.ImportRegistrationProvidesStoreIdentity;
     var registration = try readRegistrationObserved(allocator, io, path, diagnostic);
     defer registration.deinit();
@@ -515,6 +525,7 @@ pub fn listObserved(
     home: []const u8,
     diagnostic: ?*catalog.Diagnostic,
 ) !StoreList {
+    catalog.clearDiagnostic(diagnostic);
     var selected = try catalog.readObserved(allocator, io, home, diagnostic);
     defer selected.deinit();
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -644,6 +655,7 @@ pub fn initializeCheckedObserved(
     history: anytype,
     diagnostic: ?*catalog.Diagnostic,
 ) !Context {
+    catalog.clearDiagnostic(diagnostic);
     var associations = try workspace.resolve(allocator, io, environment, options.workspace);
     defer associations.deinit();
     {
@@ -700,6 +712,7 @@ pub fn initializeCheckedObserved(
         &lock,
         &selected,
         history,
+        diagnostic,
     );
 }
 
@@ -735,6 +748,7 @@ pub fn admitAllocationObserved(
     lock: *const catalog.Lock,
     diagnostic: ?*catalog.Diagnostic,
 ) !void {
+    catalog.clearDiagnostic(diagnostic);
     const pending = @import("host_pending.zig");
     if (associations.workspace_root) |root| {
         const controls = try pending.controlsPath(
@@ -758,12 +772,16 @@ pub fn admitAllocationObserved(
         options.catalog_root,
         diagnostic,
     ) catch |err| {
-        if (err == error.UnregisteredCustodyExists and !try catalog.existsAt(
-            io,
-            lock.dir,
-            catalog.filename,
-        )) {
-            return error.ExistingCustodyWithoutCatalog;
+        if (err == error.UnregisteredCustodyExists) {
+            const has_catalog = catalog.existsAt(io, lock.dir, catalog.filename) catch |check_err| {
+                return catalog.failChild(
+                    diagnostic,
+                    options.catalog_root,
+                    catalog.filename,
+                    check_err,
+                );
+            };
+            if (!has_catalog) return error.ExistingCustodyWithoutCatalog;
         }
         return err;
     };
@@ -778,21 +796,31 @@ fn publishInitialization(
     lock: *const catalog.Lock,
     selected: *catalog.Catalog,
     history: anytype,
+    diagnostic: ?*catalog.Diagnostic,
 ) !Context {
-    lock.dir.createDir(io, "repos", .fromMode(0o700)) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return err,
-    };
-    const repos = try lock.dir.openDir(io, "repos", .{ .follow_symlinks = false, .iterate = true });
+    const repos = catalog.openChildDirectory(io, lock.dir, "repos", true) catch |err|
+        return catalog.failChild(diagnostic, options.catalog_root, "repos", err);
     defer repos.close(io);
     const id = try newStoreId(io);
     const stage_name = try std.fmt.allocPrint(allocator, ".initializing-{s}", .{id});
     defer allocator.free(stage_name);
+    const repos_path = try std.fs.path.join(allocator, &.{ options.catalog_root, "repos" });
+    defer allocator.free(repos_path);
     try repos.createDir(io, stage_name, .fromMode(0o700));
     defer discardInitializationStage(io, repos, stage_name);
-    const stage = try repos.openDir(io, stage_name, .{ .follow_symlinks = false });
+    const stage = catalog.openChildDirectory(io, repos, stage_name, false) catch |err|
+        return catalog.failChild(diagnostic, repos_path, stage_name, err);
     defer stage.close(io);
-    const control = try prepareInitializationStage(allocator, io, stage, &id);
+    const stage_path = try std.fs.path.join(allocator, &.{ repos_path, stage_name });
+    defer allocator.free(stage_path);
+    const control = try prepareInitializationStage(
+        allocator,
+        io,
+        stage,
+        stage_path,
+        &id,
+        diagnostic,
+    );
     defer control.close(io);
     try history.check(allocator, io, environment, associations, options.legacy_paths);
     try repos.renamePreserve(stage_name, repos, &id, io);
@@ -802,7 +830,8 @@ fn publishInitialization(
     defer allocator.free(home);
     const root = try std.fs.path.join(allocator, &.{ home, "repos", &id });
     defer allocator.free(root);
-    const final_control = try catalog.checkedRoot(allocator, io, root, &id);
+    const final_control = catalog.checkedRoot(allocator, io, root, &id) catch |err|
+        return catalog.failPath(diagnostic, root, err);
     defer final_control.close(io);
     _ = try selected.register(&id, root);
     _ = try selected.associate(associations.aliases, &id);
@@ -822,7 +851,9 @@ fn prepareInitializationStage(
     allocator: std.mem.Allocator,
     io: std.Io,
     stage: std.Io.Dir,
+    stage_path: []const u8,
     id: []const u8,
+    diagnostic: ?*catalog.Diagnostic,
 ) !std.Io.Dir {
     try stage.createDir(io, ".ledger", .fromMode(0o700));
     try catalog.writeJson(
@@ -833,7 +864,8 @@ fn prepareInitializationStage(
         .{ .schema = "ledger-storage-root/v1", .store_id = id },
         4096,
     );
-    const control = try stage.openDir(io, ".ledger", .{ .follow_symlinks = false });
+    const control = catalog.openChildDirectory(io, stage, ".ledger", false) catch |err|
+        return catalog.failChild(diagnostic, stage_path, ".ledger", err);
     errdefer control.close(io);
     try catalog.sync(io, control);
     try catalog.sync(io, stage);
@@ -1357,4 +1389,8 @@ test "initializeObserved reports diagnostic path for symlinked legacy registrati
     );
     const bad_reg = try std.fs.path.join(owned, &.{ repo, ".git", "ledger-store.json" });
     try std.testing.expectEqualStrings(bad_reg, diagnostic.path.?);
+    try tmp.dir.deleteFile(io, "repo/.git/ledger-store.json");
+    var ok = try initializeObserved(allocator, io, &environment, opts, &diagnostic);
+    defer ok.deinit();
+    try std.testing.expect(!diagnostic.populated());
 }

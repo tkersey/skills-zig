@@ -9,14 +9,7 @@ pub const Scratch = struct {
     dir: std.Io.Dir,
 
     pub fn open(io: std.Io, root: std.Io.Dir) !Scratch {
-        root.createDir(io, directory_name, .fromMode(0o700)) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => return err,
-        };
-        const dir = try root.openDir(io, directory_name, .{
-            .follow_symlinks = false,
-            .iterate = true,
-        });
+        const dir = try catalog.openChildDirectory(io, root, directory_name, true);
         errdefer dir.close(io);
         try catalog.sync(io, root);
         const result: Scratch = .{ .dir = dir };

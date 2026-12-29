@@ -1669,7 +1669,7 @@ const EmptyOwnerHistory = struct {
                 allocator,
                 &.{ common, host.catalog.registration_name },
             );
-            if (try host.catalog.exists(io, registration))
+            if (try host.catalog.existsObserved(io, registration, self.result.diag()))
                 return error.ExistingRegistrationRequiresImport;
         }
         var sources = try discoverSources(

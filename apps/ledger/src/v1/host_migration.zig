@@ -361,6 +361,7 @@ fn loadOwner(
         manifest.value.retired_sources,
         slots,
         importer,
+        diagnostic,
     );
 }
 
@@ -376,16 +377,17 @@ fn finishOwnerLoad(
     retired_sources: []const []const u8,
     slots: []const []const u8,
     importer: ?[]const u8,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !Owner {
     var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
-    var plan = try cli.loadDefinitionWithCache(
+    var plan = cli.loadDefinitionWithCache(
         &scope,
         scratch,
         environment,
         definition,
         .{ .kind = .doctor },
         false,
-    );
+    ) catch |err| return host.catalog.failPath(diagnostic, definition, err);
     errdefer plan.deinit(scratch);
     var bindings = try cli.bindParameters(
         scratch,
@@ -397,8 +399,10 @@ fn finishOwnerLoad(
         return error.UnsupportedOwnerLayout;
     }
     const description = try describeOwner(allocator, &plan);
-    if (!std.mem.eql(u8, manifest_digest, try digestPath(allocator, io, manifest_path)) or
-        !std.mem.eql(u8, definition_digest, try digestPath(allocator, io, definition)))
+    const current_manifest = try digestPathObserved(allocator, io, manifest_path, diagnostic);
+    const current_definition = try digestPathObserved(allocator, io, definition, diagnostic);
+    if (!std.mem.eql(u8, manifest_digest, current_manifest) or
+        !std.mem.eql(u8, definition_digest, current_definition))
     {
         return error.OwnerDefinitionChanged;
     }
@@ -413,7 +417,10 @@ fn finishOwnerLoad(
         },
         .manifest = manifest_path,
         .definition_sha256 = definition_digest,
-        .importer_sha256 = if (importer) |path| try digestPath(allocator, io, path) else null,
+        .importer_sha256 = if (importer) |path|
+            try digestPathObserved(allocator, io, path, diagnostic)
+        else
+            null,
         .plan = plan,
         .bindings = bindings,
         .description = description,
@@ -471,9 +478,11 @@ fn inspectOwner(
     owner: *const Owner,
     root: []const u8,
     id: ?[]const u8,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !engine.doctor.Result {
     if (id) |identity| {
-        const control = try storage_root.checkedRoot(allocator, io, root, identity);
+        const control = storage_root.checkedRoot(allocator, io, root, identity) catch |err|
+            return host.catalog.failPath(diagnostic, root, err);
         defer control.close(io);
         var scope = storage_root.Scope.init(.anchored(io, control));
         return engine.doctor.execute(
@@ -503,15 +512,26 @@ fn inspectSources(
     io: std.Io,
     snapshot: *const legacy.Inventory,
     owners: Owners,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !void {
     for (snapshot.sources.map.values()) |source| {
         for (owners.retired) |name| {
             const path = try std.fs.path.join(allocator, &.{ source.workspace, name });
             defer allocator.free(path);
-            try host.catalog.noSymlinks(io, path);
+            try host.catalog.noSymlinksObserved(io, path, diagnostic);
             if (source.entries.map.get(name)) |entry| {
-                if (!std.mem.eql(u8, entry.kind, "file")) return error.UnsupportedRetiredSource;
+                if (!std.mem.eql(u8, entry.kind, "file")) {
+                    return host.catalog.failPath(diagnostic, path, error.UnsupportedRetiredSource);
+                }
             }
+        }
+        for (owners.slots) |slot| {
+            const slot_path = try std.fs.path.join(
+                allocator,
+                &.{ source.workspace, ".ledger", slot },
+            );
+            defer allocator.free(slot_path);
+            try host.catalog.noSymlinksObserved(io, slot_path, diagnostic);
         }
         for (source.entries.map.keys(), source.entries.map.values()) |name, entry| {
             if (std.mem.endsWith(u8, name, ".cas.lock")) return error.LegacyLeaseRequiresRecovery;
@@ -523,10 +543,18 @@ fn inspectSources(
             const local = name[8..];
             const first = if (std.mem.indexOfScalar(u8, local, '/')) |end| local[0..end] else local;
             if (std.mem.eql(u8, first, ".bindings") or std.mem.eql(u8, first, ".definitions") or
-                std.mem.eql(u8, first, ".revisions")) return error.SymlinkInSelectedCustody;
+                std.mem.eql(u8, first, ".revisions"))
+            {
+                return host.catalog.failChild(
+                    diagnostic,
+                    source.workspace,
+                    name,
+                    error.SymlinkInSelectedCustody,
+                );
+            }
         }
         for (owners.entries) |*owner| {
-            var health = try inspectOwner(allocator, io, owner, source.workspace, null);
+            var health = try inspectOwner(allocator, io, owner, source.workspace, null, diagnostic);
             defer health.deinit(allocator);
             if (health.pending_transactions != 0 or health.preparation_pending or
                 health.storage_mutated)
@@ -555,6 +583,7 @@ fn reinspect(
         snapshot,
         owners,
         null,
+        null,
     );
 }
 
@@ -567,6 +596,7 @@ fn reinspectObserved(
     snapshot: *const legacy.Inventory,
     owners: Owners,
     source_diagnostic: ?*discovery.Diagnostic,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !void {
     var current = try discovery.treesObserved(
         allocator,
@@ -581,13 +611,14 @@ fn reinspectObserved(
             current.git_common_dir,
             coverage.git_common_dir,
         )) return error.MigrationSourceChanged;
-    var fresh = try legacy.inventory(
+    var fresh = try legacy.inventoryObserved(
         allocator,
         io,
         current.roots,
         owners.slots,
         owners.retired,
         .{},
+        diagnostic,
     );
     defer fresh.deinit();
     const before = try snapshot.json(allocator);
@@ -721,8 +752,9 @@ fn selectMigrationSource(
     environment: *const std.process.Environ.Map,
     snapshot: *const legacy.Inventory,
     owners: Owners,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !?usize {
-    try inspectSources(scratch, io, snapshot, owners);
+    try inspectSources(scratch, io, snapshot, owners, diagnostic);
     var owner_histories: [128]migration_history.Owner = undefined;
     return migration_history.selectSource(
         scratch,
@@ -754,16 +786,54 @@ fn run(
     defer owners.deinit(scratch);
     var trees = try discoverMigrationTrees(scratch, result, io, environment, workspace_path);
     defer trees.deinit();
-    var snapshot = try legacy.inventory(
+    var snapshot = try legacy.inventoryObserved(
         scratch,
         io,
         trees.roots,
         owners.slots,
         owners.retired,
         .{},
+        diagnostic,
     );
     defer snapshot.deinit();
-    const source = try selectMigrationSource(scratch, io, environment, &snapshot, owners);
+    const source = try selectMigrationSource(
+        scratch,
+        io,
+        environment,
+        &snapshot,
+        owners,
+        diagnostic,
+    );
+    return executeMigration(
+        allocator,
+        scratch,
+        result,
+        io,
+        environment,
+        options,
+        workspace_path,
+        owners,
+        &trees,
+        &snapshot,
+        source,
+        diagnostic,
+    );
+}
+
+fn executeMigration(
+    allocator: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    result: *Result,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    options: Options,
+    workspace_path: []const u8,
+    owners: Owners,
+    trees: *const discovery.Trees,
+    snapshot: *const legacy.Inventory,
+    source: ?usize,
+    diagnostic: *host.catalog.Diagnostic,
+) !void {
     var associations = try host.workspace.resolve(scratch, io, environment, workspace_path);
     defer associations.deinit();
     var initial = try currentContext(
@@ -784,12 +854,12 @@ fn run(
         .environment = environment,
         .options = options,
         .owners = owners,
-        .trees = &trees,
-        .snapshot = &snapshot,
+        .trees = trees,
+        .snapshot = snapshot,
         .associations = &associations,
         .initial = if (initial) |value| value.value else null,
         .source = source,
-        .digest = try fingerprint(allocator, &snapshot, owners, framing),
+        .digest = try fingerprint(allocator, snapshot, owners, framing),
         .diagnostic = diagnostic,
     };
     try migration.describe();
@@ -874,6 +944,7 @@ const Migration = struct {
             self.snapshot,
             self.owners,
             &source_diagnostic,
+            self.diagnostic,
         ) catch |err| {
             try self.result.putDiscoveryFailure(source_diagnostic);
             return err;
@@ -881,7 +952,14 @@ const Migration = struct {
     }
 
     fn checkOwners(self: Migration) !void {
-        try checkOwnerInputs(self.allocator, self.scratch, self.io, self.environment, self.owners);
+        try checkOwnerInputs(
+            self.allocator,
+            self.scratch,
+            self.io,
+            self.environment,
+            self.owners,
+            self.diagnostic,
+        );
     }
 
     fn apply(self: Migration) !void {
@@ -972,6 +1050,7 @@ const Migration = struct {
             self.options.context.catalog_root,
             selected,
             self.result,
+            self.diagnostic,
         );
         self.result.value = saved;
         var published = selected;
@@ -982,14 +1061,46 @@ const Migration = struct {
     }
 
     fn retireCopy(self: Migration, selected: host.ContextValue, guard: *const pending.Guard) !bool {
-        return pending.retireMigrationCopy(
+        return pending.retireMigrationCopyObserved(
             self.scratch,
             self.io,
             self.associations,
             self.options.context.catalog_root,
             selected,
             guard,
+            self.diagnostic,
         );
+    }
+
+    fn openArchiveScratch(
+        self: Migration,
+        selected: host.ContextValue,
+        guard: *const pending.Guard,
+    ) ![]const u8 {
+        const path = try std.fs.path.join(
+            self.allocator,
+            &.{ selected.store_root, "legacy-archive", self.digest },
+        );
+        const archive_scratch = try pending.archiveScratchObserved(
+            self.scratch,
+            self.io,
+            self.associations,
+            self.options.context.catalog_root,
+            selected,
+            guard,
+            self.diagnostic,
+        );
+        defer archive_scratch.deinit(self.io);
+        try legacy.archiveObserved(
+            self.scratch,
+            self.io,
+            self.snapshot,
+            path,
+            archive_scratch,
+            selected.store_root,
+            self.diagnostic,
+        );
+        return path;
     }
 
     fn archive(
@@ -1003,42 +1114,33 @@ const Migration = struct {
         else
             null;
         const copy_owned = if (!registered) true else if (source_sha256) |digest|
-            try pending.migrationCopyMatches(
+            try pending.migrationCopyMatchesObserved(
                 self.scratch,
                 self.io,
                 self.associations,
                 self.options.context.catalog_root,
                 selected,
                 digest,
+                self.diagnostic,
             )
         else
             false;
         try self.requireCoverage(selected, copy_owned, true);
         var copy_scratch: ?@import("host_migration_copy.zig").Scratch = null;
         defer if (copy_scratch) |scratch| scratch.deinit(self.io);
-        if (copy_owned and source_sha256 != null) copy_scratch = try pending.migrationScratch(
-            self.scratch,
-            self.io,
-            self.associations,
-            self.options.context.catalog_root,
-            selected,
-            guard,
-            source_sha256.?,
-        );
-        const path = try std.fs.path.join(
-            self.allocator,
-            &.{ selected.store_root, "legacy-archive", self.digest },
-        );
-        const archive_scratch = try pending.archiveScratch(
-            self.scratch,
-            self.io,
-            self.associations,
-            self.options.context.catalog_root,
-            selected,
-            guard,
-        );
-        defer archive_scratch.deinit(self.io);
-        try legacy.archive(self.scratch, self.io, self.snapshot, path, archive_scratch);
+        if (copy_owned and source_sha256 != null) {
+            copy_scratch = try pending.migrationScratchObserved(
+                self.scratch,
+                self.io,
+                self.associations,
+                self.options.context.catalog_root,
+                selected,
+                guard,
+                source_sha256.?,
+                self.diagnostic,
+            );
+        }
+        const path = try self.openArchiveScratch(selected, guard);
         if (copy_scratch) |scratch| {
             try copyMissing(
                 self.scratch,
@@ -1049,11 +1151,20 @@ const Migration = struct {
                 path,
                 selected.store_root,
                 scratch,
+                self.diagnostic,
             );
         }
         try self.result.put("storage_mutated", true);
         for (self.owners.entries) |*owner| {
-            try healthy(self.scratch, self.io, self.environment, owner, selected, true);
+            try healthy(
+                self.scratch,
+                self.io,
+                self.environment,
+                owner,
+                selected,
+                true,
+                self.diagnostic,
+            );
         }
         try self.requireCoverage(selected, false, false);
         return path;
@@ -1133,7 +1244,15 @@ const Migration = struct {
             );
             if (!equalField(receipt, "definition_path", owner.descriptor.definition)) continue;
             if (supplied != null) return error.DuplicateOwnerImportReceipt;
-            try validateImportReceipt(self.scratch, self.io, receipt, owner, selected, sources);
+            try validateImportReceipt(
+                self.scratch,
+                self.io,
+                receipt,
+                owner,
+                selected,
+                sources,
+                self.diagnostic,
+            );
             supplied = receipt;
             consumed[index] = true;
         }
@@ -1142,7 +1261,15 @@ const Migration = struct {
 
     fn finish(self: Migration, selected: host.ContextValue, lock: *const host.catalog.Lock) !void {
         for (self.owners.entries) |*owner| {
-            try healthy(self.scratch, self.io, self.environment, owner, selected, false);
+            try healthy(
+                self.scratch,
+                self.io,
+                self.environment,
+                owner,
+                selected,
+                false,
+                self.diagnostic,
+            );
         }
         try self.requireCoverage(selected, false, false);
         const result = self.result;
@@ -1156,6 +1283,7 @@ const Migration = struct {
                 self.io,
                 self.owners.slots,
                 selected.store_root,
+                self.diagnostic,
             ),
         );
         try result.put(
@@ -1167,7 +1295,12 @@ const Migration = struct {
         _ = result.value.object.swapRemove("selected_source");
         var saved = try jsonValue(self.allocator, result.value);
         _ = saved.object.swapRemove("context");
-        const root = try host.catalog.openDirectory(self.io, selected.store_root, false);
+        const root = try host.catalog.openDirectoryObserved(
+            self.io,
+            selected.store_root,
+            false,
+            self.diagnostic,
+        );
         defer root.close(self.io);
         try host.catalog.writeJson(
             self.scratch,
@@ -1186,6 +1319,7 @@ const Migration = struct {
             self.options.context.catalog_root,
             selected,
             self.result,
+            self.diagnostic,
         );
         var published = selected;
         published.cataloged = true;
@@ -1200,9 +1334,17 @@ fn healthy(
     owner: *const Owner,
     selected: host.ContextValue,
     repair: bool,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !void {
     for (0..2) |attempt| {
-        var health = try inspectOwner(allocator, io, owner, selected.store_root, selected.store_id);
+        var health = try inspectOwner(
+            allocator,
+            io,
+            owner,
+            selected.store_root,
+            selected.store_id,
+            diagnostic,
+        );
         defer health.deinit(allocator);
         if (health.pending_transactions != 0 or health.preparation_pending or
             health.storage_mutated)
@@ -1215,7 +1357,7 @@ fn healthy(
         }
         const failure = health.slots[0].error_code orelse return error.UnknownBindingFailure;
         const operation = try migration_history.maintenanceName(failure);
-        try repairBinding(allocator, io, environment, owner, selected, operation);
+        try repairBinding(allocator, io, environment, owner, selected, operation, diagnostic);
     }
     unreachable;
 }
@@ -1227,42 +1369,43 @@ fn repairBinding(
     owner: *const Owner,
     selected: host.ContextValue,
     operation: []const u8,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !void {
     const event_path = try std.fs.path.join(
         allocator,
         &.{ selected.store_root, ".ledger", owner.descriptor.slots[0] },
     );
     defer allocator.free(event_path);
-    const before = try digestPath(allocator, io, event_path);
+    const before = try digestPathObserved(allocator, io, event_path, diagnostic);
     defer allocator.free(before);
     var input_scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
-    var plan = try cli.loadDefinitionWithCache(
+    var plan = cli.loadDefinitionWithCache(
         &input_scope,
         allocator,
         environment,
         owner.descriptor.definition,
         .{ .kind = .transact, .name = operation, .admission = .archived },
         false,
-    );
+    ) catch |err| return host.catalog.failPath(diagnostic, owner.descriptor.definition, err);
     defer plan.deinit(allocator);
     try migration_history.checkMaintenanceOperation(&plan, owner.history(), operation);
-    const control = try storage_root.checkedRoot(
+    const control = storage_root.checkedRoot(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
-    );
+    ) catch |err| return host.catalog.failPath(diagnostic, selected.store_root, err);
     defer control.close(io);
     try transactMaintenance(allocator, io, &plan, control, operation);
-    const after = try digestPath(allocator, io, event_path);
+    const after = try digestPathObserved(allocator, io, event_path, diagnostic);
     defer allocator.free(after);
     if (!std.mem.eql(u8, before, after)) return error.BindingMaintenanceChangedEvents;
-    const current = try storage_root.checkedRoot(
+    const current = storage_root.checkedRoot(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
-    );
+    ) catch |err| return host.catalog.failPath(diagnostic, selected.store_root, err);
     defer current.close(io);
     if (!try @import("durable_store").sameDirectoryObject(io, control, current)) {
         return error.StorageRootChanged;
@@ -1308,16 +1451,21 @@ fn targetEntry(
     io: std.Io,
     root: []const u8,
     slot: []const u8,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !?legacy.Entry {
     const path = try std.fs.path.join(allocator, &.{ root, ".ledger", slot });
     defer allocator.free(path);
-    try host.catalog.noSymlinks(io, path);
-    const dir = host.catalog.openDirectory(
+    try host.catalog.noSymlinksObserved(io, path, diagnostic);
+    const dir = host.catalog.openDirectoryObserved(
         io,
         std.fs.path.dirname(path).?,
         false,
+        diagnostic,
     ) catch |err| switch (err) {
-        error.FileNotFound => return null,
+        error.FileNotFound => {
+            host.catalog.clearDiagnostic(diagnostic);
+            return null;
+        },
         else => return err,
     };
     defer dir.close(io);
@@ -1328,7 +1476,7 @@ fn targetEntry(
         2 * 1024 * 1024 * 1024,
     ) catch |err| switch (err) {
         error.FileNotFound => return null,
-        else => return err,
+        else => return host.catalog.failPath(diagnostic, path, err),
     };
     return .{
         .kind = "file",
@@ -1346,6 +1494,7 @@ fn copyMissing(
     archive: []const u8,
     root: []const u8,
     scratch: @import("host_migration_copy.zig").Scratch,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !void {
     var missing: legacy.Inventory = .{
         .arena = std.heap.ArenaAllocator.init(allocator),
@@ -1360,9 +1509,18 @@ fn copyMissing(
     for (selected.entries.map.keys(), selected.entries.map.values()) |name, entry| {
         const selected_slot = (try selectedCopyEntry(name, entry, slots)) orelse continue;
         const path = try std.fs.path.join(owned, &.{ root, name });
-        try host.catalog.noSymlinks(io, path);
-        if (try host.catalog.exists(io, path)) {
-            try verifyExistingCopy(owned, io, selected.workspace, root, name, entry, selected_slot);
+        try host.catalog.noSymlinksObserved(io, path, diagnostic);
+        if (try host.catalog.existsObserved(io, path, diagnostic)) {
+            try verifyExistingCopy(
+                owned,
+                io,
+                selected.workspace,
+                root,
+                name,
+                entry,
+                selected_slot,
+                diagnostic,
+            );
             continue;
         }
         try source.entries.map.put(owned, name, entry);
@@ -1416,22 +1574,35 @@ fn verifyExistingCopy(
     name: []const u8,
     entry: legacy.Entry,
     selected_slot: bool,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !void {
     const path = try std.fs.path.join(allocator, &.{ root, name });
     defer allocator.free(path);
-    if ((try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })).kind != .file) {
-        return error.UnsupportedSelectedSlot;
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err|
+        return host.catalog.failPath(diagnostic, path, err);
+    if (stat.kind != .file) {
+        return host.catalog.failPath(diagnostic, path, error.UnsupportedSelectedSlot);
     }
-    const parent = try host.catalog.openDirectory(io, std.fs.path.dirname(path).?, false);
+    const parent = try host.catalog.openDirectoryObserved(
+        io,
+        std.fs.path.dirname(path).?,
+        false,
+        diagnostic,
+    );
     defer parent.close(io);
     if (selected_slot) {
-        const active = (try targetEntry(allocator, io, root, name[8..])).?;
+        const active = (try targetEntry(allocator, io, root, name[8..], diagnostic)).?;
         defer allocator.free(active.sha256.?);
         if (!try legacy.completePrefix(allocator, io, source, root, name, entry, active)) {
             return error.AdditionalOrDivergentHistory;
         }
     } else if (!std.mem.startsWith(u8, name, ".ledger/.bindings/")) {
-        const active = try legacy.hashFile(io, parent, std.fs.path.basename(path), entry.size.?);
+        const active = legacy.hashFile(
+            io,
+            parent,
+            std.fs.path.basename(path),
+            entry.size.?,
+        ) catch |err| return host.catalog.failPath(diagnostic, path, err);
         if (active.bytes != entry.size.? or !std.mem.eql(u8, &active.sha256, entry.sha256.?)) {
             return error.AdditionalOrDivergentHistory;
         }
@@ -1472,6 +1643,7 @@ fn validateImportReceipt(
     owner: *const Owner,
     selected: host.ContextValue,
     expected_sources: []const ImportSource,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !void {
     if (!equalField(receipt, "status", "verified") or (try string(receipt, "schema")).len == 0 or
         !equalField(
@@ -1498,22 +1670,15 @@ fn validateImportReceipt(
             "digest",
             &owner.plan.definition_plan.closure_digest,
         )) return error.OwnerImportReceiptScopeMismatch;
-    const sources = receipt.object.get("sources") orelse return error.OwnerImportSourcesMismatch;
-    if (sources != .array or sources.array.items.len != expected_sources.len) {
-        return error.OwnerImportSourcesMismatch;
-    }
-    for (expected_sources) |expected| {
-        var matches: usize = 0;
-        for (sources.array.items) |actual| {
-            if (equalField(
-                actual,
-                "source",
-                expected.source,
-            ) and equalField(actual, "source_sha256", expected.source_sha256)) matches += 1;
-        }
-        if (matches != 1) return error.OwnerImportSourcesMismatch;
-    }
-    var health = try inspectOwner(allocator, io, owner, selected.store_root, selected.store_id);
+    try validateImportSources(receipt, expected_sources);
+    var health = try inspectOwner(
+        allocator,
+        io,
+        owner,
+        selected.store_root,
+        selected.store_id,
+        diagnostic,
+    );
     defer health.deinit(allocator);
     if (!health.healthy or health.pending_transactions != 0 or health.preparation_pending or
         health.slots.len != owner.plan.storage_plan.?.slots.len)
@@ -1536,6 +1701,27 @@ fn validateImportReceipt(
     );
 }
 
+fn validateImportSources(
+    receipt: std.json.Value,
+    expected_sources: []const ImportSource,
+) !void {
+    const sources = receipt.object.get("sources") orelse return error.OwnerImportSourcesMismatch;
+    if (sources != .array or sources.array.items.len != expected_sources.len) {
+        return error.OwnerImportSourcesMismatch;
+    }
+    for (expected_sources) |expected| {
+        var matches: usize = 0;
+        for (sources.array.items) |actual| {
+            if (equalField(
+                actual,
+                "source",
+                expected.source,
+            ) and equalField(actual, "source_sha256", expected.source_sha256)) matches += 1;
+        }
+        if (matches != 1) return error.OwnerImportSourcesMismatch;
+    }
+}
+
 fn validateImportRevision(current_revision: ?[]const u8, revision: std.json.Value) !void {
     if (current_revision) |current| {
         if (revision != .string or !std.mem.eql(
@@ -1551,10 +1737,11 @@ fn destinationPrefixes(
     io: std.Io,
     slots: []const []const u8,
     root: []const u8,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !std.json.Value {
     var prefixes: std.json.ObjectMap = .{};
     for (slots) |slot| {
-        const entry = try targetEntry(allocator, io, root, slot);
+        const entry = try targetEntry(allocator, io, root, slot, diagnostic);
         try prefixes.put(
             allocator,
             slot,
@@ -1567,8 +1754,19 @@ fn destinationPrefixes(
     return .{ .object = prefixes };
 }
 
-fn prefixDigest(allocator: std.mem.Allocator, io: std.Io, path: []const u8, bytes: u64) ![64]u8 {
-    const parent = try host.catalog.openDirectory(io, std.fs.path.dirname(path).?, false);
+fn prefixDigest(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    bytes: u64,
+    diagnostic: ?*host.catalog.Diagnostic,
+) ![64]u8 {
+    const parent = try host.catalog.openDirectoryObserved(
+        io,
+        std.fs.path.dirname(path).?,
+        false,
+        diagnostic,
+    );
     defer parent.close(io);
     const fd = std.posix.openat(
         parent.handle,
@@ -1576,8 +1774,8 @@ fn prefixDigest(allocator: std.mem.Allocator, io: std.Io, path: []const u8, byte
         .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true },
         0,
     ) catch |err| switch (err) {
-        error.SymLinkLoop => return error.SymlinkComponent,
-        else => return err,
+        error.SymLinkLoop => return host.catalog.failPath(diagnostic, path, error.SymlinkComponent),
+        else => return host.catalog.failPath(diagnostic, path, err),
     };
     const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     defer file.close(io);
@@ -1606,6 +1804,7 @@ fn preservedPrefixes(
     selected: host.ContextValue,
     slots: []const []const u8,
     witnesses: std.json.Value,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !bool {
     if (witnesses != .object or witnesses.object.count() != slots.len) return false;
     for (slots) |slot| {
@@ -1622,8 +1821,12 @@ fn preservedPrefixes(
             io,
             path,
             @intCast(bytes.integer),
+            diagnostic,
         ) catch |err| switch (err) {
-            error.FileNotFound, error.DestinationPrefixChanged => return false,
+            error.FileNotFound, error.DestinationPrefixChanged => {
+                host.catalog.clearDiagnostic(diagnostic);
+                return false;
+            },
             else => return err,
         };
         if (!std.mem.eql(u8, &current, digest.string)) return false;
@@ -1656,9 +1859,18 @@ fn reusableReceipt(
             selected.store_id,
         ) or !equalField(saved, "fingerprint", digest)) return null;
     const prefixes = saved.object.get("destination_prefixes") orelse return null;
-    if (!try preservedPrefixes(scratch, io, selected, owners.slots, prefixes)) return null;
+    if (!try preservedPrefixes(scratch, io, selected, owners.slots, prefixes, diagnostic)) {
+        return null;
+    }
     for (owners.entries) |*owner| {
-        var health = try inspectOwner(scratch, io, owner, selected.store_root, selected.store_id);
+        var health = try inspectOwner(
+            scratch,
+            io,
+            owner,
+            selected.store_root,
+            selected.store_id,
+            diagnostic,
+        );
         defer health.deinit(scratch);
         if (!health.healthy or health.pending_transactions != 0 or
             health.preparation_pending or health.storage_mutated)
@@ -1683,7 +1895,7 @@ fn reusableReceipt(
         &.{ selected.store_root, "legacy-archive", digest },
     );
     defer scratch.free(archive);
-    try legacy.verifyArchive(scratch, io, snapshot, archive);
+    try legacy.verifyArchiveObserved(scratch, io, snapshot, archive, diagnostic);
     return saved;
 }
 
@@ -1693,32 +1905,34 @@ fn checkOwnerInputs(
     io: std.Io,
     environment: *const std.process.Environ.Map,
     owners: Owners,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !void {
     for (owners.entries) |owner| {
         if (!std.mem.eql(
             u8,
-            try digestPath(allocator, io, owner.manifest),
+            try digestPathObserved(allocator, io, owner.manifest, diagnostic),
             owner.descriptor.manifest_sha256,
         ) or
             !std.mem.eql(
                 u8,
-                try digestPath(allocator, io, owner.descriptor.definition),
+                try digestPathObserved(allocator, io, owner.descriptor.definition, diagnostic),
                 owner.definition_sha256,
             )) return error.OwnerDefinitionChanged;
         if (owner.descriptor.importer) |path| if (!std.mem.eql(
             u8,
-            try digestPath(allocator, io, path),
+            try digestPathObserved(allocator, io, path, diagnostic),
             owner.importer_sha256.?,
         )) return error.OwnerImporterChanged;
+        try host.catalog.noSymlinksObserved(io, owner.descriptor.definition, diagnostic);
         var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
-        var current = try cli.loadDefinitionWithCache(
+        var current = cli.loadDefinitionWithCache(
             &scope,
             scratch,
             environment,
             owner.descriptor.definition,
             .{ .kind = .doctor },
             false,
-        );
+        ) catch |err| return host.catalog.failPath(diagnostic, owner.descriptor.definition, err);
         defer current.deinit(scratch);
         if (!std.mem.eql(
             u8,
@@ -1736,20 +1950,21 @@ fn publish(
     home: []const u8,
     selected: host.ContextValue,
     result: *Result,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !bool {
     var cataloged = selected.cataloged;
     defer {
         const retained_context = result.value.object.getPtr("context").?;
         retained_context.object.getPtr("cataloged").?.* = .{ .bool = cataloged };
     }
-    const control = try host.catalog.checkedRoot(
+    const control = host.catalog.checkedRoot(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
-    );
+    ) catch |err| return host.catalog.failPath(diagnostic, selected.store_root, err);
     defer control.close(io);
-    return host.associateRootLocked(
+    return host.associateRootLockedObserved(
         allocator,
         io,
         lock,
@@ -1759,6 +1974,7 @@ fn publish(
         selected.store_id,
         control,
         &cataloged,
+        diagnostic,
     );
 }
 
@@ -2347,6 +2563,15 @@ test "host migration rejects retired-source symlinks before destination effects"
     var result = try execute(allocator, io, &fixture.environment, fixture.options(true));
     defer result.deinit();
     try expectStatus(result, "blocked");
+    try std.testing.expectEqualStrings("SymlinkComponent", try string(result.value, "error_code"));
+    const bad_retired = try std.fs.path.join(
+        fixture.arena.allocator(),
+        &.{ fixture.source, ".retired.jsonl" },
+    );
+    try std.testing.expectEqualStrings(
+        bad_retired,
+        try string(result.value.object.get("diagnostic").?, "path"),
+    );
     try std.testing.expect(!try host.catalog.exists(io, fixture.home));
 }
 
@@ -3201,5 +3426,75 @@ test "host migration reports diagnostic path for symlinked migration receipt" {
     try std.testing.expectEqualStrings(
         receipt_path,
         try string(blocked.value.object.get("diagnostic").?, "path"),
+    );
+}
+
+test "host migration reports diagnostic path for symlinked receipt slot and copy scratch" {
+    var fixture = try Fixture.init(false);
+    defer fixture.deinit();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const owned = fixture.arena.allocator();
+    var applied = try execute(allocator, io, &fixture.environment, fixture.options(true));
+    defer applied.deinit();
+    try expectStatus(applied, "verified");
+    const store_root = try string(applied.value.object.get("context").?, "store_root");
+    const store_id = try string(applied.value.object.get("context").?, "store_id");
+    const store_dir = try host.catalog.openDirectory(io, store_root, false);
+    defer store_dir.close(io);
+    const slot_dir = try host.catalog.openDirectory(
+        io,
+        try std.fs.path.join(owned, &.{ store_root, ".ledger", "example" }),
+        false,
+    );
+    defer slot_dir.close(io);
+    const saved_slot = try host.catalog.readBytes(owned, io, slot_dir, "plain.jsonl", 65536);
+    try slot_dir.deleteFile(io, "plain.jsonl");
+    try slot_dir.symLink(io, fixture.manifest, "plain.jsonl", .{});
+    const bad_slot = try std.fs.path.join(
+        owned,
+        &.{ store_root, ".ledger", "example", "plain.jsonl" },
+    );
+    var blocked_slot = try execute(allocator, io, &fixture.environment, fixture.options(false));
+    defer blocked_slot.deinit();
+    try expectStatus(blocked_slot, "blocked");
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        try string(blocked_slot.value, "error_code"),
+    );
+    try std.testing.expectEqualStrings(
+        bad_slot,
+        try string(blocked_slot.value.object.get("diagnostic").?, "path"),
+    );
+    try slot_dir.deleteFile(io, "plain.jsonl");
+    try slot_dir.writeFile(io, .{ .sub_path = "plain.jsonl", .data = saved_slot });
+    var associations = try host.workspace.resolve(owned, io, &fixture.environment, fixture.source);
+    defer associations.deinit();
+    const controls = try pending.controlsPath(
+        owned,
+        associations.workspace_root.?,
+        associations.git_common_dir,
+        fixture.home,
+    );
+    const controls_dir = try host.catalog.openDirectory(io, controls, true);
+    defer controls_dir.close(io);
+    try host.catalog.writeJson(owned, io, controls_dir, "migration-copy.json", .{
+        .schema = "ledger-migration-copy/v1",
+        .store_id = store_id,
+        .store_root = store_root,
+        .source_sha256 = null,
+    }, 4096);
+    try store_dir.symLink(io, fixture.source, ".migration-copy", .{ .is_directory = true });
+    const bad_scratch = try std.fs.path.join(owned, &.{ store_root, ".migration-copy" });
+    var blocked_scratch = try execute(allocator, io, &fixture.environment, fixture.options(true));
+    defer blocked_scratch.deinit();
+    try expectStatus(blocked_scratch, "blocked");
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        try string(blocked_scratch.value, "error_code"),
+    );
+    try std.testing.expectEqualStrings(
+        bad_scratch,
+        try string(blocked_scratch.value.object.get("diagnostic").?, "path"),
     );
 }

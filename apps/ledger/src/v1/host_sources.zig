@@ -558,7 +558,11 @@ fn noSymlinks(io: std.Io, path: []const u8) !bool {
         };
         if (info.kind == .sym_link) return error.SymlinkInSourcePath;
         if (parts.peekNext() == null) return true;
-        const next = try dir.openDir(io, component.name, .{ .follow_symlinks = false });
+        const next = catalog.openChildDirectory(io, dir, component.name, false) catch |err|
+            switch (err) {
+                error.SymlinkComponent => return error.SymlinkInSourcePath,
+                else => return err,
+            };
         dir.close(io);
         dir = next;
     }
@@ -1198,7 +1202,7 @@ fn archiveGenerations(
             if (flatArchiveMember(inventory, entry.name)) continue;
         }
         if (generations.items.len == archive_sources_max) return error.ArchiveManifestBoundExceeded;
-        const generation = try archive_dir.openDir(io, entry.name, .{ .follow_symlinks = false });
+        const generation = try catalog.openChildDirectory(io, archive_dir, entry.name, false);
         generation.close(io);
         try generations.append(allocator, try allocator.dupe(u8, entry.name));
     }
@@ -1458,4 +1462,25 @@ test "host archive discovery rejects unlisted and malformed flat inventory" {
     try archive.tmp.dir.deleteFile(io, TestArchive.manifest_path);
     try archive.tmp.dir.symLink(io, "a/manifest.json", TestArchive.manifest_path, .{});
     try std.testing.expectError(error.SymlinkComponent, archive.discover(true));
+}
+
+test "archive discovery classifies symlinked generation directories as SymlinkComponent" {
+    const io = std.testing.io;
+    var archive: TestArchive = undefined;
+    try archive.init();
+    defer archive.deinit();
+    try archive.tmp.dir.createDirPath(io, "outside");
+    try archive.tmp.dir.symLink(
+        io,
+        "../outside",
+        "legacy-archive/linked-gen",
+        .{ .is_directory = true },
+    );
+    try std.testing.expectError(error.SymlinkComponent, archive.discover(true));
+    try archive.tmp.dir.deleteFile(io, "legacy-archive/linked-gen");
+    try archive.tmp.dir.writeFile(
+        io,
+        .{ .sub_path = "legacy-archive/stray-file", .data = "x" },
+    );
+    try std.testing.expectError(error.NotDir, archive.discover(true));
 }
