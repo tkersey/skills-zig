@@ -748,6 +748,7 @@ pub const SummaryPayload = struct {
 pub const SummaryLine = struct {
     root_type: ?[]const u8 = null,
     timestamp: ?[]const u8 = null,
+    ordinal: ?u64 = null,
     payload: SummaryPayload = .{},
 };
 
@@ -858,6 +859,8 @@ fn scanSummaryObjectInternal(
                 if (!isSkippableRootType(out.root_type, filter)) return null;
             } else if (std.mem.eql(u8, key, "timestamp")) {
                 out.timestamp = try scanOptionalString(&cursor, allocator);
+            } else if (std.mem.eql(u8, key, "ordinal")) {
+                out.ordinal = try scanOptionalOrdinal(&cursor, allocator);
             } else if (std.mem.eql(u8, key, "payload")) {
                 out.payload = (try scanSummaryPayload(
                     &cursor,
@@ -1260,6 +1263,22 @@ fn advanceStringifyStack(
     return null;
 }
 
+fn scanOptionalOrdinal(
+    cursor: *Cursor,
+    allocator: std.mem.Allocator,
+) ParseErrorInternal!?u64 {
+    cursor.skipWs();
+    const start = cursor.pos;
+    const ch = cursor.peek() orelse return error.UnexpectedEndOfInput;
+    if (ch < '0' or ch > '9') {
+        try skipValueStrict(cursor, allocator);
+        return null;
+    }
+    try skipNumberStrict(cursor);
+    const parsed = std.fmt.parseInt(i64, cursor.input[start..cursor.pos], 10) catch return null;
+    return if (parsed >= 0) @intCast(parsed) else null;
+}
+
 fn scanOptionalString(
     cursor: *Cursor,
     allocator: std.mem.Allocator,
@@ -1484,6 +1503,34 @@ test "fast_json scanSummaryObjectLeaky enforces filters and strict nested checks
     try deep_buf.appendSlice(a, "}}");
     try std.testing.expect(
         (try scanSummaryObjectLeaky(a, deep_buf.items, .codex_summary)) == null,
+    );
+}
+
+test "fast_json scanSummaryObjectLeaky parses non-negative i64 ordinals strictly" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tail = ",\"type\":\"response_item\",\"payload\":{\"type\":\"reasoning\"}}";
+    const ok_zero = try scanSummaryObjectLeaky(a, "{\"ordinal\":0" ++ tail, .codex_summary);
+    try std.testing.expectEqual(@as(?u64, 0), ok_zero.?.ordinal);
+    const ok_pos = try scanSummaryObjectLeaky(a, "{\"ordinal\":15943" ++ tail, .codex_summary);
+    try std.testing.expectEqual(@as(?u64, 15943), ok_pos.?.ordinal);
+    const absent = try scanSummaryObjectLeaky(a, "{" ++ tail[1..], .codex_summary);
+    try std.testing.expectEqual(@as(?u64, null), absent.?.ordinal);
+    for ([_][]const u8{
+        "{\"ordinal\":-1" ++ tail,
+        "{\"ordinal\":1.5" ++ tail,
+        "{\"ordinal\":\"15\"" ++ tail,
+        "{\"ordinal\":null" ++ tail,
+        "{\"ordinal\":9223372036854775808" ++ tail,
+    }) |raw| {
+        const scanned = try scanSummaryObjectLeaky(a, raw, .codex_summary);
+        try std.testing.expectEqual(@as(?u64, null), scanned.?.ordinal);
+    }
+    try std.testing.expectError(
+        error.SyntaxError,
+        scanSummaryObjectLeaky(a, "{\"ordinal\":01" ++ tail, .codex_summary),
     );
 }
 

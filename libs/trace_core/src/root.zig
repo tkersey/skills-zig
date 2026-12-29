@@ -1666,7 +1666,7 @@ fn parseSessionLines(
         const line = std.mem.trim(u8, record.bytes, " \t\r\n");
         if (line.len == 0) continue;
         if (state.decided == .codex and state.codex_vote and
-            try parser.skipsLine(scratch.arena.allocator(), line, &facts.workers)) continue;
+            try parser.skipsLine(scratch.arena.allocator(), line, &facts)) continue;
         state.saw_line = true;
         const root = try sinks.parseRecord(&scratch, &state, line, record.number) orelse continue;
         state.saw_record = true;
@@ -1762,7 +1762,20 @@ const SessionFacts = struct {
         if (turnContextObject(record)) |ctx| {
             try applySessionContextFields(allocator, &trace.session, ctx);
         }
-        try self.workers.apply(allocator, trace, record, turn_index);
+        const ordinal_valid = try validatePaginatedRecordOrdinal(
+            allocator,
+            trace,
+            self.metadata.boundary,
+            record,
+        );
+        try self.workers.apply(
+            allocator,
+            trace,
+            record,
+            turn_index,
+            self.metadata.boundary,
+            ordinal_valid,
+        );
     }
 };
 
@@ -2674,9 +2687,10 @@ const TraceParser = struct {
         self: *TraceParser,
         scratch: std.mem.Allocator,
         line: []const u8,
-        workers: *const WorkerGraphParser,
+        facts: *const SessionFacts,
     ) !bool {
         if (self.options.include_occurrences and !self.options.sparse_occurrences) return false;
+        const workers = &facts.workers;
         const filter: fast_json.SummaryScanFilter = if (self.options.prefixFull(self.trace))
             .codex_trace_tool_prefix
         else if (workers.pending.count() > 0)
@@ -2693,6 +2707,9 @@ const TraceParser = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return false,
         } orelse return false;
+        if (facts.metadata.boundary.paginatedMinOrdinal()) |min| {
+            if ((scanned.ordinal orelse return false) < min) return false;
+        }
         const entry_type = scanned.root_type orelse return false;
         const kind = scanned.payload.kind orelse return false;
         const is_item_done = std.mem.eql(u8, entry_type, "event_msg") and
@@ -2885,22 +2902,25 @@ const TraceParser = struct {
         event_type: []const u8,
     ) !void {
         const is_error = std.mem.eql(u8, event_type, "error");
+        const is_task_error = std.mem.eql(u8, event_type, "task_complete") and
+            taskCompleteHasError(payload);
         const idx = if (is_error)
             try self.ensure(record, stringField(payload, "turn_id"))
         else
             self.current_turn_index orelse return;
         const turn = &self.trace.turns.items[idx];
-        const status: TurnStatus = if (is_error) .@"error" else status: {
+        const status: TurnStatus = if (is_error or is_task_error) .@"error" else status: {
             break :status if (std.mem.eql(u8, event_type, "turn_aborted")) .aborted else .complete;
         };
-        try completeTurn(self.allocator, turn, status, event_type, record.timestamp, payload);
+        const reason = if (is_task_error) "task_complete_error" else event_type;
+        try completeTurn(self.allocator, turn, status, reason, record.timestamp, payload);
         if (status == .aborted) {
-            const reason = stringField(payload, "reason") orelse "turn_aborted";
-            try replaceOpt(self.allocator, &turn.aborted_reason, reason);
-        } else if (is_error) {
-            const message = stringField(payload, "message") orelse
-                stringField(payload, "error") orelse "error";
-            try replaceOpt(self.allocator, &turn.@"error", message);
+            const abort_reason = stringField(payload, "reason") orelse "turn_aborted";
+            try replaceOpt(self.allocator, &turn.aborted_reason, abort_reason);
+        } else if (is_error or is_task_error) {
+            const message = try codexErrorTextAlloc(self.allocator, payload);
+            freeOpt(self.allocator, turn.@"error");
+            turn.@"error" = message;
         }
     }
 
@@ -3222,7 +3242,13 @@ const CodexEvent = enum {
 };
 
 const SummaryParser = struct {
-    const Completion = enum { task_complete, turn_aborted, @"error", synthetic_message_boundary };
+    const Completion = enum {
+        task_complete,
+        task_complete_error,
+        turn_aborted,
+        @"error",
+        synthetic_message_boundary,
+    };
 
     allocator: std.mem.Allocator,
     trace: *CanonicalSessionTrace,
@@ -3274,10 +3300,16 @@ const SummaryParser = struct {
         self: *SummaryParser,
         scratch: std.mem.Allocator,
         line: []const u8,
-        workers: *const WorkerGraphParser,
+        facts: *const SessionFacts,
     ) !bool {
-        const need_item = workers.pending.count() > 0;
-        const decision = scanSummaryLine(scratch, line, need_item) catch |err| switch (err) {
+        const need_item = facts.workers.pending.count() > 0;
+        const min_ordinal = facts.metadata.boundary.paginatedMinOrdinal();
+        const decision = scanSummaryLine(
+            scratch,
+            line,
+            need_item,
+            min_ordinal,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return false,
         };
@@ -3347,7 +3379,9 @@ const SummaryParser = struct {
                 try self.ensure(id);
                 self.complete(.@"error");
             },
-            .task_complete => self.complete(.task_complete),
+            .task_complete => self.complete(
+                if (taskCompleteHasError(payload)) .task_complete_error else .task_complete,
+            ),
             .turn_aborted => self.complete(.turn_aborted),
             .token_count => {
                 try self.ensure(id);
@@ -3692,6 +3726,7 @@ fn scanSummaryLine(
     allocator: std.mem.Allocator,
     line: []const u8,
     need_item: bool,
+    min_ordinal: ?u64,
 ) !?SkippedLine {
     const filter: fast_json.SummaryScanFilter = if (need_item)
         .codex_summary_need_item
@@ -3699,6 +3734,9 @@ fn scanSummaryLine(
         .codex_summary;
     const scanned = try fast_json.scanSummaryObjectLeaky(allocator, line, filter) orelse
         return null;
+    if (min_ordinal) |min| {
+        if ((scanned.ordinal orelse return null) < min) return null;
+    }
     const entry_type = scanned.root_type orelse return null;
     const response = std.mem.eql(u8, entry_type, "response_item");
     if (!response and !std.mem.eql(u8, entry_type, "event_msg")) return null;
@@ -3816,7 +3854,8 @@ fn applySessionMeta(
     allocator: std.mem.Allocator,
     session: *SessionRecord,
     meta: std.json.ObjectMap,
-) !void {
+    record_ordinal: ?u64,
+) !HistoryBoundary {
     if (stringField(meta, "id")) |v| try replaceOpt(allocator, &session.session_id, v);
     if (stringField(meta, "session_id")) |v| try replaceOpt(allocator, &session.root_session_id, v);
     if (stringField(meta, "cwd")) |v| try replaceOpt(allocator, &session.cwd, v);
@@ -3847,7 +3886,8 @@ fn applySessionMeta(
     }
     session.control_parent_session_id = try dupOpt(allocator, parent_thread_id);
     session.forked_from_session_id = try dupOpt(allocator, forked_from_id);
-    session.subagent_history_start_ordinal = ordinalField(meta, "subagent_history_start_ordinal");
+    const boundary = resolveHistoryBoundary(meta, forked_from_id, record_ordinal);
+    session.subagent_history_start_ordinal = boundary.start_ordinal;
     if (forked_from_id orelse parent_thread_id) |v| {
         try replaceOpt(allocator, &session.parent_session_id, v);
         try replaceOpt(
@@ -3870,6 +3910,101 @@ fn applySessionMeta(
             try replaceOpt(allocator, &session.git_repository_url, v);
         }
     }
+    return boundary;
+}
+
+const HistoryBoundaryKind = enum {
+    none,
+    copied_prefix,
+    paginated_no_copy,
+};
+
+const HistoryBoundary = struct {
+    kind: HistoryBoundaryKind = .none,
+    start_ordinal: ?u64 = null,
+
+    fn paginatedMinOrdinal(self: HistoryBoundary) ?u64 {
+        return if (self.kind == .paginated_no_copy) self.start_ordinal else null;
+    }
+};
+
+const ExplicitHistoryStart = union(enum) {
+    absent,
+    valid: u64,
+    invalid,
+};
+
+fn explicitHistoryStart(meta: std.json.ObjectMap) ExplicitHistoryStart {
+    const raw = meta.get("subagent_history_start_ordinal") orelse return .absent;
+    if (raw == .null) return .absent;
+    return if (raw == .integer and raw.integer >= 0)
+        .{ .valid = @intCast(raw.integer) }
+    else
+        .invalid;
+}
+
+fn paginatedNoCopyBoundary(
+    meta: std.json.ObjectMap,
+    forked_from_id: ?[]const u8,
+    record_ordinal: ?u64,
+) HistoryBoundary {
+    const forked = forked_from_id orelse return .{};
+    if (forked.len == 0) return .{};
+    if (!std.mem.eql(u8, stringField(meta, "history_mode") orelse "", "paginated")) return .{};
+    const base = objectField(meta, "history_base") orelse return .{};
+    const base_thread = stringField(base, "thread_id") orelse return .{};
+    if (!std.mem.eql(u8, base_thread, forked)) return .{};
+    const base_end = ordinalField(base, "end_ordinal_exclusive") orelse return .{};
+    const forked_end = ordinalField(meta, "forked_from_ordinal_exclusive") orelse return .{};
+    if (base_end != forked_end) return .{};
+    if (base.get("end_byte_offset") != null and ordinalField(base, "end_byte_offset") == null) {
+        return .{};
+    }
+    const line_ordinal = record_ordinal orelse return .{};
+    if (line_ordinal < base_end) return .{};
+    return .{ .kind = .paginated_no_copy, .start_ordinal = base_end };
+}
+
+fn resolveHistoryBoundary(
+    meta: std.json.ObjectMap,
+    forked_from_id: ?[]const u8,
+    record_ordinal: ?u64,
+) HistoryBoundary {
+    return switch (explicitHistoryStart(meta)) {
+        .valid => |start| .{ .kind = .copied_prefix, .start_ordinal = start },
+        .invalid => .{},
+        .absent => paginatedNoCopyBoundary(meta, forked_from_id, record_ordinal),
+    };
+}
+
+fn validatePaginatedRecordOrdinal(
+    allocator: std.mem.Allocator,
+    trace: *CanonicalSessionTrace,
+    boundary: HistoryBoundary,
+    record: ParsedRecord,
+) !bool {
+    const min = boundary.paginatedMinOrdinal() orelse return true;
+    if (primaryLine(record.line_number)) return true;
+    const pos = record.ordinal() orelse {
+        const warning = try allocator.print(
+            "{s}:{d}: missing or invalid rollout ordinal; " ++
+                "paginated history boundary requires record ordinals",
+            .{ trace.session.path, record.line_number },
+        );
+        errdefer allocator.free(warning);
+        try trace.warnings.append(allocator, warning);
+        return false;
+    };
+    if (pos < min) {
+        const warning = try allocator.print(
+            "{s}:{d}: rollout ordinal {d} precedes paginated history boundary {d}",
+            .{ trace.session.path, record.line_number, pos, min },
+        );
+        errdefer allocator.free(warning);
+        try trace.warnings.append(allocator, warning);
+        return false;
+    }
+    return true;
 }
 
 fn primaryLine(line_number: usize) bool {
@@ -3878,6 +4013,7 @@ fn primaryLine(line_number: usize) bool {
 
 const PrimaryMetadata = struct {
     inherited_session_id: ?[]u8 = null,
+    boundary: HistoryBoundary = .{},
 
     fn deinit(self: *PrimaryMetadata, allocator: std.mem.Allocator) void {
         freeOpt(allocator, self.inherited_session_id);
@@ -3902,8 +4038,13 @@ fn applyPrimarySessionMeta(
     record: ParsedRecord,
 ) !void {
     if (primaryLine(record.line_number)) {
-        try applySessionMeta(allocator, &trace.session, meta);
-        state.inherited_session_id = try dupOpt(allocator, trace.session.forked_from_session_id);
+        state.boundary = try applySessionMeta(allocator, &trace.session, meta, record.ordinal());
+        if (state.boundary.kind != .paginated_no_copy) {
+            state.inherited_session_id = try dupOpt(
+                allocator,
+                trace.session.forked_from_session_id,
+            );
+        }
         try appendMetadataWorkerEdge(allocator, trace, meta);
         return;
     }
@@ -4074,6 +4215,49 @@ fn completeTurn(
 
 fn durationMilliseconds(seconds: i64) ?i64 {
     return std.math.mul(i64, seconds, 1000) catch null;
+}
+
+fn taskCompleteHasError(payload: std.json.ObjectMap) bool {
+    const value = payload.get("error") orelse return false;
+    return switch (value) {
+        .null => false,
+        .bool => |b| b,
+        .string => |s| s.len > 0,
+        else => true,
+    };
+}
+
+fn codexErrorInfoName(error_obj: std.json.ObjectMap) ?[]const u8 {
+    const info = error_obj.get("codex_error_info") orelse return null;
+    return switch (info) {
+        .string => |text| if (text.len > 0) text else null,
+        .object => |obj| if (obj.count() == 1 and obj.keys()[0].len > 0)
+            obj.keys()[0]
+        else
+            null,
+        else => null,
+    };
+}
+
+fn codexErrorTextAlloc(
+    allocator: std.mem.Allocator,
+    payload: std.json.ObjectMap,
+) ![]u8 {
+    if (nonEmptyStringField(payload, "message")) |message| {
+        return allocator.dupe(u8, message);
+    }
+    if (objectField(payload, "error")) |err_obj| {
+        const info = codexErrorInfoName(err_obj);
+        const message = nonEmptyStringField(err_obj, "message");
+        if (info != null and message != null) {
+            return allocator.print("{s}: {s}", .{ info.?, message.? });
+        }
+        if (message) |text| return allocator.dupe(u8, text);
+        if (info) |code| return allocator.dupe(u8, code);
+        return allocator.dupe(u8, "error");
+    }
+    if (nonEmptyStringField(payload, "error")) |text| return allocator.dupe(u8, text);
+    return allocator.dupe(u8, "error");
 }
 
 test "numeric fields ignore unrepresentable integer values" {
@@ -5898,8 +6082,11 @@ const WorkerGraphParser = struct {
         trace: *CanonicalSessionTrace,
         record: ParsedRecord,
         turn_index: ?usize,
+        boundary: HistoryBoundary,
+        ordinal_valid: bool,
     ) !void {
-        if (record.isInherited(trace.session)) return;
+        if (boundary.kind == .copied_prefix and record.isInherited(trace.session)) return;
+        if (!ordinal_valid) return;
         const payload = record.payload orelse record.root;
         const kind = stringField(payload, "type") orelse "";
         if (std.mem.eql(u8, record.root_type orelse "", "event_msg")) {
@@ -8327,6 +8514,8 @@ const parity_first_lines = [_][]const u8{
     ,
     \\{"timestamp":"2026-07-26T10:00:00Z","type":"session_meta","payload":{"id":"s#","forked_from_id":"p#","subagent_history_start_ordinal":2}}
     ,
+    \\{"timestamp":"2026-07-26T10:00:00Z","ordinal":2,"type":"session_meta","payload":{"id":"s#","forked_from_id":"p#","history_mode":"paginated","forked_from_ordinal_exclusive":2,"history_base":{"thread_id":"p#","end_ordinal_exclusive":2,"end_byte_offset":64}}}
+    ,
     \\{"type":"session_meta","payload":{"id":"s#","source":{"subagent":{"thread_spawn":{"parent_thread_id":"c#"}}}}}
     ,
     \\{"payload":{"type":"session_meta","id":"s#"}}
@@ -8354,6 +8543,10 @@ const parity_lines = [_][]const u8{
     \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn#"}}
     ,
     \\{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn#"}}
+    ,
+    \\{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn#","last_agent_message":null,"error":{"message":"err#","codex_error_info":"cyber_policy"}}}
+    ,
+    \\{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn#","error":null}}
     ,
     \\{"type":"event_msg","payload":{"type":"collab_agent_spawn_end","call_id":"c#","new_thread_id":"w#"}}
     ,
@@ -8462,6 +8655,7 @@ fn expectParsersAgree(bytes: []const u8) !void {
     defer summary.deinit(allocator);
     try expectSameSessionFacts(full.session, summary.session);
     try std.testing.expectEqualDeep(full.graph_edges.items, summary.graph_edges.items);
+    try std.testing.expectEqualDeep(full.warnings.items, summary.warnings.items);
 }
 
 test "summary and full parses agree on every shared session fact" {
@@ -9394,4 +9588,315 @@ test "Codex injected marker requires the trailing for boundary" {
         full.session.first_user_prompt.?,
         summary.session.first_user_prompt.?,
     );
+}
+
+test "paginated no-copy continuation fork attributes v2 spawns cleanly" {
+    const source =
+        \\{"timestamp":"2026-12-29T05:52:35Z","ordinal":15914,"type":"session_meta","payload":{"id":"child-pag","session_id":"child-pag","forked_from_id":"ancestor","forked_from_ordinal_exclusive":15914,"cli_version":"0.180.0","source":"cli","thread_source":"user","history_mode":"paginated","history_base":{"thread_id":"ancestor","end_ordinal_exclusive":15914,"end_byte_offset":38316522},"multi_agent_version":"v2"}}
+        \\{"timestamp":"2026-12-29T05:52:36Z","ordinal":15915,"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}
+        \\{"timestamp":"2026-12-29T05:52:37Z","ordinal":15916,"type":"response_item","payload":{"type":"reasoning","summary":[]}}
+        \\{"timestamp":"2026-12-29T05:52:38Z","ordinal":15943,"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"c1","arguments":"{}"}}
+        \\{"timestamp":"2026-12-29T05:52:39Z","ordinal":15946,"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"{\"task_name\":\"/root/interaction_tests\"}"}}
+        \\{"timestamp":"2026-12-29T05:52:40Z","ordinal":15974,"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"c2","arguments":"{}"}}
+        \\{"timestamp":"2026-12-29T05:52:41Z","ordinal":15977,"type":"response_item","payload":{"type":"function_call_output","call_id":"c2","output":"{\"task_name\":\"/root/interaction_archive\"}"}}
+        \\{"timestamp":"2026-12-29T05:52:42Z","ordinal":15978,"type":"event_msg","payload":{"type":"agent_message","message":"done"}}
+        \\{"timestamp":"2026-12-29T05:52:43Z","ordinal":15979,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}
+    ;
+    for ([_]bool{ false, true }) |spaced| {
+        var traces = try workerGraphTestTraces(source, spaced);
+        defer for (&traces) |*trace| trace.deinit(std.testing.allocator);
+        for (&traces) |*trace| {
+            try std.testing.expectEqual(@as(usize, 0), trace.warnings.items.len);
+            try std.testing.expectEqual(
+                @as(?u64, 15914),
+                trace.session.subagent_history_start_ordinal,
+            );
+            try std.testing.expectEqualStrings("ancestor", trace.session.parent_session_id.?);
+            try std.testing.expectEqualStrings("forked_from_id", trace.session.parent_relation.?);
+            try std.testing.expectEqual(@as(i64, 2), trace.session.spawned_worker_count);
+            try std.testing.expectEqual(@as(usize, 2), trace.graph_edges.items.len);
+            try std.testing.expect(trace.graph_edges.items[0].worker_session_id == null);
+            try std.testing.expectEqualStrings(
+                "/root/interaction_tests",
+                trace.graph_edges.items[0].agent_path.?,
+            );
+            try std.testing.expectEqualStrings(
+                "/root/interaction_archive",
+                trace.graph_edges.items[1].agent_path.?,
+            );
+        }
+        try std.testing.expectEqual(@as(i64, 2), traces[0].turns.items[0].spawned_worker_count);
+    }
+}
+
+test "paginated subagent fork with subagent_history_start_ordinal keeps copied-prefix rules" {
+    const source =
+        \\{"ordinal":0,"type":"session_meta","payload":{"id":"worker-fork","forked_from_id":"child-pag","subagent_history_start_ordinal":100,"history_mode":"paginated","parent_thread_id":"child-pag","multi_agent_version":"v2","source":{"subagent":{"thread_spawn":{"parent_thread_id":"child-pag","depth":1,"agent_path":"/root/placement","agent_nickname":"Pascal","agent_role":"worker"}}}}}
+        \\{"ordinal":1,"type":"session_meta","payload":{"id":"child-pag","forked_from_id":"ancestor","forked_from_ordinal_exclusive":15914,"history_mode":"paginated","history_base":{"thread_id":"ancestor","end_ordinal_exclusive":15914,"end_byte_offset":38316522}}}
+        \\{"ordinal":94,"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"inherited-call","arguments":"{}"}}
+        \\{"ordinal":95,"type":"response_item","payload":{"type":"function_call_output","call_id":"inherited-call","output":"{\"task_name\":\"/root/copied_worker\"}"}}
+        \\{"ordinal":100,"type":"event_msg","payload":{"type":"task_started","turn_id":"own-turn"}}
+        \\{"ordinal":105,"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"own-call","arguments":"{}"}}
+        \\{"ordinal":106,"type":"response_item","payload":{"type":"function_call_output","call_id":"own-call","output":"{\"task_name\":\"/root/nested_worker\"}"}}
+    ;
+    for ([_]bool{ false, true }) |spaced| {
+        var traces = try workerGraphTestTraces(source, spaced);
+        defer for (&traces) |*trace| trace.deinit(std.testing.allocator);
+        for (&traces) |*trace| {
+            try std.testing.expectEqual(@as(usize, 0), trace.warnings.items.len);
+            try std.testing.expectEqual(
+                @as(?u64, 100),
+                trace.session.subagent_history_start_ordinal,
+            );
+            try std.testing.expectEqual(@as(i64, 1), trace.session.spawned_worker_count);
+            try std.testing.expectEqual(@as(usize, 2), trace.graph_edges.items.len);
+            try std.testing.expectEqualStrings(
+                "worker-fork",
+                trace.graph_edges.items[0].worker_session_id.?,
+            );
+            try std.testing.expectEqualStrings(
+                "/root/nested_worker",
+                trace.graph_edges.items[1].agent_path.?,
+            );
+        }
+    }
+}
+
+const bad_paginated_headers = [_][]const u8{
+    \\{"ordinal":100,"type":"session_meta","payload":{"id":"c","forked_from_id":"p"}}
+    ,
+    \\{"ordinal":100,"type":"session_meta","payload":{"id":"c","forked_from_id":"p","history_mode":"inline","forked_from_ordinal_exclusive":100,"history_base":{"thread_id":"p","end_ordinal_exclusive":100}}}
+    ,
+    \\{"ordinal":100,"type":"session_meta","payload":{"id":"c","forked_from_id":"p","history_mode":"paginated","forked_from_ordinal_exclusive":100}}
+    ,
+    \\{"ordinal":100,"type":"session_meta","payload":{"id":"c","forked_from_id":"p","history_mode":"paginated","history_base":{"thread_id":"p","end_ordinal_exclusive":100}}}
+    ,
+    \\{"ordinal":100,"type":"session_meta","payload":{"id":"c","forked_from_id":"p","history_mode":"paginated","forked_from_ordinal_exclusive":100,"history_base":{"thread_id":"other","end_ordinal_exclusive":100}}}
+    ,
+    \\{"ordinal":100,"type":"session_meta","payload":{"id":"c","forked_from_id":"p","history_mode":"paginated","forked_from_ordinal_exclusive":100,"history_base":{"thread_id":"p","end_ordinal_exclusive":101}}}
+    ,
+    \\{"ordinal":100,"type":"session_meta","payload":{"id":"c","forked_from_id":"p","history_mode":"paginated","forked_from_ordinal_exclusive":-1,"history_base":{"thread_id":"p","end_ordinal_exclusive":-1}}}
+    ,
+    \\{"ordinal":100,"type":"session_meta","payload":{"id":"c","forked_from_id":"p","history_mode":"paginated","forked_from_ordinal_exclusive":100,"history_base":{"thread_id":"p","end_ordinal_exclusive":100.5}}}
+    ,
+    \\{"ordinal":100,"type":"session_meta","payload":{"id":"c","forked_from_id":"p","history_mode":"paginated","forked_from_ordinal_exclusive":100,"history_base":{"thread_id":"p","end_ordinal_exclusive":100,"end_byte_offset":-5}}}
+    ,
+    \\{"ordinal":0,"type":"session_meta","payload":{"id":"c","forked_from_id":"p","history_mode":"paginated","forked_from_ordinal_exclusive":100,"history_base":{"thread_id":"p","end_ordinal_exclusive":100}}}
+    ,
+    \\{"type":"session_meta","payload":{"id":"c","forked_from_id":"p","history_mode":"paginated","forked_from_ordinal_exclusive":100,"history_base":{"thread_id":"p","end_ordinal_exclusive":100}}}
+    ,
+    \\{"ordinal":100,"type":"session_meta","payload":{"id":"c","forked_from_id":"p","subagent_history_start_ordinal":-1,"history_mode":"paginated","forked_from_ordinal_exclusive":100,"history_base":{"thread_id":"p","end_ordinal_exclusive":100}}}
+    ,
+};
+
+test "paginated boundary rejects conflicting, incomplete, and non-paginated headers" {
+    const allocator = std.testing.allocator;
+    const spawn_tail =
+        \\{"ordinal":105,"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"c1","arguments":"{}"}}
+        \\{"ordinal":106,"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"{\"task_name\":\"/root/w\"}"}}
+    ;
+    for (bad_paginated_headers) |header| {
+        const source = try std.mem.concat(allocator, u8, &.{ header, "\n", spawn_tail, "\n" });
+        defer allocator.free(source);
+        var traces = try workerGraphTestTraces(source, false);
+        defer for (&traces) |*trace| trace.deinit(allocator);
+        for (&traces) |*trace| {
+            try std.testing.expectEqual(
+                @as(?u64, null),
+                trace.session.subagent_history_start_ordinal,
+            );
+            try std.testing.expectEqual(@as(i64, 0), trace.session.spawned_worker_count);
+            try std.testing.expectEqual(@as(usize, 0), trace.graph_edges.items.len);
+            try std.testing.expectEqual(@as(usize, 1), trace.warnings.items.len);
+            try std.testing.expect(std.mem.containsAtLeast(
+                u8,
+                trace.warnings.items[0],
+                1,
+                "missing or invalid inherited-history boundary",
+            ));
+        }
+    }
+}
+
+test "paginated no-copy fork warns on second session_meta and bad record ordinals" {
+    const allocator = std.testing.allocator;
+    const header =
+        \\{"ordinal":100,"type":"session_meta","payload":{"id":"child","forked_from_id":"parent","history_mode":"paginated","forked_from_ordinal_exclusive":100,"history_base":{"thread_id":"parent","end_ordinal_exclusive":100,"end_byte_offset":4096}}}
+    ;
+    const Case = struct { body: []const u8, expected_warning: []const u8, expected_count: usize };
+    const cases = [_]Case{
+        .{
+            .body =
+            \\{"ordinal":101,"type":"session_meta","payload":{"id":"parent"}}
+            ,
+            .expected_warning = "conflicting later session_meta",
+            .expected_count = 1,
+        },
+        .{
+            .body =
+            \\{"ordinal":1,"type":"session_meta","payload":{"id":"parent"}}
+            ,
+            .expected_warning = "conflicting later session_meta",
+            .expected_count = 2,
+        },
+        .{
+            .body =
+            \\{"ordinal":101,"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"c1","arguments":"{}"}}
+            \\{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"{\"task_name\":\"/root/w\"}"}}
+            ,
+            .expected_warning = "missing or invalid rollout ordinal",
+            .expected_count = 1,
+        },
+        .{
+            .body =
+            \\{"ordinal":101,"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"c1","arguments":"{}"}}
+            \\{"ordinal":50,"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"{\"task_name\":\"/root/w\"}"}}
+            ,
+            .expected_warning = "precedes paginated history boundary",
+            .expected_count = 1,
+        },
+        .{
+            .body =
+            \\{"ordinal":50,"type":"response_item","payload":{"type":"reasoning","summary":[]}}
+            ,
+            .expected_warning = "precedes paginated history boundary",
+            .expected_count = 1,
+        },
+        .{
+            .body =
+            \\{"type":"event_msg","payload":{"type":"agent_message","message":"hi"}}
+            ,
+            .expected_warning = "missing or invalid rollout ordinal",
+            .expected_count = 1,
+        },
+    };
+    for (cases) |case| {
+        const source = try std.mem.concat(allocator, u8, &.{ header, "\n", case.body, "\n" });
+        defer allocator.free(source);
+        var traces = try workerGraphTestTraces(source, false);
+        defer for (&traces) |*trace| trace.deinit(allocator);
+        for (&traces) |*trace| {
+            try std.testing.expectEqual(@as(i64, 0), trace.session.spawned_worker_count);
+            try std.testing.expectEqual(@as(usize, 0), trace.graph_edges.items.len);
+            try std.testing.expectEqual(case.expected_count, trace.warnings.items.len);
+            try std.testing.expect(std.mem.containsAtLeast(
+                u8,
+                trace.warnings.items[0],
+                1,
+                case.expected_warning,
+            ));
+        }
+    }
+}
+
+test "paginated no-copy forks expose history boundary on cumulative and record token events" {
+    const allocator = std.testing.allocator;
+    const cumulative =
+        \\{"timestamp":"2026-12-29T05:52:35Z","ordinal":100,"type":"session_meta","payload":{"id":"pag-cum","forked_from_id":"ancestor","history_mode":"paginated","forked_from_ordinal_exclusive":100,"history_base":{"thread_id":"ancestor","end_ordinal_exclusive":100,"end_byte_offset":4096}}}
+        \\{"timestamp":"2026-12-29T05:52:36Z","ordinal":101,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":7,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":7},"last_token_usage":{"input_tokens":7,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":7}}}}
+    ;
+    var cum = try parseSessionTraceBytes(
+        std.testing.io,
+        allocator,
+        "pag-cum.jsonl",
+        cumulative,
+        0,
+        .{ .include_token_events = true },
+    );
+    defer cum.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), cum.warnings.items.len);
+    try std.testing.expectEqual(@as(?u64, 100), cum.session.subagent_history_start_ordinal);
+    try std.testing.expectEqual(@as(usize, 1), cum.token_events.items.len);
+    try std.testing.expectEqual(@as(?u64, 101), cum.token_events.items[0].persisted_ordinal);
+    try std.testing.expect(cum.token_events.items[0].usage_model == null);
+
+    const per_request =
+        \\{"timestamp":"2026-12-29T05:52:35Z","ordinal":100,"type":"session_meta","payload":{"id":"pag-req","forked_from_id":"ancestor","history_mode":"paginated","forked_from_ordinal_exclusive":100,"history_base":{"thread_id":"ancestor","end_ordinal_exclusive":100,"end_byte_offset":4096}}}
+        \\{"timestamp":"2026-12-29T05:52:36Z","ordinal":101,"type":"token_usage_record","payload":{"thread_id":"pag-req","turn_id":"t1","session_id":"pag-req","response_id":"r1","usage":{"input_tokens":30,"cached_input_tokens":20,"cache_write_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":1,"total_tokens":35}}}
+        \\{"timestamp":"2026-12-29T05:52:37Z","ordinal":102,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":30,"cached_input_tokens":20,"output_tokens":5,"reasoning_output_tokens":1,"total_tokens":35},"last_token_usage":{"input_tokens":30,"cached_input_tokens":20,"output_tokens":5,"reasoning_output_tokens":1,"total_tokens":35}}}}
+    ;
+    var req = try parseSessionTraceBytes(
+        std.testing.io,
+        allocator,
+        "pag-req.jsonl",
+        per_request,
+        0,
+        .{ .include_token_events = true },
+    );
+    defer req.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), req.warnings.items.len);
+    try std.testing.expectEqual(@as(?u64, 100), req.session.subagent_history_start_ordinal);
+    try std.testing.expectEqual(@as(usize, 1), req.token_events.items.len);
+    try std.testing.expectEqualStrings("per-request", req.token_events.items[0].usage_model.?);
+    try std.testing.expectEqualStrings("here", req.token_events.items[0].request_record.?);
+    try std.testing.expectEqual(@as(?u64, 101), req.token_events.items[0].persisted_ordinal);
+}
+
+test "Codex task_complete error payloads map to error turn status, reason, and text" {
+    const source =
+        \\{"timestamp":"2026-12-28T21:52:35Z","ordinal":0,"type":"session_meta","payload":{"id":"err-s"}}
+        \\{"timestamp":"2026-12-28T21:52:36Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}
+        \\{"timestamp":"2026-12-28T21:52:37Z","ordinal":2,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":null,"error":{"message":"Content flagged.","codex_error_info":"cyber_policy"}}}
+        \\{"timestamp":"2026-12-28T21:52:38Z","ordinal":3,"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}
+        \\{"timestamp":"2026-12-28T21:52:39Z","ordinal":4,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t2","last_agent_message":null,"error":{"message":"status 401","codex_error_info":{"http_connection_failed":{"http_status_code":401}}}}}
+        \\{"timestamp":"2026-12-28T21:52:40Z","ordinal":5,"type":"event_msg","payload":{"type":"task_started","turn_id":"t3"}}
+        \\{"timestamp":"2026-12-28T21:52:41Z","ordinal":6,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t3","last_agent_message":null,"error":{"codex_error_info":"usage_limit_exceeded"}}}
+        \\{"timestamp":"2026-12-28T21:52:42Z","ordinal":7,"type":"event_msg","payload":{"type":"task_started","turn_id":"t4"}}
+        \\{"timestamp":"2026-12-28T21:52:43Z","ordinal":8,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t4","last_agent_message":"ok","error":null}}
+        \\{"timestamp":"2026-12-28T21:52:44Z","ordinal":9,"type":"event_msg","payload":{"type":"task_started","turn_id":"t5"}}
+        \\{"timestamp":"2026-12-28T21:52:45Z","ordinal":10,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t5","last_agent_message":null,"error":{}}}
+    ;
+    var traces = try workerGraphTestTraces(source, false);
+    defer for (&traces) |*trace| trace.deinit(std.testing.allocator);
+    try expectSameSessionFacts(traces[0].session, traces[1].session);
+    for (&traces) |*trace| {
+        try std.testing.expectEqual(@as(usize, 0), trace.warnings.items.len);
+        try std.testing.expectEqual(@as(i64, 5), trace.session.turn_count);
+        try std.testing.expectEqualStrings("task_complete_error", trace.session.status_reason.?);
+    }
+    const turns = traces[0].turns.items;
+    try std.testing.expectEqual(TurnStatus.@"error", turns[0].status);
+    try std.testing.expectEqualStrings("task_complete_error", turns[0].status_reason.?);
+    try std.testing.expectEqualStrings("cyber_policy: Content flagged.", turns[0].@"error".?);
+    try std.testing.expectEqual(TurnStatus.@"error", turns[1].status);
+    try std.testing.expectEqualStrings("http_connection_failed: status 401", turns[1].@"error".?);
+    try std.testing.expectEqual(TurnStatus.@"error", turns[2].status);
+    try std.testing.expectEqualStrings("usage_limit_exceeded", turns[2].@"error".?);
+    try std.testing.expectEqual(TurnStatus.complete, turns[3].status);
+    try std.testing.expectEqualStrings("task_complete", turns[3].status_reason.?);
+    try std.testing.expect(turns[3].@"error" == null);
+    try std.testing.expectEqual(TurnStatus.@"error", turns[4].status);
+    try std.testing.expectEqualStrings("error", turns[4].@"error".?);
+}
+
+test "Codex task_complete benign non-errors and string errors stay distinct" {
+    const source =
+        \\{"type":"session_meta","payload":{"id":"err-edge"}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}
+        \\{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","error":false}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}
+        \\{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t2","error":""}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"t3"}}
+        \\{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t3","error":"plain boom"}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"t4"}}
+        \\{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t4","error":{"message":"msg only","codex_error_info":{"a":1,"b":2}}}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"t5"}}
+        \\{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t5","last_agent_message":"ok"}}
+    ;
+    var traces = try workerGraphTestTraces(source, false);
+    defer for (&traces) |*trace| trace.deinit(std.testing.allocator);
+    try expectSameSessionFacts(traces[0].session, traces[1].session);
+    for (&traces) |*trace| {
+        try std.testing.expectEqualStrings("task_complete", trace.session.status_reason.?);
+    }
+    const turns = traces[0].turns.items;
+    try std.testing.expectEqual(TurnStatus.complete, turns[0].status);
+    try std.testing.expect(turns[0].@"error" == null);
+    try std.testing.expectEqual(TurnStatus.complete, turns[1].status);
+    try std.testing.expect(turns[1].@"error" == null);
+    try std.testing.expectEqual(TurnStatus.@"error", turns[2].status);
+    try std.testing.expectEqualStrings("plain boom", turns[2].@"error".?);
+    try std.testing.expectEqual(TurnStatus.@"error", turns[3].status);
+    try std.testing.expectEqualStrings("msg only", turns[3].@"error".?);
+    try std.testing.expectEqual(TurnStatus.complete, turns[4].status);
 }

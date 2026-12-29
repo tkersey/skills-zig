@@ -4,7 +4,7 @@ const definition_core = @import("definition_core");
 const durable_store = @import("durable_store");
 const trace_core = @import("trace_core");
 
-pub const index_format_version: u16 = 8;
+pub const index_format_version: u16 = 9;
 pub const index_bytes_max: u32 = 64 * 1024 * 1024;
 pub const index_entries_max: u32 = 250_000;
 pub const field_bytes_max: u32 = 64 * 1024;
@@ -954,6 +954,8 @@ test "session index rejects truncation, trailing bytes and single header or fiel
     );
     const Mutation = struct { offset: usize, value: u8, expected: anyerror };
     for ([_]Mutation{
+        .{ .offset = 1, .value = 8, .expected = error.CacheFormatMismatch },
+        .{ .offset = 1, .value = 7, .expected = error.CacheFormatMismatch },
         .{ .offset = 1, .value = 6, .expected = error.CacheFormatMismatch },
         .{ .offset = 1, .value = 5, .expected = error.CacheFormatMismatch },
         .{ .offset = 1, .value = 4, .expected = error.CacheFormatMismatch },
