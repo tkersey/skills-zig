@@ -469,7 +469,12 @@ fn admitPresentOwner(
         }
         if (health.pending_transactions != 0 or health.preparation_pending) {
             if (attempt == writer_attempts_max - 1) return error.TransactionRecoveryRequired;
-            recoverSelectedOwner(result, io, selected) catch |err| {
+            recoverSelectedOwner(
+                result,
+                io,
+                selected,
+                plan.storage_plan.?.slots[0].relative_path,
+            ) catch |err| {
                 if (err != error.LockBusy and err != error.EventStoreBusy) return err;
                 try waitForWriter(io, if (waited) 1 else 0);
                 waited = true;
@@ -499,14 +504,19 @@ fn busyHealth(health: doctor.Result) ?[]const u8 {
     return null;
 }
 
-fn recoverSelectedOwner(result: *Result, io: std.Io, selected: host.ContextValue) !void {
+fn recoverSelectedOwner(
+    result: *Result,
+    io: std.Io,
+    selected: host.ContextValue,
+    slot: []const u8,
+) !void {
     const allocator = result.arena.child_allocator;
     const control = try host.catalog.openCheckedCustody(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
-        &.{},
+        &.{slot},
         result.diag(),
     );
     defer control.close(io);

@@ -541,7 +541,6 @@ fn inspectSources(
             diagnostic,
         );
         for (source.entries.map.keys(), source.entries.map.values()) |name, entry| {
-            if (std.mem.endsWith(u8, name, ".cas.lock")) return error.LegacyLeaseRequiresRecovery;
             if (!std.mem.startsWith(
                 u8,
                 name,
@@ -559,6 +558,9 @@ fn inspectSources(
                     error.SymlinkInSelectedCustody,
                 );
             }
+        }
+        for (source.entries.map.keys()) |name| {
+            if (std.mem.endsWith(u8, name, ".cas.lock")) return error.LegacyLeaseRequiresRecovery;
         }
         for (owners.entries) |*owner| {
             var health = try inspectOwner(allocator, io, owner, source.workspace, null, diagnostic);
@@ -1320,21 +1322,7 @@ const Migration = struct {
         _ = result.value.object.swapRemove("selected_source");
         var saved = try jsonValue(self.allocator, result.value);
         _ = saved.object.swapRemove("context");
-        const root = try host.catalog.openDirectoryObserved(
-            self.io,
-            selected.store_root,
-            false,
-            self.diagnostic,
-        );
-        defer root.close(self.io);
-        try host.catalog.writeJson(
-            self.scratch,
-            self.io,
-            root,
-            "migration-receipt.json",
-            saved,
-            64 * 1024 * 1024,
-        );
+        try self.writeReceipt(selected.store_root, saved);
         try self.inspectAgain();
         _ = try publish(
             self.scratch,
@@ -1349,6 +1337,29 @@ const Migration = struct {
         var published = selected;
         published.cataloged = true;
         try result.put("context", published);
+    }
+
+    fn writeReceipt(self: Migration, store_root: []const u8, saved: std.json.Value) !void {
+        const root = try host.catalog.openDirectoryObserved(
+            self.io,
+            store_root,
+            false,
+            self.diagnostic,
+        );
+        defer root.close(self.io);
+        host.catalog.writeJson(
+            self.scratch,
+            self.io,
+            root,
+            "migration-receipt.json",
+            saved,
+            64 * 1024 * 1024,
+        ) catch |err| return host.catalog.failChild(
+            self.diagnostic,
+            store_root,
+            "migration-receipt.json",
+            err,
+        );
     }
 };
 

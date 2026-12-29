@@ -265,7 +265,22 @@ fn admitSelectedRoot(
     target: ?host.ContextValue,
     catalog_diagnostic: ?*catalog.Diagnostic,
 ) !void {
-    if (!try catalog.existsAt(io, directory, ".ledger-root.json")) return;
+    const stat = directory.statFile(
+        io,
+        ".ledger-root.json",
+        .{ .follow_symlinks = false },
+    ) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return catalog.failChild(catalog_diagnostic, path, ".ledger-root.json", err),
+    };
+    if (stat.kind == .sym_link) {
+        return catalog.failChild(
+            catalog_diagnostic,
+            path,
+            ".ledger-root.json",
+            error.SymlinkComponent,
+        );
+    }
     const current = target orelse return error.ManagedRootRequiresRegistration;
     const control = try catalog.checkedRootObserved(
         allocator,
@@ -1950,5 +1965,19 @@ test "live source discovery rejects retired leaf symlinks and inner custody syml
         &cat_diag,
     ));
     try std.testing.expectEqualStrings(bad_slot, cat_diag.path.?);
+    try std.testing.expectEqualStrings(ws, source_diag.source_root.?);
+    try tmp.dir.deleteFile(io, "ws/.ledger/owner/events.jsonl");
+    try tmp.dir.symLink(io, "../outside.jsonl", "ws/.ledger-root.json", .{});
+    const bad_marker = try std.fs.path.join(allocator, &.{ ws, ".ledger-root.json" });
+    defer allocator.free(bad_marker);
+    try std.testing.expectError(error.SymlinkComponent, treesWithDiagnostics(
+        allocator,
+        io,
+        &environment,
+        ws,
+        &source_diag,
+        &cat_diag,
+    ));
+    try std.testing.expectEqualStrings(bad_marker, cat_diag.path.?);
     try std.testing.expectEqualStrings(ws, source_diag.source_root.?);
 }

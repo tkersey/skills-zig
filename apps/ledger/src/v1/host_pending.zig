@@ -1075,21 +1075,42 @@ fn declareMigrationCopy(
                 error.InvalidMigrationCopy,
             );
     } else {
-        if (try catalog.existsAt(io, root, migration_copy.directory_name)) {
-            return catalog.failChild(
-                diagnostic,
-                registration.store_root,
-                migration_copy.directory_name,
-                error.UndeclaredMigrationScratch,
-            );
-        }
-        try catalog.writeJson(allocator, io, controls, migration_copy_name, expected, 4096);
+        try rejectUndeclaredCopyScratch(io, root, registration.store_root, diagnostic);
+        catalog.writeJson(allocator, io, controls, migration_copy_name, expected, 4096) catch |err|
+            return catalog.failChild(diagnostic, controls_path, migration_copy_name, err);
     }
     const declaration = catalog.openChildFile(io, controls, migration_copy_name, .{}) catch |err|
         return catalog.failChild(diagnostic, controls_path, migration_copy_name, err);
     defer declaration.close(io);
     try declaration.sync(io);
     try catalog.sync(io, controls);
+}
+
+fn rejectUndeclaredCopyScratch(
+    io: std.Io,
+    root: std.Io.Dir,
+    store_root: []const u8,
+    diagnostic: ?*catalog.Diagnostic,
+) !void {
+    const stat = root.statFile(
+        io,
+        migration_copy.directory_name,
+        .{ .follow_symlinks = false },
+    ) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return catalog.failChild(
+            diagnostic,
+            store_root,
+            migration_copy.directory_name,
+            err,
+        ),
+    };
+    return catalog.failChild(
+        diagnostic,
+        store_root,
+        migration_copy.directory_name,
+        if (stat.kind == .sym_link) error.SymlinkComponent else error.UndeclaredMigrationScratch,
+    );
 }
 
 pub const Guard = struct {
@@ -1826,7 +1847,8 @@ fn pendingRegistration(
     }
     const controls = try openReservedControls(lock, home, controls_path, diagnostic);
     defer controls.close(io);
-    try catalog.writeJson(allocator, io, controls, "registration.json", value, 4096);
+    catalog.writeJson(allocator, io, controls, "registration.json", value, 4096) catch |err|
+        return catalog.failChild(diagnostic, controls_path, "registration.json", err);
     return value;
 }
 

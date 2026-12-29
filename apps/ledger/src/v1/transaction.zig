@@ -483,6 +483,7 @@ fn lockRecoveredRepository(io: std.Io, dir: std.Io.Dir, path: []const u8) !std.I
         .lock_nonblocking = true,
     }) catch |err| switch (err) {
         error.WouldBlock => return error.LockBusy,
+        error.SymLinkLoop => return error.SymlinkComponent,
         else => return err,
     };
 }

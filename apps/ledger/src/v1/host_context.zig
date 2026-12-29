@@ -395,7 +395,8 @@ pub fn associateRootLockedObserved(
         control,
         current,
     )) return error.StorageRootChanged;
-    if (changed) try lock.publishObserved(allocator, selected.value, cataloged);
+    if (changed) lock.publishObserved(allocator, selected.value, cataloged) catch |err|
+        return catalog.failChild(diagnostic, home, catalog.filename, err);
     return changed;
 }
 
@@ -861,7 +862,8 @@ fn publishInitialization(
     defer final_control.close(io);
     _ = try selected.register(&id, root);
     _ = try selected.associate(associations.aliases, &id);
-    try lock.publish(allocator, selected.value);
+    lock.publish(allocator, selected.value) catch |err|
+        return catalog.failChild(diagnostic, home, catalog.filename, err);
     return context(
         allocator,
         root,

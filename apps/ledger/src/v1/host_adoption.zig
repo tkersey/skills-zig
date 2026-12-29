@@ -320,7 +320,8 @@ fn finishAdoption(
     try rejectRegistrationObserved(allocator, io, common, diagnostic);
     _ = try catalog.register(id, custody);
     _ = try catalog.associate(associations.aliases, id);
-    try lock.publish(allocator, catalog.value);
+    lock.publish(allocator, catalog.value) catch |err|
+        return host.catalog.failChild(diagnostic, home, host.catalog.filename, err);
     return host.context(allocator, custody, id, associations.workspace_root, common, true, true);
 }
 

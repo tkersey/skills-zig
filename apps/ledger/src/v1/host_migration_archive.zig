@@ -49,15 +49,27 @@ pub const Scratch = struct {
                 diagnostic,
             );
         } else {
-            if (try catalog.existsAt(io, root, directory_name)) {
+            const archive_stat = root.statFile(
+                io,
+                directory_name,
+                .{ .follow_symlinks = false },
+            ) catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => return catalog.failChild(diagnostic, store_root, directory_name, err),
+            };
+            if (archive_stat) |stat| {
                 return catalog.failChild(
                     diagnostic,
                     store_root,
                     directory_name,
-                    error.UndeclaredMigrationArchive,
+                    if (stat.kind == .sym_link)
+                        error.SymlinkComponent
+                    else
+                        error.UndeclaredMigrationArchive,
                 );
             }
-            try catalog.writeJson(allocator, io, controls, declaration_name, expected, 4096);
+            catalog.writeJson(allocator, io, controls, declaration_name, expected, 4096) catch |err|
+                return catalog.failChild(diagnostic, controls_path, declaration_name, err);
         }
         const declaration = catalog.openChildFile(io, controls, declaration_name, .{}) catch |err|
             return catalog.failChild(diagnostic, controls_path, declaration_name, err);
@@ -532,4 +544,41 @@ test "archive cleanup retains payload until its persisted file witness is valid"
     });
     try scratch.clear(allocator, io, &snapshot);
     try std.testing.expect(!try catalog.existsAt(io, tmp.dir, directory_name));
+}
+
+test "archive open classifies undeclared symlinked scratch directory as SymlinkComponent" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.createDir(io, "controls", .default_dir);
+    try tmp.dir.createDir(io, "store", .default_dir);
+    try tmp.dir.createDir(io, "outside", .default_dir);
+    try tmp.dir.symLink(io, "../outside", "store/" ++ directory_name, .{ .is_directory = true });
+    const controls = try tmp.dir.openDir(io, "controls", .{});
+    defer controls.close(io);
+    const store = try tmp.dir.openDir(io, "store", .{});
+    defer store.close(io);
+    const controls_path = try std.fs.path.join(allocator, &.{ root, "controls" });
+    defer allocator.free(controls_path);
+    const store_path = try std.fs.path.join(allocator, &.{ root, "store" });
+    defer allocator.free(store_path);
+    const bad = try std.fs.path.join(allocator, &.{ store_path, directory_name });
+    defer allocator.free(bad);
+    var diagnostic = catalog.Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    try std.testing.expectError(error.SymlinkComponent, Scratch.openObserved(
+        allocator,
+        io,
+        controls,
+        store,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        store_path,
+        controls_path,
+        &diagnostic,
+    ));
+    try std.testing.expectEqualStrings(bad, diagnostic.path.?);
 }
