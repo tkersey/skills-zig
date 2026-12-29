@@ -988,6 +988,85 @@ jq -e 'any(.data.rows[]; .tail == "evidence" and .bytes == 25 and
   .source_adapter == "codex-rollout-jsonl/v1")' \
   <<<"$suffix_obs" >/dev/null
 
+# Chained Codex 0.180.0 paginated continuation forks (A -> B -> C), v2 spawn_agent
+# attribution, forked subagent worker copied-prefix precedence, and fail-closed checks.
+pag_root="$cache_dir/codex-paginated"
+mkdir -p "$pag_root"
+cat >"$pag_root/rollout-a.jsonl" <<'JSONL'
+{"timestamp":"2026-12-28T17:56:02Z","ordinal":0,"type":"session_meta","payload":{"id":"pag-a","session_id":"pag-a","cli_version":"0.180.0","source":"vscode","thread_source":"user","history_mode":"paginated","multi_agent_version":"v2"}}
+{"timestamp":"2026-12-28T17:56:03Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"ta-1"}}
+{"timestamp":"2026-12-28T17:56:04Z","ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":12},"last_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":0,"total_tokens":12}}}}
+{"timestamp":"2026-12-28T17:56:05Z","ordinal":3,"type":"event_msg","payload":{"type":"task_complete","turn_id":"ta-1"}}
+JSONL
+cat >"$pag_root/rollout-b.jsonl" <<'JSONL'
+{"timestamp":"2026-12-28T21:52:35Z","ordinal":100,"type":"session_meta","payload":{"id":"pag-b","session_id":"pag-b","forked_from_id":"pag-a","forked_from_ordinal_exclusive":100,"cli_version":"0.180.0","source":"cli","thread_source":"user","history_mode":"paginated","history_base":{"thread_id":"pag-a","end_ordinal_exclusive":100,"end_byte_offset":4096},"multi_agent_version":"v2"}}
+{"timestamp":"2026-12-28T21:52:36Z","ordinal":101,"type":"event_msg","payload":{"type":"task_started","turn_id":"tb-1"}}
+{"timestamp":"2026-12-28T21:52:37Z","ordinal":102,"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"call-b1","arguments":"{\"task_name\":\"w_fresh\"}"}}
+{"timestamp":"2026-12-28T21:52:38Z","ordinal":103,"type":"response_item","payload":{"type":"function_call_output","call_id":"call-b1","output":"{\"task_name\":\"/root/w_fresh\"}"}}
+{"timestamp":"2026-12-28T21:52:39Z","ordinal":104,"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"call-b2","arguments":"{\"task_name\":\"w_fork\"}"}}
+{"timestamp":"2026-12-28T21:52:40Z","ordinal":105,"type":"response_item","payload":{"type":"function_call_output","call_id":"call-b2","output":"{\"task_name\":\"/root/w_fork\"}"}}
+{"timestamp":"2026-12-28T21:52:41Z","ordinal":106,"type":"token_usage_record","payload":{"thread_id":"pag-b","turn_id":"tb-1","session_id":"pag-b","response_id":"resp-b1","usage":{"input_tokens":30,"cached_input_tokens":20,"cache_write_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":1,"total_tokens":35}}}
+{"timestamp":"2026-12-28T21:52:42Z","ordinal":107,"type":"event_msg","payload":{"type":"task_complete","turn_id":"tb-1"}}
+JSONL
+cat >"$pag_root/rollout-c.jsonl" <<'JSONL'
+{"timestamp":"2026-12-28T22:52:35Z","ordinal":200,"type":"session_meta","payload":{"id":"pag-c","session_id":"pag-c","forked_from_id":"pag-b","forked_from_ordinal_exclusive":200,"cli_version":"0.180.0","source":"cli","thread_source":"user","history_mode":"paginated","history_base":{"thread_id":"pag-b","end_ordinal_exclusive":200,"end_byte_offset":8192},"multi_agent_version":"v2"}}
+{"timestamp":"2026-12-28T22:52:36Z","ordinal":201,"type":"event_msg","payload":{"type":"task_started","turn_id":"tc-1"}}
+{"timestamp":"2026-12-28T22:52:37Z","ordinal":202,"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"call-c1","arguments":"{\"task_name\":\"w_c\"}"}}
+{"timestamp":"2026-12-28T22:52:38Z","ordinal":203,"type":"response_item","payload":{"type":"function_call_output","call_id":"call-c1","output":"{\"task_name\":\"/root/w_c\"}"}}
+{"timestamp":"2026-12-28T22:52:39Z","ordinal":204,"type":"event_msg","payload":{"type":"task_complete","turn_id":"tc-1","last_agent_message":null,"error":{"message":"Flagged by policy","codex_error_info":"cyber_policy"}}}
+JSONL
+cat >"$pag_root/rollout-w-fresh.jsonl" <<'JSONL'
+{"timestamp":"2026-12-28T21:53:00Z","ordinal":0,"type":"session_meta","payload":{"id":"pag-w-fresh","parent_thread_id":"pag-b","history_mode":"paginated","multi_agent_version":"v2","source":{"subagent":{"thread_spawn":{"parent_thread_id":"pag-b","depth":1,"agent_path":"/root/w_fresh","agent_nickname":"Gauss","agent_role":"worker"}}},"thread_source":"subagent"}}
+{"timestamp":"2026-12-28T21:53:01Z","ordinal":1,"type":"event_msg","payload":{"type":"task_complete","turn_id":"tw-1"}}
+JSONL
+cat >"$pag_root/rollout-w-fork.jsonl" <<'JSONL'
+{"timestamp":"2026-12-28T22:19:38Z","ordinal":0,"type":"session_meta","payload":{"id":"pag-w-fork","forked_from_id":"pag-b","subagent_history_start_ordinal":10,"parent_thread_id":"pag-b","history_mode":"paginated","multi_agent_version":"v2","source":{"subagent":{"thread_spawn":{"parent_thread_id":"pag-b","depth":1,"agent_path":"/root/w_fork","agent_nickname":"Pascal","agent_role":"worker"}}},"thread_source":"subagent"}}
+{"timestamp":"2026-12-28T22:19:38Z","ordinal":1,"type":"session_meta","payload":{"id":"pag-b","forked_from_id":"pag-a","forked_from_ordinal_exclusive":100,"history_mode":"paginated","history_base":{"thread_id":"pag-a","end_ordinal_exclusive":100,"end_byte_offset":4096}}}
+{"timestamp":"2026-12-28T22:19:38Z","ordinal":5,"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"call-b1","arguments":"{}"}}
+{"timestamp":"2026-12-28T22:19:38Z","ordinal":6,"type":"response_item","payload":{"type":"function_call_output","call_id":"call-b1","output":"{\"task_name\":\"/root/w_fresh\"}"}}
+{"timestamp":"2026-12-28T22:19:39Z","ordinal":10,"type":"event_msg","payload":{"type":"task_started","turn_id":"twf-1"}}
+{"timestamp":"2026-12-28T22:19:40Z","ordinal":11,"type":"event_msg","payload":{"type":"task_complete","turn_id":"twf-1"}}
+JSONL
+
+pag_found=$("$binary" find-session --root "$pag_root" --session-id pag-b --format json)
+jq -e 'length == 1 and .[0].session_id == "pag-b" and
+  .[0].spawned_worker_count == 2 and
+  .[0].subagent_history_start_ordinal == 100 and
+  .[0].parent_session_id == "pag-a"' <<<"$pag_found" >/dev/null
+pag_c_found=$("$binary" find-session --root "$pag_root" --session-id pag-c --format json)
+jq -e 'length == 1 and .[0].session_id == "pag-c" and
+  .[0].spawned_worker_count == 1 and
+  .[0].subagent_history_start_ordinal == 200 and
+  .[0].parent_session_id == "pag-b" and
+  .[0].status_reason == "task_complete_error"' <<<"$pag_c_found" >/dev/null
+pag_c_turns=$("$binary" turns --path "$pag_root/rollout-c.jsonl" --format json)
+jq -e 'length == 1 and .[0].status == "error" and
+  .[0].status_reason == "task_complete_error" and
+  .[0].error == "cyber_policy: Flagged by policy"' <<<"$pag_c_turns" >/dev/null
+pag_detail=$("$binary" session-detail --path "$pag_root/rollout-b.jsonl" --format json)
+jq -e '.warnings == [] and .session.spawned_worker_count == 2 and
+  .session.subagent_history_start_ordinal == 100 and
+  (.graph_edges | length) == 2' <<<"$pag_detail" >/dev/null
+pag_graph=$("$binary" session-graph --root "$pag_root" --format json)
+jq -e '([.[] | select(.parent_session_id == "pag-b" and .parent_path != null)] | length) == 2 and
+  ([.[] | select(.parent_session_id == "pag-b" and .worker_path != null)] | length) == 2 and
+  ([.[] | select(.parent_session_id == "pag-c" and .parent_path != null)] | length) == 1' \
+  <<<"$pag_graph" >/dev/null
+pag_wfork_detail=$("$binary" session-detail --path "$pag_root/rollout-w-fork.jsonl" --format json)
+jq -e '.warnings == [] and .session.spawned_worker_count == 0 and
+  .session.subagent_history_start_ordinal == 10' <<<"$pag_wfork_detail" >/dev/null
+pag_bad_root="$cache_dir/codex-paginated-bad"
+mkdir -p "$pag_bad_root"
+cat >"$pag_bad_root/rollout-bad.jsonl" <<'JSONL'
+{"timestamp":"2026-12-28T21:52:35Z","ordinal":100,"type":"session_meta","payload":{"id":"pag-bad","forked_from_id":"pag-a","forked_from_ordinal_exclusive":100,"history_mode":"paginated","history_base":{"thread_id":"wrong-parent","end_ordinal_exclusive":100,"end_byte_offset":4096}}}
+{"timestamp":"2026-12-28T21:52:37Z","ordinal":102,"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"call-bad","arguments":"{}"}}
+{"timestamp":"2026-12-28T21:52:38Z","ordinal":103,"type":"response_item","payload":{"type":"function_call_output","call_id":"call-bad","output":"{\"task_name\":\"/root/w_bad\"}"}}
+JSONL
+if pag_bad_out=$("$binary" find-session --root "$pag_bad_root" --session-id pag-bad --format json); then
+  exit 1
+fi
+jq -e '.code == "PhysicalSourceWarningsPresent" and .warning_count == 1' <<<"$pag_bad_out" >/dev/null
+
 capabilities=$("$binary" capabilities --format json)
 grep -Fq '"schema":"seq-capabilities/v1"' <<<"$capabilities"
 grep -Fq '"observation_abis":["seq-observation-abi/v1"]' <<<"$capabilities"

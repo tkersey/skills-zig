@@ -8209,6 +8209,16 @@ test "streaming reopens reject changed session ids and history boundaries" {
     const changed = error.ObservationSourceChanged;
     try std.testing.expectError(changed, t.reopen(tmp.dir, t.codex, first ++ "}}\n"));
     try std.testing.expectError(changed, t.reopen(tmp.dir, before, fork ++ "3}}\n"));
+    const pag_a =
+        \\{"ordinal":100,"type":"session_meta","payload":{"id":"A","forked_from_id":"P","history_mode":"paginated","forked_from_ordinal_exclusive":100,"history_base":{"thread_id":"P","end_ordinal_exclusive":100}}}
+        \\
+    ;
+    const pag_b =
+        \\{"ordinal":101,"type":"session_meta","payload":{"id":"A","forked_from_id":"P","history_mode":"paginated","forked_from_ordinal_exclusive":101,"history_base":{"thread_id":"P","end_ordinal_exclusive":101}}}
+        \\
+    ;
+    try t.reopen(tmp.dir, pag_a, pag_a);
+    try std.testing.expectError(changed, t.reopen(tmp.dir, pag_a, pag_b));
 }
 
 test "deferred workspace lookup rejects a different session on reopen" {

@@ -304,14 +304,25 @@ worker-control relationship independently. Different values are legitimate.
 `subagent_history_start_ordinal` separates an inherited prefix from the worker's
 own records when the source supplies record ordinals. Matching ancestor metadata
 inside that prefix preserves primary session identity without a conflict warning;
-unrelated or out-of-boundary metadata still warns.
+unrelated or out-of-boundary metadata still warns. For Codex `history_mode:
+"paginated"` no-copy continuation forks that omit `subagent_history_start_ordinal`,
+`subagent_history_start_ordinal` resolves from the validated
+`history_base.end_ordinal_exclusive` / `forked_from_ordinal_exclusive` boundary
+when `history_base.thread_id` matches `forked_from_id`, both end ordinals agree,
+and line 1's rollout ordinal is at or above that boundary; any conflicting later
+`session_meta` or subsequent record with a missing ordinal or ordinal below that
+boundary emits a warning and fails closed.
 
 Context that Codex injects as a user message never opens a turn or becomes a
 prompt excerpt. It is recognized only by its exact opening marker, such as
 `<environment_context>` or `<permissions instructions>`; a prompt that merely
 begins with similar XML, such as `<permissionsPolicy>`, stays a user prompt. A
 user message without text, such as an image-only message, still opens a turn
-with an empty `user_message`.
+with an empty `user_message`. A Codex `event_msg` `task_complete` carrying a
+non-null `error` payload (such as `{"message": "...", "codex_error_info":
+"cyber_policy"}`) marks the turn `status = "error"` with `status_reason =
+"task_complete_error"` and populates `turns.error` (prefixing `codex_error_info`
+when present).
 
 `token_events.persisted_ordinal` preserves the source's nullable rollout ordinal;
 `source_ordinal` remains the parsed occurrence index. Token rows also expose the
