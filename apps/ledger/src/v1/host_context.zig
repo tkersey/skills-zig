@@ -251,7 +251,7 @@ pub fn registerRootObserved(
     );
 }
 
-fn registerRootObservedDiagnostic(
+pub fn registerRootObservedDiagnostic(
     allocator: std.mem.Allocator,
     io: std.Io,
     environment: *const std.process.Environ.Map,
@@ -336,7 +336,7 @@ fn associateRootLockedObserved(
     try checkLegacyRegistration(allocator, io, associations.git_common_dir, root, id, diagnostic);
     var selected = try lock.readObserved(allocator, home, diagnostic);
     defer selected.deinit();
-    cataloged.* = try selected.containsStoreRoot(allocator, io, id, root);
+    cataloged.* = try selected.containsStoreRootObserved(allocator, io, id, root, diagnostic);
     var candidate = try context(
         allocator,
         root,
@@ -599,21 +599,30 @@ pub fn initializeObserved(
         io,
         environment,
         options,
-        WorkspaceHistory{},
+        WorkspaceHistory{ .diagnostic = diagnostic },
         diagnostic,
     );
 }
 
 const WorkspaceHistory = struct {
+    diagnostic: ?*catalog.Diagnostic = null,
+
     pub fn check(
-        _: WorkspaceHistory,
+        self: WorkspaceHistory,
         allocator: std.mem.Allocator,
         io: std.Io,
         environment: *const std.process.Environ.Map,
         associations: *const workspace.Associations,
         legacy_paths: []const []const u8,
     ) !void {
-        try rejectKnownHistory(allocator, io, environment, associations, legacy_paths);
+        try rejectKnownHistory(
+            allocator,
+            io,
+            environment,
+            associations,
+            legacy_paths,
+            self.diagnostic,
+        );
     }
 };
 
@@ -843,6 +852,7 @@ fn rejectKnownHistory(
     environment: *const std.process.Environ.Map,
     associations: *const workspace.Associations,
     legacy_paths: []const []const u8,
+    diagnostic: ?*catalog.Diagnostic,
 ) !void {
     const root = associations.workspace_root orelse return;
     if (!try workspace.isDirectory(io, root)) return error.NewWorkspaceRequiresExistingDirectory;
@@ -856,18 +866,27 @@ fn rejectKnownHistory(
         &.{ legacy_parent, catalog.registration_name },
     );
     defer allocator.free(registration);
-    if (try catalog.exists(io, registration)) return error.ExistingRegistrationRequiresImport;
-    if (try workspace.hasLegacyHistory(
+    if (try catalog.existsObserved(io, registration, diagnostic)) {
+        return error.ExistingRegistrationRequiresImport;
+    }
+    if (try workspace.hasLegacyHistoryObserved(
         allocator,
         io,
         root,
         legacy_paths,
+        diagnostic,
     )) return error.LegacyHistoryRequiresMigration;
     if (associations.git_common_dir != null) {
         const trees = try workspace.worktrees(allocator, io, environment, root);
         defer workspace.freeWorktrees(allocator, trees);
         for (trees) |tree| {
-            if (try workspace.hasLegacyHistory(allocator, io, tree, legacy_paths)) {
+            if (try workspace.hasLegacyHistoryObserved(
+                allocator,
+                io,
+                tree,
+                legacy_paths,
+                diagnostic,
+            )) {
                 return error.LinkedWorktreeHistoryRequiresMigration;
             }
         }
@@ -1301,4 +1320,41 @@ fn testCatalogRootRefusals(
         id,
         missing,
     ));
+}
+
+test "initializeObserved reports diagnostic path for symlinked legacy registration and control" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = try workspace.testPlainDirectory();
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", owned);
+    const home = try std.fs.path.join(owned, &.{ root, "home" });
+    const repo = try std.fs.path.join(owned, &.{ root, "repo" });
+    try tmp.dir.createDir(io, "repo", .default_dir);
+    try tmp.dir.createDir(io, "outside", .default_dir);
+    try tmp.dir.symLink(io, "../outside", "repo/.ledger", .{ .is_directory = true });
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var diagnostic = catalog.Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    const opts: Options = .{ .catalog_root = home, .workspace = repo };
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        initializeObserved(allocator, io, &environment, opts, &diagnostic),
+    );
+    const bad_control = try std.fs.path.join(owned, &.{ repo, ".ledger" });
+    try std.testing.expectEqualStrings(bad_control, diagnostic.path.?);
+    try tmp.dir.deleteFile(io, "repo/.ledger");
+    _ = try workspace.git(owned, io, &environment, repo, &.{ "init", "-q" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/reg.json", .data = "{}\n" });
+    try tmp.dir.symLink(io, "../../outside/reg.json", "repo/.git/ledger-store.json", .{});
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        initializeObserved(allocator, io, &environment, opts, &diagnostic),
+    );
+    const bad_reg = try std.fs.path.join(owned, &.{ repo, ".git", "ledger-store.json" });
+    try std.testing.expectEqualStrings(bad_reg, diagnostic.path.?);
 }

@@ -1309,7 +1309,7 @@ pub fn rejectUnregisteredCustodyObserved(
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const owned = arena.allocator();
-    var selected = try lock.read(owned);
+    var selected = try lock.readObserved(owned, home, diagnostic);
     defer selected.deinit();
     var known: std.StringHashMap(void) = .init(owned);
     for (selected.value.stores.map.values()) |path| try known.put(path, {});
@@ -1545,7 +1545,13 @@ fn pendingTargetObserved(
         value,
         controls_path,
         publication_lock,
-        try selected.containsStoreRoot(allocator, io, value.store_id, value.store_root),
+        try selected.containsStoreRootObserved(
+            allocator,
+            io,
+            value.store_id,
+            value.store_root,
+            diagnostic,
+        ),
         diagnostic,
     );
 }
@@ -1760,7 +1766,18 @@ fn checkSkeletonObserved(
         };
         defer control.close(io);
         var files = control.iterate();
-        if (try files.next(io) != null) return error.UnverifiedPendingControlData;
+        if (try files.next(io) != null) {
+            if (diagnostic) |value| {
+                const control_path = try std.fs.path.join(value.allocator, &.{ root, ".ledger" });
+                defer value.allocator.free(control_path);
+                return catalog.failPath(
+                    diagnostic,
+                    control_path,
+                    error.UnverifiedPendingControlData,
+                );
+            }
+            return error.UnverifiedPendingControlData;
+        }
     }
 }
 
@@ -2854,7 +2871,7 @@ test "custody and preparation scans ignore regular .DS_Store files including at 
     );
     const preps_path = try std.fs.path.join(owned, &.{ home, "preparations" });
     try std.testing.expectEqualStrings(preps_path, diagnostic.path.?);
-    try std.testing.expectEqual(@as(?usize, max_sources), diagnostic.limit);
+    try std.testing.expectEqual(@as(?u64, max_sources), diagnostic.limit);
 }
 
 test "custody scans reject non-regular .DS_Store, stray files, and orphans with diagnostics" {

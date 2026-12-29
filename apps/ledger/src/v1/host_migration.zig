@@ -629,6 +629,13 @@ fn currentContext(
                 diagnostic,
             );
             defer registered.deinit();
+            const cataloged = try registered.containsStoreRootObserved(
+                allocator,
+                io,
+                registration.value.store_id,
+                registration.value.store_root,
+                diagnostic,
+            );
             var old = host.checkedRoot(
                 allocator,
                 io,
@@ -637,12 +644,7 @@ fn currentContext(
                 associations.workspace_root,
                 common,
                 false,
-                try registered.containsStoreRoot(
-                    allocator,
-                    io,
-                    registration.value.store_id,
-                    registration.value.store_root,
-                ),
+                cataloged,
             ) catch |err| return host.catalog.failPath(
                 diagnostic,
                 registration.value.store_root,
@@ -848,6 +850,7 @@ const Migration = struct {
             self.owners,
             self.snapshot,
             self.source,
+            self.diagnostic,
         );
     }
 
@@ -1638,13 +1641,14 @@ fn reusableReceipt(
     owners: Owners,
     snapshot: *const legacy.Inventory,
     source: ?usize,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !?std.json.Value {
     const path = try std.fs.path.join(
         allocator,
         &.{ selected.store_root, "migration-receipt.json" },
     );
-    if (!try host.catalog.exists(io, path)) return null;
-    const saved = try readValue(allocator, io, path, 64 * 1024 * 1024);
+    if (!try host.catalog.existsObserved(io, path, diagnostic)) return null;
+    const saved = try readValueObserved(allocator, io, path, 64 * 1024 * 1024, diagnostic);
     if (!equalField(saved, "schema", schema) or !equalField(saved, "status", "verified") or
         !equalField(
             saved,
@@ -3169,5 +3173,33 @@ test "host migration reports diagnostic path for symlinked catalog root and cata
     try std.testing.expectEqualStrings(
         lock_path,
         try string(blocked_lock.value.object.get("diagnostic").?, "path"),
+    );
+}
+
+test "host migration reports diagnostic path for symlinked migration receipt" {
+    var fixture = try Fixture.init(false);
+    defer fixture.deinit();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const owned = fixture.arena.allocator();
+    var applied = try execute(allocator, io, &fixture.environment, fixture.options(true));
+    defer applied.deinit();
+    try expectStatus(applied, "verified");
+    const store_root = try string(applied.value.object.get("context").?, "store_root");
+    const store_dir = try host.catalog.openDirectory(io, store_root, false);
+    defer store_dir.close(io);
+    try store_dir.deleteFile(io, "migration-receipt.json");
+    try store_dir.symLink(io, fixture.manifest, "migration-receipt.json", .{});
+    const receipt_path = try std.fs.path.join(owned, &.{ store_root, "migration-receipt.json" });
+    var blocked = try execute(allocator, io, &fixture.environment, fixture.options(false));
+    defer blocked.deinit();
+    try expectStatus(blocked, "blocked");
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        try string(blocked.value, "error_code"),
+    );
+    try std.testing.expectEqualStrings(
+        receipt_path,
+        try string(blocked.value.object.get("diagnostic").?, "path"),
     );
 }

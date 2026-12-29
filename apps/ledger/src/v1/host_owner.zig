@@ -41,10 +41,16 @@ pub const Result = struct {
     arena: std.heap.ArenaAllocator,
     value: std.json.Value,
     exit_code: u8 = 0,
+    diagnostic: ?host.catalog.Diagnostic = null,
 
     pub fn deinit(self: *Result) void {
+        if (self.diagnostic) |*value| value.deinit();
         self.arena.deinit();
         self.* = undefined;
+    }
+
+    fn diag(self: *Result) ?*host.catalog.Diagnostic {
+        return if (self.diagnostic) |*value| value else null;
     }
 
     fn put(self: *Result, key: []const u8, value: anytype) !void {
@@ -63,8 +69,10 @@ pub const Result = struct {
         if (diagnostic.source_root != null) try self.put("source_failure", diagnostic);
     }
 
-    fn putDiagnostic(self: *Result, diagnostic: host.catalog.Diagnostic) !void {
-        if (diagnostic.populated()) try self.put("diagnostic", diagnostic.payload());
+    fn putDiagnostic(self: *Result) !void {
+        if (self.diagnostic) |value| {
+            if (value.populated()) try self.put("diagnostic", value.payload());
+        }
     }
 
     fn beginMutation(self: *Result) !void {
@@ -115,14 +123,13 @@ pub fn execute(
     var result: Result = .{
         .arena = std.heap.ArenaAllocator.init(allocator),
         .value = .{ .object = .{} },
+        .diagnostic = host.catalog.Diagnostic.init(allocator),
     };
     errdefer result.deinit();
     try result.put("storage_mutated", false);
     try result.put("authority_granted", false);
-    var diagnostic = host.catalog.Diagnostic.init(allocator);
-    defer diagnostic.deinit();
-    run(&result, io, environment, options, &diagnostic) catch |err| {
-        try result.putDiagnostic(diagnostic);
+    run(&result, io, environment, options) catch |err| {
+        try result.putDiagnostic();
         try result.block(@errorName(err));
     };
     return result;
@@ -190,7 +197,6 @@ fn run(
     io: std.Io,
     environment: *const std.process.Environ.Map,
     options: Options,
-    diagnostic: *host.catalog.Diagnostic,
 ) !void {
     if (options.confirm_no_writers and !options.ensure) return error.QuiescenceRequiresPreparation;
     if (options.reconcile and !options.ensure) return error.ReconciliationRequiresPreparation;
@@ -203,7 +209,7 @@ fn run(
         io,
         options.manifest,
         options.definition,
-        diagnostic,
+        result.diag(),
     );
     defer manifest.deinit();
     var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
@@ -229,16 +235,7 @@ fn run(
         options.parameters,
     );
     defer bindings.deinit(allocator);
-    try runPlan(
-        result,
-        io,
-        environment,
-        options,
-        &plan,
-        &bindings,
-        manifest.value.retired_sources,
-        diagnostic,
-    );
+    try runPlan(result, io, environment, options, &plan, &bindings, manifest.value.retired_sources);
 }
 
 fn runPlan(
@@ -249,7 +246,6 @@ fn runPlan(
     plan: *const compiled.PlanSet,
     bindings: *const parameters.Bindings,
     retired: []const []const u8,
-    diagnostic: *host.catalog.Diagnostic,
 ) !void {
     const allocator = result.arena.allocator();
     var associations = try host.workspace.resolve(
@@ -265,7 +261,7 @@ fn runPlan(
         environment,
         options,
         &associations,
-        diagnostic,
+        result.diag(),
     );
     defer if (selected) |*value| value.deinit();
     if (options.repair_archive and selected == null) {
@@ -281,7 +277,6 @@ fn runPlan(
         &associations,
         if (selected) |value| value.value else null,
         retired,
-        diagnostic,
     );
 }
 
@@ -295,20 +290,12 @@ fn runSelectedPlan(
     associations: *const host.workspace.Associations,
     selected: ?host.ContextValue,
     retired: []const []const u8,
-    diagnostic: *host.catalog.Diagnostic,
 ) !void {
     var discover_archives = true;
     if (selected) |current| {
-        if (!options.ensure) return admitRead(
-            result,
-            io,
-            options,
-            plan,
-            bindings,
-            associations,
-            current,
-            diagnostic,
-        );
+        if (!options.ensure) {
+            return admitRead(result, io, options, plan, bindings, associations, current);
+        }
         const state = try admitSelectedOwner(
             result,
             io,
@@ -319,7 +306,6 @@ fn runSelectedPlan(
             associations,
             current,
             retired,
-            diagnostic,
         ) orelse return;
         discover_archives = state;
     }
@@ -336,7 +322,6 @@ fn runSelectedPlan(
         selected,
         retired,
         discover_archives,
-        diagnostic,
     );
 }
 
@@ -350,7 +335,6 @@ fn admitSelectedOwner(
     associations: *const host.workspace.Associations,
     current: host.ContextValue,
     retired: []const []const u8,
-    diagnostic: *host.catalog.Diagnostic,
 ) !?bool {
     if (!options.reconcile and !options.repair_archive) {
         switch (try admitPresentOwner(
@@ -361,7 +345,6 @@ fn admitSelectedOwner(
             bindings,
             associations,
             current,
-            diagnostic,
         )) {
             .present => {
                 try registerContext(result, io, environment, options, current);
@@ -393,7 +376,7 @@ fn resolveOwnerContext(
     environment: *const std.process.Environ.Map,
     options: Options,
     associations: *const host.workspace.Associations,
-    diagnostic: *host.catalog.Diagnostic,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !?host.Context {
     return resolveExisting(
         allocator,
@@ -424,7 +407,6 @@ fn admitRead(
     bindings: *const parameters.Bindings,
     associations: *const host.workspace.Associations,
     selected: host.ContextValue,
-    diagnostic: *host.catalog.Diagnostic,
 ) !void {
     const allocator = result.arena.allocator();
     try result.setContext(selected);
@@ -435,9 +417,9 @@ fn admitRead(
         associations,
         options.context.catalog_root,
         selected,
-        diagnostic,
+        result.diag(),
     );
-    var health = try inspect(allocator, io, plan, bindings, selected);
+    var health = try inspect(allocator, io, plan, bindings, selected, result.diag());
     defer health.deinit(allocator);
     try result.put("owner_health", health);
     if (health.preparation_error) |failure| return result.block(failure);
@@ -458,7 +440,6 @@ fn admitPresentOwner(
     bindings: *const parameters.Bindings,
     associations: *const host.workspace.Associations,
     selected: host.ContextValue,
-    diagnostic: *host.catalog.Diagnostic,
 ) !OwnerReadiness {
     const allocator = result.arena.child_allocator;
     try result.setContext(selected);
@@ -469,11 +450,11 @@ fn admitPresentOwner(
         associations,
         options.context.catalog_root,
         selected,
-        diagnostic,
+        result.diag(),
     );
     var waited = false;
     for (0..writer_attempts_max) |attempt| {
-        var health = try inspect(allocator, io, plan, bindings, selected);
+        var health = try inspect(allocator, io, plan, bindings, selected, result.diag());
         defer health.deinit(allocator);
         if (busyHealth(health)) |failure| {
             if (attempt == writer_attempts_max - 1) return blockedReadiness(result, failure);
@@ -519,12 +500,12 @@ fn busyHealth(health: doctor.Result) ?[]const u8 {
 
 fn recoverSelectedOwner(result: *Result, io: std.Io, selected: host.ContextValue) !void {
     const allocator = result.arena.child_allocator;
-    const control = try storage_root.checkedRoot(
+    const control = storage_root.checkedRoot(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
-    );
+    ) catch |err| return host.catalog.failPath(result.diag(), selected.store_root, err);
     defer control.close(io);
     var scope = storage_root.Scope.init(.anchored(io, control));
     const transaction = @import("ledger_v1_core").transaction;
@@ -565,7 +546,12 @@ fn requireWorkspaceForMissingOwner(
     selected: host.ContextValue,
 ) !void {
     if (options.context.workspace != null) return;
-    var catalog = try host.catalog.read(result.arena.allocator(), io, options.context.catalog_root);
+    var catalog = try host.catalog.readObserved(
+        result.arena.allocator(),
+        io,
+        options.context.catalog_root,
+        result.diag(),
+    );
     defer catalog.deinit();
     for (catalog.value.aliases.map.keys(), catalog.value.aliases.map.values()) |alias, id| {
         if (std.mem.eql(u8, id, selected.store_id) and
@@ -601,14 +587,15 @@ fn registerCoveredOwner(
 ) !CoveredRegistration {
     const allocator = result.arena.allocator();
     try result.setContext(selected);
-    try pending.checkPendingContext(
+    try pending.checkPendingContextObserved(
         allocator,
         io,
         associations,
         options.context.catalog_root,
         selected,
+        result.diag(),
     );
-    var health = try inspect(allocator, io, plan, bindings, selected);
+    var health = try inspect(allocator, io, plan, bindings, selected, result.diag());
     defer health.deinit(allocator);
     if (options.repair_archive and health.pending_transactions != 0) {
         return error.ArchiveRepairRequiresResolvedTransactions;
@@ -766,7 +753,7 @@ fn registerContext(
     try result.beginMutation();
     var cataloged = selected.cataloged;
     defer result.value.object.getPtr("cataloged").?.* = .{ .bool = cataloged };
-    var registered = try host.registerRootObserved(
+    var registered = try host.registerRootObservedDiagnostic(
         result.arena.allocator(),
         io,
         environment,
@@ -774,6 +761,7 @@ fn registerContext(
         selected.store_root,
         selected.store_id,
         &cataloged,
+        result.diag(),
     );
     defer registered.deinit();
     try result.setContext(registered.value);
@@ -785,7 +773,7 @@ fn resolveExisting(
     environment: *const std.process.Environ.Map,
     options: host.Options,
     associations: *const host.workspace.Associations,
-    diagnostic: *host.catalog.Diagnostic,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !?host.Context {
     if (host.resolveObserved(
         allocator,
@@ -805,6 +793,13 @@ fn resolveExisting(
     defer registration.deinit();
     var registered = try host.catalog.readObserved(allocator, io, options.catalog_root, diagnostic);
     defer registered.deinit();
+    const cataloged = try registered.containsStoreRootObserved(
+        allocator,
+        io,
+        registration.value.store_id,
+        registration.value.store_root,
+        diagnostic,
+    );
     return host.checkedRoot(
         allocator,
         io,
@@ -813,12 +808,7 @@ fn resolveExisting(
         associations.workspace_root,
         common,
         false,
-        try registered.containsStoreRoot(
-            allocator,
-            io,
-            registration.value.store_id,
-            registration.value.store_root,
-        ),
+        cataloged,
     ) catch |err| return host.catalog.failPath(diagnostic, registration.value.store_root, err);
 }
 
@@ -828,13 +818,14 @@ fn inspect(
     plan: *const compiled.PlanSet,
     bindings: *const parameters.Bindings,
     selected: host.ContextValue,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !doctor.Result {
-    const control = try storage_root.checkedRoot(
+    const control = storage_root.checkedRoot(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
-    );
+    ) catch |err| return host.catalog.failPath(diagnostic, selected.store_root, err);
     defer control.close(io);
     var scope = storage_root.Scope.init(.anchored(io, control));
     return doctor.execute(
@@ -1520,7 +1511,6 @@ fn tryInitializeEmptyOwner(
     bindings: *const parameters.Bindings,
     associations: *const host.workspace.Associations,
     retired: []const []const u8,
-    diagnostic: *host.catalog.Diagnostic,
 ) !bool {
     const allocator = result.arena.allocator();
     var sources = try discoverSources(
@@ -1543,9 +1533,15 @@ fn tryInitializeEmptyOwner(
         options.context.catalog_root,
     );
     const locator = try std.fs.path.join(allocator, &.{ controls_path, "registration.json" });
-    if (try host.catalog.existsObserved(io, locator, diagnostic)) return false;
+    if (try host.catalog.existsObserved(io, locator, result.diag())) return false;
     for (sources.trees) |tree| {
-        if (try host.workspace.hasLegacyHistory(allocator, io, tree, retired)) return false;
+        if (try host.workspace.hasLegacyHistoryObserved(
+            allocator,
+            io,
+            tree,
+            retired,
+            result.diag(),
+        )) return false;
     }
     var coordination = try SourceCoordination.acquire(
         result,
@@ -1573,7 +1569,7 @@ fn tryInitializeEmptyOwner(
         .confirmed = options.confirm_no_writers,
     };
     if (!try history.empty(io)) return false;
-    return history.initialize(io, environment, options, retired, diagnostic);
+    return history.initialize(io, environment, options, retired);
 }
 
 const EmptyOwnerHistory = struct {
@@ -1592,7 +1588,6 @@ const EmptyOwnerHistory = struct {
         environment: *const std.process.Environ.Map,
         options: Options,
         retired: []const []const u8,
-        diagnostic: *host.catalog.Diagnostic,
     ) !bool {
         const result = self.result;
         const allocator = result.arena.allocator();
@@ -1605,10 +1600,10 @@ const EmptyOwnerHistory = struct {
             environment,
             initialize_options,
             self,
-            diagnostic,
+            result.diag(),
         ) catch |err| switch (err) {
             error.PendingInitializationRequiresPreparation => {
-                diagnostic.deinit();
+                if (result.diag()) |value| value.deinit();
                 return false;
             },
             else => return err,
@@ -1718,7 +1713,6 @@ fn prepare(
     existing: ?host.ContextValue,
     retired: []const []const u8,
     discover_archives: bool,
-    diagnostic: *host.catalog.Diagnostic,
 ) !void {
     const allocator = result.arena.allocator();
     var target: ?pending.Target = null;
@@ -1734,7 +1728,6 @@ fn prepare(
             bindings,
             associations,
             retired,
-            diagnostic,
         )) return;
         try result.beginMutation();
         target = try pending.prepareTargetObserved(
@@ -1743,7 +1736,7 @@ fn prepare(
             environment,
             options.context,
             true,
-            diagnostic,
+            result.diag(),
         );
         const current = target.?.context.value;
         const registration = try registerCoveredOwner(
@@ -1801,12 +1794,12 @@ fn prepareSelected(
     );
     defer sources.deinit();
     if (options.repair_archive) try requireArchiveEvidence(sources.sources);
-    const control = try storage_root.checkedRoot(
+    const control = storage_root.checkedRoot(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
-    );
+    ) catch |err| return host.catalog.failPath(result.diag(), selected.store_root, err);
     defer control.close(io);
     var coordination = try SourceCoordination.acquire(
         result,
@@ -3680,5 +3673,54 @@ test "owner read-only store-id and empty-owner locator checks report symlink dia
     try std.testing.expectEqualStrings(
         preps_path,
         blocked_id.value.object.get("diagnostic").?.object.get("path").?.string,
+    );
+}
+
+test "owner registration and reconcile checks report diagnostic paths for symlinks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = try host.workspace.testPlainDirectory();
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try temporary.dir.realPathFileAlloc(io, ".", owned);
+    try testOwnerInputs(temporary.dir);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var options = try testOwnerOptions(owned, root);
+    options.ensure = true;
+    var seed = try execute(allocator, io, &environment, options);
+    defer seed.deinit();
+    try std.testing.expectEqual(@as(u8, 0), seed.exit_code);
+    try temporary.dir.createDir(io, "outside", .default_dir);
+    try temporary.dir.symLink(io, "../outside", "home/preparations", .{ .is_directory = true });
+    var reconcile_opts = options;
+    reconcile_opts.reconcile = true;
+    var blocked_reconcile = try execute(allocator, io, &environment, reconcile_opts);
+    defer blocked_reconcile.deinit();
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        blocked_reconcile.value.object.get("error_code").?.string,
+    );
+    const preps_path = try std.fs.path.join(owned, &.{ root, "home", "preparations" });
+    try std.testing.expectEqualStrings(
+        preps_path,
+        blocked_reconcile.value.object.get("diagnostic").?.object.get("path").?.string,
+    );
+    try temporary.dir.deleteFile(io, "home/preparations");
+    try temporary.dir.deleteFile(io, "home/catalog.lock");
+    try temporary.dir.writeFile(io, .{ .sub_path = "outside/lock", .data = "" });
+    try temporary.dir.symLink(io, "../outside/lock", "home/catalog.lock", .{});
+    const lock_path = try std.fs.path.join(owned, &.{ root, "home", "catalog.lock" });
+    var blocked_lock = try execute(allocator, io, &environment, options);
+    defer blocked_lock.deinit();
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        blocked_lock.value.object.get("error_code").?.string,
+    );
+    try std.testing.expectEqualStrings(
+        lock_path,
+        blocked_lock.value.object.get("diagnostic").?.object.get("path").?.string,
     );
 }

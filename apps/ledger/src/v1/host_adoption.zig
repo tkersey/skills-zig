@@ -257,6 +257,7 @@ fn publishAdoption(
         &catalog,
         &id,
         control,
+        diagnostic,
     );
 }
 
@@ -273,13 +274,15 @@ fn finishAdoption(
     catalog: *host.catalog.Catalog,
     id: []const u8,
     control: std.Io.Dir,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !host.Context {
     const common = associations.git_common_dir.?;
     const home = try lock.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(home);
     const custody = try std.fs.path.join(allocator, &.{ home, "repos", id });
     defer allocator.free(custody);
-    const current = try host.catalog.checkedRoot(allocator, io, custody, id);
+    const current = host.catalog.checkedRoot(allocator, io, custody, id) catch |err|
+        return host.catalog.failPath(diagnostic, custody, err);
     defer current.close(io);
     if (!try durable_store.sameDirectoryObject(io, control, current))
         return error.AdoptionTargetChanged;
@@ -294,7 +297,7 @@ fn finishAdoption(
         before,
         owners.slots.items,
     );
-    try rejectRegistrationObserved(allocator, io, common, null);
+    try rejectRegistrationObserved(allocator, io, common, diagnostic);
     _ = try catalog.register(id, custody);
     _ = try catalog.associate(associations.aliases, id);
     try lock.publish(allocator, catalog.value);

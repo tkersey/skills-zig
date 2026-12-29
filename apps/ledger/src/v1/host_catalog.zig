@@ -18,13 +18,13 @@ pub const Document = struct {
 pub const Diagnostic = struct {
     allocator: std.mem.Allocator,
     path: ?[]const u8 = null,
-    observed: ?usize = null,
-    limit: ?usize = null,
+    observed: ?u64 = null,
+    limit: ?u64 = null,
 
     pub const Payload = struct {
         path: ?[]const u8 = null,
-        observed: ?usize = null,
-        limit: ?usize = null,
+        observed: ?u64 = null,
+        limit: ?u64 = null,
 
         pub fn jsonStringify(self: Payload, jws: anytype) !void {
             try jws.beginObject();
@@ -79,8 +79,8 @@ pub fn failPath(
 pub fn failBound(
     diagnostic: ?*Diagnostic,
     path: []const u8,
-    observed: ?usize,
-    limit: usize,
+    observed: ?u64,
+    limit: u64,
     err: anyerror,
 ) anyerror {
     const value = diagnostic orelse return err;
@@ -112,15 +112,33 @@ pub const Catalog = struct {
         store_id: []const u8,
         root: []const u8,
     ) !bool {
+        return self.containsStoreRootObserved(allocator, io, store_id, root, null);
+    }
+
+    pub fn containsStoreRootObserved(
+        self: *const Catalog,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        store_id: []const u8,
+        root: []const u8,
+        diagnostic: ?*Diagnostic,
+    ) !bool {
         const registered = self.value.stores.map.get(store_id) orelse return false;
         if (std.mem.eql(u8, registered, root)) return true;
-        const selected_control = try checkedRoot(allocator, io, root, store_id);
+        const selected_control = checkedRoot(allocator, io, root, store_id) catch |err|
+            return failPath(diagnostic, root, err);
         defer selected_control.close(io);
-        const registered_control = try checkedRoot(allocator, io, registered, store_id);
+        const registered_control = checkedRoot(allocator, io, registered, store_id) catch |err|
+            return failPath(diagnostic, registered, err);
         defer registered_control.close(io);
-        const selected_path = try std.Io.Dir.cwd().realPathFileAlloc(io, root, allocator);
+        const selected_path = std.Io.Dir.cwd().realPathFileAlloc(io, root, allocator) catch |err|
+            return failPath(diagnostic, root, err);
         defer allocator.free(selected_path);
-        const registered_path = try std.Io.Dir.cwd().realPathFileAlloc(io, registered, allocator);
+        const registered_path = std.Io.Dir.cwd().realPathFileAlloc(
+            io,
+            registered,
+            allocator,
+        ) catch |err| return failPath(diagnostic, registered, err);
         defer allocator.free(registered_path);
         return std.mem.eql(u8, selected_path, registered_path);
     }

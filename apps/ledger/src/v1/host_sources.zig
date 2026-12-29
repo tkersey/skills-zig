@@ -31,8 +31,8 @@ pub const Sources = struct {
 pub const Diagnostic = struct {
     source_root: ?[]const u8 = null,
     error_code: ?[]const u8 = null,
-    observed: ?usize = null,
-    limit: ?usize = null,
+    observed: ?u64 = null,
+    limit: ?u64 = null,
 
     pub fn deinit(self: *Diagnostic, allocator: std.mem.Allocator) void {
         if (self.source_root) |root| allocator.free(root);
@@ -451,8 +451,8 @@ fn diagnosticBoundError(
     value.* = .{
         .source_root = copied,
         .error_code = @errorName(err),
-        .observed = observed,
-        .limit = limit,
+        .observed = @intCast(observed),
+        .limit = @intCast(limit),
     };
     return err;
 }
