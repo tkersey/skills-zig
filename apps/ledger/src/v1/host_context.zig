@@ -173,7 +173,7 @@ pub fn ensureObserved(
                 &.{ common, catalog.registration_name },
             );
             defer allocator.free(registration);
-            if (!try catalog.exists(io, registration)) return err;
+            if (!try catalog.existsObserved(io, registration, diagnostic)) return err;
             break :blk try importRegistrationObserved(
                 allocator,
                 io,
@@ -273,7 +273,7 @@ fn registerRootObservedDiagnostic(
     defer allocator.free(canonical);
     var lock = try catalog.Lock.acquireObserved(io, options.catalog_root, diagnostic);
     defer lock.deinit();
-    const changed = try associateRootLocked(
+    const changed = try associateRootLockedObserved(
         allocator,
         io,
         &lock,
@@ -283,6 +283,7 @@ fn registerRootObservedDiagnostic(
         id,
         control,
         cataloged,
+        diagnostic,
     );
     return context(
         allocator,
@@ -306,8 +307,34 @@ pub fn associateRootLocked(
     control: std.Io.Dir,
     cataloged: *bool,
 ) !bool {
-    try checkLegacyRegistration(allocator, io, associations.git_common_dir, root, id);
-    var selected = try lock.read(allocator);
+    return associateRootLockedObserved(
+        allocator,
+        io,
+        lock,
+        associations,
+        home,
+        root,
+        id,
+        control,
+        cataloged,
+        null,
+    );
+}
+
+fn associateRootLockedObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    lock: *const catalog.Lock,
+    associations: *const workspace.Associations,
+    home: []const u8,
+    root: []const u8,
+    id: []const u8,
+    control: std.Io.Dir,
+    cataloged: *bool,
+    diagnostic: ?*catalog.Diagnostic,
+) !bool {
+    try checkLegacyRegistration(allocator, io, associations.git_common_dir, root, id, diagnostic);
+    var selected = try lock.readObserved(allocator, home, diagnostic);
     defer selected.deinit();
     cataloged.* = try selected.containsStoreRoot(allocator, io, id, root);
     var candidate = try context(
@@ -320,18 +347,20 @@ pub fn associateRootLocked(
         cataloged.*,
     );
     defer candidate.deinit();
-    try @import("host_pending.zig").syncPendingContext(
+    try @import("host_pending.zig").syncPendingContextObserved(
         allocator,
         io,
         associations,
         home,
         candidate.value,
         lock,
+        diagnostic,
     );
     _ = try selected.select(associations.aliases, null, true);
     var changed = try selected.register(id, root);
     changed = (try selected.associate(associations.aliases, id)) or changed;
-    const current = try catalog.checkedRoot(allocator, io, root, id);
+    const current = catalog.checkedRoot(allocator, io, root, id) catch |err|
+        return catalog.failPath(diagnostic, root, err);
     defer current.close(io);
     if (!try @import("durable_store").sameDirectoryObject(
         io,
@@ -450,19 +479,20 @@ fn checkLegacyRegistration(
     common: ?[]const u8,
     root: []const u8,
     id: []const u8,
+    diagnostic: ?*catalog.Diagnostic,
 ) !void {
     const directory = common orelse return;
     const path = try std.fs.path.join(allocator, &.{ directory, catalog.registration_name });
     defer allocator.free(path);
-    if (!try catalog.exists(io, path)) return;
-    var registration = try readRegistration(allocator, io, path);
+    if (!try catalog.existsObserved(io, path, diagnostic)) return;
+    var registration = try readRegistrationObserved(allocator, io, path, diagnostic);
     defer registration.deinit();
-    const control = try catalog.checkedRoot(
+    const control = catalog.checkedRoot(
         allocator,
         io,
         registration.value.store_root,
         registration.value.store_id,
-    );
+    ) catch |err| return catalog.failPath(diagnostic, registration.value.store_root, err);
     defer control.close(io);
     const canonical = try std.Io.Dir.cwd().realPathFileAlloc(
         io,
@@ -627,7 +657,7 @@ pub fn initializeCheckedObserved(
     try history.check(allocator, io, environment, &associations, options.legacy_paths);
     var lock = try catalog.Lock.acquireObserved(io, options.catalog_root, diagnostic);
     defer lock.deinit();
-    var selected = try lock.read(allocator);
+    var selected = try lock.readObserved(allocator, options.catalog_root, diagnostic);
     defer selected.deinit();
     if (try selected.select(associations.aliases, options.store_id, false)) |id| {
         const root = selected.value.stores.map.get(id).?;
@@ -707,8 +737,7 @@ pub fn admitAllocationObserved(
         defer allocator.free(controls);
         const locator = try std.fs.path.join(allocator, &.{ controls, "registration.json" });
         defer allocator.free(locator);
-        try catalog.noSymlinksObserved(io, locator, diagnostic);
-        if (try catalog.existsAt(io, std.Io.Dir.cwd(), locator)) {
+        if (try catalog.existsObserved(io, locator, diagnostic)) {
             return error.PendingInitializationRequiresPreparation;
         }
     }

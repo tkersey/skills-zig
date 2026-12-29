@@ -152,7 +152,7 @@ pub fn executeObserved(
     if (try initial.select(associations.aliases, options.store_id, false) != null) {
         return error.ColdAdoptionAlreadyCataloged;
     }
-    try rejectRegistration(allocator, io, common);
+    try rejectRegistrationObserved(allocator, io, common, diagnostic);
     const source_git = try host.workspace.verifiedGit(allocator, io, environment, source);
     defer allocator.free(source_git.root);
     defer allocator.free(source_git.common);
@@ -206,12 +206,12 @@ fn publishAdoption(
     const common = associations.git_common_dir.?;
     var lock = try host.catalog.Lock.acquireObserved(io, options.catalog_root, diagnostic);
     defer lock.deinit();
-    var catalog = try lock.read(allocator);
+    var catalog = try lock.readObserved(allocator, options.catalog_root, diagnostic);
     defer catalog.deinit();
     if (try catalog.select(associations.aliases, options.store_id, false) != null) {
         return error.ConcurrentCatalogRegistration;
     }
-    try rejectRegistration(allocator, io, common);
+    try rejectRegistrationObserved(allocator, io, common, diagnostic);
     try host.admitAllocationObserved(allocator, io, options, associations, &lock, diagnostic);
     lock.dir.createDir(io, "repos", .fromMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
@@ -294,7 +294,7 @@ fn finishAdoption(
         before,
         owners.slots.items,
     );
-    try rejectRegistration(allocator, io, common);
+    try rejectRegistrationObserved(allocator, io, common, null);
     _ = try catalog.register(id, custody);
     _ = try catalog.associate(associations.aliases, id);
     try lock.publish(allocator, catalog.value);
@@ -354,10 +354,17 @@ fn contains(paths: []const []const u8, selected: []const u8) bool {
     return false;
 }
 
-fn rejectRegistration(allocator: std.mem.Allocator, io: std.Io, common: []const u8) !void {
+fn rejectRegistrationObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    common: []const u8,
+    diagnostic: ?*host.catalog.Diagnostic,
+) !void {
     const path = try std.fs.path.join(allocator, &.{ common, host.catalog.registration_name });
     defer allocator.free(path);
-    if (try host.catalog.exists(io, path)) return error.ExistingRegistrationRequiresImport;
+    if (try host.catalog.existsObserved(io, path, diagnostic)) {
+        return error.ExistingRegistrationRequiresImport;
+    }
 }
 
 fn selectedSource(

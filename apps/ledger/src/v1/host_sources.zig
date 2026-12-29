@@ -499,7 +499,7 @@ fn appendArchives(
     }
     const generations = try archiveGenerations(allocator, io, archive_dir, flat);
     for (generations) |name| {
-        const generation = try archive_dir.openDir(io, name, .{ .follow_symlinks = false });
+        const generation = try catalog.openChildDirectory(io, archive_dir, name, false);
         defer generation.close(io);
         const parsed = try readArchiveManifest(scratch, io, generation, &total);
         defer parsed.deinit();

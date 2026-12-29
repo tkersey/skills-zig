@@ -389,9 +389,21 @@ pub const Lock = struct {
     }
 
     pub fn read(self: *const Lock, allocator: std.mem.Allocator) !Catalog {
+        return self.readObserved(allocator, "", null);
+    }
+
+    pub fn readObserved(
+        self: *const Lock,
+        allocator: std.mem.Allocator,
+        home: []const u8,
+        diagnostic: ?*Diagnostic,
+    ) !Catalog {
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
-        const value = try readAt(arena.allocator(), self.io, self.dir);
+        const value = readAt(arena.allocator(), self.io, self.dir) catch |err| {
+            const catalog_path = try std.fs.path.join(arena.allocator(), &.{ home, filename });
+            return failPath(diagnostic, catalog_path, err);
+        };
         return .{ .arena = arena, .value = value };
     }
 
@@ -435,6 +447,7 @@ pub fn openLock(io: std.Io, dir: std.Io.Dir, name: []const u8) !std.Io.File {
                     .CLOEXEC = true,
                 }, 0) catch |open_error| switch (open_error) {
                     error.FileNotFound => continue,
+                    error.SymLinkLoop => return error.SymlinkComponent,
                     else => return open_error,
                 };
                 break :blk .{ .handle = fd, .flags = .{ .nonblocking = true } };
@@ -648,7 +661,11 @@ pub fn existsAt(io: std.Io, dir: std.Io.Dir, path: []const u8) !bool {
 }
 
 pub fn exists(io: std.Io, path: []const u8) !bool {
-    try noSymlinks(io, path);
+    return existsObserved(io, path, null);
+}
+
+pub fn existsObserved(io: std.Io, path: []const u8, diagnostic: ?*Diagnostic) !bool {
+    try noSymlinksObserved(io, path, diagnostic);
     return existsAt(io, std.Io.Dir.cwd(), path);
 }
 
@@ -1031,4 +1048,27 @@ test "openDirectory and readJson classify symlink components separately from non
     defer allocator.free(serialized);
     try std.testing.expect(std.mem.indexOf(u8, serialized, "\"observed\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, serialized, "\"limit\"") == null);
+}
+
+test "Lock.acquireObserved maps symlinked catalog.lock to SymlinkComponent with diagnostic" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.createDir(io, "home", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.lock", .data = "" });
+    try tmp.dir.symLink(io, "../outside.lock", "home/catalog.lock", .{});
+    const home = try std.fs.path.join(allocator, &.{ root, "home" });
+    defer allocator.free(home);
+    const lock_path = try std.fs.path.join(allocator, &.{ home, "catalog.lock" });
+    defer allocator.free(lock_path);
+    var diagnostic = Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        Lock.acquireObserved(io, home, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(lock_path, diagnostic.path.?);
 }

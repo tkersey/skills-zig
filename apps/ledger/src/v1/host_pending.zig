@@ -110,11 +110,13 @@ fn scanRetained(
             allocator,
             io,
             home,
+            path,
             registered,
             selected_id,
             child,
             entry.name,
             &values,
+            diagnostic,
         );
     }
     std.mem.sort(Retained, values.items, {}, struct {
@@ -129,13 +131,23 @@ fn appendRetainedEntry(
     allocator: std.mem.Allocator,
     io: std.Io,
     home: []const u8,
+    preps_path: []const u8,
     registered: *const catalog.Catalog,
     selected_id: ?[]const u8,
     child: std.Io.Dir,
     name: []const u8,
     values: *std.ArrayList(Retained),
+    diagnostic: ?*catalog.Diagnostic,
 ) !void {
-    const value = try readRetainedRegistration(allocator, io, home, child, name) orelse return;
+    const value = try readRetainedRegistration(
+        allocator,
+        io,
+        home,
+        preps_path,
+        child,
+        name,
+        diagnostic,
+    ) orelse return;
     if (selected_id) |id| if (!std.mem.eql(u8, id, value.store_id)) return;
     if (registered.value.stores.map.contains(value.store_id)) return;
     for (values.items) |previous| {
@@ -143,16 +155,16 @@ fn appendRetainedEntry(
             return error.ConflictingPendingIdentity;
     }
     const marker = try std.fs.path.join(allocator, &.{ value.store_root, marker_name });
-    const materialized = try catalog.exists(io, marker);
+    const materialized = try catalog.existsObserved(io, marker, diagnostic);
     if (materialized) {
-        const control = try catalog.checkedRoot(
+        const control = catalog.checkedRoot(
             allocator,
             io,
             value.store_root,
             value.store_id,
-        );
+        ) catch |err| return catalog.failPath(diagnostic, value.store_root, err);
         control.close(io);
-    } else try checkSkeleton(io, value.store_root);
+    } else try checkSkeletonObserved(io, value.store_root, diagnostic);
     try values.append(allocator, .{
         .registration = value,
         .state = if (materialized) .materialized else .allocated,
@@ -163,11 +175,25 @@ fn readRetainedRegistration(
     allocator: std.mem.Allocator,
     io: std.Io,
     home: []const u8,
+    preps_path: []const u8,
     directory: std.Io.Dir,
     name: []const u8,
+    diagnostic: ?*catalog.Diagnostic,
 ) !?Registration {
     if (!try catalog.existsAt(io, directory, "registration.json")) return null;
-    const bytes = try catalog.readBytes(allocator, io, directory, "registration.json", 4096);
+    const bytes = catalog.readBytes(
+        allocator,
+        io,
+        directory,
+        "registration.json",
+        4096,
+    ) catch |err| {
+        const locator = try std.fs.path.join(
+            allocator,
+            &.{ preps_path, name, "registration.json" },
+        );
+        return catalog.failPath(diagnostic, locator, err);
+    };
     const value = try std.json.parseFromSliceLeaky(Registration, allocator, bytes, .{
         .allocate = .alloc_always,
         .duplicate_field_behavior = .@"error",
@@ -185,16 +211,27 @@ pub fn readById(
     home: []const u8,
     id: []const u8,
 ) !host.Context {
+    return readByIdObserved(allocator, io, home, id, null);
+}
+
+pub fn readByIdObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    home: []const u8,
+    id: []const u8,
+    diagnostic: ?*catalog.Diagnostic,
+) !host.Context {
     try catalog.validStoreId(id);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var registered = try catalog.read(allocator, io, home);
+    var registered = try catalog.readObserved(allocator, io, home, diagnostic);
     defer registered.deinit();
     // Publication can complete after the caller's first catalog lookup.
     if (registered.value.stores.map.get(id)) |root| {
-        return host.checkedRoot(allocator, io, root, id, null, null, false, true);
+        return host.checkedRoot(allocator, io, root, id, null, null, false, true) catch |err|
+            return catalog.failPath(diagnostic, root, err);
     }
-    const values = try scanRetained(arena.allocator(), io, home, &registered, id, null);
+    const values = try scanRetained(arena.allocator(), io, home, &registered, id, diagnostic);
     for (values) |value| {
         if (!std.mem.eql(u8, value.registration.store_id, id)) continue;
         if (value.state == .allocated) return error.PendingInitializationRequiresPreparation;
@@ -207,7 +244,7 @@ pub fn readById(
             null,
             false,
             false,
-        );
+        ) catch |err| return catalog.failPath(diagnostic, value.registration.store_root, err);
     }
     return error.SelectedStoreNotCataloged;
 }
@@ -846,11 +883,21 @@ pub const Guard = struct {
     io: std.Io,
 
     pub fn acquire(io: std.Io, path: []const u8) !Guard {
-        const parent = std.fs.path.dirname(path) orelse return error.InvalidPath;
-        const dir = try catalog.openDirectory(io, parent, false);
+        return acquireObserved(io, path, null);
+    }
+
+    pub fn acquireObserved(
+        io: std.Io,
+        path: []const u8,
+        diagnostic: ?*catalog.Diagnostic,
+    ) !Guard {
+        const parent = std.fs.path.dirname(path) orelse
+            return catalog.failPath(diagnostic, path, error.InvalidPath);
+        const dir = try catalog.openDirectoryObserved(io, parent, false, diagnostic);
         errdefer dir.close(io);
         const basename = std.fs.path.basename(path);
-        const file = try catalog.openLock(io, dir, basename);
+        const file = catalog.openLock(io, dir, basename) catch |err|
+            return catalog.failPath(diagnostic, path, err);
         errdefer file.close(io);
         const stat = try file.stat(io);
         if (stat.kind != .file or stat.nlink != 1) return error.InvalidRegistrationLock;
@@ -1012,7 +1059,14 @@ pub fn prepareTargetObserved(
     if (host.resolveObserved(allocator, io, environment, options, diagnostic)) |selected| {
         var current = selected;
         errdefer current.deinit();
-        try checkPendingContext(allocator, io, &associations, options.catalog_root, current.value);
+        try checkPendingContextObserved(
+            allocator,
+            io,
+            &associations,
+            options.catalog_root,
+            current.value,
+            diagnostic,
+        );
         return .{ .context = current, .guard = null };
     } else |err| switch (err) {
         error.UnregisteredContext => {},
@@ -1024,7 +1078,9 @@ pub fn prepareTargetObserved(
             &.{ common, catalog.registration_name },
         );
         defer allocator.free(registration);
-        if (try catalog.exists(io, registration)) return error.ExistingRegistrationRequiresImport;
+        if (try catalog.existsObserved(io, registration, diagnostic)) {
+            return error.ExistingRegistrationRequiresImport;
+        }
     }
     const controls = try controlsPath(
         allocator,
@@ -1071,7 +1127,7 @@ fn applyPreparedTarget(
         &.{ associations.git_common_dir orelse controls, "ledger-store.lock" },
     );
     defer allocator.free(lock_path);
-    var guard = try Guard.acquire(io, lock_path);
+    var guard = try Guard.acquireObserved(io, lock_path, diagnostic);
     errdefer guard.deinit();
     var resolved = host.resolveObserved(
         allocator,
@@ -1092,7 +1148,14 @@ fn applyPreparedTarget(
         else => return err,
     };
     errdefer resolved.deinit();
-    try checkPendingContext(allocator, io, associations, options.catalog_root, resolved.value);
+    try checkPendingContextObserved(
+        allocator,
+        io,
+        associations,
+        options.catalog_root,
+        resolved.value,
+        diagnostic,
+    );
     return .{ .context = resolved, .guard = guard };
 }
 
@@ -1103,7 +1166,18 @@ pub fn checkPendingContext(
     home: []const u8,
     selected: host.ContextValue,
 ) !void {
-    return admitPendingContext(allocator, io, associations, home, selected, null);
+    return admitPendingContext(allocator, io, associations, home, selected, null, null);
+}
+
+pub fn checkPendingContextObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    associations: *const workspace.Associations,
+    home: []const u8,
+    selected: host.ContextValue,
+    diagnostic: ?*catalog.Diagnostic,
+) !void {
+    return admitPendingContext(allocator, io, associations, home, selected, null, diagnostic);
 }
 
 pub fn syncPendingContext(
@@ -1114,7 +1188,19 @@ pub fn syncPendingContext(
     selected: host.ContextValue,
     lock: *const catalog.Lock,
 ) !void {
-    return admitPendingContext(allocator, io, associations, home, selected, lock);
+    return admitPendingContext(allocator, io, associations, home, selected, lock, null);
+}
+
+pub fn syncPendingContextObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    associations: *const workspace.Associations,
+    home: []const u8,
+    selected: host.ContextValue,
+    lock: *const catalog.Lock,
+    diagnostic: ?*catalog.Diagnostic,
+) !void {
+    return admitPendingContext(allocator, io, associations, home, selected, lock, diagnostic);
 }
 
 fn admitPendingContext(
@@ -1124,16 +1210,24 @@ fn admitPendingContext(
     home: []const u8,
     selected: host.ContextValue,
     lock: ?*const catalog.Lock,
+    diagnostic: ?*catalog.Diagnostic,
 ) !void {
     const root = associations.workspace_root orelse return;
     const controls = try controlsPath(allocator, root, associations.git_common_dir, home);
     defer allocator.free(controls);
     const locator = try std.fs.path.join(allocator, &.{ controls, "registration.json" });
     defer allocator.free(locator);
-    if (!try catalog.exists(io, locator)) return;
+    if (!try catalog.existsObserved(io, locator, diagnostic)) return;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const value = try readPendingRegistration(arena.allocator(), io, associations, home, locator);
+    const value = try readPendingRegistrationObserved(
+        arena.allocator(),
+        io,
+        associations,
+        home,
+        locator,
+        diagnostic,
+    );
     if (!std.mem.eql(u8, value.store_id, selected.store_id) or
         !std.mem.eql(u8, value.store_root, selected.store_root))
     {
@@ -1148,6 +1242,7 @@ fn admitPendingContext(
         controls,
         lock,
         selected.cataloged,
+        diagnostic,
     );
     defer pending.deinit();
 }
@@ -1256,7 +1351,10 @@ fn collectPendingCustody(
             return catalog.failPath(diagnostic, entry_path, err);
         defer child.close(io);
         if (!try catalog.existsAt(io, child, "registration.json")) continue;
-        const bytes = try catalog.readBytes(owned, io, child, "registration.json", 4096);
+        const bytes = catalog.readBytes(owned, io, child, "registration.json", 4096) catch |err| {
+            const locator = try std.fs.path.join(owned, &.{ entry_path, "registration.json" });
+            return catalog.failPath(diagnostic, locator, err);
+        };
         const value = try std.json.parseFromSliceLeaky(
             Registration,
             owned,
@@ -1409,22 +1507,23 @@ fn pendingTargetObserved(
 ) !host.Context {
     const root = associations.workspace_root orelse return error.PreparationRequiresWorkspace;
     var selected = if (publication_lock) |lock|
-        try lock.read(allocator)
+        try lock.readObserved(allocator, home, diagnostic)
     else
         try catalog.readObserved(allocator, io, home, diagnostic);
     defer selected.deinit();
     if (publication_lock != null) {
         if (try selected.select(associations.aliases, null, false)) |id| {
+            const store_root = selected.value.stores.map.get(id).?;
             return host.checkedRoot(
                 allocator,
                 io,
-                selected.value.stores.map.get(id).?,
+                store_root,
                 id,
                 root,
                 associations.git_common_dir,
                 false,
                 true,
-            );
+            ) catch |err| return catalog.failPath(diagnostic, store_root, err);
         }
     }
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -1447,6 +1546,7 @@ fn pendingTargetObserved(
         controls_path,
         publication_lock,
         try selected.containsStoreRoot(allocator, io, value.store_id, value.store_root),
+        diagnostic,
     );
 }
 
@@ -1461,8 +1561,15 @@ fn pendingRegistration(
 ) !Registration {
     const root = associations.workspace_root orelse return error.PreparationRequiresWorkspace;
     const locator_path = try std.fs.path.join(allocator, &.{ controls_path, "registration.json" });
-    if (try catalog.exists(io, locator_path)) {
-        const value = try readPendingRegistration(allocator, io, associations, home, locator_path);
+    if (try catalog.existsObserved(io, locator_path, diagnostic)) {
+        const value = try readPendingRegistrationObserved(
+            allocator,
+            io,
+            associations,
+            home,
+            locator_path,
+            diagnostic,
+        );
         if (publication_lock != null) try syncRegistration(io, controls_path);
         return value;
     }
@@ -1483,7 +1590,9 @@ fn pendingRegistration(
         .workspace_root = root,
         .git_common_dir = associations.git_common_dir,
     };
-    if (try catalog.exists(io, value.store_root)) return error.PendingTargetAlreadyExists;
+    if (try catalog.existsObserved(io, value.store_root, diagnostic)) {
+        return error.PendingTargetAlreadyExists;
+    }
     const controls = try openReservedControls(lock, home, controls_path, diagnostic);
     defer controls.close(io);
     try catalog.writeJson(allocator, io, controls, "registration.json", value, 4096);
@@ -1508,7 +1617,18 @@ fn readPendingRegistration(
     home: []const u8,
     path: []const u8,
 ) !Registration {
-    var parsed = try catalog.readJson(Registration, allocator, io, path, 4096);
+    return readPendingRegistrationObserved(allocator, io, associations, home, path, null);
+}
+
+fn readPendingRegistrationObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    associations: *const workspace.Associations,
+    home: []const u8,
+    path: []const u8,
+    diagnostic: ?*catalog.Diagnostic,
+) !Registration {
+    var parsed = try catalog.readJsonObserved(Registration, allocator, io, path, 4096, diagnostic);
     defer parsed.deinit();
     try validRegistration(io, parsed.value, home);
     if (!catalog.optionalEqual(parsed.value.git_common_dir, associations.git_common_dir) or
@@ -1537,11 +1657,12 @@ fn materializePending(
     controls_path: []const u8,
     publication_lock: ?*const catalog.Lock,
     cataloged: bool,
+    diagnostic: ?*catalog.Diagnostic,
 ) !host.Context {
     const marker_path = try std.fs.path.join(allocator, &.{ value.store_root, marker_name });
     defer allocator.free(marker_path);
-    if (try catalog.exists(io, marker_path)) {
-        var checked = try host.checkedRoot(
+    if (try catalog.existsObserved(io, marker_path, diagnostic)) {
+        var checked = host.checkedRoot(
             allocator,
             io,
             value.store_root,
@@ -1550,21 +1671,21 @@ fn materializePending(
             associations.git_common_dir,
             false,
             cataloged,
-        );
+        ) catch |err| return catalog.failPath(diagnostic, value.store_root, err);
         errdefer checked.deinit();
         if (publication_lock != null) try syncPending(io, value.store_root, controls_path);
         return checked;
     }
     if (publication_lock == null) return error.PendingInitializationRequiresPreparation;
-    try checkSkeleton(io, value.store_root);
-    const custody = try catalog.openDirectory(io, value.store_root, true);
+    try checkSkeletonObserved(io, value.store_root, diagnostic);
+    const custody = try catalog.openDirectoryObserved(io, value.store_root, true, diagnostic);
     defer custody.close(io);
     custody.createDir(io, ".ledger", .fromMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
-    try checkSkeleton(io, value.store_root);
-    const controls = try catalog.openDirectory(io, controls_path, false);
+    try checkSkeletonObserved(io, value.store_root, diagnostic);
+    const controls = try catalog.openDirectoryObserved(io, controls_path, false, diagnostic);
     defer controls.close(io);
     try prepareMarker(allocator, io, controls, value.store_id);
     try controls.renamePreserve(candidate_name, custody, marker_name, io);
@@ -1578,7 +1699,7 @@ fn materializePending(
         associations.git_common_dir,
         true,
         cataloged,
-    );
+    ) catch |err| return catalog.failPath(diagnostic, value.store_root, err);
 }
 
 fn syncPending(io: std.Io, root: []const u8, controls_path: []const u8) !void {
@@ -1592,7 +1713,7 @@ fn syncPending(io: std.Io, root: []const u8, controls_path: []const u8) !void {
     const stat = try marker.stat(io);
     if (stat.kind != .file or stat.nlink != 1) return error.InvalidPendingMarker;
     try marker.sync(io);
-    const control = try custody.openDir(io, ".ledger", .{ .follow_symlinks = false });
+    const control = try catalog.openChildDirectory(io, custody, ".ledger", false);
     defer control.close(io);
     try catalog.sync(io, control);
     try catalog.sync(io, custody);
@@ -1605,20 +1726,38 @@ fn syncPending(io: std.Io, root: []const u8, controls_path: []const u8) !void {
     try catalog.sync(io, home);
 }
 
-fn checkSkeleton(io: std.Io, root: []const u8) !void {
-    const custody = catalog.openDirectory(io, root, false) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return err,
-    };
+fn checkSkeletonObserved(
+    io: std.Io,
+    root: []const u8,
+    diagnostic: ?*catalog.Diagnostic,
+) !void {
+    const custody = catalog.openDirectoryObserved(io, root, false, diagnostic) catch |err|
+        switch (err) {
+            error.FileNotFound => {
+                if (diagnostic) |value| value.deinit();
+                return;
+            },
+            else => return err,
+        };
     defer custody.close(io);
     var entries = custody.iterate();
     while (try entries.next(io)) |entry| {
-        if (!std.mem.eql(u8, entry.name, ".ledger")) return error.UnverifiedPendingFiles;
-        const control = try custody.openDir(
-            io,
-            ".ledger",
-            .{ .follow_symlinks = false, .iterate = true },
-        );
+        if (!std.mem.eql(u8, entry.name, ".ledger")) {
+            if (diagnostic) |value| {
+                const entry_path = try std.fs.path.join(value.allocator, &.{ root, entry.name });
+                defer value.allocator.free(entry_path);
+                return catalog.failPath(diagnostic, entry_path, error.UnverifiedPendingFiles);
+            }
+            return error.UnverifiedPendingFiles;
+        }
+        const control = catalog.openChildDirectory(io, custody, ".ledger", false) catch |err| {
+            if (diagnostic) |value| {
+                const control_path = try std.fs.path.join(value.allocator, &.{ root, ".ledger" });
+                defer value.allocator.free(control_path);
+                return catalog.failPath(diagnostic, control_path, err);
+            }
+            return err;
+        };
         defer control.close(io);
         var files = control.iterate();
         if (try files.next(io) != null) return error.UnverifiedPendingControlData;
@@ -2768,4 +2907,54 @@ test "custody scans reject non-regular .DS_Store, stray files, and orphans with 
     );
     const preps_ds = try std.fs.path.join(owned, &.{ home, "preparations", ".DS_Store" });
     try std.testing.expectEqualStrings(preps_ds, diagnostic.path.?);
+}
+
+test "pending skeleton, readById, and Guard classify symlinks with diagnostic paths" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = try workspace.testPlainDirectory();
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", owned);
+    const home = try std.fs.path.join(owned, &.{ root, "home" });
+    const repo = try std.fs.path.join(owned, &.{ root, "repo" });
+    try tmp.dir.createDir(io, "repo", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.lock", .data = "" });
+    try tmp.dir.symLink(io, "outside.lock", "ledger-store.lock", .{});
+    const bad_lock = try std.fs.path.join(owned, &.{ root, "ledger-store.lock" });
+    var diagnostic = catalog.Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        Guard.acquireObserved(io, bad_lock, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(bad_lock, diagnostic.path.?);
+    const id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const controls = try controlsPath(owned, repo, null, home);
+    const controls_dir = try catalog.openDirectory(io, controls, true);
+    defer controls_dir.close(io);
+    const store_root = try std.fs.path.join(owned, &.{ home, "repos", id });
+    try catalog.writeJson(owned, io, controls_dir, "registration.json", Registration{
+        .schema = catalog.registration_schema,
+        .store_id = id,
+        .store_root = store_root,
+        .workspace_root = repo,
+        .git_common_dir = null,
+    }, 4096);
+    const store_dir = try catalog.openDirectory(io, store_root, true);
+    defer store_dir.close(io);
+    try store_dir.symLink(io, root, ".ledger", .{ .is_directory = true });
+    const bad_control = try std.fs.path.join(owned, &.{ store_root, ".ledger" });
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        host.listObserved(allocator, io, home, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(bad_control, diagnostic.path.?);
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        readByIdObserved(allocator, io, home, id, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(bad_control, diagnostic.path.?);
 }

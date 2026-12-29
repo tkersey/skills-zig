@@ -603,12 +603,14 @@ fn currentContext(
     environment: *const std.process.Environ.Map,
     options: host.Options,
     associations: *const host.workspace.Associations,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !?host.Context {
-    var selected: ?host.Context = host.resolve(
+    var selected: ?host.Context = host.resolveObserved(
         allocator,
         io,
         environment,
         options,
+        diagnostic,
     ) catch |err| switch (err) {
         error.UnregisteredContext => null,
         else => return err,
@@ -617,12 +619,17 @@ fn currentContext(
     if (associations.git_common_dir) |common| {
         const path = try std.fs.path.join(allocator, &.{ common, host.catalog.registration_name });
         defer allocator.free(path);
-        if (try host.catalog.exists(io, path)) {
-            var registration = try host.readRegistration(allocator, io, path);
+        if (try host.catalog.existsObserved(io, path, diagnostic)) {
+            var registration = try host.readRegistrationObserved(allocator, io, path, diagnostic);
             defer registration.deinit();
-            var registered = try host.catalog.read(allocator, io, options.catalog_root);
+            var registered = try host.catalog.readObserved(
+                allocator,
+                io,
+                options.catalog_root,
+                diagnostic,
+            );
             defer registered.deinit();
-            var old = try host.checkedRoot(
+            var old = host.checkedRoot(
                 allocator,
                 io,
                 registration.value.store_root,
@@ -636,6 +643,10 @@ fn currentContext(
                     registration.value.store_id,
                     registration.value.store_root,
                 ),
+            ) catch |err| return host.catalog.failPath(
+                diagnostic,
+                registration.value.store_root,
+                err,
             );
             if (selected) |current| {
                 defer old.deinit();
@@ -692,6 +703,34 @@ fn readFramingControls(
     return value;
 }
 
+fn validateMigrationOptions(options: Options) ![]const u8 {
+    if (options.apply and !options.confirm_no_writers) {
+        return error.MigrationRequiresWriterQuiescence;
+    }
+    if (!options.apply and (options.confirm_no_writers or options.import_receipts.len != 0)) {
+        return error.MigrationEffectsRequireApply;
+    }
+    return options.context.workspace orelse return error.MigrationRequiresWorkspace;
+}
+
+fn selectMigrationSource(
+    scratch: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    snapshot: *const legacy.Inventory,
+    owners: Owners,
+) !?usize {
+    try inspectSources(scratch, io, snapshot, owners);
+    var owner_histories: [128]migration_history.Owner = undefined;
+    return migration_history.selectSource(
+        scratch,
+        io,
+        environment,
+        snapshot,
+        owners.histories(&owner_histories),
+    );
+}
+
 fn run(
     scratch: std.mem.Allocator,
     result: *Result,
@@ -700,13 +739,7 @@ fn run(
     options: Options,
     diagnostic: *host.catalog.Diagnostic,
 ) !void {
-    if (options.apply and !options.confirm_no_writers) {
-        return error.MigrationRequiresWriterQuiescence;
-    }
-    if (!options.apply and (options.confirm_no_writers or options.import_receipts.len != 0)) {
-        return error.MigrationEffectsRequireApply;
-    }
-    const workspace_path = options.context.workspace orelse return error.MigrationRequiresWorkspace;
+    const workspace_path = try validateMigrationOptions(options);
     const allocator = result.arena.allocator();
     var owners = try loadOwnersObserved(
         allocator,
@@ -728,18 +761,17 @@ fn run(
         .{},
     );
     defer snapshot.deinit();
-    try inspectSources(scratch, io, &snapshot, owners);
-    var owner_histories: [128]migration_history.Owner = undefined;
-    const source = try migration_history.selectSource(
+    const source = try selectMigrationSource(scratch, io, environment, &snapshot, owners);
+    var associations = try host.workspace.resolve(scratch, io, environment, workspace_path);
+    defer associations.deinit();
+    var initial = try currentContext(
         scratch,
         io,
         environment,
-        &snapshot,
-        owners.histories(&owner_histories),
+        options.context,
+        &associations,
+        diagnostic,
     );
-    var associations = try host.workspace.resolve(scratch, io, environment, workspace_path);
-    defer associations.deinit();
-    var initial = try currentContext(scratch, io, environment, options.context, &associations);
     defer if (initial) |*value| value.deinit();
     const framing = try readFramingControls(allocator, io, options.framing_controls, diagnostic);
     const migration: Migration = .{
@@ -866,7 +898,7 @@ const Migration = struct {
         const guard_path = try std.fs.path.join(self.allocator, &.{
             self.associations.git_common_dir orelse controls, "ledger-store.lock",
         });
-        var guard = try pending.Guard.acquire(self.io, guard_path);
+        var guard = try pending.Guard.acquireObserved(self.io, guard_path, self.diagnostic);
         defer guard.deinit();
         var lock = try host.catalog.Lock.acquireObserved(
             self.io,
@@ -880,6 +912,7 @@ const Migration = struct {
             self.environment,
             self.options.context,
             self.associations,
+            self.diagnostic,
         );
         defer if (current) |*value| value.deinit();
         if ((current == null) != (self.initial == null)) return error.MigrationIdentityChanged;
@@ -901,12 +934,13 @@ const Migration = struct {
             );
             break :blk target.?.value;
         };
-        try pending.checkPendingContext(
+        try pending.checkPendingContextObserved(
             self.scratch,
             self.io,
             self.associations,
             self.options.context.catalog_root,
             selected,
+            self.diagnostic,
         );
         try self.result.put("context", selected);
         if (try self.savedReceipt(selected)) |saved| {
@@ -1087,7 +1121,13 @@ const Migration = struct {
     ) !?std.json.Value {
         var supplied: ?std.json.Value = null;
         for (self.options.import_receipts, 0..) |path, index| {
-            const receipt = try readValue(self.allocator, self.io, path, 32 * 1024 * 1024);
+            const receipt = try readValueObserved(
+                self.allocator,
+                self.io,
+                path,
+                32 * 1024 * 1024,
+                self.diagnostic,
+            );
             if (!equalField(receipt, "definition_path", owner.descriptor.definition)) continue;
             if (supplied != null) return error.DuplicateOwnerImportReceipt;
             try validateImportReceipt(self.scratch, self.io, receipt, owner, selected, sources);
@@ -1527,12 +1567,15 @@ fn destinationPrefixes(
 fn prefixDigest(allocator: std.mem.Allocator, io: std.Io, path: []const u8, bytes: u64) ![64]u8 {
     const parent = try host.catalog.openDirectory(io, std.fs.path.dirname(path).?, false);
     defer parent.close(io);
-    const fd = try std.posix.openat(
+    const fd = std.posix.openat(
         parent.handle,
         std.fs.path.basename(path),
         .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true },
         0,
-    );
+    ) catch |err| switch (err) {
+        error.SymLinkLoop => return error.SymlinkComponent,
+        else => return err,
+    };
     const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     defer file.close(io);
     const stat = try file.stat(io);
@@ -3086,4 +3129,45 @@ test "host migration reports SymlinkComponent, custody diagnostic path, and .DS_
     var applied = try execute(allocator, io, &fixture.environment, fixture.options(true));
     defer applied.deinit();
     try expectStatus(applied, "verified");
+}
+
+test "host migration reports diagnostic path for symlinked catalog root and catalog.lock" {
+    var fixture = try Fixture.init(false);
+    defer fixture.deinit();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const owned = fixture.arena.allocator();
+    const root_dir = try host.catalog.openDirectory(io, fixture.root, false);
+    defer root_dir.close(io);
+    try root_dir.createDir(io, "real-home", .default_dir);
+    try root_dir.symLink(io, "real-home", "linked-home", .{ .is_directory = true });
+    const linked_home = try std.fs.path.join(owned, &.{ fixture.root, "linked-home" });
+    var via_linked_home = fixture.options(false);
+    via_linked_home.context.catalog_root = linked_home;
+    var blocked_home = try execute(allocator, io, &fixture.environment, via_linked_home);
+    defer blocked_home.deinit();
+    try expectStatus(blocked_home, "blocked");
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        try string(blocked_home.value, "error_code"),
+    );
+    try std.testing.expectEqualStrings(
+        linked_home,
+        try string(blocked_home.value.object.get("diagnostic").?, "path"),
+    );
+    try root_dir.createDir(io, "home", .default_dir);
+    try root_dir.writeFile(io, .{ .sub_path = "outside.lock", .data = "" });
+    try root_dir.symLink(io, "../outside.lock", "home/catalog.lock", .{});
+    const lock_path = try std.fs.path.join(owned, &.{ fixture.home, "catalog.lock" });
+    var blocked_lock = try execute(allocator, io, &fixture.environment, fixture.options(true));
+    defer blocked_lock.deinit();
+    try expectStatus(blocked_lock, "blocked");
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        try string(blocked_lock.value, "error_code"),
+    );
+    try std.testing.expectEqualStrings(
+        lock_path,
+        try string(blocked_lock.value.object.get("diagnostic").?, "path"),
+    );
 }
