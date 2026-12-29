@@ -34,6 +34,14 @@ pub const Result = struct {
         const allocator = self.arena.allocator();
         try self.value.object.put(allocator, key, try jsonValue(allocator, value));
     }
+
+    fn putDiscoveryFailure(self: *Result, diagnostic: discovery.Diagnostic) !void {
+        if (diagnostic.source_root != null) try self.put("source_failure", diagnostic);
+    }
+
+    fn putDiagnostic(self: *Result, diagnostic: host.catalog.Diagnostic) !void {
+        if (diagnostic.populated()) try self.put("diagnostic", diagnostic.payload());
+    }
 };
 
 const Descriptor = struct {
@@ -99,8 +107,11 @@ pub fn execute(
     try result.put("schema", schema);
     try result.put("storage_mutated", false);
     try result.put("authority_granted", false);
-    run(allocator, &result, io, environment, options) catch |err| {
+    var diagnostic = host.catalog.Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    run(allocator, &result, io, environment, options, &diagnostic) catch |err| {
         result.exit_code = 3;
+        try result.putDiagnostic(diagnostic);
         try result.put("status", "blocked");
         try result.put("error_code", @errorName(err));
     };
@@ -123,7 +134,24 @@ fn readValue(
     path: []const u8,
     limit: usize,
 ) !std.json.Value {
-    const parsed = try host.catalog.readJson(std.json.Value, allocator, io, path, limit);
+    return readValueObserved(allocator, io, path, limit, null);
+}
+
+fn readValueObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    limit: usize,
+    diagnostic: ?*host.catalog.Diagnostic,
+) !std.json.Value {
+    const parsed = try host.catalog.readJsonObserved(
+        std.json.Value,
+        allocator,
+        io,
+        path,
+        limit,
+        diagnostic,
+    );
     return parsed.value;
 }
 
@@ -140,18 +168,25 @@ fn equalField(value: std.json.Value, key: []const u8, expected: []const u8) bool
 }
 
 fn digestPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
-    const dir = try host.catalog.openDirectory(
-        io,
-        std.fs.path.dirname(path) orelse return error.InvalidPath,
-        false,
-    );
+    return digestPathObserved(allocator, io, path, null);
+}
+
+fn digestPathObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    diagnostic: ?*host.catalog.Diagnostic,
+) ![]const u8 {
+    const parent = std.fs.path.dirname(path) orelse
+        return host.catalog.failPath(diagnostic, path, error.InvalidPath);
+    const dir = try host.catalog.openDirectoryObserved(io, parent, false, diagnostic);
     defer dir.close(io);
-    const witness = try legacy.hashFile(
+    const witness = legacy.hashFile(
         io,
         dir,
         std.fs.path.basename(path),
         2 * 1024 * 1024 * 1024,
-    );
+    ) catch |err| return host.catalog.failPath(diagnostic, path, err);
     return allocator.dupe(u8, &witness.sha256);
 }
 
@@ -172,6 +207,17 @@ fn loadOwners(
     environment: *const std.process.Environ.Map,
     paths: []const []const u8,
 ) !Owners {
+    return loadOwnersObserved(allocator, scratch, io, environment, paths, null);
+}
+
+fn loadOwnersObserved(
+    allocator: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    paths: []const []const u8,
+    diagnostic: ?*host.catalog.Diagnostic,
+) !Owners {
     if (paths.len == 0 or paths.len > 128) return error.OwnerDiscoveryBoundExceeded;
     const ordered = try allocator.dupe([]const u8, paths);
     std.mem.sort([]const u8, ordered, {}, lessString);
@@ -184,7 +230,7 @@ fn loadOwners(
     var retired: std.StringHashMapUnmanaged(void) = .empty;
     var claimed: std.StringHashMapUnmanaged(void) = .empty;
     for (ordered) |path| {
-        var owner = try loadOwner(allocator, scratch, io, environment, path);
+        var owner = try loadOwner(allocator, scratch, io, environment, path, diagnostic);
         errdefer owner.bindings.deinit(scratch);
         errdefer owner.plan.deinit(scratch);
         for (owner.descriptor.slots) |slot| {
@@ -212,14 +258,16 @@ fn ownerPath(
     io: std.Io,
     manifest: []const u8,
     relative_path: []const u8,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) ![]const u8 {
     try legacy.relative(relative_path);
     const path = try std.fs.path.join(
         allocator,
         &.{ std.fs.path.dirname(manifest).?, relative_path },
     );
-    try host.catalog.noSymlinks(io, path);
-    return std.Io.Dir.cwd().realPathFileAlloc(io, path, allocator);
+    try host.catalog.noSymlinksObserved(io, path, diagnostic);
+    return std.Io.Dir.cwd().realPathFileAlloc(io, path, allocator) catch |err|
+        return host.catalog.failPath(diagnostic, path, err);
 }
 
 fn ownerSlots(allocator: std.mem.Allocator, value: std.json.Value) ![]const []const u8 {
@@ -268,19 +316,67 @@ fn loadOwner(
     io: std.Io,
     environment: *const std.process.Environ.Map,
     manifest_path: []const u8,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !Owner {
     if (!std.fs.path.isAbsolute(manifest_path)) return error.OwnerInputsMustBeAbsolute;
-    const manifest_digest = try digestPath(allocator, io, manifest_path);
-    const raw = try host.catalog.readJson(owner_host.Manifest, allocator, io, manifest_path, 16384);
-    const definition = try ownerPath(allocator, io, manifest_path, raw.value.definition);
-    const manifest = try owner_host.loadManifest(allocator, io, manifest_path, definition);
-    const definition_digest = try digestPath(allocator, io, definition);
-    const value = try readValue(allocator, io, definition, 32 * 1024 * 1024);
+    const manifest_digest = try digestPathObserved(allocator, io, manifest_path, diagnostic);
+    const raw = try host.catalog.readJsonObserved(
+        owner_host.Manifest,
+        allocator,
+        io,
+        manifest_path,
+        16384,
+        diagnostic,
+    );
+    const definition = try ownerPath(
+        allocator,
+        io,
+        manifest_path,
+        raw.value.definition,
+        diagnostic,
+    );
+    const manifest = try owner_host.loadManifestObserved(
+        allocator,
+        io,
+        manifest_path,
+        definition,
+        diagnostic,
+    );
+    const definition_digest = try digestPathObserved(allocator, io, definition, diagnostic);
+    const value = try readValueObserved(allocator, io, definition, 32 * 1024 * 1024, diagnostic);
     const slots = try ownerSlots(allocator, value);
     const importer = if (manifest.value.importer) |path|
-        try ownerPath(allocator, io, manifest_path, path)
+        try ownerPath(allocator, io, manifest_path, path, diagnostic)
     else
         null;
+    return finishOwnerLoad(
+        allocator,
+        scratch,
+        io,
+        environment,
+        manifest_path,
+        manifest_digest,
+        definition,
+        definition_digest,
+        manifest.value.retired_sources,
+        slots,
+        importer,
+    );
+}
+
+fn finishOwnerLoad(
+    allocator: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    manifest_path: []const u8,
+    manifest_digest: []const u8,
+    definition: []const u8,
+    definition_digest: []const u8,
+    retired_sources: []const []const u8,
+    slots: []const []const u8,
+    importer: ?[]const u8,
+) !Owner {
     var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
     var plan = try cli.loadDefinitionWithCache(
         &scope,
@@ -311,7 +407,7 @@ fn loadOwner(
             .name = try allocator.dupe(u8, plan.definition_plan.owner),
             .definition = definition,
             .slots = slots,
-            .retired_sources = manifest.value.retired_sources,
+            .retired_sources = retired_sources,
             .importer = importer,
             .manifest_sha256 = manifest_digest,
         },
@@ -450,7 +546,35 @@ fn reinspect(
     snapshot: *const legacy.Inventory,
     owners: Owners,
 ) !void {
-    var current = try discovery.trees(allocator, io, environment, workspace_path);
+    return reinspectObserved(
+        allocator,
+        io,
+        environment,
+        workspace_path,
+        coverage,
+        snapshot,
+        owners,
+        null,
+    );
+}
+
+fn reinspectObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    workspace_path: []const u8,
+    coverage: *const discovery.Trees,
+    snapshot: *const legacy.Inventory,
+    owners: Owners,
+    source_diagnostic: ?*discovery.Diagnostic,
+) !void {
+    var current = try discovery.treesObserved(
+        allocator,
+        io,
+        environment,
+        workspace_path,
+        source_diagnostic,
+    );
     defer current.deinit();
     if (!std.mem.eql(u8, current.workspace_root, coverage.workspace_root) or
         !host.catalog.optionalEqual(
@@ -533,12 +657,48 @@ fn sameContext(left: host.ContextValue, right: host.ContextValue) bool {
     ) and std.mem.eql(u8, left.store_root, right.store_root);
 }
 
+fn discoverMigrationTrees(
+    scratch: std.mem.Allocator,
+    result: *Result,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    workspace_path: []const u8,
+) !discovery.Trees {
+    var source_diagnostic: discovery.Diagnostic = .{};
+    defer source_diagnostic.deinit(scratch);
+    return discovery.treesObserved(
+        scratch,
+        io,
+        environment,
+        workspace_path,
+        &source_diagnostic,
+    ) catch |err| {
+        try result.putDiscoveryFailure(source_diagnostic);
+        return err;
+    };
+}
+
+fn readFramingControls(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: ?[]const u8,
+    diagnostic: *host.catalog.Diagnostic,
+) !std.json.Value {
+    const value = if (path) |selected|
+        try readValueObserved(allocator, io, selected, 32 * 1024 * 1024, diagnostic)
+    else
+        std.json.Value{ .object = .{} };
+    if (value != .object) return error.InvalidFramingControls;
+    return value;
+}
+
 fn run(
     scratch: std.mem.Allocator,
     result: *Result,
     io: std.Io,
     environment: *const std.process.Environ.Map,
     options: Options,
+    diagnostic: *host.catalog.Diagnostic,
 ) !void {
     if (options.apply and !options.confirm_no_writers) {
         return error.MigrationRequiresWriterQuiescence;
@@ -548,9 +708,16 @@ fn run(
     }
     const workspace_path = options.context.workspace orelse return error.MigrationRequiresWorkspace;
     const allocator = result.arena.allocator();
-    var owners = try loadOwners(allocator, scratch, io, environment, options.manifests);
+    var owners = try loadOwnersObserved(
+        allocator,
+        scratch,
+        io,
+        environment,
+        options.manifests,
+        diagnostic,
+    );
     defer owners.deinit(scratch);
-    var trees = try discovery.trees(scratch, io, environment, workspace_path);
+    var trees = try discoverMigrationTrees(scratch, result, io, environment, workspace_path);
     defer trees.deinit();
     var snapshot = try legacy.inventory(
         scratch,
@@ -574,11 +741,7 @@ fn run(
     defer associations.deinit();
     var initial = try currentContext(scratch, io, environment, options.context, &associations);
     defer if (initial) |*value| value.deinit();
-    const framing = if (options.framing_controls) |path|
-        try readValue(allocator, io, path, 32 * 1024 * 1024)
-    else
-        std.json.Value{ .object = .{} };
-    if (framing != .object) return error.InvalidFramingControls;
+    const framing = try readFramingControls(allocator, io, options.framing_controls, diagnostic);
     const migration: Migration = .{
         .allocator = allocator,
         .scratch = scratch,
@@ -593,6 +756,7 @@ fn run(
         .initial = if (initial) |value| value.value else null,
         .source = source,
         .digest = try fingerprint(allocator, &snapshot, owners, framing),
+        .diagnostic = diagnostic,
     };
     try migration.describe();
     if (!options.apply) return migration.inspectReceipt();
@@ -613,6 +777,7 @@ const Migration = struct {
     initial: ?host.ContextValue,
     source: ?usize,
     digest: []const u8,
+    diagnostic: *host.catalog.Diagnostic,
 
     fn describe(self: Migration) !void {
         const result = self.result;
@@ -663,7 +828,9 @@ const Migration = struct {
     }
 
     fn inspectAgain(self: Migration) !void {
-        try reinspect(
+        var source_diagnostic: discovery.Diagnostic = .{};
+        defer source_diagnostic.deinit(self.scratch);
+        reinspectObserved(
             self.scratch,
             self.io,
             self.environment,
@@ -671,7 +838,11 @@ const Migration = struct {
             self.trees,
             self.snapshot,
             self.owners,
-        );
+            &source_diagnostic,
+        ) catch |err| {
+            try self.result.putDiscoveryFailure(source_diagnostic);
+            return err;
+        };
     }
 
     fn checkOwners(self: Migration) !void {
@@ -686,13 +857,22 @@ const Migration = struct {
             self.associations.git_common_dir,
             self.options.context.catalog_root,
         );
-        try pending.reserveControls(self.io, self.options.context.catalog_root, controls);
+        try pending.reserveControlsObserved(
+            self.io,
+            self.options.context.catalog_root,
+            controls,
+            self.diagnostic,
+        );
         const guard_path = try std.fs.path.join(self.allocator, &.{
             self.associations.git_common_dir orelse controls, "ledger-store.lock",
         });
         var guard = try pending.Guard.acquire(self.io, guard_path);
         defer guard.deinit();
-        var lock = try host.catalog.Lock.acquire(self.io, self.options.context.catalog_root);
+        var lock = try host.catalog.Lock.acquireObserved(
+            self.io,
+            self.options.context.catalog_root,
+            self.diagnostic,
+        );
         defer lock.deinit();
         var current = try currentContext(
             self.scratch,
@@ -710,13 +890,14 @@ const Migration = struct {
         var target: ?host.Context = null;
         defer if (target) |*value| value.deinit();
         const selected = if (current) |value| value.value else blk: {
-            target = try pending.pendingTargetLocked(
+            target = try pending.pendingTargetLockedObserved(
                 self.scratch,
                 self.io,
                 self.associations,
                 self.options.context.catalog_root,
                 controls,
                 &lock,
+                self.diagnostic,
             );
             break :blk target.?.value;
         };
@@ -2841,4 +3022,68 @@ test "host migration relocates a store whose owner definition binds a text input
     defer applied.deinit();
     try expectStatus(applied, "verified");
     try std.testing.expect(applied.value.object.get("storage_mutated").?.bool);
+}
+
+test "host migration reports SymlinkComponent, custody diagnostic path, and .DS_Store tolerance" {
+    var fixture = try Fixture.init(false);
+    defer fixture.deinit();
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const owned = fixture.arena.allocator();
+    const root_dir = try host.catalog.openDirectory(io, fixture.root, false);
+    defer root_dir.close(io);
+    try root_dir.symLink(io, "owner", "linked-owner", .{ .is_directory = true });
+    const linked_dir = try std.fs.path.join(owned, &.{ fixture.root, "linked-owner" });
+    const linked_manifest = try std.fs.path.join(owned, &.{ linked_dir, "migration.json" });
+    var via_linked_dir = fixture.options(false);
+    via_linked_dir.manifests = &.{linked_manifest};
+    var blocked_dir = try execute(allocator, io, &fixture.environment, via_linked_dir);
+    defer blocked_dir.deinit();
+    try expectStatus(blocked_dir, "blocked");
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        try string(blocked_dir.value, "error_code"),
+    );
+    try std.testing.expectEqualStrings(
+        linked_dir,
+        try string(blocked_dir.value.object.get("diagnostic").?, "path"),
+    );
+    try root_dir.symLink(io, "owner/migration.json", "linked-manifest.json", .{});
+    const leaf_link = try std.fs.path.join(owned, &.{ fixture.root, "linked-manifest.json" });
+    var via_leaf_link = fixture.options(false);
+    via_leaf_link.manifests = &.{leaf_link};
+    var blocked_leaf = try execute(allocator, io, &fixture.environment, via_leaf_link);
+    defer blocked_leaf.deinit();
+    try expectStatus(blocked_leaf, "blocked");
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        try string(blocked_leaf.value, "error_code"),
+    );
+    try std.testing.expectEqualStrings(
+        leaf_link,
+        try string(blocked_leaf.value.object.get("diagnostic").?, "path"),
+    );
+    try root_dir.createDirPath(io, "home/repos/orphan");
+    var blocked_orphan = try execute(allocator, io, &fixture.environment, fixture.options(true));
+    defer blocked_orphan.deinit();
+    try expectStatus(blocked_orphan, "blocked");
+    try std.testing.expectEqualStrings(
+        "UnregisteredCustodyExists",
+        try string(blocked_orphan.value, "error_code"),
+    );
+    const orphan_path = try std.fs.path.join(owned, &.{ fixture.home, "repos", "orphan" });
+    try std.testing.expectEqualStrings(
+        orphan_path,
+        try string(blocked_orphan.value.object.get("diagnostic").?, "path"),
+    );
+    try root_dir.deleteDir(io, "home/repos/orphan");
+    try root_dir.createDirPath(io, "home/preparations");
+    try root_dir.writeFile(io, .{ .sub_path = "home/repos/.DS_Store", .data = "finder\n" });
+    try root_dir.writeFile(io, .{
+        .sub_path = "home/preparations/.DS_Store",
+        .data = "finder\n",
+    });
+    var applied = try execute(allocator, io, &fixture.environment, fixture.options(true));
+    defer applied.deinit();
+    try expectStatus(applied, "verified");
 }

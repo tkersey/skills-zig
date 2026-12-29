@@ -244,12 +244,15 @@ fn openParent(
 fn openRegular(io: std.Io, dir: std.Io.Dir, name: []const u8) !std.Io.File {
     try relative(name);
     if (std.mem.indexOfScalar(u8, name, '/') != null) return error.InvalidLegacyRelativePath;
-    const fd = try std.posix.openat(
+    const fd = std.posix.openat(
         dir.handle,
         name,
         .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true },
         0,
-    );
+    ) catch |err| switch (err) {
+        error.SymLinkLoop => return error.SymlinkComponent,
+        else => return err,
+    };
     const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     errdefer file.close(io);
     if ((try file.stat(io)).kind != .file) return error.UnsupportedSelectedSlot;

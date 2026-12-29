@@ -63,6 +63,10 @@ pub const Result = struct {
         if (diagnostic.source_root != null) try self.put("source_failure", diagnostic);
     }
 
+    fn putDiagnostic(self: *Result, diagnostic: host.catalog.Diagnostic) !void {
+        if (diagnostic.populated()) try self.put("diagnostic", diagnostic.payload());
+    }
+
     fn beginMutation(self: *Result) !void {
         const previous = self.value.object.get("storage_mutated");
         if (previous) |value| if (value == .bool and value.bool) return;
@@ -115,7 +119,10 @@ pub fn execute(
     errdefer result.deinit();
     try result.put("storage_mutated", false);
     try result.put("authority_granted", false);
-    run(&result, io, environment, options) catch |err| {
+    var diagnostic = host.catalog.Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    run(&result, io, environment, options, &diagnostic) catch |err| {
+        try result.putDiagnostic(diagnostic);
         try result.block(@errorName(err));
     };
     return result;
@@ -127,10 +134,27 @@ pub fn loadManifest(
     path: []const u8,
     definition: []const u8,
 ) !std.json.Parsed(Manifest) {
+    return loadManifestObserved(allocator, io, path, definition, null);
+}
+
+pub fn loadManifestObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    definition: []const u8,
+    diagnostic: ?*host.catalog.Diagnostic,
+) !std.json.Parsed(Manifest) {
     if (!std.fs.path.isAbsolute(path) or !std.fs.path.isAbsolute(definition)) {
         return error.OwnerInputsMustBeAbsolute;
     }
-    var parsed = try host.catalog.readJson(Manifest, allocator, io, path, 16384);
+    var parsed = try host.catalog.readJsonObserved(
+        Manifest,
+        allocator,
+        io,
+        path,
+        16384,
+        diagnostic,
+    );
     errdefer parsed.deinit();
     const value = parsed.value;
     if (!std.mem.eql(
@@ -149,11 +173,13 @@ pub fn loadManifest(
         &.{ std.fs.path.dirname(path).?, value.definition },
     );
     defer allocator.free(owner_path);
-    try host.catalog.noSymlinks(io, owner_path);
-    try host.catalog.noSymlinks(io, definition);
-    const declared = try std.Io.Dir.cwd().realPathFileAlloc(io, owner_path, allocator);
+    try host.catalog.noSymlinksObserved(io, owner_path, diagnostic);
+    try host.catalog.noSymlinksObserved(io, definition, diagnostic);
+    const declared = std.Io.Dir.cwd().realPathFileAlloc(io, owner_path, allocator) catch |err|
+        return host.catalog.failPath(diagnostic, owner_path, err);
     defer allocator.free(declared);
-    const selected = try std.Io.Dir.cwd().realPathFileAlloc(io, definition, allocator);
+    const selected = std.Io.Dir.cwd().realPathFileAlloc(io, definition, allocator) catch |err|
+        return host.catalog.failPath(diagnostic, definition, err);
     defer allocator.free(selected);
     if (!std.mem.eql(u8, declared, selected)) return error.OwnerDefinitionDoesNotMatchDeclaration;
     return parsed;
@@ -164,6 +190,7 @@ fn run(
     io: std.Io,
     environment: *const std.process.Environ.Map,
     options: Options,
+    diagnostic: *host.catalog.Diagnostic,
 ) !void {
     if (options.confirm_no_writers and !options.ensure) return error.QuiescenceRequiresPreparation;
     if (options.reconcile and !options.ensure) return error.ReconciliationRequiresPreparation;
@@ -171,7 +198,13 @@ fn run(
         return error.ReconciliationRequiresWorkspace;
     if (options.repair_archive and !options.ensure) return error.ArchiveRepairRequiresPreparation;
     const allocator = result.arena.allocator();
-    var manifest = try loadManifest(allocator, io, options.manifest, options.definition);
+    var manifest = try loadManifestObserved(
+        allocator,
+        io,
+        options.manifest,
+        options.definition,
+        diagnostic,
+    );
     defer manifest.deinit();
     var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
     var plan = try cli.loadDefinitionWithCache(
@@ -196,7 +229,16 @@ fn run(
         options.parameters,
     );
     defer bindings.deinit(allocator);
-    try runPlan(result, io, environment, options, &plan, &bindings, manifest.value.retired_sources);
+    try runPlan(
+        result,
+        io,
+        environment,
+        options,
+        &plan,
+        &bindings,
+        manifest.value.retired_sources,
+        diagnostic,
+    );
 }
 
 fn runPlan(
@@ -207,6 +249,7 @@ fn runPlan(
     plan: *const compiled.PlanSet,
     bindings: *const parameters.Bindings,
     retired: []const []const u8,
+    diagnostic: *host.catalog.Diagnostic,
 ) !void {
     const allocator = result.arena.allocator();
     var associations = try host.workspace.resolve(
@@ -216,7 +259,14 @@ fn runPlan(
         options.context.workspace,
     );
     defer associations.deinit();
-    var selected = try resolveOwnerContext(allocator, io, environment, options, &associations);
+    var selected = try resolveOwnerContext(
+        allocator,
+        io,
+        environment,
+        options,
+        &associations,
+        diagnostic,
+    );
     defer if (selected) |*value| value.deinit();
     if (options.repair_archive and selected == null) {
         return error.ArchiveRepairRequiresExistingCustody;
@@ -231,6 +281,7 @@ fn runPlan(
         &associations,
         if (selected) |value| value.value else null,
         retired,
+        diagnostic,
     );
 }
 
@@ -244,6 +295,7 @@ fn runSelectedPlan(
     associations: *const host.workspace.Associations,
     selected: ?host.ContextValue,
     retired: []const []const u8,
+    diagnostic: *host.catalog.Diagnostic,
 ) !void {
     var discover_archives = true;
     if (selected) |current| {
@@ -296,6 +348,7 @@ fn runSelectedPlan(
         selected,
         retired,
         discover_archives,
+        diagnostic,
     );
 }
 
@@ -305,8 +358,16 @@ fn resolveOwnerContext(
     environment: *const std.process.Environ.Map,
     options: Options,
     associations: *const host.workspace.Associations,
+    diagnostic: *host.catalog.Diagnostic,
 ) !?host.Context {
-    return resolveExisting(allocator, io, environment, options.context, associations) catch |err| {
+    return resolveExisting(
+        allocator,
+        io,
+        environment,
+        options.context,
+        associations,
+        diagnostic,
+    ) catch |err| {
         if (err != error.SelectedStoreNotCataloged or options.ensure or
             options.context.workspace != null)
             return err;
@@ -684,12 +745,14 @@ fn resolveExisting(
     environment: *const std.process.Environ.Map,
     options: host.Options,
     associations: *const host.workspace.Associations,
+    diagnostic: *host.catalog.Diagnostic,
 ) !?host.Context {
-    if (host.resolve(
+    if (host.resolveObserved(
         allocator,
         io,
         environment,
         options,
+        diagnostic,
     )) |value| return value else |err| switch (err) {
         error.UnregisteredContext => {},
         else => return err,
@@ -698,9 +761,9 @@ fn resolveExisting(
     const common = associations.git_common_dir orelse return null;
     const path = try std.fs.path.join(allocator, &.{ common, host.catalog.registration_name });
     if (!try host.catalog.exists(io, path)) return null;
-    var registration = try host.readRegistration(allocator, io, path);
+    var registration = try host.readRegistrationObserved(allocator, io, path, diagnostic);
     defer registration.deinit();
-    var registered = try host.catalog.read(allocator, io, options.catalog_root);
+    var registered = try host.catalog.readObserved(allocator, io, options.catalog_root, diagnostic);
     defer registered.deinit();
     return try host.checkedRoot(
         allocator,
@@ -1417,6 +1480,7 @@ fn tryInitializeEmptyOwner(
     bindings: *const parameters.Bindings,
     associations: *const host.workspace.Associations,
     retired: []const []const u8,
+    diagnostic: *host.catalog.Diagnostic,
 ) !bool {
     const allocator = result.arena.allocator();
     var sources = try discoverSources(
@@ -1469,7 +1533,7 @@ fn tryInitializeEmptyOwner(
         .confirmed = options.confirm_no_writers,
     };
     if (!try history.empty(io)) return false;
-    return history.initialize(io, environment, options, retired);
+    return history.initialize(io, environment, options, retired, diagnostic);
 }
 
 const EmptyOwnerHistory = struct {
@@ -1488,20 +1552,25 @@ const EmptyOwnerHistory = struct {
         environment: *const std.process.Environ.Map,
         options: Options,
         retired: []const []const u8,
+        diagnostic: *host.catalog.Diagnostic,
     ) !bool {
         const result = self.result;
         const allocator = result.arena.allocator();
         var initialize_options = options.context;
         initialize_options.legacy_paths = retired;
         try result.beginMutation();
-        var initialized = host.initializeChecked(
+        var initialized = host.initializeCheckedObserved(
             allocator,
             io,
             environment,
             initialize_options,
             self,
+            diagnostic,
         ) catch |err| switch (err) {
-            error.PendingInitializationRequiresPreparation => return false,
+            error.PendingInitializationRequiresPreparation => {
+                diagnostic.deinit();
+                return false;
+            },
             else => return err,
         };
         defer initialized.deinit();
@@ -1609,6 +1678,7 @@ fn prepare(
     existing: ?host.ContextValue,
     retired: []const []const u8,
     discover_archives: bool,
+    diagnostic: *host.catalog.Diagnostic,
 ) !void {
     const allocator = result.arena.allocator();
     var target: ?pending.Target = null;
@@ -1624,9 +1694,17 @@ fn prepare(
             bindings,
             associations,
             retired,
+            diagnostic,
         )) return;
         try result.beginMutation();
-        target = try pending.prepareTarget(allocator, io, environment, options.context, true);
+        target = try pending.prepareTargetObserved(
+            allocator,
+            io,
+            environment,
+            options.context,
+            true,
+            diagnostic,
+        );
         const current = target.?.context.value;
         const registration = try registerCoveredOwner(
             result,
@@ -3456,4 +3534,68 @@ fn testSegmentedCoverageSource(allocator: std.mem.Allocator, directory: std.Io.D
         guard.close(io);
     }
     return allocator.dupe(u8, paths.manifest);
+}
+
+test "owner selection reports SymlinkComponent and custody diagnostic paths" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = try host.workspace.testPlainDirectory();
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try temporary.dir.realPathFileAlloc(io, ".", owned);
+    try testOwnerInputs(temporary.dir);
+    try temporary.dir.symLink(io, "owner", "linked-owner", .{ .is_directory = true });
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const base = try testOwnerOptions(owned, root);
+    const linked_dir = try std.fs.path.join(owned, &.{ root, "linked-owner" });
+    var via_linked_manifest = base;
+    via_linked_manifest.manifest = try std.fs.path.join(owned, &.{ linked_dir, "migration.json" });
+    via_linked_manifest.definition = try std.fs.path.join(
+        owned,
+        &.{ linked_dir, "definition.json" },
+    );
+    var first = try execute(allocator, io, &environment, via_linked_manifest);
+    defer first.deinit();
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        first.value.object.get("error_code").?.string,
+    );
+    try std.testing.expectEqualStrings(
+        linked_dir,
+        first.value.object.get("diagnostic").?.object.get("path").?.string,
+    );
+    var via_linked_def = base;
+    via_linked_def.definition = try std.fs.path.join(owned, &.{ linked_dir, "definition.json" });
+    var second = try execute(allocator, io, &environment, via_linked_def);
+    defer second.deinit();
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        second.value.object.get("error_code").?.string,
+    );
+    try std.testing.expectEqualStrings(
+        linked_dir,
+        second.value.object.get("diagnostic").?.object.get("path").?.string,
+    );
+    try temporary.dir.createDirPath(io, "home/repos/orphan");
+    var ensure_opts = base;
+    ensure_opts.ensure = true;
+    var orphan_blocked = try execute(allocator, io, &environment, ensure_opts);
+    defer orphan_blocked.deinit();
+    try std.testing.expectEqualStrings(
+        "ExistingCustodyWithoutCatalog",
+        orphan_blocked.value.object.get("error_code").?.string,
+    );
+    const orphan_path = try std.fs.path.join(owned, &.{ root, "home/repos/orphan" });
+    try std.testing.expectEqualStrings(
+        orphan_path,
+        orphan_blocked.value.object.get("diagnostic").?.object.get("path").?.string,
+    );
+    try temporary.dir.deleteDir(io, "home/repos/orphan");
+    try temporary.dir.writeFile(io, .{ .sub_path = "home/repos/.DS_Store", .data = "finder\n" });
+    var allowed = try execute(allocator, io, &environment, ensure_opts);
+    defer allowed.deinit();
+    try std.testing.expectEqual(@as(u8, 0), allowed.exit_code);
 }

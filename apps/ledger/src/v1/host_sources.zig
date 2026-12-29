@@ -31,10 +31,33 @@ pub const Sources = struct {
 pub const Diagnostic = struct {
     source_root: ?[]const u8 = null,
     error_code: ?[]const u8 = null,
+    observed: ?usize = null,
+    limit: ?usize = null,
 
     pub fn deinit(self: *Diagnostic, allocator: std.mem.Allocator) void {
         if (self.source_root) |root| allocator.free(root);
         self.* = .{};
+    }
+
+    pub fn jsonStringify(self: Diagnostic, jws: anytype) !void {
+        try jws.beginObject();
+        if (self.source_root) |value| {
+            try jws.objectField("source_root");
+            try jws.write(value);
+        }
+        if (self.error_code) |value| {
+            try jws.objectField("error_code");
+            try jws.write(value);
+        }
+        if (self.observed) |value| {
+            try jws.objectField("observed");
+            try jws.write(value);
+        }
+        if (self.limit) |value| {
+            try jws.objectField("limit");
+            try jws.write(value);
+        }
+        try jws.endObject();
     }
 };
 
@@ -49,6 +72,16 @@ pub fn trees(
     selected: []const u8,
 ) !Trees {
     return listTrees(allocator, io, environment, selected, null, null, legacy.worktrees_max);
+}
+
+pub fn treesObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    selected: []const u8,
+    diagnostic: ?*Diagnostic,
+) !Trees {
+    return listTrees(allocator, io, environment, selected, null, diagnostic, legacy.worktrees_max);
 }
 
 pub fn treesForTargetObserved(
@@ -146,14 +179,27 @@ fn gitTrees(
     diagnostic: ?*Diagnostic,
     worktrees_max: usize,
 ) ![][]const u8 {
-    const output = try workspace.git(
+    const output = workspace.git(
         owned,
         io,
         environment,
         git.root,
         &.{ "worktree", "list", "--porcelain", "-z" },
-    );
-    const paths = try worktreePaths(owned, output, worktrees_max);
+    ) catch |err| return diagnosticError(allocator, diagnostic, git.root, err);
+    var observed_count: usize = 0;
+    const paths = worktreePathsObserved(owned, output, worktrees_max, &observed_count) catch |err| {
+        if (err == error.WorkspaceDiscoveryBoundExceeded) {
+            return diagnosticBoundError(
+                allocator,
+                diagnostic,
+                git.root,
+                observed_count,
+                worktrees_max,
+                err,
+            );
+        }
+        return diagnosticError(allocator, diagnostic, git.root, err);
+    };
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     for (paths) |*entry| {
@@ -217,12 +263,30 @@ fn worktreePaths(
     output: []const u8,
     worktrees_max: usize,
 ) ![][]const u8 {
+    return worktreePathsObserved(allocator, output, worktrees_max, null);
+}
+
+fn worktreePathsObserved(
+    allocator: std.mem.Allocator,
+    output: []const u8,
+    worktrees_max: usize,
+    observed: ?*usize,
+) ![][]const u8 {
     var paths: std.ArrayList([]const u8) = .empty;
     errdefer paths.deinit(allocator);
     var fields = std.mem.splitScalar(u8, output, 0);
     while (fields.next()) |field| {
         if (!std.mem.startsWith(u8, field, "worktree ")) continue;
-        if (paths.items.len == worktrees_max) return error.WorkspaceDiscoveryBoundExceeded;
+        if (paths.items.len == worktrees_max) {
+            if (observed) |count| {
+                var total: usize = paths.items.len + 1;
+                while (fields.next()) |remaining| {
+                    if (std.mem.startsWith(u8, remaining, "worktree ")) total += 1;
+                }
+                count.* = total;
+            }
+            return error.WorkspaceDiscoveryBoundExceeded;
+        }
         try paths.append(allocator, field["worktree ".len..]);
     }
     if (paths.items.len == 0) return error.IncompleteWorkspaceDiscovery;
@@ -370,6 +434,26 @@ fn diagnosticError(
     const copied = allocator.dupe(u8, root) catch return error.OutOfMemory;
     value.deinit(allocator);
     value.* = .{ .source_root = copied, .error_code = @errorName(err) };
+    return err;
+}
+
+fn diagnosticBoundError(
+    allocator: std.mem.Allocator,
+    diagnostic: ?*Diagnostic,
+    root: []const u8,
+    observed: usize,
+    limit: usize,
+    err: anyerror,
+) anyerror {
+    const value = diagnostic orelse return err;
+    const copied = allocator.dupe(u8, root) catch return error.OutOfMemory;
+    value.deinit(allocator);
+    value.* = .{
+        .source_root = copied,
+        .error_code = @errorName(err),
+        .observed = observed,
+        .limit = limit,
+    };
     return err;
 }
 
@@ -583,7 +667,45 @@ test "discovery counts complete worktree fields against the selected operation's
             error.WorkspaceDiscoveryBoundExceeded,
             worktreePaths(allocator, listing[0 .. (limit + 1) * row.len], limit),
         );
+        var observed: usize = 0;
+        try std.testing.expectError(
+            error.WorkspaceDiscoveryBoundExceeded,
+            worktreePathsObserved(allocator, listing[0 .. (limit + 1) * row.len], limit, &observed),
+        );
+        try std.testing.expectEqual(limit + 1, observed);
     }
+    var observed_wide: usize = 0;
+    try std.testing.expectError(
+        error.WorkspaceDiscoveryBoundExceeded,
+        worktreePathsObserved(
+            allocator,
+            listing[0 .. 267 * row.len],
+            legacy.worktrees_max,
+            &observed_wide,
+        ),
+    );
+    try std.testing.expectEqual(@as(usize, 267), observed_wide);
+    const plain_json = try std.json.Stringify.valueAlloc(allocator, Diagnostic{
+        .source_root = "/repo",
+        .error_code = "UnavailableWorktree",
+    }, .{});
+    defer allocator.free(plain_json);
+    try std.testing.expectEqualStrings(
+        "{\"source_root\":\"/repo\",\"error_code\":\"UnavailableWorktree\"}",
+        plain_json,
+    );
+    const bound_json = try std.json.Stringify.valueAlloc(allocator, Diagnostic{
+        .source_root = "/repo",
+        .error_code = "WorkspaceDiscoveryBoundExceeded",
+        .observed = 267,
+        .limit = 128,
+    }, .{});
+    defer allocator.free(bound_json);
+    try std.testing.expectEqualStrings(
+        "{\"source_root\":\"/repo\",\"error_code\":\"WorkspaceDiscoveryBoundExceeded\"," ++
+            "\"observed\":267,\"limit\":128}",
+        bound_json,
+    );
 }
 
 test "selected archive capacity is independent of live worktree discovery" {

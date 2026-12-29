@@ -90,8 +90,10 @@ pub fn run(
         try emit(io, Help);
         return 0;
     }
+    var diagnostic = context.catalog.Diagnostic.init(allocator);
+    defer diagnostic.deinit();
     var args = parse(allocator, argv) catch |err| {
-        try emitError(io, err, false);
+        try emitError(io, err, false, diagnostic);
         return 3;
     };
     defer args.deinit(allocator);
@@ -109,21 +111,7 @@ pub fn run(
         return result.exit_code;
     }
     if (args.adopt_from) |source| {
-        var result = adoption.execute(
-            allocator,
-            io,
-            environment,
-            args.options,
-            source,
-            args.definitions,
-            args.confirm_no_writers,
-        ) catch |err| {
-            try emitError(io, err, null);
-            return 3;
-        };
-        defer result.deinit();
-        try emitJson(io, result.value);
-        return 0;
+        return runAdoption(allocator, io, environment, args, source, &diagnostic);
     }
     if (args.definition) |definition| {
         var result = try owner.execute(allocator, io, environment, .{
@@ -140,10 +128,36 @@ pub fn run(
         try emitJson(io, result.value);
         return result.exit_code;
     }
-    selected(allocator, io, environment, args) catch |err| {
-        try emitError(io, err, if (args.mutating()) null else false);
+    selected(allocator, io, environment, args, &diagnostic) catch |err| {
+        try emitError(io, err, if (args.mutating()) null else false, diagnostic);
         return 3;
     };
+    return 0;
+}
+
+fn runAdoption(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    args: Args,
+    source: []const u8,
+    diagnostic: *context.catalog.Diagnostic,
+) !u8 {
+    var result = adoption.executeObserved(
+        allocator,
+        io,
+        environment,
+        args.options,
+        source,
+        args.definitions,
+        args.confirm_no_writers,
+        diagnostic,
+    ) catch |err| {
+        try emitError(io, err, null, diagnostic.*);
+        return 3;
+    };
+    defer result.deinit();
+    try emitJson(io, result.value);
     return 0;
 }
 
@@ -152,31 +166,58 @@ fn selected(
     io: std.Io,
     environment: *const std.process.Environ.Map,
     args: Args,
+    diagnostic: *context.catalog.Diagnostic,
 ) !void {
     if (args.mode == .list) {
-        var result = try context.list(allocator, io, args.options.catalog_root);
+        var result = try context.listObserved(allocator, io, args.options.catalog_root, diagnostic);
         defer result.deinit();
         return emitJson(io, result.value);
     }
     var result = switch (args.mode) {
-        .resolve => try context.resolve(allocator, io, environment, args.options),
-        .ensure => try context.ensure(allocator, io, environment, args.options),
-        .initialize => try context.initialize(allocator, io, environment, args.options),
-        .attach => try context.attach(allocator, io, environment, args.options),
-        .register => try context.registerRoot(
+        .resolve => try context.resolveObserved(
+            allocator,
+            io,
+            environment,
+            args.options,
+            diagnostic,
+        ),
+        .ensure => try context.ensureObserved(
+            allocator,
+            io,
+            environment,
+            args.options,
+            diagnostic,
+        ),
+        .initialize => try context.initializeObserved(
+            allocator,
+            io,
+            environment,
+            args.options,
+            diagnostic,
+        ),
+        .attach => try context.attachObserved(
+            allocator,
+            io,
+            environment,
+            args.options,
+            diagnostic,
+        ),
+        .register => try context.registerRootDiagnostic(
             allocator,
             io,
             environment,
             args.options,
             args.path.?,
             args.options.store_id.?,
+            diagnostic,
         ),
-        .import_registration => try context.importRegistration(
+        .import_registration => try context.importRegistrationObserved(
             allocator,
             io,
             environment,
             args.options,
             args.path.?,
+            diagnostic,
         ),
         .list,
         .owner_read,
@@ -374,7 +415,23 @@ fn emit(io: std.Io, bytes: []const u8) !void {
     try writer.interface.flush();
 }
 
-fn emitError(io: std.Io, err: anyerror, mutated: ?bool) !void {
+fn emitError(
+    io: std.Io,
+    err: anyerror,
+    mutated: ?bool,
+    diagnostic: context.catalog.Diagnostic,
+) !void {
+    if (diagnostic.populated()) {
+        try emitJson(io, .{
+            .schema = "ledger-workspace-context-error/v1",
+            .status = "blocked",
+            .error_code = @errorName(err),
+            .storage_mutated = mutated,
+            .authority_granted = false,
+            .diagnostic = diagnostic.payload(),
+        });
+        return;
+    }
     try emitJson(io, .{
         .schema = "ledger-workspace-context-error/v1",
         .status = "blocked",

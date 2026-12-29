@@ -34,6 +34,7 @@ const Owners = struct {
         io: std.Io,
         environment: *const std.process.Environ.Map,
         definitions: []const []const u8,
+        diagnostic: ?*host.catalog.Diagnostic,
     ) !Owners {
         if (definitions.len == 0) return error.MissingOwnerDefinitions;
         if (definitions.len > 128) return error.OwnerDefinitionBoundExceeded;
@@ -41,14 +42,14 @@ const Owners = struct {
         errdefer result.deinit(allocator);
         var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
         for (definitions) |path| {
-            var plan = try cli.loadDefinitionWithCache(
+            var plan = cli.loadDefinitionWithCache(
                 &scope,
                 allocator,
                 environment,
                 path,
                 .{ .kind = .doctor },
                 false,
-            );
+            ) catch |err| return host.catalog.failPath(diagnostic, path, err);
             errdefer plan.deinit(allocator);
             var bindings = try cli.bindParameters(
                 allocator,
@@ -117,6 +118,28 @@ pub fn execute(
     definitions: []const []const u8,
     confirm_no_writers: bool,
 ) !host.Context {
+    return executeObserved(
+        allocator,
+        io,
+        environment,
+        options,
+        source,
+        definitions,
+        confirm_no_writers,
+        null,
+    );
+}
+
+pub fn executeObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    options: host.Options,
+    source: []const u8,
+    definitions: []const []const u8,
+    confirm_no_writers: bool,
+    diagnostic: ?*host.catalog.Diagnostic,
+) !host.Context {
     if (!confirm_no_writers) return error.ColdAdoptionRequiresWriterQuiescence;
     const selected_workspace = options.workspace orelse return error.ColdAdoptionRequiresWorkspace;
     if (!std.fs.path.isAbsolute(source)) return error.WorkspaceNotAbsolute;
@@ -124,7 +147,7 @@ pub fn execute(
     defer associations.deinit();
     const root = associations.workspace_root.?;
     const common = associations.git_common_dir orelse return error.ColdAdoptionRequiresGitWorktree;
-    var initial = try host.catalog.read(allocator, io, options.catalog_root);
+    var initial = try host.catalog.readObserved(allocator, io, options.catalog_root, diagnostic);
     defer initial.deinit();
     if (try initial.select(associations.aliases, options.store_id, false) != null) {
         return error.ColdAdoptionAlreadyCataloged;
@@ -148,7 +171,7 @@ pub fn execute(
     )) {
         return error.AdoptionSourceHasNoLegacyCustody;
     }
-    var owners = try Owners.load(allocator, io, environment, definitions);
+    var owners = try Owners.load(allocator, io, environment, definitions, diagnostic);
     defer owners.deinit(allocator);
     try owners.inspect(allocator, io, source_git.root, null);
     var before = try legacy.coldInventory(allocator, io, trees, owners.slots.items, .{});
@@ -164,6 +187,7 @@ pub fn execute(
         &owners,
         &before,
         index,
+        diagnostic,
     );
 }
 
@@ -177,9 +201,10 @@ fn publishAdoption(
     owners: *const Owners,
     before: *const legacy.Inventory,
     index: usize,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !host.Context {
     const common = associations.git_common_dir.?;
-    var lock = try host.catalog.Lock.acquire(io, options.catalog_root);
+    var lock = try host.catalog.Lock.acquireObserved(io, options.catalog_root, diagnostic);
     defer lock.deinit();
     var catalog = try lock.read(allocator);
     defer catalog.deinit();
@@ -187,7 +212,7 @@ fn publishAdoption(
         return error.ConcurrentCatalogRegistration;
     }
     try rejectRegistration(allocator, io, common);
-    try host.admitAllocation(allocator, io, options, associations, &lock);
+    try host.admitAllocationObserved(allocator, io, options, associations, &lock, diagnostic);
     lock.dir.createDir(io, "repos", .fromMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,

@@ -613,6 +613,18 @@ printf '%s\n' 'host CLI: check the entire live family beyond the legacy migratio
     git -C "$family/repo" worktree add -q --detach "$last"
   done
   blocked OwnerPreparationRequired context "${request[@]}" --read-only
+  status=0
+  "$binary" context --catalog-root "$family/home" --workspace "$family/repo" \
+    --migrate --owner-manifest "$manifest" >"$scratch/result.json" 2>"$scratch/error.txt" || status=$?
+  test "$status" -eq 3
+  test ! -s "$scratch/error.txt"
+  "$json" -e --arg root "$family/repo" --argjson count "$count" '
+    .schema == "ledger-custody-migration/v2" and .status == "blocked" and
+    .error_code == "WorkspaceDiscoveryBoundExceeded" and
+    .source_failure.source_root == $root and
+    .source_failure.error_code == "WorkspaceDiscoveryBoundExceeded" and
+    .source_failure.observed == $count and .source_failure.limit == 128
+  ' "$scratch/result.json" >/dev/null
   context "${request[@]}" --ensure-owner
   assert_json '.source_coverage == "checked" and .source_coordination_mutated == true'
   test "$("$json" -r '.store_id' "$scratch/result.json")" = "$store_id"
@@ -635,5 +647,32 @@ printf '%s\n' 'host CLI: check the entire live family beyond the legacy migratio
   cmp "$scratch/last-before.json" "$scratch/last-after.json"
   test "$(project --store-root "$store_root" --store-id "$store_id")" = '[]'
 )
+
+printf '%s\n' 'host CLI: diagnostics for symlinked owner paths, orphan custody, and Finder metadata'
+diag="$scratch/diag"
+mkdir -p "$diag/home/repos" "$diag/home/preparations"
+make_repo "$diag/repo"
+ln -s "$(dirname "$manifest")" "$diag/linked-owner"
+blocked SymlinkComponent context --catalog-root "$diag/home" --workspace "$diag/repo" \
+  --read-only --definition "$diag/linked-owner/$(basename "$definition")" \
+  --owner-manifest "$diag/linked-owner/$(basename "$manifest")"
+"$json" -e --arg path "$diag/linked-owner" '.diagnostic.path == $path' "$scratch/result.json" >/dev/null
+mkdir -p "$diag/home/repos/orphan"
+blocked ExistingCustodyWithoutCatalog context --catalog-root "$diag/home" \
+  --workspace "$diag/repo" --initialize
+"$json" -e --arg path "$diag/home/repos/orphan" '.diagnostic.path == $path' "$scratch/result.json" >/dev/null
+rmdir "$diag/home/repos/orphan"
+printf 'finder\n' >"$diag/home/repos/.DS_Store"
+printf 'finder\n' >"$diag/home/preparations/.DS_Store"
+context --catalog-root "$diag/home" --workspace "$diag/repo" --initialize
+context --catalog-root "$diag/home" --list-stores
+assert_json '.stores | length == 1'
+rm -f "$diag/home/repos/.DS_Store"
+ln -s "$diag/repo" "$diag/home/repos/.DS_Store"
+make_repo "$diag/repo-two"
+blocked SymlinkComponent context --catalog-root "$diag/home" \
+  --workspace "$diag/repo-two" --initialize
+"$json" -e --arg path "$diag/home/repos/.DS_Store" '.diagnostic.path == $path' "$scratch/result.json" >/dev/null
+rm -f "$diag/home/repos/.DS_Store"
 
 printf '%s\n' 'host CLI regression checks passed'

@@ -39,7 +39,31 @@ pub fn retained(
     home: []const u8,
     registered: *const catalog.Catalog,
 ) ![]Retained {
-    return scanRetained(allocator, io, home, registered, null);
+    return scanRetained(allocator, io, home, registered, null, null);
+}
+
+pub fn retainedObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    home: []const u8,
+    registered: *const catalog.Catalog,
+    diagnostic: ?*catalog.Diagnostic,
+) ![]Retained {
+    return scanRetained(allocator, io, home, registered, null, diagnostic);
+}
+
+fn isIgnoredHostMetadata(io: std.Io, dir: std.Io.Dir, entry: std.Io.Dir.Entry) !bool {
+    if (!std.mem.eql(u8, entry.name, ".DS_Store")) return false;
+    const stat = dir.statFile(
+        io,
+        entry.name,
+        .{ .follow_symlinks = false },
+    ) catch |err| switch (err) {
+        error.FileNotFound => return true,
+        else => return err,
+    };
+    if (stat.kind == .sym_link) return error.SymlinkComponent;
+    return stat.kind == .file;
 }
 
 fn scanRetained(
@@ -48,49 +72,50 @@ fn scanRetained(
     home: []const u8,
     registered: *const catalog.Catalog,
     selected_id: ?[]const u8,
+    diagnostic: ?*catalog.Diagnostic,
 ) ![]Retained {
     const path = try std.fs.path.join(allocator, &.{ home, "preparations" });
-    const controls = catalog.openDirectory(io, path, false) catch |err| switch (err) {
-        error.FileNotFound => return allocator.alloc(Retained, 0),
-        else => return err,
-    };
+    const controls = catalog.openDirectoryObserved(io, path, false, diagnostic) catch |err|
+        switch (err) {
+            error.FileNotFound => {
+                if (diagnostic) |value| value.deinit();
+                return allocator.alloc(Retained, 0);
+            },
+            else => return err,
+        };
     defer controls.close(io);
     var values: std.ArrayList(Retained) = .empty;
     var entries = controls.iterate();
     var count: usize = 0;
     while (try entries.next(io)) |entry| {
-        if (count == max_sources) return error.PendingCustodyDiscoveryBoundExceeded;
+        const ignored = isIgnoredHostMetadata(io, controls, entry) catch |err| {
+            const entry_path = try std.fs.path.join(allocator, &.{ path, entry.name });
+            return catalog.failPath(diagnostic, entry_path, err);
+        };
+        if (ignored) continue;
+        if (count == max_sources) return catalog.failBound(
+            diagnostic,
+            path,
+            null,
+            max_sources,
+            error.PendingCustodyDiscoveryBoundExceeded,
+        );
         count += 1;
-        const child = try controls.openDir(io, entry.name, .{ .follow_symlinks = false });
+        const child = catalog.openChildDirectory(io, controls, entry.name, false) catch |err| {
+            const entry_path = try std.fs.path.join(allocator, &.{ path, entry.name });
+            return catalog.failPath(diagnostic, entry_path, err);
+        };
         defer child.close(io);
-        const value = try readRetainedRegistration(
+        try appendRetainedEntry(
             allocator,
             io,
             home,
+            registered,
+            selected_id,
             child,
             entry.name,
-        ) orelse continue;
-        if (selected_id) |id| if (!std.mem.eql(u8, id, value.store_id)) continue;
-        if (registered.value.stores.map.contains(value.store_id)) continue;
-        for (values.items) |previous| {
-            if (std.mem.eql(u8, previous.registration.store_id, value.store_id))
-                return error.ConflictingPendingIdentity;
-        }
-        const marker = try std.fs.path.join(allocator, &.{ value.store_root, marker_name });
-        const materialized = try catalog.exists(io, marker);
-        if (materialized) {
-            const control = try catalog.checkedRoot(
-                allocator,
-                io,
-                value.store_root,
-                value.store_id,
-            );
-            control.close(io);
-        } else try checkSkeleton(io, value.store_root);
-        try values.append(allocator, .{
-            .registration = value,
-            .state = if (materialized) .materialized else .allocated,
-        });
+            &values,
+        );
     }
     std.mem.sort(Retained, values.items, {}, struct {
         fn less(_: void, left: Retained, right: Retained) bool {
@@ -98,6 +123,40 @@ fn scanRetained(
         }
     }.less);
     return values.toOwnedSlice(allocator);
+}
+
+fn appendRetainedEntry(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    home: []const u8,
+    registered: *const catalog.Catalog,
+    selected_id: ?[]const u8,
+    child: std.Io.Dir,
+    name: []const u8,
+    values: *std.ArrayList(Retained),
+) !void {
+    const value = try readRetainedRegistration(allocator, io, home, child, name) orelse return;
+    if (selected_id) |id| if (!std.mem.eql(u8, id, value.store_id)) return;
+    if (registered.value.stores.map.contains(value.store_id)) return;
+    for (values.items) |previous| {
+        if (std.mem.eql(u8, previous.registration.store_id, value.store_id))
+            return error.ConflictingPendingIdentity;
+    }
+    const marker = try std.fs.path.join(allocator, &.{ value.store_root, marker_name });
+    const materialized = try catalog.exists(io, marker);
+    if (materialized) {
+        const control = try catalog.checkedRoot(
+            allocator,
+            io,
+            value.store_root,
+            value.store_id,
+        );
+        control.close(io);
+    } else try checkSkeleton(io, value.store_root);
+    try values.append(allocator, .{
+        .registration = value,
+        .state = if (materialized) .materialized else .allocated,
+    });
 }
 
 fn readRetainedRegistration(
@@ -135,7 +194,7 @@ pub fn readById(
     if (registered.value.stores.map.get(id)) |root| {
         return host.checkedRoot(allocator, io, root, id, null, null, false, true);
     }
-    const values = try scanRetained(arena.allocator(), io, home, &registered, id);
+    const values = try scanRetained(arena.allocator(), io, home, &registered, id, null);
     for (values) |value| {
         if (!std.mem.eql(u8, value.registration.store_id, id)) continue;
         if (value.state == .allocated) return error.PendingInitializationRequiresPreparation;
@@ -838,40 +897,94 @@ pub fn controlsPath(
 }
 
 pub fn reserveControls(io: std.Io, home: []const u8, path: []const u8) !void {
-    var lock = try catalog.Lock.acquire(io, home);
+    return reserveControlsObserved(io, home, path, null);
+}
+
+pub fn reserveControlsObserved(
+    io: std.Io,
+    home: []const u8,
+    path: []const u8,
+    diagnostic: ?*catalog.Diagnostic,
+) !void {
+    var lock = try catalog.Lock.acquireObserved(io, home, diagnostic);
     defer lock.deinit();
-    const controls = try openReservedControls(&lock, path);
+    const controls = try openReservedControls(&lock, home, path, diagnostic);
     controls.close(io);
 }
 
-fn openReservedControls(lock: *const catalog.Lock, path: []const u8) !std.Io.Dir {
+fn openReservedControls(
+    lock: *const catalog.Lock,
+    home: []const u8,
+    path: []const u8,
+    diagnostic: ?*catalog.Diagnostic,
+) !std.Io.Dir {
     const io = lock.io;
-    const existing = catalog.openDirectory(io, path, false) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
+    const existing = catalog.openDirectoryObserved(io, path, false, diagnostic) catch |err|
+        switch (err) {
+            error.FileNotFound => blk: {
+                if (diagnostic) |value| value.deinit();
+                break :blk null;
+            },
+            else => return err,
+        };
     if (existing) |dir| {
         dir.close(io);
     } else {
-        const controls = lock.dir.openDir(
-            io,
-            "preparations",
-            .{ .follow_symlinks = false, .iterate = true },
-        ) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return err,
+        try checkPreparationCapacity(lock, home, diagnostic);
+    }
+    return catalog.openDirectoryObserved(io, path, true, diagnostic);
+}
+
+fn checkPreparationCapacity(
+    lock: *const catalog.Lock,
+    home: []const u8,
+    diagnostic: ?*catalog.Diagnostic,
+) !void {
+    const io = lock.io;
+    const controls = catalog.openChildDirectory(io, lock.dir, "preparations", false) catch |err|
+        switch (err) {
+            error.FileNotFound => return,
+            else => {
+                if (diagnostic) |value| {
+                    const preps = try std.fs.path.join(value.allocator, &.{ home, "preparations" });
+                    defer value.allocator.free(preps);
+                    return catalog.failPath(diagnostic, preps, err);
+                }
+                return err;
+            },
         };
-        if (controls) |dir| {
-            defer dir.close(io);
-            var entries = dir.iterate();
-            var count: usize = 0;
-            while (try entries.next(io) != null) {
-                count += 1;
-                if (count == max_sources) return error.PendingCustodyDiscoveryBoundExceeded;
+    defer controls.close(io);
+    var entries = controls.iterate();
+    var count: usize = 0;
+    while (try entries.next(io)) |entry| {
+        const ignored = isIgnoredHostMetadata(io, controls, entry) catch |err| {
+            if (diagnostic) |value| {
+                const full = try std.fs.path.join(
+                    value.allocator,
+                    &.{ home, "preparations", entry.name },
+                );
+                defer value.allocator.free(full);
+                return catalog.failPath(diagnostic, full, err);
             }
+            return err;
+        };
+        if (ignored) continue;
+        count += 1;
+        if (count == max_sources) {
+            if (diagnostic) |value| {
+                const preps = try std.fs.path.join(value.allocator, &.{ home, "preparations" });
+                defer value.allocator.free(preps);
+                return catalog.failBound(
+                    diagnostic,
+                    preps,
+                    null,
+                    max_sources,
+                    error.PendingCustodyDiscoveryBoundExceeded,
+                );
+            }
+            return error.PendingCustodyDiscoveryBoundExceeded;
         }
     }
-    return catalog.openDirectory(io, path, true);
 }
 
 pub fn prepareTarget(
@@ -881,11 +994,22 @@ pub fn prepareTarget(
     options: host.Options,
     apply: bool,
 ) !Target {
+    return prepareTargetObserved(allocator, io, environment, options, apply, null);
+}
+
+pub fn prepareTargetObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    options: host.Options,
+    apply: bool,
+    diagnostic: ?*catalog.Diagnostic,
+) !Target {
     var associations = try workspace.resolve(allocator, io, environment, options.workspace);
     defer associations.deinit();
     const root = associations.workspace_root orelse return error.PreparationRequiresWorkspace;
     if (!try workspace.isDirectory(io, root)) return error.NewWorkspaceRequiresExistingDirectory;
-    if (host.resolve(allocator, io, environment, options)) |selected| {
+    if (host.resolveObserved(allocator, io, environment, options, diagnostic)) |selected| {
         var current = selected;
         errdefer current.deinit();
         try checkPendingContext(allocator, io, &associations, options.catalog_root, current.value);
@@ -910,17 +1034,38 @@ pub fn prepareTarget(
     );
     defer allocator.free(controls);
     if (!apply) return .{
-        .context = try pendingTarget(
+        .context = try pendingTargetDiagnostic(
             allocator,
             io,
             &associations,
             options.catalog_root,
             controls,
             false,
+            diagnostic,
         ),
         .guard = null,
     };
-    try reserveControls(io, options.catalog_root, controls);
+    return applyPreparedTarget(
+        allocator,
+        io,
+        environment,
+        options,
+        &associations,
+        controls,
+        diagnostic,
+    );
+}
+
+fn applyPreparedTarget(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    options: host.Options,
+    associations: *const workspace.Associations,
+    controls: []const u8,
+    diagnostic: ?*catalog.Diagnostic,
+) !Target {
+    try reserveControlsObserved(io, options.catalog_root, controls, diagnostic);
     const lock_path = try std.fs.path.join(
         allocator,
         &.{ associations.git_common_dir orelse controls, "ledger-store.lock" },
@@ -928,19 +1073,26 @@ pub fn prepareTarget(
     defer allocator.free(lock_path);
     var guard = try Guard.acquire(io, lock_path);
     errdefer guard.deinit();
-    var resolved = host.resolve(allocator, io, environment, options) catch |err| switch (err) {
-        error.UnregisteredContext => try pendingTarget(
+    var resolved = host.resolveObserved(
+        allocator,
+        io,
+        environment,
+        options,
+        diagnostic,
+    ) catch |err| switch (err) {
+        error.UnregisteredContext => try pendingTargetDiagnostic(
             allocator,
             io,
-            &associations,
+            associations,
             options.catalog_root,
             controls,
             true,
+            diagnostic,
         ),
         else => return err,
     };
     errdefer resolved.deinit();
-    try checkPendingContext(allocator, io, &associations, options.catalog_root, resolved.value);
+    try checkPendingContext(allocator, io, associations, options.catalog_root, resolved.value);
     return .{ .context = resolved, .guard = guard };
 }
 
@@ -1048,7 +1200,17 @@ pub fn rejectUnregisteredCustody(
     common: ?[]const u8,
     home: []const u8,
 ) !void {
-    const io = lock.io;
+    return rejectUnregisteredCustodyObserved(allocator, lock, root, common, home, null);
+}
+
+pub fn rejectUnregisteredCustodyObserved(
+    allocator: std.mem.Allocator,
+    lock: *const catalog.Lock,
+    root: ?[]const u8,
+    common: ?[]const u8,
+    home: []const u8,
+    diagnostic: ?*catalog.Diagnostic,
+) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const owned = arena.allocator();
@@ -1056,55 +1218,103 @@ pub fn rejectUnregisteredCustody(
     defer selected.deinit();
     var known: std.StringHashMap(void) = .init(owned);
     for (selected.value.stores.map.values()) |path| try known.put(path, {});
-    if (try catalog.existsAt(io, lock.dir, "preparations")) {
-        const controls = try lock.dir.openDir(
-            io,
-            "preparations",
-            .{ .follow_symlinks = false, .iterate = true },
+    try collectPendingCustody(owned, lock, root, common, home, &known, diagnostic);
+    try scanCustodyRoots(owned, lock, home, &known, diagnostic);
+}
+
+fn collectPendingCustody(
+    owned: std.mem.Allocator,
+    lock: *const catalog.Lock,
+    root: ?[]const u8,
+    common: ?[]const u8,
+    home: []const u8,
+    known: *std.StringHashMap(void),
+    diagnostic: ?*catalog.Diagnostic,
+) !void {
+    const io = lock.io;
+    if (!try catalog.existsAt(io, lock.dir, "preparations")) return;
+    const preps_path = try std.fs.path.join(owned, &.{ home, "preparations" });
+    const controls = catalog.openChildDirectory(io, lock.dir, "preparations", false) catch |err|
+        return catalog.failPath(diagnostic, preps_path, err);
+    defer controls.close(io);
+    var entries = controls.iterate();
+    var count: usize = 0;
+    while (try entries.next(io)) |entry| {
+        const entry_path = try std.fs.path.join(owned, &.{ preps_path, entry.name });
+        const ignored = isIgnoredHostMetadata(io, controls, entry) catch |err|
+            return catalog.failPath(diagnostic, entry_path, err);
+        if (ignored) continue;
+        if (count == max_sources) return catalog.failBound(
+            diagnostic,
+            preps_path,
+            null,
+            max_sources,
+            error.PendingCustodyDiscoveryBoundExceeded,
         );
-        defer controls.close(io);
-        var entries = controls.iterate();
-        var count: usize = 0;
-        while (try entries.next(io)) |entry| {
-            if (count == max_sources) return error.PendingCustodyDiscoveryBoundExceeded;
-            count += 1;
-            const child = try controls.openDir(io, entry.name, .{ .follow_symlinks = false });
-            defer child.close(io);
-            if (!try catalog.existsAt(io, child, "registration.json")) continue;
-            const bytes = try catalog.readBytes(owned, io, child, "registration.json", 4096);
-            const value = try std.json.parseFromSliceLeaky(
-                Registration,
-                owned,
-                bytes,
-                .{ .duplicate_field_behavior = .@"error" },
-            );
-            try validRegistration(io, value, home);
-            if (root != null and std.mem.eql(u8, value.workspace_root, root.?) and
-                !catalog.optionalEqual(value.git_common_dir, common))
-            {
-                return error.PendingWorkspaceGitIdentityChanged;
-            }
-            try known.put(value.store_root, {});
+        count += 1;
+        const child = catalog.openChildDirectory(io, controls, entry.name, false) catch |err|
+            return catalog.failPath(diagnostic, entry_path, err);
+        defer child.close(io);
+        if (!try catalog.existsAt(io, child, "registration.json")) continue;
+        const bytes = try catalog.readBytes(owned, io, child, "registration.json", 4096);
+        const value = try std.json.parseFromSliceLeaky(
+            Registration,
+            owned,
+            bytes,
+            .{ .duplicate_field_behavior = .@"error" },
+        );
+        try validRegistration(io, value, home);
+        if (root != null and std.mem.eql(u8, value.workspace_root, root.?) and
+            !catalog.optionalEqual(value.git_common_dir, common))
+        {
+            return error.PendingWorkspaceGitIdentityChanged;
         }
+        try known.put(value.store_root, {});
     }
+}
+
+fn scanCustodyRoots(
+    owned: std.mem.Allocator,
+    lock: *const catalog.Lock,
+    home: []const u8,
+    known: *const std.StringHashMap(void),
+    diagnostic: ?*catalog.Diagnostic,
+) !void {
+    const io = lock.io;
+    if (!try catalog.existsAt(io, lock.dir, "repos")) return;
     const repos_path = try std.fs.path.join(owned, &.{ home, "repos" });
-    if (try catalog.existsAt(io, lock.dir, "repos")) {
-        const repos = try lock.dir.openDir(
-            io,
-            "repos",
-            .{ .follow_symlinks = false, .iterate = true },
+    const repos = catalog.openChildDirectory(io, lock.dir, "repos", false) catch |err|
+        return catalog.failPath(diagnostic, repos_path, err);
+    defer repos.close(io);
+    var entries = repos.iterate();
+    var count: usize = 0;
+    while (try entries.next(io)) |entry| {
+        const path = try std.fs.path.join(owned, &.{ repos_path, entry.name });
+        const ignored = isIgnoredHostMetadata(io, repos, entry) catch |err|
+            return catalog.failPath(diagnostic, path, err);
+        if (ignored) continue;
+        if (count == max_sources) return catalog.failBound(
+            diagnostic,
+            repos_path,
+            null,
+            max_sources,
+            error.CustodyDiscoveryBoundExceeded,
         );
-        defer repos.close(io);
-        var entries = repos.iterate();
-        var count: usize = 0;
-        while (try entries.next(io)) |entry| {
-            if (count == max_sources) return error.CustodyDiscoveryBoundExceeded;
-            count += 1;
-            if (entry.kind == .sym_link) return error.SymlinkComponent;
-            const path = try std.fs.path.join(owned, &.{ repos_path, entry.name });
-            if (!known.contains(path)) return error.UnregisteredCustodyExists;
+        count += 1;
+        if (try isSymlinkEntry(io, repos, entry)) {
+            return catalog.failPath(diagnostic, path, error.SymlinkComponent);
+        }
+        if (!known.contains(path)) {
+            return catalog.failPath(diagnostic, path, error.UnregisteredCustodyExists);
         }
     }
+}
+
+fn isSymlinkEntry(io: std.Io, dir: std.Io.Dir, entry: std.Io.Dir.Entry) !bool {
+    if (entry.kind == .sym_link) return true;
+    if (entry.kind != .unknown) return false;
+    const stat = try dir.statFile(io, entry.name, .{ .follow_symlinks = false });
+    return stat.kind == .sym_link;
 }
 
 pub fn pendingTarget(
@@ -1115,6 +1325,18 @@ pub fn pendingTarget(
     controls_path: []const u8,
     apply: bool,
 ) !host.Context {
+    return pendingTargetDiagnostic(allocator, io, associations, home, controls_path, apply, null);
+}
+
+pub fn pendingTargetDiagnostic(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    associations: *const workspace.Associations,
+    home: []const u8,
+    controls_path: []const u8,
+    apply: bool,
+    diagnostic: ?*catalog.Diagnostic,
+) !host.Context {
     if (!apply) return pendingTargetObserved(
         allocator,
         io,
@@ -1122,10 +1344,19 @@ pub fn pendingTarget(
         home,
         controls_path,
         null,
+        diagnostic,
     );
-    var lock = try catalog.Lock.acquire(io, home);
+    var lock = try catalog.Lock.acquireObserved(io, home, diagnostic);
     defer lock.deinit();
-    return pendingTargetLocked(allocator, io, associations, home, controls_path, &lock);
+    return pendingTargetLockedObserved(
+        allocator,
+        io,
+        associations,
+        home,
+        controls_path,
+        &lock,
+        diagnostic,
+    );
 }
 
 pub fn pendingTargetLocked(
@@ -1136,7 +1367,35 @@ pub fn pendingTargetLocked(
     controls_path: []const u8,
     lock: *const catalog.Lock,
 ) !host.Context {
-    return pendingTargetObserved(allocator, io, associations, home, controls_path, lock);
+    return pendingTargetLockedObserved(
+        allocator,
+        io,
+        associations,
+        home,
+        controls_path,
+        lock,
+        null,
+    );
+}
+
+pub fn pendingTargetLockedObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    associations: *const workspace.Associations,
+    home: []const u8,
+    controls_path: []const u8,
+    lock: *const catalog.Lock,
+    diagnostic: ?*catalog.Diagnostic,
+) !host.Context {
+    return pendingTargetObserved(
+        allocator,
+        io,
+        associations,
+        home,
+        controls_path,
+        lock,
+        diagnostic,
+    );
 }
 
 fn pendingTargetObserved(
@@ -1146,12 +1405,13 @@ fn pendingTargetObserved(
     home: []const u8,
     controls_path: []const u8,
     publication_lock: ?*const catalog.Lock,
+    diagnostic: ?*catalog.Diagnostic,
 ) !host.Context {
     const root = associations.workspace_root orelse return error.PreparationRequiresWorkspace;
     var selected = if (publication_lock) |lock|
         try lock.read(allocator)
     else
-        try catalog.read(allocator, io, home);
+        try catalog.readObserved(allocator, io, home, diagnostic);
     defer selected.deinit();
     if (publication_lock != null) {
         if (try selected.select(associations.aliases, null, false)) |id| {
@@ -1177,6 +1437,7 @@ fn pendingTargetObserved(
         home,
         controls_path,
         publication_lock,
+        diagnostic,
     );
     return materializePending(
         allocator,
@@ -1196,6 +1457,7 @@ fn pendingRegistration(
     home: []const u8,
     controls_path: []const u8,
     publication_lock: ?*const catalog.Lock,
+    diagnostic: ?*catalog.Diagnostic,
 ) !Registration {
     const root = associations.workspace_root orelse return error.PreparationRequiresWorkspace;
     const locator_path = try std.fs.path.join(allocator, &.{ controls_path, "registration.json" });
@@ -1205,7 +1467,14 @@ fn pendingRegistration(
         return value;
     }
     const lock = publication_lock orelse return error.PendingInitializationRequiresPreparation;
-    try rejectUnregisteredCustody(allocator, lock, root, associations.git_common_dir, home);
+    try rejectUnregisteredCustodyObserved(
+        allocator,
+        lock,
+        root,
+        associations.git_common_dir,
+        home,
+        diagnostic,
+    );
     const id = try allocator.dupe(u8, &(try host.newStoreId(io)));
     const value: Registration = .{
         .schema = catalog.registration_schema,
@@ -1215,7 +1484,7 @@ fn pendingRegistration(
         .git_common_dir = associations.git_common_dir,
     };
     if (try catalog.exists(io, value.store_root)) return error.PendingTargetAlreadyExists;
-    const controls = try openReservedControls(lock, controls_path);
+    const controls = try openReservedControls(lock, home, controls_path, diagnostic);
     defer controls.close(io);
     try catalog.writeJson(allocator, io, controls, "registration.json", value, 4096);
     return value;
@@ -2173,15 +2442,6 @@ fn preparationChildCount(io: std.Io, dir: std.Io.Dir) !usize {
     return count;
 }
 
-fn expectInvalidReservation(io: std.Io, home: []const u8, path: []const u8) !void {
-    if (reserveControls(io, home, path)) |_| {
-        return error.TestExpectedError;
-    } else |err| switch (err) {
-        error.NotDir, error.SymLinkLoop => {},
-        else => return err,
-    }
-}
-
 test "pending reservations serialize the last slot and reuse existing controls at capacity" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -2227,9 +2487,14 @@ test "pending reservations serialize the last slot and reuse existing controls a
     for (contenders) |contender| {
         try std.testing.expectEqual(@as(?anyerror, null), contender.failure);
     }
-    for ([_][]const u8{ "file", "link" }) |name| {
-        try expectInvalidReservation(io, home, try std.fs.path.join(owned, &.{ parent, name }));
-    }
+    try std.testing.expectError(
+        error.NotDir,
+        reserveControls(io, home, try std.fs.path.join(owned, &.{ parent, "file" })),
+    );
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        reserveControls(io, home, try std.fs.path.join(owned, &.{ parent, "link" })),
+    );
     try std.testing.expectEqual(max_sources, try preparationChildCount(io, preparations));
     const bytes = try catalog.readBytes(owned, io, preparations, "file", 64);
     try std.testing.expectEqualStrings("preserve", bytes);
@@ -2397,4 +2662,110 @@ fn testPreparationParentSyncRetry(route: PreparationSyncRoute) !void {
 
 test "pending registration retries preparations parent sync before publication across routes" {
     for (std.enums.values(PreparationSyncRoute)) |route| try testPreparationParentSyncRetry(route);
+}
+
+test "custody and preparation scans ignore regular .DS_Store files including at capacity" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = try workspace.testPlainDirectory();
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", owned);
+    const home = try std.fs.path.join(owned, &.{ root, "home" });
+    const repo_a = try std.fs.path.join(owned, &.{ root, "repo-a" });
+    const repo_b = try std.fs.path.join(owned, &.{ root, "repo-b" });
+    try tmp.dir.createDirPath(io, "home/repos");
+    try tmp.dir.createDirPath(io, "home/preparations");
+    try tmp.dir.createDir(io, "repo-a", .default_dir);
+    try tmp.dir.createDir(io, "repo-b", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/repos/.DS_Store", .data = "finder\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/preparations/.DS_Store", .data = "finder\n" });
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var diagnostic = catalog.Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    var first = try host.initializeObserved(allocator, io, &environment, .{
+        .catalog_root = home,
+        .workspace = repo_a,
+    }, &diagnostic);
+    defer first.deinit();
+    var second = try host.initializeObserved(allocator, io, &environment, .{
+        .catalog_root = home,
+        .workspace = repo_b,
+    }, &diagnostic);
+    defer second.deinit();
+    var listed = try host.listObserved(allocator, io, home, &diagnostic);
+    defer listed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), listed.value.stores.len);
+    const preps = try tmp.dir.openDir(io, "home/preparations", .{});
+    defer preps.close(io);
+    for (0..max_sources - 1) |index| {
+        var name_buffer: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buffer, "slot-{d}", .{index});
+        try preps.createDir(io, name, .fromMode(0o700));
+    }
+    const last_slot = try std.fs.path.join(owned, &.{ home, "preparations", "last-slot" });
+    try reserveControlsObserved(io, home, last_slot, &diagnostic);
+    const overflow = try std.fs.path.join(owned, &.{ home, "preparations", "overflow-slot" });
+    try std.testing.expectError(
+        error.PendingCustodyDiscoveryBoundExceeded,
+        reserveControlsObserved(io, home, overflow, &diagnostic),
+    );
+    const preps_path = try std.fs.path.join(owned, &.{ home, "preparations" });
+    try std.testing.expectEqualStrings(preps_path, diagnostic.path.?);
+    try std.testing.expectEqual(@as(?usize, max_sources), diagnostic.limit);
+}
+
+test "custody scans reject non-regular .DS_Store, stray files, and orphans with diagnostics" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = try workspace.testPlainDirectory();
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", owned);
+    const home = try std.fs.path.join(owned, &.{ root, "home" });
+    const repo = try std.fs.path.join(owned, &.{ root, "repo" });
+    try tmp.dir.createDirPath(io, "home/repos");
+    try tmp.dir.createDirPath(io, "home/preparations");
+    try tmp.dir.createDir(io, "repo", .default_dir);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var diagnostic = catalog.Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    const opts: host.Options = .{ .catalog_root = home, .workspace = repo };
+    try tmp.dir.symLink(io, root, "home/repos/.DS_Store", .{});
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        host.initializeObserved(allocator, io, &environment, opts, &diagnostic),
+    );
+    const repos_ds = try std.fs.path.join(owned, &.{ home, "repos", ".DS_Store" });
+    try std.testing.expectEqualStrings(repos_ds, diagnostic.path.?);
+    try tmp.dir.deleteFile(io, "home/repos/.DS_Store");
+    try tmp.dir.createDir(io, "home/repos/.DS_Store", .default_dir);
+    try std.testing.expectError(
+        error.ExistingCustodyWithoutCatalog,
+        host.initializeObserved(allocator, io, &environment, opts, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(repos_ds, diagnostic.path.?);
+    try tmp.dir.deleteDir(io, "home/repos/.DS_Store");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/repos/.DS_Store", .data = "finder\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/repos/stray.txt", .data = "unexpected\n" });
+    try std.testing.expectError(
+        error.ExistingCustodyWithoutCatalog,
+        host.initializeObserved(allocator, io, &environment, opts, &diagnostic),
+    );
+    const stray = try std.fs.path.join(owned, &.{ home, "repos", "stray.txt" });
+    try std.testing.expectEqualStrings(stray, diagnostic.path.?);
+    try tmp.dir.deleteFile(io, "home/repos/stray.txt");
+    try tmp.dir.symLink(io, root, "home/preparations/.DS_Store", .{});
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        host.listObserved(allocator, io, home, &diagnostic),
+    );
+    const preps_ds = try std.fs.path.join(owned, &.{ home, "preparations", ".DS_Store" });
+    try std.testing.expectEqualStrings(preps_ds, diagnostic.path.?);
 }

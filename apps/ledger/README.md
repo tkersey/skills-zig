@@ -158,7 +158,12 @@ limited to 128 worktrees. If history needs copying, native preparation still
 accepts at most 32 sources, including empty sources.
 
 Discovery errors include `source_failure.source_root` and `error_code` when the
-failing worktree is known. Unknown missing history remains unknown; ensure never
+failing worktree is known, and include `observed` and `limit` when worktree
+discovery exceeds the operation's bound. Custody admission, pending inventory,
+and symlink path errors include `diagnostic.path` (and `diagnostic.limit` for
+bounded custody scans) when the offending path is known. Regular `.DS_Store`
+files in `repos/` and `preparations/` are ignored; symlinks and directories with
+that name remain rejected. Unknown missing history remains unknown; ensure never
 prunes the worktree or substitutes empty history.
 
 An absent unbound owner returns `OwnerPreparationRequired`. Missing bytes with a
