@@ -2,7 +2,6 @@ const std = @import("std");
 const engine = @import("ledger_v1_core");
 const definition_core = @import("definition_core");
 const storage_root = @import("storage_root");
-const durable_store = @import("durable_store");
 const cli = @import("cli.zig");
 const host_catalog = @import("host_catalog.zig");
 const legacy = @import("host_legacy.zig");
@@ -444,31 +443,6 @@ pub fn selectSourceObserved(
     }
     if (any and selected == null) return error.DivergentSelectedHistories;
     return selected;
-}
-
-pub fn requireCovered(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    environment: *const std.process.Environ.Map,
-    owners: []const Owner,
-    source: ?[]const u8,
-    root: []const u8,
-    id: []const u8,
-    partial: bool,
-    repair: bool,
-) !void {
-    return requireCoveredObserved(
-        allocator,
-        io,
-        environment,
-        owners,
-        source,
-        root,
-        id,
-        partial,
-        repair,
-        null,
-    );
 }
 
 pub fn requireCoveredObserved(

@@ -727,25 +727,6 @@ pub fn migrationScratchObserved(
     );
 }
 
-pub fn migrationCopyMatches(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    associations: *const workspace.Associations,
-    home: []const u8,
-    selected: host.ContextValue,
-    source_sha256: []const u8,
-) !bool {
-    return migrationCopyMatchesObserved(
-        allocator,
-        io,
-        associations,
-        home,
-        selected,
-        source_sha256,
-        null,
-    );
-}
-
 pub fn migrationCopyMatchesObserved(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -775,17 +756,6 @@ pub fn migrationCopyMatchesObserved(
         return catalog.failPath(diagnostic, path, error.InvalidMigrationCopy);
     const admitted = value.source_sha256 orelse return false;
     return std.mem.eql(u8, admitted, source_sha256);
-}
-
-pub fn retireMigrationCopy(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    associations: *const workspace.Associations,
-    home: []const u8,
-    selected: host.ContextValue,
-    guard: *const Guard,
-) !bool {
-    return retireMigrationCopyObserved(allocator, io, associations, home, selected, guard, null);
 }
 
 pub fn retireMigrationCopyObserved(
@@ -912,17 +882,6 @@ fn clearMigrationCopyScratch(
         );
     }
     try catalog.sync(io, root);
-}
-
-pub fn archiveScratch(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    associations: *const workspace.Associations,
-    home: []const u8,
-    selected: host.ContextValue,
-    guard: *const Guard,
-) !migration_archive.Scratch {
-    return archiveScratchObserved(allocator, io, associations, home, selected, guard, null);
 }
 
 pub fn archiveScratchObserved(
@@ -1400,16 +1359,6 @@ fn applyPreparedTarget(
     return .{ .context = resolved, .guard = guard };
 }
 
-pub fn checkPendingContext(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    associations: *const workspace.Associations,
-    home: []const u8,
-    selected: host.ContextValue,
-) !void {
-    return admitPendingContext(allocator, io, associations, home, selected, null, null);
-}
-
 pub fn checkPendingContextObserved(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1419,17 +1368,6 @@ pub fn checkPendingContextObserved(
     diagnostic: ?*catalog.Diagnostic,
 ) !void {
     return admitPendingContext(allocator, io, associations, home, selected, null, diagnostic);
-}
-
-pub fn syncPendingContext(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    associations: *const workspace.Associations,
-    home: []const u8,
-    selected: host.ContextValue,
-    lock: *const catalog.Lock,
-) !void {
-    return admitPendingContext(allocator, io, associations, home, selected, lock, null);
 }
 
 pub fn syncPendingContextObserved(
@@ -1528,16 +1466,6 @@ fn sameAbsoluteComponents(left: []const u8, right: []const u8) bool {
         if (!std.mem.eql(u8, part.name, other.name)) return false;
     }
     return right_parts.next() == null;
-}
-
-pub fn rejectUnregisteredCustody(
-    allocator: std.mem.Allocator,
-    lock: *const catalog.Lock,
-    root: ?[]const u8,
-    common: ?[]const u8,
-    home: []const u8,
-) !void {
-    return rejectUnregisteredCustodyObserved(allocator, lock, root, common, home, null);
 }
 
 pub fn rejectUnregisteredCustodyObserved(

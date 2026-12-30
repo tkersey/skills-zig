@@ -13,7 +13,7 @@ const validation = @import("validation.zig");
 
 // Bump whenever code changes what a cached plan may contain or admit, so plans
 // written by earlier code under the same runtime version are recompiled.
-const payload_version: u16 = 38;
+const payload_version: u16 = 39;
 const locator_version: u16 = 1;
 const cache_limits: definition_core.cache.Limits = .{};
 const locator_max_payload_bytes: usize = 2 * 1024 * 1024;
@@ -514,7 +514,9 @@ fn encodePlanSet(
     encoder: *definition_core.cache.Encoder,
 ) !void {
     try encoder.writeU16(payload_version);
-    try encodeRoute(route, encoder);
+    try route.validate();
+    try encoder.writeEnum(route.kind);
+    try encoder.writeEnum(routeAdmission(route));
     try encoder.writeBytes(plan_set.entry_path);
     try encodeClosure(
         &plan_set.closure,
@@ -563,20 +565,22 @@ fn decodePlanSet(
     if (try decoder.readU16() != payload_version) {
         return error.LedgerCompiledPlanCacheVersionMismatch;
     }
-    const route = try decodeRoute(cache_allocator, &decoder);
-    defer if (route.name) |name| cache_allocator.free(@constCast(name));
-    if (!routesEqual(route, expected_route)) return error.CacheRouteMismatch;
+    if (try decoder.readEnum(RouteKind) != expected_route.kind or
+        try decoder.readEnum(definition.Admission) != routeAdmission(expected_route))
+    {
+        return error.CacheRouteMismatch;
+    }
     var result = try decodePlanCore(
         cache_allocator,
         &decoder,
-        route,
+        expected_route,
         expected_entry_path,
         closure_limits,
     );
     errdefer result.deinit(cache_allocator);
     try decodeOptionalPlans(cache_allocator, &decoder, &result);
     try decoder.finish();
-    try validatePlanSet(allocator, &result, route);
+    try validatePlanSet(allocator, &result, expected_route);
     result.cache_arena = cache_arena;
     cache_arena_owned = false;
     return result;
@@ -825,13 +829,8 @@ fn validateNestedPlans(allocator: std.mem.Allocator, plan_set: *const PlanSet) !
             &plan_set.definition_plan,
             &plan_set.storage_plan.?,
         );
-    }
-    if (plan_set.storage_plan) |*storage_plan| {
-        try protocol.validateSegmentedSupport(
-            &plan_set.definition_plan,
-            storage_plan,
-            if (plan_set.protocol_plan) |*plan| plan else null,
-        );
+    } else if (plan_set.storage_plan) |*storage_plan| {
+        try protocol.validateSegmentedSupport(&plan_set.definition_plan, storage_plan, null);
     }
     if (plan_set.projection_plan) |*plan| {
         try projection.validateCachePlan(
@@ -858,41 +857,6 @@ fn validateRouteTarget(plan_set: *const PlanSet, route: Route) !void {
     }
 }
 
-fn encodeRoute(
-    route: Route,
-    encoder: *definition_core.cache.Encoder,
-) !void {
-    try route.validate();
-    try encoder.writeEnum(route.kind);
-    try encoder.writeOptionalBytes(route.name);
-    try encoder.writeEnum(routeAdmission(route));
-}
-
-fn decodeRoute(
-    allocator: std.mem.Allocator,
-    decoder: *definition_core.cache.Decoder,
-) !Route {
-    const route: Route = .{
-        .kind = try decoder.readEnum(RouteKind),
-        .name = try decoder.readOptionalBytesAlloc(allocator, 128),
-        .admission = try decoder.readEnum(definition.Admission),
-    };
-    errdefer if (route.name) |name| allocator.free(@constCast(name));
-    try route.validate();
-    return route;
-}
-
-fn routesEqual(left: Route, right: Route) bool {
-    if (left.kind != right.kind or
-        routeAdmission(left) != routeAdmission(right) or
-        (left.name == null) != (right.name == null))
-    {
-        return false;
-    }
-    if (left.name) |name| return std.mem.eql(u8, name, right.name.?);
-    return true;
-}
-
 fn definitionCacheDetail(route: Route) definition.CacheDetail {
     return switch (route.kind) {
         .validation, .materialization => .runtime_metadata,
@@ -910,12 +874,11 @@ fn planKey(
     definition_plan: *const definition.Plan,
 ) [32]u8 {
     return definition_core.cache.key(&.{
-        "ledger-compiled-plan/v1",
+        "ledger-compiled-plan/v2",
         definition.abi,
         runtime_version,
         definition_plan.closure_digest[0..],
         @tagName(route.kind),
-        route.name orelse "",
         @tagName(routeAdmission(route)),
         definition_plan.parameter_declarations.shape_digest[0..],
     });
@@ -928,13 +891,12 @@ fn locatorKey(
     runtime_version: []const u8,
 ) [32]u8 {
     return definition_core.cache.key(&.{
-        "ledger-cache-locator/v1",
+        "ledger-cache-locator/v2",
         definition.abi,
         runtime_version,
         admitted_root,
         entry_path,
         @tagName(route.kind),
-        route.name orelse "",
         @tagName(routeAdmission(route)),
     });
 }
@@ -1106,6 +1068,107 @@ test "compiled plan cache rebuilds misses and skips definition parsing on hits" 
     );
     defer write_failure.deinit(std.testing.allocator);
     try std.testing.expect(write_failure.stats.cache_write_failed);
+}
+
+test "one cached plan per kind serves every valid relation target and rejects others" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var scope = storage_root.Scope.init(.init(io, .cwd()));
+    const root = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const entry = "apps/ledger/src/v1/fixtures/relation-definition.json";
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    const cache_root = try cache.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(cache_root);
+    const options: Options = .{ .cache_dir = cache_root };
+    const operations: []const []const u8 = &.{
+        "create", "bind-existing", "link", "reset", "satisfy", "unlink",
+    };
+    const projections: []const []const u8 = &.{
+        "history", "blockers", "current", "dependencies", "eligible", "pending", "vertex",
+    };
+    for ([_]RouteKind{ .transact, .project }) |kind| {
+        const transact = kind == .transact;
+        const names = if (transact) operations else projections;
+        const unknown: Route = .{
+            .kind = kind,
+            .name = if (transact) projections[0] else operations[0],
+        };
+        const failure = if (transact) error.UnknownOperation else error.UnknownProjection;
+        try std.testing.expectError(
+            failure,
+            load(&scope, allocator, root, entry, unknown, "1", options),
+        );
+        const first: Route = .{ .kind = kind, .name = names[0] };
+        var cold = try load(&scope, allocator, root, entry, first, "1", options);
+        defer cold.deinit(allocator);
+        try std.testing.expect(!cold.stats.cache_hit);
+        var bytes = definition_core.cache.Encoder.init(allocator, cache_limits.max_payload_bytes);
+        defer bytes.deinit();
+        try encodePlanSet(&cold, first, &bytes);
+        try std.testing.expectError(
+            failure,
+            decodePlanSet(allocator, bytes.written(), unknown, entry, .{}),
+        );
+        try std.testing.expectError(
+            failure,
+            load(&scope, allocator, root, entry, unknown, "1", options),
+        );
+        const invalid: Route = .{ .kind = kind, .name = "bad name" };
+        try std.testing.expectError(
+            error.InvalidIdentifier,
+            load(&scope, allocator, root, entry, invalid, "1", options),
+        );
+        for (names) |name| {
+            const route: Route = .{ .kind = kind, .name = name };
+            var warm = try load(&scope, allocator, root, entry, route, "1", options);
+            defer warm.deinit(allocator);
+            try std.testing.expect(warm.stats.cache_hit);
+            var actual = definition_core.cache.Encoder.init(
+                allocator,
+                cache_limits.max_payload_bytes,
+            );
+            defer actual.deinit();
+            try encodePlanSet(&warm, route, &actual);
+            try std.testing.expectEqualSlices(u8, bytes.written(), actual.written());
+        }
+    }
+}
+
+test "compiled plan rejects stale headers and segmented storage without a protocol" {
+    const allocator = std.testing.allocator;
+    var scope = storage_root.Scope.init(.init(std.testing.io, .cwd()));
+    const root = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const entry = "apps/ledger/src/v1/fixtures/event-definition.json";
+    const route: Route = .{ .kind = .transact, .name = "append" };
+    var plan = try load(&scope, allocator, root, entry, route, "1", .{});
+    defer plan.deinit(allocator);
+    try std.testing.expect(plan.protocol_plan == null);
+    const slot = &plan.storage_plan.?.slots[0];
+    slot.layout = .segmented;
+    slot.max_bytes = @import("segmented_event_log.zig").event_segment_bytes;
+    var bytes = definition_core.cache.Encoder.init(allocator, cache_limits.max_payload_bytes);
+    defer bytes.deinit();
+    try encodePlanSet(&plan, route, &bytes);
+    try std.testing.expectError(
+        error.LedgerCompiledPlanCacheVersionMismatch,
+        decodePlanSet(allocator, &.{ 0, 38 }, route, entry, .{}),
+    );
+    for ([_]Route{
+        .{ .kind = .project, .name = "all" },
+        .{ .kind = .transact, .name = "append", .admission = .archived },
+    }) |other| {
+        try std.testing.expectError(
+            error.CacheRouteMismatch,
+            decodePlanSet(allocator, bytes.written(), other, entry, .{}),
+        );
+    }
+    try std.testing.expectError(
+        error.SegmentedLayoutRequiresProtocol,
+        decodePlanSet(allocator, bytes.written(), route, entry, .{}),
+    );
 }
 
 test "transaction cache retains canonical definition archive sources" {

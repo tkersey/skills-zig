@@ -1,0 +1,13 @@
+.{
+    .name = .skills_zig_lint,
+    .version = "0.0.0",
+    .fingerprint = 0x5b9eea8464ab91e1,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zlinter = .{
+            .url = "git+https://github.com/kurtwagner/zlinter#4937a301d9bc06e013cf2f9fb3ee1fdc8793df1f",
+            .hash = "zlinter-0.0.1-OjQ08YxkFQBQNP_aoK_07mQdcOfv6eho-IPexfuOC4eh",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "zlinter_compat.zig" },
+}

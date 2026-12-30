@@ -17,6 +17,12 @@ read bounded input
 Ledger never executes definition data, inspects session history, or grants
 semantic authority.
 
+Operations in one definition share a compiled transaction plan. Projections
+share a separate plan. Each call checks the requested name, including on a
+cache hit. A new name can therefore report `compile_stats.cache_hit = true`
+on its first call. The current and archived admission modes remain separate.
+Older cache entries are ignored and rebuilt from source on demand.
+
 ## Build and test
 
 From the repository root:

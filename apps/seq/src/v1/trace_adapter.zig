@@ -1780,11 +1780,6 @@ pub fn resolveSessionRepoMatch(
     };
 }
 
-pub fn pathMatchesRepo(cwd: ?[]const u8, repo: []const u8) bool {
-    const actual = cwd orelse return false;
-    return trace_core.git_repo.pathEqualOrDescendant(actual, repo);
-}
-
 pub fn sessionMatchesRepo(
     session: trace_core.SessionRecord,
     repo: []const u8,

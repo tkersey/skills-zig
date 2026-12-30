@@ -254,15 +254,6 @@ pub fn isDirectory(io: std.Io, path: []const u8) !bool {
     return stat.kind == .directory;
 }
 
-pub fn hasLegacyHistory(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    root: []const u8,
-    legacy_paths: []const []const u8,
-) !bool {
-    return hasLegacyHistoryObserved(allocator, io, root, legacy_paths, null);
-}
-
 pub fn hasLegacyHistoryObserved(
     allocator: std.mem.Allocator,
     io: std.Io,

@@ -53,7 +53,7 @@ pub fn build(b: *std.Build) void {
     routine.dependOn(&install_guard_tests.step);
     addSlowTests(ctx, shared, full);
     addPerformance(ctx, shared, seq.core, ledger.core, routine);
-    addLint(ctx, &surfaces);
+    addLint(b, &surfaces);
 }
 
 fn addSharedTests(ctx: BuildContext, shared: SharedModules, routine: *std.Build.Step) void {
@@ -338,50 +338,17 @@ fn addPerformanceRunSteps(b: *std.Build, perf_hub: *std.Build.Step.Compile) void
     );
 }
 
-fn addLint(ctx: BuildContext, app_surfaces: []const AppSurface) void {
-    const b = ctx.b;
-    const enable_zlinter = b.option(
-        bool,
-        "enable_zlinter",
-        "Internal flag to run zlinter-backed lint directly",
-    ) orelse false;
-    const lint_step = b.step("lint", "Run zlinter checks");
-    if (enable_zlinter) {
-        lint_step.dependOn(buildLintStep(b, ctx.target, app_surfaces));
-    } else {
-        const lint_cmd = b.addSystemCommand(
-            &.{
-                b.graph.zig_exe, "build", "lint", "-Doptimize=fast", "-Denable_zlinter=true", "--",
-            },
-        );
-        lint_cmd.addPassthruArgs();
-        lint_step.dependOn(&lint_cmd.step);
+fn addLint(b: *std.Build, app_surfaces: []const AppSurface) void {
+    const lint = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "--build-file" });
+    lint.setCwd(b.path("."));
+    lint.addFileArg2(b.path("tools/lint/build.zig"), .{ .make_absolute = true });
+    lint.addArg("--");
+    lint.addPassthruArgs();
+    lint.addArg("--build-include");
+    for (app_surfaces) |surface| lint.addDirectoryArg2(surface.path, .{});
+    for ([_][]const u8{ "build", "libs", "tools" }) |dir| {
+        lint.addDirectoryArg2(b.path(dir), .{});
     }
-}
-
-fn buildLintStep(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    app_surfaces: []const AppSurface,
-) *std.Build.Step {
-    const zlinter = @import("zlinter");
-    var lint_builder = zlinter.builder(b, .{
-        .target = target,
-        .optimize = .fast,
-    });
-    for (app_surfaces) |surface| {
-        lint_builder.addPaths(.{ .include_dirs = &.{surface.path} });
-    }
-    lint_builder.addPaths(.{
-        .include_dirs = &.{
-            b.path("build"),
-            b.path("libs"),
-            b.path("tools"),
-        },
-    });
-    lint_builder.addPaths(.{ .include_files = &.{b.path("build.zig")} });
-    lint_builder.addRule(.{ .builtin = .no_unused }, .{});
-    const step = lint_builder.build();
-    @import("tools/zlinter_compat.zig").apply(b, step);
-    return step;
+    lint.addFileArg2(b.path("build.zig"), .{});
+    b.step("lint", "Run zlinter checks").dependOn(&lint.step);
 }

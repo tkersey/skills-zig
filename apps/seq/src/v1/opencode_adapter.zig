@@ -10,7 +10,12 @@ pub const Metrics = struct {
     bytes_read: usize,
     records: usize,
     warnings: usize,
-    digest: [71]u8,
+};
+
+pub const FeedOptions = struct {
+    max_input_bytes: usize,
+    selection: Selection = .{},
+    hasher: ?*std.crypto.hash.sha2.Sha256 = null,
 };
 
 pub const Selection = struct {
@@ -41,29 +46,7 @@ pub fn feedFile(
     program: *const execution.Program,
     runner: *execution.Runner,
     path: []const u8,
-    max_input_bytes: usize,
-) !Metrics {
-    return feedFileSelected(
-        io,
-        dir,
-        allocator,
-        program,
-        runner,
-        path,
-        max_input_bytes,
-        .{},
-    );
-}
-
-pub fn feedFileSelected(
-    io: std.Io,
-    dir: std.Io.Dir,
-    allocator: std.mem.Allocator,
-    program: *const execution.Program,
-    runner: *execution.Runner,
-    path: []const u8,
-    max_input_bytes: usize,
-    selection: Selection,
+    options: FeedOptions,
 ) !Metrics {
     const relation = switch (program.source) {
         .physical => |value| value,
@@ -77,22 +60,22 @@ pub fn feedFileSelected(
     const file = try openFile(io, dir, path);
     defer file.close(io);
     const stat = try file.stat(io);
-    if (stat.size > max_input_bytes) {
+    if (stat.size > options.max_input_bytes) {
         return error.ObservationInputByteBoundExceeded;
     }
     var reader = file.reader(io, &.{});
-    var digest_observer = DigestObserver{ .max_bytes = max_input_bytes };
+    var observer = InputObserver{
+        .remaining_bytes = options.max_input_bytes,
+        .hasher = options.hasher,
+    };
     var stream = try jsonl_core.Stream.init(
         allocator,
         &reader.interface,
         .{
-            .max_line_bytes = @min(
-                max_input_bytes,
-                max_record_bytes,
-            ),
+            .max_line_bytes = @min(options.max_input_bytes, max_record_bytes),
             .chunk_observer = .{
-                .context = &digest_observer,
-                .observeFn = DigestObserver.observe,
+                .context = &observer,
+                .observeFn = InputObserver.observe,
             },
         },
     );
@@ -105,7 +88,7 @@ pub fn feedFileSelected(
         session_id,
         path,
         &stream,
-        selection,
+        options.selection,
     );
     try emitSessionRow(
         program,
@@ -116,10 +99,9 @@ pub fn feedFileSelected(
         scanned,
     );
     return .{
-        .bytes_read = digest_observer.bytes_read,
+        .bytes_read = stream.bytes_read,
         .records = scanned.records,
         .warnings = scanned.warnings,
-        .digest = digest_observer.final(),
     };
 }
 
@@ -149,30 +131,17 @@ fn emitSessionRow(
     _ = try runner.feed(row);
 }
 
-const DigestObserver = struct {
-    max_bytes: usize,
-    bytes_read: usize = 0,
-    hasher: std.crypto.hash.sha2.Sha256 =
-        std.crypto.hash.sha2.Sha256.init(.{}),
+const InputObserver = struct {
+    remaining_bytes: usize,
+    hasher: ?*std.crypto.hash.sha2.Sha256,
 
     fn observe(context: *anyopaque, bytes: []const u8) !void {
-        const self: *DigestObserver = @ptrCast(@alignCast(context));
-        self.bytes_read = std.math.add(
-            usize,
-            self.bytes_read,
-            bytes.len,
-        ) catch return error.ObservationInputByteBoundExceeded;
-        if (self.bytes_read > self.max_bytes) {
+        const self: *InputObserver = @ptrCast(@alignCast(context));
+        if (bytes.len > self.remaining_bytes) {
             return error.ObservationInputByteBoundExceeded;
         }
-        self.hasher.update(bytes);
-    }
-
-    fn final(self: DigestObserver) [71]u8 {
-        var mutable = self;
-        var bytes: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-        mutable.hasher.final(&bytes);
-        return encodeDigest(bytes);
+        self.remaining_bytes -= bytes.len;
+        if (self.hasher) |hasher| hasher.update(bytes);
     }
 };
 
@@ -868,14 +837,6 @@ fn openFile(io: std.Io, dir: std.Io.Dir, path: []const u8) !std.Io.File {
         try dir.openFile(io, path, .{});
 }
 
-fn encodeDigest(bytes: [std.crypto.hash.sha2.Sha256.digest_length]u8) [71]u8 {
-    const hex = std.fmt.bytesToHex(bytes, .lower);
-    var encoded: [71]u8 = undefined;
-    @memcpy(encoded[0..7], "sha256:");
-    @memcpy(encoded[7..], &hex);
-    return encoded;
-}
-
 pub fn sessionId(buffer: []u8, path: []const u8) ![]const u8 {
     var digest_bytes: [std.crypto.hash.sha2.Sha256.digest_length]u8 =
         undefined;
@@ -1197,15 +1158,14 @@ test "OpenCode prompt history streams aggregate input" {
     var tracking = MaxRequestAllocator{
         .child = std.testing.allocator,
     };
-    const metrics = try feedFileSelected(
+    const metrics = try feedFile(
         std.testing.io,
         std.Io.Dir.cwd(),
         tracking.allocator(),
         &program,
         &runner,
         path,
-        4 * 1024 * 1024,
-        .{},
+        .{ .max_input_bytes = 4 * 1024 * 1024 },
     );
     const result = try runner.finish();
     try std.testing.expectEqual(expected_bytes, metrics.bytes_read);
@@ -1213,6 +1173,55 @@ test "OpenCode prompt history streams aggregate input" {
     try std.testing.expectEqual(line_count - 1, metrics.warnings);
     try std.testing.expectEqual(@as(usize, 1), result.row_count);
     try std.testing.expect(tracking.max_request_bytes < 128 * 1024);
+}
+
+test "OpenCode counts growth across chunks with and without a corpus hasher" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = "prompt-history.jsonl";
+    const first = "{\"input\":\"one\"}\r\n";
+    const padding: [jsonl_core.chunk_size - first.len]u8 = @splat(' ');
+    const history = first.* ++ padding ++ "\n{bad".*;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = &history });
+    const Probe = struct {
+        fn stat(ud: ?*anyopaque, file: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
+            var result = try std.testing.io.vtable.fileStat(ud, file);
+            result.size = jsonl_core.chunk_size;
+            return result;
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.fileStat = Probe.stat;
+    const io = std.Io{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    var source = [_]u16{3};
+    var output = [_]u16{0};
+    const program = singleSourceEventProgram(&source, &output);
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    var expected: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(&history, &expected, .{});
+    for ([_]bool{ false, true }) |observe| {
+        for ([_]usize{ history.len - 1, history.len, history.len + 1 }) |limit| {
+            var row: [1]execution.Value = undefined;
+            var runner = try execution.Runner.init(&program, &row);
+            defer runner.deinit();
+            var hasher = Sha256.init(.{});
+            const scan = feedFile(io, tmp.dir, allocator, &program, &runner, path, .{
+                .max_input_bytes = limit,
+                .hasher = if (observe) &hasher else null,
+            });
+            if (limit < history.len) {
+                try std.testing.expectError(error.ObservationInputByteBoundExceeded, scan);
+                continue;
+            }
+            const metrics = try scan;
+            try std.testing.expectEqual(history.len, metrics.bytes_read);
+            try std.testing.expectEqual(1, metrics.records);
+            try std.testing.expectEqual(1, metrics.warnings);
+            try std.testing.expectEqual(1, (try runner.finish()).row_count);
+            if (observe) try std.testing.expectEqual(expected, hasher.finalResult());
+        }
+    }
 }
 
 test "OpenCode identities bind the immutable source path" {

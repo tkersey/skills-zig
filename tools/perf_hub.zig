@@ -444,9 +444,44 @@ const Command = enum {
     report,
 };
 
-const CompatBuilder = enum {
-    root,
+const Product = enum {
+    seq,
+    ledger,
+
+    fn fromName(name: []const u8) !Product {
+        return std.meta.stringToEnum(Product, name) orelse error.UnsupportedIsolatedProduct;
+    }
+
+    fn step(self: Product) []const u8 {
+        return switch (self) {
+            inline else => |product| "build-" ++ @tagName(product),
+        };
+    }
+
+    fn path(self: Product) []const u8 {
+        return switch (self) {
+            inline else => |product| "zig-out/bin/" ++ @tagName(product),
+        };
+    }
+
+    fn configuredPath(self: Product, env: ?*const std.process.Environ.Map) []const u8 {
+        const environment = env orelse return self.path();
+        return environment.get(switch (self) {
+            .seq => "PERF_SEQ_BINARY",
+            .ledger => "PERF_LEDGER_BINARY",
+        }) orelse self.path();
+    }
+
+    fn baseline(self: Product, env: ?*const std.process.Environ.Map) ![]const u8 {
+        const environment = env orelse return error.PairedBinaryRequired;
+        return environment.get(switch (self) {
+            .seq => "PERF_SEQ_BASE_BINARY",
+            .ledger => "PERF_LEDGER_BASE_BINARY",
+        }) orelse error.PairedBinaryRequired;
+    }
 };
+
+const Products = std.EnumSet(Product);
 
 const CompatSetup = enum {
     seq_definition_check,
@@ -463,9 +498,7 @@ const CompatSetup = enum {
 
 const CompatCase = struct {
     descriptor: perf_contract.CaseDescriptor,
-    builder: CompatBuilder,
-    build_step: ?[]const u8,
-    binary_path: []const u8,
+    binary_path: ?[]const u8 = null,
     setup: CompatSetup,
     warmups: usize = 1,
     samples: usize = 5,
@@ -510,51 +543,15 @@ fn shallowCoverage(
     return .{ .family = family, .coverage = .shallow, .reason = reason };
 }
 
-fn rootCompat(
-    descriptor: perf_contract.CaseDescriptor,
-    build_step: []const u8,
-    binary_path: []const u8,
-    setup: CompatSetup,
-) CompatCase {
-    return rootCompatSamples(
-        descriptor,
-        build_step,
-        binary_path,
-        setup,
-        100,
-    );
-}
-
-fn rootCompatSamples(
-    descriptor: perf_contract.CaseDescriptor,
-    build_step: []const u8,
-    binary_path: []const u8,
-    setup: CompatSetup,
-    samples: usize,
-) CompatCase {
+fn rootCompat(descriptor: perf_contract.CaseDescriptor, setup: CompatSetup) CompatCase {
     return .{
         .descriptor = descriptor,
-        .builder = .root,
-        .build_step = build_step,
-        .binary_path = binary_path,
         .setup = setup,
         .warmups = 3,
-        .samples = samples,
+        .samples = if (setup == .ledger_transact) 60 else 100,
         .tolerance_pct = 5.0,
+        .require_streamed_projection = setup == .ledger_project and descriptor.case_kind != .driver,
     };
-}
-
-fn rootStreamingProject(
-    descriptor: perf_contract.CaseDescriptor,
-) CompatCase {
-    var result = rootCompat(
-        descriptor,
-        "build-ledger",
-        "zig-out/bin/ledger",
-        .ledger_project,
-    );
-    result.require_streamed_projection = true;
-    return result;
 }
 
 const SeqCases = [_]perf_contract.CaseDescriptor{
@@ -643,47 +640,16 @@ const LedgerCoverages = [_]perf_contract.CommandCoverage{
 };
 
 const CompatCases = [_]CompatCase{
-    rootCompat(
-        SeqCases[0],
-        "build-seq",
-        "zig-out/bin/seq",
-        .seq_definition_check,
-    ),
-    rootCompat(SeqCases[1], "build-seq", "zig-out/bin/seq", .seq_observe),
-    rootCompat(SeqCases[2], "build-seq", "zig-out/bin/seq", .seq_sessions),
-    rootCompat(SeqCases[3], "build-seq", "zig-out/bin/seq", .seq_query),
-    rootCompat(
-        LedgerCases[0],
-        "build-ledger",
-        "zig-out/bin/ledger",
-        .ledger_definition_check,
-    ),
-    rootCompat(
-        LedgerCases[1],
-        "build-ledger",
-        "zig-out/bin/ledger",
-        .ledger_validate,
-    ),
-    rootCompat(
-        LedgerCases[2],
-        "build-ledger",
-        "zig-out/bin/ledger",
-        .ledger_materialize,
-    ),
-    rootCompatSamples(
-        LedgerCases[3],
-        "build-ledger",
-        "zig-out/bin/ledger",
-        .ledger_transact,
-        60,
-    ),
-    rootStreamingProject(LedgerCases[4]),
-    rootCompat(
-        LedgerCases[5],
-        "build-ledger",
-        "zig-out/bin/ledger",
-        .ledger_doctor,
-    ),
+    rootCompat(SeqCases[0], .seq_definition_check),
+    rootCompat(SeqCases[1], .seq_observe),
+    rootCompat(SeqCases[2], .seq_sessions),
+    rootCompat(SeqCases[3], .seq_query),
+    rootCompat(LedgerCases[0], .ledger_definition_check),
+    rootCompat(LedgerCases[1], .ledger_validate),
+    rootCompat(LedgerCases[2], .ledger_materialize),
+    rootCompat(LedgerCases[3], .ledger_transact),
+    rootCompat(LedgerCases[4], .ledger_project),
+    rootCompat(LedgerCases[5], .ledger_doctor),
 };
 
 const DeepCases = [_]DeepCase{
@@ -935,49 +901,83 @@ const CompilerEvidence = struct {
 
 const BuiltSource = struct {
     allocator: std.mem.Allocator,
-    root: []u8,
+    root: []const u8,
     revision: []u8,
     tree: []u8,
     archive: SealedFile,
     compiler: CompilerEvidence,
-    seq: SealedFile,
-    ledger: SealedFile,
+    products: std.EnumMap(Product, SealedFile),
     drivers: std.EnumArray(DriverKind, ?DriverEvidence) = .initFill(null),
-
-    fn executable(self: *const BuiltSource, binary: []const u8) !*const SealedFile {
-        if (std.mem.eql(u8, binary, "seq")) return &self.seq;
-        if (std.mem.eql(u8, binary, "ledger")) return &self.ledger;
-        return error.UnsupportedIsolatedProduct;
-    }
 
     fn deinit(self: *BuiltSource) void {
         const allocator = self.allocator;
         for (&self.drivers.values) |*slot| {
             if (slot.*) |*driver| driver.deinit(allocator);
         }
-        self.seq.deinit(allocator);
-        self.ledger.deinit(allocator);
+        var products = self.products.iterator();
+        while (products.next()) |entry| entry.value.deinit(allocator);
         self.compiler.deinit(allocator);
         self.archive.deinit(allocator);
         allocator.free(self.tree);
         allocator.free(self.revision);
-        allocator.free(self.root);
         self.* = undefined;
     }
 };
 
 const BuiltState = struct {
-    sources: std.StringHashMap(*BuiltSource),
+    const Request = struct {
+        products: Products = .empty,
+        source: ?*BuiltSource = null,
+    };
+
+    sources: std.StringHashMap(Request),
 
     fn init(allocator: std.mem.Allocator) BuiltState {
         return .{ .sources = .init(allocator) };
     }
 
+    fn plan(
+        self: *BuiltState,
+        fs: durable_store.Fs,
+        env: ?*const std.process.Environ.Map,
+        target: ?[]const u8,
+    ) !void {
+        var seen: Products = .empty;
+        inline for (.{ &CompatCases, &DeepCases }) |cases| {
+            for (cases) |case| {
+                if (!matchesDescriptorTarget(case.descriptor, target)) continue;
+                const product = try Product.fromName(case.descriptor.binary);
+                if (seen.contains(product)) continue;
+                seen.insert(product);
+                try self.request(fs, product, try product.baseline(env));
+                try self.request(fs, product, product.configuredPath(env));
+            }
+        }
+    }
+
+    fn request(self: *BuiltState, fs: durable_store.Fs, product: Product, path: []const u8) !void {
+        const allocator = self.sources.allocator;
+        const resolved = try fs.directory().realPathFileAlloc(fs.io, path, allocator);
+        defer allocator.free(resolved);
+        const root = try sourceRootForBinaryAlloc(fs, allocator, resolved);
+        errdefer allocator.free(root);
+        const entry = try self.sources.getOrPut(root);
+        if (entry.found_existing) {
+            allocator.free(root);
+        } else {
+            entry.value_ptr.* = .{};
+        }
+        entry.value_ptr.products.insert(product);
+    }
+
     fn deinit(self: *BuiltState) void {
-        var sources = self.sources.valueIterator();
-        while (sources.next()) |source| {
-            source.*.deinit();
-            self.sources.allocator.destroy(source.*);
+        var sources = self.sources.iterator();
+        while (sources.next()) |entry| {
+            if (entry.value_ptr.source) |source| {
+                source.deinit();
+                self.sources.allocator.destroy(source);
+            }
+            self.sources.allocator.free(entry.key_ptr.*);
         }
         self.sources.deinit();
     }
@@ -1100,6 +1100,7 @@ fn cmdCompare(
     try invalidateCurrentCapsule(fs, allocator, machine_dir);
     var built = BuiltState.init(allocator);
     defer built.deinit();
+    try built.plan(fs, environ, target);
 
     var rows: std.ArrayList(CompareRow) = .empty;
     defer {
@@ -1171,8 +1172,8 @@ fn compareCompatCase(
     case_cfg: CompatCase,
     built: *BuiltState,
 ) !CompareRow {
-    const base_binary = baseBinaryOverride(environ, case_cfg) orelse
-        return error.PairedBinaryRequired;
+    const product = try Product.fromName(case_cfg.descriptor.binary);
+    const base_binary = try product.baseline(environ);
     if (case_cfg.descriptor.case_kind == .driver) {
         return error.PairedBinaryRequired;
     }
@@ -1252,8 +1253,8 @@ fn compareDeepCase(
         case_cfg.driver_kind != .optimization) return error.PairedBinaryRequired;
     const compat_case = evidenceCaseConfig(case_cfg.descriptor.case_id) orelse
         return error.InvalidPerfCase;
-    const base_binary = baseBinaryOverride(environ, compat_case) orelse
-        return error.PairedBinaryRequired;
+    const product = try Product.fromName(compat_case.descriptor.binary);
+    const base_binary = try product.baseline(environ);
     const base_exec = try absolutePathForCwdRelative(fs, allocator, base_binary);
     defer allocator.free(base_exec);
     var base_case = compat_case;
@@ -1508,46 +1509,9 @@ fn resolveBinaryPath(
     allocator: std.mem.Allocator,
     case_cfg: CompatCase,
 ) ![]u8 {
-    _ = case_cfg.builder;
-    if (std.fs.path.isAbsolute(case_cfg.binary_path)) {
-        return allocator.dupe(u8, case_cfg.binary_path);
-    }
-    const environment = environ;
-    const override = if (environment != null and std.mem.eql(
-        u8,
-        case_cfg.descriptor.binary,
-        "seq",
-    ))
-        environment.?.get("PERF_SEQ_BINARY")
-    else if (environment != null and std.mem.eql(
-        u8,
-        case_cfg.descriptor.binary,
-        "ledger",
-    ))
-        environment.?.get("PERF_LEDGER_BINARY")
-    else
-        null;
-    if (override) |path| return allocator.dupe(u8, path);
-    return std.fs.path.join(allocator, &.{ ".", case_cfg.binary_path });
-}
-
-fn resolveBinaryExecPath(
-    environ: ?*const std.process.Environ.Map,
-    allocator: std.mem.Allocator,
-    case_cfg: CompatCase,
-) ![]u8 {
-    return resolveBinaryPath(environ, allocator, case_cfg);
-}
-
-fn baseBinaryOverride(environ: ?*const std.process.Environ.Map, case_cfg: CompatCase) ?[]const u8 {
-    const environment = environ orelse return null;
-    if (std.mem.eql(u8, case_cfg.descriptor.binary, "seq")) {
-        return environment.get("PERF_SEQ_BASE_BINARY");
-    }
-    if (std.mem.eql(u8, case_cfg.descriptor.binary, "ledger")) {
-        return environment.get("PERF_LEDGER_BASE_BINARY");
-    }
-    return null;
+    const product = try Product.fromName(case_cfg.descriptor.binary);
+    const path = case_cfg.binary_path orelse product.configuredPath(environ);
+    return allocator.dupe(u8, path);
 }
 
 fn requireExpectedPairedSources(
@@ -1642,14 +1606,15 @@ fn binaryEvidence(
     built: *BuiltState,
     case_cfg: CompatCase,
 ) !BinaryEvidence {
-    const resolved = try resolveBinaryExecPath(environ, allocator, case_cfg);
+    const resolved = try resolveBinaryPath(environ, allocator, case_cfg);
     defer allocator.free(resolved);
     const original_path = try fs.directory().realPathFileAlloc(fs.io, resolved, allocator);
     defer allocator.free(original_path);
     const source_root = try sourceRootForBinaryAlloc(fs, allocator, original_path);
     defer allocator.free(source_root);
-    const isolated = try ensureSourceBuilt(fs, environ, built, source_root);
-    const file = try isolated.executable(case_cfg.descriptor.binary);
+    const product = try Product.fromName(case_cfg.descriptor.binary);
+    const isolated = try ensureSourceBuilt(fs, environ, built, source_root, product);
+    const file = isolated.products.getPtrConst(product) orelse return error.ProductSourceChanged;
     const original_sha = try sha256BuildOutput(fs, original_path);
     if (!std.mem.eql(u8, &original_sha, &file.sha256)) return error.ProductBinaryChanged;
     const result = try runChildCaptureOutput(
@@ -2986,9 +2951,13 @@ fn ensureSourceBuilt(
     environ: ?*const std.process.Environ.Map,
     built: *BuiltState,
     root: []const u8,
+    product: Product,
 ) !*BuiltSource {
     const allocator = built.sources.allocator;
-    if (built.sources.get(root)) |source| {
+    const entry = built.sources.getEntry(root) orelse return error.ProductSourceChanged;
+    const request = entry.value_ptr;
+    if (!request.products.contains(product)) return error.ProductSourceChanged;
+    if (request.source) |source| {
         try requireSourceIdentityUnchanged(
             fs,
             environ,
@@ -3002,9 +2971,8 @@ fn ensureSourceBuilt(
     try requireCleanSourceRoot(fs, environ, allocator, root);
     const source = try allocator.create(BuiltSource);
     errdefer allocator.destroy(source);
-    source.* = try buildIsolatedSource(fs, environ, allocator, root);
-    errdefer source.deinit();
-    try built.sources.putNoClobber(source.root, source);
+    source.* = try buildIsolatedSource(fs, environ, allocator, entry.key_ptr.*, request.products);
+    request.source = source;
     return source;
 }
 
@@ -3013,9 +2981,8 @@ fn buildIsolatedSource(
     environ: ?*const std.process.Environ.Map,
     allocator: std.mem.Allocator,
     root: []const u8,
+    requested: Products,
 ) !BuiltSource {
-    const owned_root = try allocator.dupe(u8, root);
-    errdefer allocator.free(owned_root);
     const revision = try sourceShaForRootAlloc(fs, environ, allocator, root);
     errdefer allocator.free(revision);
     if (!validFullRevision(revision)) return error.DriverSourceRevisionMismatch;
@@ -3042,24 +3009,37 @@ fn buildIsolatedSource(
     defer allocator.free(snapshot);
     const prefix = try std.fs.path.join(allocator, &.{ snapshot, "zig-out" });
     defer allocator.free(prefix);
-    const zig = compiler.approved_path;
-    try runIsolatedBuild(fs, environ, allocator, snapshot, staging, prefix, zig, null);
-    try requireCompilerDigestAtPath(fs, zig, &compiler.file.sha256);
-    var seq = try sealBuiltExecutable(fs, allocator, machine, prefix, "seq");
-    errdefer seq.deinit(allocator);
-    var ledger = try sealBuiltExecutable(fs, allocator, machine, prefix, "ledger");
-    errdefer ledger.deinit(allocator);
+    try runIsolatedBuild(
+        fs,
+        environ,
+        allocator,
+        snapshot,
+        staging,
+        prefix,
+        compiler.approved_path,
+        .{ .products = requested },
+    );
+    try requireCompilerDigestAtPath(fs, compiler.approved_path, &compiler.file.sha256);
+    var products: std.EnumMap(Product, SealedFile) = .{};
+    errdefer {
+        var retained = products.iterator();
+        while (retained.next()) |entry| entry.value.deinit(allocator);
+    }
+    var names = requested.iterator();
+    while (names.next()) |name| {
+        const file = try sealBuiltExecutable(fs, allocator, machine, prefix, @tagName(name));
+        products.put(name, file);
+    }
     try requireBuildSourceUnchanged(fs, environ, allocator, root, revision, tree);
     try verifySealedFile(fs, compiler.file);
     return .{
         .allocator = allocator,
-        .root = owned_root,
+        .root = root,
         .revision = revision,
         .tree = tree,
         .archive = archive,
         .compiler = compiler,
-        .seq = seq,
-        .ledger = ledger,
+        .products = products,
     };
 }
 
@@ -3090,7 +3070,16 @@ fn buildIsolatedDriver(
     const zig = compiler.approved_path;
     try verifySealedFile(fs, compiler.file);
     try requireCompilerDigestAtPath(fs, zig, &compiler.file.sha256);
-    try runIsolatedBuild(fs, environ, allocator, snapshot, staging, prefix, zig, kind);
+    try runIsolatedBuild(
+        fs,
+        environ,
+        allocator,
+        snapshot,
+        staging,
+        prefix,
+        zig,
+        .{ .driver = kind },
+    );
     try verifySealedFile(fs, driver_file);
     if (build_file) |file| try verifySealedFile(fs, file);
     try requireCompilerDigestAtPath(fs, zig, &compiler.file.sha256);
@@ -3269,6 +3258,31 @@ fn extractSnapshot(
     return snapshot;
 }
 
+const BuildRequest = union(enum) {
+    products: Products,
+    driver: DriverKind,
+
+    const Args = [@max(Products.len, 3)][]const u8;
+
+    fn arguments(self: BuildRequest, args: *Args) ![]const []const u8 {
+        switch (self) {
+            .products => |products| {
+                if (products.count() == 0) return error.UnsupportedIsolatedProduct;
+                var names = products.iterator();
+                const result = args[0..products.count()];
+                for (result) |*name| name.* = names.next().?.step();
+                return result;
+            },
+            .driver => |kind| return switch (kind) {
+                .seq_replay => &.{},
+                .optimization => &.{
+                    "optimization-driver", "-Dtarget=aarch64-macos", "-Dcpu=baseline",
+                },
+            },
+        }
+    }
+};
+
 fn runIsolatedBuild(
     fs: durable_store.Fs,
     environ: ?*const std.process.Environ.Map,
@@ -3277,23 +3291,23 @@ fn runIsolatedBuild(
     staging_dir: []const u8,
     prefix: []const u8,
     compiler_path: []const u8,
-    driver: ?DriverKind,
+    request: BuildRequest,
 ) !void {
     const cache = try std.fs.path.join(
         allocator,
-        &.{ staging_dir, if (driver == null) "cache" else "driver-cache" },
+        &.{ staging_dir, if (request == .products) "cache" else "driver-cache" },
     );
     defer allocator.free(cache);
     const global = try std.fs.path.join(
         allocator,
-        &.{ staging_dir, if (driver == null) "global-cache" else "driver-global-cache" },
+        &.{ staging_dir, if (request == .products) "global-cache" else "driver-global-cache" },
     );
     defer allocator.free(global);
     try durable_store.ensurePrivateDirectoryPathNoSymlinks(fs, prefix);
     try durable_store.ensurePrivateDirectoryPathNoSymlinks(fs, cache);
     const packages = try std.fs.path.join(
         allocator,
-        &.{ staging_dir, if (driver == null) "packages" else "driver-packages" },
+        &.{ staging_dir, if (request == .products) "packages" else "driver-packages" },
     );
     defer allocator.free(packages);
     const global_tmp = try std.fs.path.join(allocator, &.{ global, "tmp" });
@@ -3316,11 +3330,18 @@ fn runIsolatedBuild(
         "--cache-dir",
         cache,
     };
-    const driver_argv = argv ++ [_][]const u8{
-        "optimization-driver", "-Dtarget=aarch64-macos", "-Dcpu=baseline",
-    };
-    const command = if (driver == .optimization) &driver_argv else &argv;
-    const result = try runChildCapture(fs, environ, allocator, snapshot, command);
+    var args: BuildRequest.Args = undefined;
+    const steps = try request.arguments(&args);
+    var command: [argv.len + args.len][]const u8 = undefined;
+    @memcpy(command[0..argv.len], &argv);
+    @memcpy(command[argv.len..][0..steps.len], steps);
+    const result = try runChildCapture(
+        fs,
+        environ,
+        allocator,
+        snapshot,
+        command[0 .. argv.len + steps.len],
+    );
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
     if (result.exit_code != 0) return error.BuildFailed;
@@ -4439,7 +4460,8 @@ fn writeBinaryEvidence(writer: *std.Io.Writer, evidence: BinaryEvidence) !void {
             "\"repo_local_prefix\":true,\"isolated_caches\":true," ++
             "\"product_output_isolated\":true,\"step\":",
     );
-    try writeJsonString(writer, "install");
+    const product = try Product.fromName(std.fs.path.basename(evidence.file.path));
+    try writeJsonString(writer, product.step());
     try writer.writeAll("}}");
 }
 
@@ -4786,7 +4808,7 @@ fn prepareLedgerPerfStore(
             try writer.interface.writeAll("{\"kind\":\"one\",\"value\":1}\n");
         }
     }
-    const binary_path = try resolveBinaryExecPath(environ, allocator, case_cfg);
+    const binary_path = try resolveBinaryPath(environ, allocator, case_cfg);
     defer allocator.free(binary_path);
     const argv = [_][]const u8{
         binary_path,
@@ -4812,9 +4834,8 @@ fn renderCompatRun(
     case_cfg: CompatCase,
     temp_root: []const u8,
 ) !CommandRun {
-    const binary_path = try resolveBinaryExecPath(environ, allocator, case_cfg);
+    const binary_path = try resolveBinaryPath(environ, allocator, case_cfg);
     errdefer allocator.free(binary_path);
-    _ = case_cfg.builder;
     const cwd = try allocator.dupe(u8, ".");
     var args: std.ArrayList([]const u8) = .empty;
     errdefer args.deinit(allocator);
@@ -5570,13 +5591,7 @@ fn validatePairedEvidence(
         return error.PerfDriverConfigurationMismatch;
     }
     try requireDigestIdentity(evidence.workload_digest);
-    try validateProductEvidence(fs, allocator, evidence.baseline.binary, expected_base);
-    try validateProductEvidence(fs, allocator, evidence.candidate.binary, expected_candidate);
-    if (!std.mem.eql(
-        u8,
-        evidence.baseline.binary.compiler.file.sha256,
-        evidence.candidate.binary.compiler.file.sha256,
-    )) return error.CompilerBinaryChanged;
+    try validateProductPair(fs, allocator, evidence, config, expected_base, expected_candidate);
     const deep = isDeepCaseId(row.case_id);
     if (deep) {
         try validatePairedDeepDrivers(fs, environ, allocator, evidence);
@@ -5781,8 +5796,6 @@ fn evidenceCaseConfig(case_id: []const u8) ?CompatCase {
         const ledger_case = std.mem.eql(u8, deep.descriptor.binary, "ledger");
         var config = rootCompat(
             deep.descriptor,
-            if (ledger_case) "build-ledger" else "build-seq",
-            if (ledger_case) "zig-out/bin/ledger" else "zig-out/bin/seq",
             if (ledger_case) .ledger_project else .seq_observe,
         );
         config.samples = deep.samples;
@@ -5793,13 +5806,32 @@ fn evidenceCaseConfig(case_id: []const u8) ?CompatCase {
     return null;
 }
 
+fn validateProductPair(
+    fs: durable_store.Fs,
+    allocator: std.mem.Allocator,
+    evidence: CapsuleEvidence,
+    config: CompatCase,
+    expected_base: []const u8,
+    expected_candidate: []const u8,
+) !void {
+    const name = config.descriptor.binary;
+    try validateProductEvidence(fs, allocator, evidence.baseline.binary, name, expected_base);
+    try validateProductEvidence(fs, allocator, evidence.candidate.binary, name, expected_candidate);
+    if (!std.mem.eql(
+        u8,
+        evidence.baseline.binary.compiler.file.sha256,
+        evidence.candidate.binary.compiler.file.sha256,
+    )) return error.CompilerBinaryChanged;
+}
+
 fn validateProductEvidence(
     fs: durable_store.Fs,
     allocator: std.mem.Allocator,
     product: CapsuleProduct,
+    expected_binary: []const u8,
     expected_revision: []const u8,
 ) !void {
-    if (product.version.len == 0 or
+    if (!std.mem.eql(u8, product.file.label, expected_binary) or product.version.len == 0 or
         !std.mem.eql(u8, product.source.revision, expected_revision) or
         !validFullRevision(product.source.tree) or !product.source.clean or
         product.source.root == null or product.source.root.?.len == 0)
@@ -5810,6 +5842,12 @@ fn validateProductEvidence(
     try verifyCapsuleFile(fs, allocator, product.source.archive);
     try validateCompilerEvidence(fs, allocator, product.compiler);
     try validateIsolatedBuild(product.build);
+    const name = try Product.fromName(product.file.label);
+    if (!std.mem.eql(u8, product.build.step, "install") and
+        !std.mem.eql(u8, product.build.step, name.step()))
+    {
+        return error.InvalidPerfEvidenceFile;
+    }
 }
 
 fn validateDriverEvidence(
@@ -6714,6 +6752,7 @@ const isolated_build_fixture =
     \\    const file = b.addWriteFiles().add("cache-environment", contents);
     \\    b.getInstallStep().dependOn(&b.addInstallFile(file, "cache-environment").step);
     \\    b.step("optimization-driver", "Check driver invocation").dependOn(b.getInstallStep());
+    \\    b.step("build-ledger", "Check product invocation").dependOn(b.getInstallStep());
     \\}
 ;
 
@@ -6728,8 +6767,14 @@ const demand_build_fixture =
     \\  */global-cache)
     \\    printf P >> "$TRACE"
     \\    grep -qx product tools/perf_hub.zig
-    \\    cp cli zig-out/bin/seq
-    \\    cp cli zig-out/bin/ledger
+    \\    shift 6
+    \\    for step in "$@"; do
+    \\      case "$step" in
+    \\        build-seq) printf s >> "$TRACE"; cp cli zig-out/bin/seq ;;
+    \\        build-ledger) printf l >> "$TRACE"; cp cli zig-out/bin/ledger ;;
+    \\        *) exit 1 ;;
+    \\      esac
+    \\    done
     \\    exit 0 ;;
     \\  */driver-global-cache)
     \\    if test "$#" = 6; then
@@ -6768,6 +6813,8 @@ fn setupDemandBuild(fs: durable_store.Fs, env: *std.process.Environ.Map) !void {
     try writeEvidenceFileAtomic(fs, allocator, cli, "#!/bin/sh\necho 1.0.0\n", 0o700);
     try env.put("PERF_LEDGER_BINARY", cli);
     try env.put("PERF_SEQ_BINARY", cli);
+    try env.put("PERF_LEDGER_BASE_BINARY", cli);
+    try env.put("PERF_SEQ_BASE_BINARY", cli);
     const setup =
         \\mkdir tools
         \\echo product > tools/perf_hub.zig
@@ -6807,7 +6854,19 @@ fn expectDriverEvidence(
     try writePairedSide(&output.writer, binary, driver, metrics, execution, true);
     const side = try std.json.parseFromSlice(CapsuleSide, a, output.written(), .{});
     defer side.deinit();
-    try validateProductEvidence(fs, a, side.value.binary, binary.source.revision);
+    const revision = binary.source.revision;
+    const name = case.descriptor.binary;
+    var product = side.value.binary;
+    try validateProductEvidence(fs, a, product, name, revision);
+    const expected_step = if (std.mem.eql(u8, name, "seq")) "build-seq" else "build-ledger";
+    try std.testing.expectEqualStrings(expected_step, product.build.step);
+    product.build.step = "install";
+    try validateProductEvidence(fs, a, product, name, revision);
+    product.build.step = if (std.mem.eql(u8, name, "seq")) "build-ledger" else "build-seq";
+    try std.testing.expectError(
+        error.InvalidPerfEvidenceFile,
+        validateProductEvidence(fs, a, product, name, revision),
+    );
     try validateDriverEvidence(fs, a, side.value.driver.?, side.value.binary);
     var foreign = driver.*;
     var other = binary.source.*;
@@ -6828,15 +6887,16 @@ test "a comparison builds one product per root and one fresh overlay per demande
     try setupDemandBuild(fs, &env);
     var built = BuiltState.init(a);
     defer built.deinit();
+    try built.plan(fs, &env, "cutover");
     var ledger = try binaryEvidence(fs, &env, a, &built, CompatCases[5]);
     defer ledger.deinit(a);
     try built.sources.ensureTotalCapacity(128);
     var seq = try binaryEvidence(fs, &env, a, &built, CompatCases[0]);
     defer seq.deinit(a);
     try std.testing.expect(ledger.source == seq.source);
-    try std.testing.expect(ledger.file == &ledger.source.ledger);
-    try std.testing.expect(seq.file == &seq.source.seq);
-    try expectBuildTrace(fs, "P");
+    try std.testing.expect(ledger.file == ledger.source.products.getPtrConst(.ledger).?);
+    try std.testing.expect(seq.file == seq.source.products.getPtrConst(.seq).?);
+    try expectBuildTrace(fs, "Psl");
 
     for (DeepCases) |case| {
         const binary = if (std.mem.eql(u8, case.descriptor.binary, "seq")) seq else ledger;
@@ -6848,7 +6908,7 @@ test "a comparison builds one product per root and one fresh overlay per demande
         try requireDriverUnchanged(fs, driver);
         try expectDriverEvidence(fs, case, binary, driver);
     }
-    try expectBuildTrace(fs, "PSO");
+    try expectBuildTrace(fs, "PslSO");
     try requireBinaryUnchanged(fs, ledger);
     try requireBinaryUnchanged(fs, seq);
     try tmp.dir.writeFile(fs.io, .{ .sub_path = "build.zig", .data = "changed" });
@@ -6856,6 +6916,48 @@ test "a comparison builds one product per root and one fresh overlay per demande
         error.BinarySourceDirty,
         binaryEvidence(fs, &env, a, &built, CompatCases[5]),
     );
+}
+
+test "deep-only selections request exactly the products supplied by each root" {
+    const a = std.testing.allocator;
+    var first = std.testing.tmpDir(.{});
+    defer first.cleanup();
+    var second = std.testing.tmpDir(.{});
+    defer second.cleanup();
+    const fs = durable_store.Fs.init(std.testing.io, first.dir);
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    var other: std.process.Environ.Map = .init(a);
+    defer other.deinit();
+    try setupDemandBuild(fs, &env);
+    try setupDemandBuild(.init(std.testing.io, second.dir), &other);
+    const seq_path = other.get("PERF_SEQ_BINARY").?;
+    try env.put("PERF_SEQ_BINARY", seq_path);
+    try env.put("PERF_SEQ_BASE_BINARY", seq_path);
+
+    var built = BuiltState.init(a);
+    defer built.deinit();
+    try built.plan(fs, &env, "optimization");
+    try std.testing.expectEqual(2, built.sources.count());
+    const ledger_case = evidenceCaseConfig("ledger-topk-32-k10").?;
+    const seq_case = evidenceCaseConfig("trace-full-8").?;
+    var ledger = try binaryEvidence(fs, &env, a, &built, ledger_case);
+    defer ledger.deinit(a);
+    var seq = try binaryEvidence(fs, &env, a, &built, seq_case);
+    defer seq.deinit(a);
+    try std.testing.expect(ledger.source != seq.source);
+    try std.testing.expect(!ledger.source.products.contains(.seq));
+    try std.testing.expect(!seq.source.products.contains(.ledger));
+    try expectBuildTrace(fs, "PlPs");
+
+    const moved = try a.dupe(u8, env.get("PERF_LEDGER_BINARY").?);
+    defer a.free(moved);
+    try env.put("PERF_SEQ_BINARY", moved);
+    try std.testing.expectError(
+        error.ProductSourceChanged,
+        binaryEvidence(fs, &env, a, &built, seq_case),
+    );
+    try expectBuildTrace(fs, "PlPs");
 }
 
 test "failed driver builds leave the product reusable and the requested slot empty" {
@@ -6868,6 +6970,7 @@ test "failed driver builds leave the product reusable and the requested slot emp
     try setupDemandBuild(fs, &env);
     var built = BuiltState.init(a);
     defer built.deinit();
+    try built.plan(fs, &env, "ledger");
     var product = try binaryEvidence(fs, &env, a, &built, CompatCases[5]);
     defer product.deinit(a);
     const source = product.source;
@@ -6883,19 +6986,19 @@ test "failed driver builds leave the product reusable and the requested slot emp
         loadDeepDriver(fs, &env, source, .optimization),
     );
     try std.testing.expect(source.drivers.get(.optimization) == null);
-    try expectBuildTrace(fs, "PO");
+    try expectBuildTrace(fs, "PlO");
     try env.put("FAIL", "no");
     const recovered = try loadDeepDriver(fs, &env, source, .optimization);
     try requireDriverUnchanged(fs, recovered);
     try requireBinaryUnchanged(fs, product);
-    try expectBuildTrace(fs, "POO");
+    try expectBuildTrace(fs, "PlOO");
     try writeEvidenceFileAtomic(fs, a, source.compiler.approved_path, "changed", 0o700);
     try std.testing.expectError(
         error.CompilerBinaryChanged,
         loadDeepDriver(fs, &env, source, .seq_replay),
     );
     try std.testing.expect(source.drivers.get(.seq_replay) == null);
-    try expectBuildTrace(fs, "POO");
+    try expectBuildTrace(fs, "PlOO");
 }
 
 test "isolated product and driver builds use supported private compiler caches" {
@@ -6915,7 +7018,10 @@ test "isolated product and driver builds use supported private compiler caches" 
     const observed_path = try std.fs.path.join(allocator, &.{ prefix, "cache-environment" });
     defer allocator.free(observed_path);
     inline for (.{ "", "driver-" }) |cache_prefix| {
-        const kind: ?DriverKind = if (cache_prefix.len == 0) null else .optimization;
+        const request: BuildRequest = if (cache_prefix.len == 0)
+            .{ .products = .initOne(.ledger) }
+        else
+            .{ .driver = .optimization };
         try runIsolatedBuild(
             durable_store.Fs.init(std.testing.io, std.Io.Dir.cwd()),
             &environment,
@@ -6924,7 +7030,7 @@ test "isolated product and driver builds use supported private compiler caches" 
             root,
             prefix,
             configured,
-            kind,
+            request,
         );
         const observed = try std.Io.Dir.cwd().readFileAlloc(
             io,
@@ -8032,11 +8138,13 @@ fn expectMetricSampleTransfer(allocator: std.mem.Allocator) !void {
 test "optimization readback uses each case's product and sample configuration" {
     const ledger = evidenceCaseConfig("ledger-topk-16384-k100").?;
     const trace = evidenceCaseConfig("trace-full-1024").?;
-    try std.testing.expectEqualStrings("build-ledger", ledger.build_step.?);
-    try std.testing.expectEqualStrings("zig-out/bin/ledger", ledger.binary_path);
+    const ledger_product = try Product.fromName(ledger.descriptor.binary);
+    const trace_product = try Product.fromName(trace.descriptor.binary);
+    try std.testing.expectEqualStrings("build-ledger", ledger_product.step());
+    try std.testing.expectEqualStrings("zig-out/bin/ledger", ledger_product.path());
     try std.testing.expectEqual(CompatSetup.ledger_project, ledger.setup);
-    try std.testing.expectEqualStrings("build-seq", trace.build_step.?);
-    try std.testing.expectEqualStrings("zig-out/bin/seq", trace.binary_path);
+    try std.testing.expectEqualStrings("build-seq", trace_product.step());
+    try std.testing.expectEqualStrings("zig-out/bin/seq", trace_product.path());
     try std.testing.expectEqual(CompatSetup.seq_observe, trace.setup);
     try std.testing.expectEqual(@as(usize, 30), ledger.samples);
     try std.testing.expectEqual(@as(usize, 30), trace.samples);
@@ -8371,10 +8479,9 @@ fn expectRetiredCli(comptime app: []const u8, binary: []const u8, prefix: []cons
         }
     }
     for (CompatCases) |case| {
-        if (case.build_step) |step| {
-            try std.testing.expect(!std.mem.eql(u8, step, "build-" ++ app));
-        }
-        const basename = std.fs.path.basename(case.binary_path);
+        const product = try Product.fromName(case.descriptor.binary);
+        try std.testing.expect(!std.mem.eql(u8, product.step(), "build-" ++ app));
+        const basename = std.fs.path.basename(product.path());
         try std.testing.expect(!std.mem.startsWith(u8, basename, binary));
         try std.testing.expect(!std.mem.startsWith(u8, case.descriptor.case_id, prefix));
     }
