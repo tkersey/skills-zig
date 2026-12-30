@@ -40,6 +40,11 @@ projections in `relation-definition.json` under a fixed root, runtime version
 and admission mode. The first name of each kind compiles its complete plan.
 The [cache test](../../../apps/ledger/src/v1/compiled_plan.zig) checks every
 name, matching encodings, and rejection of unknown and malformed names.
+In `ledger-transact`, setup calls `bind-existing`, which can now warm the
+plan for the measured `append`. For paired CLI results the semantic digest
+treats a top-level `compile_stats.cache_hit` boolean as false. The raw digest
+retains the original output. Cache write failures, closure counts and any
+same-named fields in application data still participate in comparison.
 
 **Seq.** In a Debug test of [trace_core](../../../libs/trace_core/src/root.zig),
 use a fresh `std.testing.FailingAllocator` with `.resize_fail_index = 0` to

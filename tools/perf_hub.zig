@@ -3998,6 +3998,7 @@ fn semanticOutputDigest(
         else => return evidenceDigest(raw),
     };
     defer parsed.deinit();
+    try normalizeCompileCacheHit(&parsed.value);
     try normalizeSemanticOutput(allocator, &parsed.value, raw.len);
     const canonical = try definition_core.canonical_json.canonicalJsonAlloc(
         allocator,
@@ -4013,6 +4014,15 @@ fn semanticOutputDigest(
     );
     defer allocator.free(normalized);
     return evidenceDigest(normalized);
+}
+
+fn normalizeCompileCacheHit(root: *std.json.Value) !void {
+    if (root.* != .object) return;
+    const stats = root.object.getPtr("compile_stats") orelse return;
+    if (stats.* != .object) return;
+    const hit = stats.object.getPtr("cache_hit") orelse return;
+    if (hit.* != .bool) return error.InvalidPerfSemanticOutput;
+    hit.* = .{ .bool = false };
 }
 
 const SemanticFrame = struct {
@@ -7778,6 +7788,48 @@ test "semantic evidence hashes canonical observation data" {
     );
     try std.testing.expectEqualSlices(u8, &first, &reordered);
     try std.testing.expect(!std.mem.eql(u8, &first, &changed));
+}
+
+test "paired output tolerates only the root compile cache hit changing" {
+    const cold =
+        \\{"compile_stats":{"cache_hit":false,"cache_write_failed":false,"closure_files":1},
+        \\"effects":[{"result":"appended","compile_stats":{"cache_hit":false}}]}
+    ;
+    const warm =
+        \\{"compile_stats":{"cache_hit":true,"cache_write_failed":false,"closure_files":1},
+        \\"effects":[{"result":"appended","compile_stats":{"cache_hit":false}}]}
+    ;
+    const miss = try pairedTestOutput(cold);
+    const hit = try pairedTestOutput(warm);
+    try std.testing.expect(!std.mem.eql(u8, &miss.output_sha256, &hit.output_sha256));
+    try requireExecutionParity(miss, hit);
+    try requireExecutionParity(hit, miss);
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "\"appended\"", "\"rejected\"" },
+        .{ "\"cache_hit\":false", "\"cache_hit\":true" },
+        .{ "\"cache_write_failed\":false", "\"cache_write_failed\":true" },
+        .{ "\"closure_files\":1", "\"closure_files\":2" },
+        .{ "\"cache_hit\":true,", "" },
+    }) |mutation| {
+        const allocator = std.testing.allocator;
+        const changed = try std.mem.replaceOwned(u8, allocator, warm, mutation[0], mutation[1]);
+        defer allocator.free(changed);
+        try std.testing.expectError(
+            error.PerfSemanticOutputMismatch,
+            requireExecutionParity(miss, try pairedTestOutput(changed)),
+        );
+    }
+    try std.testing.expectError(
+        error.InvalidPerfSemanticOutput,
+        pairedTestOutput("{\"compile_stats\":{\"cache_hit\":1}}"),
+    );
+}
+
+fn pairedTestOutput(raw: []const u8) !MeasuredOutputEvidence {
+    return .{
+        .output_sha256 = evidenceDigest(raw),
+        .semantic_output_sha256 = try semanticOutputDigest(std.testing.allocator, raw, "/tmp/root"),
+    };
 }
 
 test "semantic output normalization preserves data and removes locality" {
