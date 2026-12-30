@@ -260,6 +260,16 @@ pub fn hasLegacyHistory(
     root: []const u8,
     legacy_paths: []const []const u8,
 ) !bool {
+    return hasLegacyHistoryObserved(allocator, io, root, legacy_paths, null);
+}
+
+pub fn hasLegacyHistoryObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    legacy_paths: []const []const u8,
+    diagnostic: ?*catalog.Diagnostic,
+) !bool {
     for (legacy_paths) |relative| {
         if (relative.len == 0 or std.fs.path.isAbsolute(relative)) return error.InvalidLegacyPath;
         var parts = std.fs.path.componentIterator(relative);
@@ -268,12 +278,14 @@ pub fn hasLegacyHistory(
         }
         const retired = try std.fs.path.join(allocator, &.{ root, relative });
         defer allocator.free(retired);
-        if (try catalog.exists(io, retired)) return error.RetiredSourceRequiresRecovery;
+        if (try catalog.existsObserved(io, retired, diagnostic)) {
+            return error.RetiredSourceRequiresRecovery;
+        }
     }
     const path = try std.fs.path.join(allocator, &.{ root, ".ledger" });
     defer allocator.free(path);
-    if (!try catalog.exists(io, path)) return false;
-    const dir = try catalog.openDirectory(io, path, false);
+    if (!try catalog.existsObserved(io, path, diagnostic)) return false;
+    const dir = try catalog.openDirectoryObserved(io, path, false, diagnostic);
     defer dir.close(io);
     var entries = dir.iterate();
     return try entries.next(io) != null;

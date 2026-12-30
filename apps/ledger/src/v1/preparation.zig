@@ -134,7 +134,7 @@ const OpenedSource = struct {
         const control = if (source.store_id) |id|
             try storage_root.checkedRootBudgeted(allocator, io, source.root, id, budget)
         else
-            root.openDir(io, ".ledger", .{ .follow_symlinks = false }) catch |err| switch (err) {
+            storage_root.openChildDirectory(io, root, ".ledger") catch |err| switch (err) {
                 error.FileNotFound => null,
                 else => return err,
             };

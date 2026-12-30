@@ -1065,12 +1065,14 @@ fn requireLegacyTombstone(
     path: []const u8,
     expected: []const u8,
 ) !void {
-    const bytes = durable_store.readRegularFileNoSymlink(
-        scope.fs,
+    const bytes = scope.readFile(
         allocator,
         path,
         expected.len,
-    ) catch return error.SegmentedLegacyCustodyMismatch;
+    ) catch |err| switch (err) {
+        error.SymlinkComponent => return err,
+        else => return error.SegmentedLegacyCustodyMismatch,
+    };
     defer allocator.free(bytes);
     if (!std.mem.eql(u8, bytes, expected)) {
         return error.SegmentedLegacyCustodyMismatch;
@@ -1166,8 +1168,7 @@ pub const EventHistoryIterator = struct {
                 self.index,
             );
             defer self.allocator.free(path);
-            break :blk try durable_store.readRegularFileNoSymlink(
-                scope.fs,
+            break :blk try scope.readFile(
                 self.allocator,
                 path,
                 event_segment_bytes,
@@ -1214,8 +1215,7 @@ pub const BindingHistoryIterator = struct {
                 self.index,
             );
             defer self.allocator.free(path);
-            break :blk try durable_store.readRegularFileNoSymlink(
-                scope.fs,
+            break :blk try scope.readFile(
                 self.allocator,
                 path,
                 binding_segment_bytes,
@@ -1273,8 +1273,7 @@ fn auditSegmentSequence(
             .events => event_segment_bytes,
             .bindings => binding_segment_bytes,
         };
-        const bytes = try durable_store.readRegularFileNoSymlink(
-            scope.fs,
+        const bytes = try scope.readFile(
             allocator,
             path,
             maximum,
@@ -1353,16 +1352,7 @@ fn rejectFutureSegmentFiles(
     extension: []const u8,
 ) !void {
     const io = scope.fs.io;
-    var dir = (if (std.fs.path.isAbsolute(directory))
-        std.Io.Dir.openDirAbsolute(io, directory, .{
-            .iterate = true,
-            .follow_symlinks = false,
-        })
-    else
-        scope.fs.directory().openDir(io, directory, .{
-            .iterate = true,
-            .follow_symlinks = false,
-        })) catch |err| switch (err) {
+    var dir = storage_root.openDirNoFollow(scope.fs, directory, true) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
@@ -1516,8 +1506,7 @@ fn readOptionalFile(
     path: []const u8,
     maximum: usize,
 ) !OptionalFile {
-    const bytes = durable_store.readRegularFileNoSymlink(
-        scope.fs,
+    const bytes = scope.readFile(
         allocator,
         path,
         maximum,
@@ -2305,4 +2294,55 @@ fn writeHistoryFixture(
         .{ .owner = .{ .process_id = 3, .session_id = "history-fixture", .executor = "test" } },
     );
     defer receipt.deinit(allocator);
+}
+
+test "unbudgeted segmented reads and future segment scans reject symlinked directories" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    var paths = try Paths.init(&scope, allocator, root, "actuation/a/events.jsonl");
+    defer paths.deinit(allocator);
+    try durable_store.ensureDirectoryPathNoSymlinks(scope.fs, paths.events);
+    try durable_store.ensureDirectoryPathNoSymlinks(scope.fs, paths.bindings);
+    try durable_store.ensureDirectoryPathNoSymlinks(scope.fs, paths.checkpoints);
+    var head = try Head.init(allocator, "actuation/a/events.jsonl");
+    defer head.deinit(allocator);
+    const sealed_event = "{\"sequence\":1}\n";
+    const sealed_binding = "{\"binding\":1}\n";
+    _ = try head.append(sealed_event, sealed_binding);
+    try head.installCheckpoint("checkpoint");
+    const active_event = "{\"sequence\":2}\n";
+    const active_binding = "{\"binding\":2}\n";
+    _ = try head.append(active_event, active_binding);
+    try writeHistoryFixture(
+        &scope,
+        allocator,
+        root,
+        &paths,
+        &head,
+        sealed_event,
+        sealed_binding,
+        active_event,
+        active_binding,
+    );
+    var snapshot = try Snapshot.load(&scope, allocator, root, "actuation/a/events.jsonl");
+    defer snapshot.deinit(allocator);
+    const events_moved = try std.fs.path.join(allocator, &.{ root, "moved-events" });
+    defer allocator.free(events_moved);
+    try std.Io.Dir.cwd().rename(paths.events, std.Io.Dir.cwd(), events_moved, io);
+    try std.Io.Dir.cwd().symLink(io, events_moved, paths.events, .{ .is_directory = true });
+    try std.testing.expectError(error.SymlinkComponent, auditHistory(&scope, allocator, &snapshot));
+    try std.Io.Dir.cwd().deleteFile(io, paths.events);
+    try std.Io.Dir.cwd().rename(events_moved, std.Io.Dir.cwd(), paths.events, io);
+    try tmp.dir.rename(".ledger/.segments", tmp.dir, "moved-segments", io);
+    try tmp.dir.symLink(io, "../moved-segments", ".ledger/.segments", .{ .is_directory = true });
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        Snapshot.load(&scope, allocator, root, "actuation/a/events.jsonl"),
+    );
 }

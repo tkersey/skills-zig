@@ -41,10 +41,16 @@ pub const Result = struct {
     arena: std.heap.ArenaAllocator,
     value: std.json.Value,
     exit_code: u8 = 0,
+    diagnostic: ?host.catalog.Diagnostic = null,
 
     pub fn deinit(self: *Result) void {
+        if (self.diagnostic) |*value| value.deinit();
         self.arena.deinit();
         self.* = undefined;
+    }
+
+    fn diag(self: *Result) ?*host.catalog.Diagnostic {
+        return if (self.diagnostic) |*value| value else null;
     }
 
     fn put(self: *Result, key: []const u8, value: anytype) !void {
@@ -61,6 +67,12 @@ pub const Result = struct {
 
     fn putDiscoveryFailure(self: *Result, diagnostic: discovery.Diagnostic) !void {
         if (diagnostic.source_root != null) try self.put("source_failure", diagnostic);
+    }
+
+    fn putDiagnostic(self: *Result) !void {
+        if (self.diagnostic) |value| {
+            if (value.populated()) try self.put("diagnostic", value.payload());
+        }
     }
 
     fn beginMutation(self: *Result) !void {
@@ -111,11 +123,13 @@ pub fn execute(
     var result: Result = .{
         .arena = std.heap.ArenaAllocator.init(allocator),
         .value = .{ .object = .{} },
+        .diagnostic = host.catalog.Diagnostic.init(allocator),
     };
     errdefer result.deinit();
     try result.put("storage_mutated", false);
     try result.put("authority_granted", false);
     run(&result, io, environment, options) catch |err| {
+        try result.putDiagnostic();
         try result.block(@errorName(err));
     };
     return result;
@@ -127,10 +141,27 @@ pub fn loadManifest(
     path: []const u8,
     definition: []const u8,
 ) !std.json.Parsed(Manifest) {
+    return loadManifestObserved(allocator, io, path, definition, null);
+}
+
+pub fn loadManifestObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    definition: []const u8,
+    diagnostic: ?*host.catalog.Diagnostic,
+) !std.json.Parsed(Manifest) {
     if (!std.fs.path.isAbsolute(path) or !std.fs.path.isAbsolute(definition)) {
         return error.OwnerInputsMustBeAbsolute;
     }
-    var parsed = try host.catalog.readJson(Manifest, allocator, io, path, 16384);
+    var parsed = try host.catalog.readJsonObserved(
+        Manifest,
+        allocator,
+        io,
+        path,
+        16384,
+        diagnostic,
+    );
     errdefer parsed.deinit();
     const value = parsed.value;
     if (!std.mem.eql(
@@ -149,11 +180,13 @@ pub fn loadManifest(
         &.{ std.fs.path.dirname(path).?, value.definition },
     );
     defer allocator.free(owner_path);
-    try host.catalog.noSymlinks(io, owner_path);
-    try host.catalog.noSymlinks(io, definition);
-    const declared = try std.Io.Dir.cwd().realPathFileAlloc(io, owner_path, allocator);
+    try host.catalog.noSymlinksObserved(io, owner_path, diagnostic);
+    try host.catalog.noSymlinksObserved(io, definition, diagnostic);
+    const declared = std.Io.Dir.cwd().realPathFileAlloc(io, owner_path, allocator) catch |err|
+        return host.catalog.failPath(diagnostic, owner_path, err);
     defer allocator.free(declared);
-    const selected = try std.Io.Dir.cwd().realPathFileAlloc(io, definition, allocator);
+    const selected = std.Io.Dir.cwd().realPathFileAlloc(io, definition, allocator) catch |err|
+        return host.catalog.failPath(diagnostic, definition, err);
     defer allocator.free(selected);
     if (!std.mem.eql(u8, declared, selected)) return error.OwnerDefinitionDoesNotMatchDeclaration;
     return parsed;
@@ -171,17 +204,24 @@ fn run(
         return error.ReconciliationRequiresWorkspace;
     if (options.repair_archive and !options.ensure) return error.ArchiveRepairRequiresPreparation;
     const allocator = result.arena.allocator();
-    var manifest = try loadManifest(allocator, io, options.manifest, options.definition);
+    var manifest = try loadManifestObserved(
+        allocator,
+        io,
+        options.manifest,
+        options.definition,
+        result.diag(),
+    );
     defer manifest.deinit();
     var scope = storage_root.Scope.init(.init(io, std.Io.Dir.cwd()));
-    var plan = try cli.loadDefinitionWithCache(
+    try host.catalog.checkDefinitionPath(allocator, io, options.definition, result.diag());
+    var plan = cli.loadDefinitionWithCache(
         &scope,
         allocator,
         environment,
         options.definition,
         .{ .kind = .doctor },
         false,
-    );
+    ) catch |err| return host.catalog.failDefinitionError(result.diag(), options.definition, err);
     defer plan.deinit(allocator);
     const store = &(plan.storage_plan orelse return error.OwnerRequiresStorage);
     if (store.slots.len != 1 or store.slots[0].kind != .event_log or
@@ -216,7 +256,14 @@ fn runPlan(
         options.context.workspace,
     );
     defer associations.deinit();
-    var selected = try resolveOwnerContext(allocator, io, environment, options, &associations);
+    var selected = try resolveOwnerContext(
+        allocator,
+        io,
+        environment,
+        options,
+        &associations,
+        result.diag(),
+    );
     defer if (selected) |*value| value.deinit();
     if (options.repair_archive and selected == null) {
         return error.ArchiveRepairRequiresExistingCustody;
@@ -250,25 +297,7 @@ fn runSelectedPlan(
         if (!options.ensure) {
             return admitRead(result, io, options, plan, bindings, associations, current);
         }
-        if (!options.reconcile and !options.repair_archive) {
-            switch (try admitPresentOwner(
-                result,
-                io,
-                options,
-                plan,
-                bindings,
-                associations,
-                current,
-            )) {
-                .present => {
-                    try registerContext(result, io, environment, options, current);
-                    return;
-                },
-                .blocked => return,
-                .preparation => try requireWorkspaceForMissingOwner(result, io, options, current),
-            }
-        }
-        const registration = try registerCoveredOwner(
+        const state = try admitSelectedOwner(
             result,
             io,
             environment,
@@ -278,10 +307,8 @@ fn runSelectedPlan(
             associations,
             current,
             retired,
-            .covered,
-        );
-        discover_archives = !registration.target_present;
-        if (registration.registered) return;
+        ) orelse return;
+        discover_archives = state;
     }
     if (!options.ensure) return error.OwnerPreparationRequired;
     _ = try preparation.selectedSlot(&plan.storage_plan.?);
@@ -299,22 +326,76 @@ fn runSelectedPlan(
     );
 }
 
+fn admitSelectedOwner(
+    result: *Result,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    options: Options,
+    plan: *const compiled.PlanSet,
+    bindings: *const parameters.Bindings,
+    associations: *const host.workspace.Associations,
+    current: host.ContextValue,
+    retired: []const []const u8,
+) !?bool {
+    if (!options.reconcile and !options.repair_archive) {
+        switch (try admitPresentOwner(
+            result,
+            io,
+            options,
+            plan,
+            bindings,
+            associations,
+            current,
+        )) {
+            .present => {
+                try registerContext(result, io, environment, options, current);
+                return null;
+            },
+            .blocked => return null,
+            .preparation => try requireWorkspaceForMissingOwner(result, io, options, current),
+        }
+    }
+    const registration = try registerCoveredOwner(
+        result,
+        io,
+        environment,
+        options,
+        plan,
+        bindings,
+        associations,
+        current,
+        retired,
+        .covered,
+    );
+    if (registration.registered) return null;
+    return !registration.target_present;
+}
+
 fn resolveOwnerContext(
     allocator: std.mem.Allocator,
     io: std.Io,
     environment: *const std.process.Environ.Map,
     options: Options,
     associations: *const host.workspace.Associations,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !?host.Context {
-    return resolveExisting(allocator, io, environment, options.context, associations) catch |err| {
+    return resolveExisting(
+        allocator,
+        io,
+        environment,
+        options.context,
+        associations,
+        diagnostic,
+    ) catch |err| {
         if (err != error.SelectedStoreNotCataloged or options.ensure or
             options.context.workspace != null)
             return err;
-        return try pending.readById(
+        return try pending.readByIdObserved(
             allocator,
             io,
             options.context.catalog_root,
             options.context.store_id.?,
+            diagnostic,
         );
     };
 }
@@ -331,14 +412,15 @@ fn admitRead(
     const allocator = result.arena.allocator();
     try result.setContext(selected);
     try result.put("source_coverage", "not_checked");
-    try pending.checkPendingContext(
+    try pending.checkPendingContextObserved(
         allocator,
         io,
         associations,
         options.context.catalog_root,
         selected,
+        result.diag(),
     );
-    var health = try inspect(allocator, io, plan, bindings, selected);
+    var health = try inspect(allocator, io, plan, bindings, selected, result.diag());
     defer health.deinit(allocator);
     try result.put("owner_health", health);
     if (health.preparation_error) |failure| return result.block(failure);
@@ -363,16 +445,17 @@ fn admitPresentOwner(
     const allocator = result.arena.child_allocator;
     try result.setContext(selected);
     try result.put("source_coverage", "not_checked");
-    try pending.checkPendingContext(
+    try pending.checkPendingContextObserved(
         allocator,
         io,
         associations,
         options.context.catalog_root,
         selected,
+        result.diag(),
     );
     var waited = false;
     for (0..writer_attempts_max) |attempt| {
-        var health = try inspect(allocator, io, plan, bindings, selected);
+        var health = try inspect(allocator, io, plan, bindings, selected, result.diag());
         defer health.deinit(allocator);
         if (busyHealth(health)) |failure| {
             if (attempt == writer_attempts_max - 1) return blockedReadiness(result, failure);
@@ -386,7 +469,12 @@ fn admitPresentOwner(
         }
         if (health.pending_transactions != 0 or health.preparation_pending) {
             if (attempt == writer_attempts_max - 1) return error.TransactionRecoveryRequired;
-            recoverSelectedOwner(result, io, selected) catch |err| {
+            recoverSelectedOwner(
+                result,
+                io,
+                selected,
+                plan.storage_plan.?.slots[0].relative_path,
+            ) catch |err| {
                 if (err != error.LockBusy and err != error.EventStoreBusy) return err;
                 try waitForWriter(io, if (waited) 1 else 0);
                 waited = true;
@@ -416,13 +504,20 @@ fn busyHealth(health: doctor.Result) ?[]const u8 {
     return null;
 }
 
-fn recoverSelectedOwner(result: *Result, io: std.Io, selected: host.ContextValue) !void {
+fn recoverSelectedOwner(
+    result: *Result,
+    io: std.Io,
+    selected: host.ContextValue,
+    slot: []const u8,
+) !void {
     const allocator = result.arena.child_allocator;
-    const control = try storage_root.checkedRoot(
+    const control = try host.catalog.openCheckedCustody(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
+        &.{slot},
+        result.diag(),
     );
     defer control.close(io);
     var scope = storage_root.Scope.init(.anchored(io, control));
@@ -454,7 +549,7 @@ fn recoverSelectedOwner(result: *Result, io: std.Io, selected: host.ContextValue
     };
     if (recovered) transaction.markStorageMutated(&scope);
     try result.observeMutation(scope.mutation_state);
-    try recheckTarget(allocator, io, selected, control);
+    try recheckTarget(allocator, io, selected, control, result.diag());
 }
 
 fn requireWorkspaceForMissingOwner(
@@ -464,7 +559,12 @@ fn requireWorkspaceForMissingOwner(
     selected: host.ContextValue,
 ) !void {
     if (options.context.workspace != null) return;
-    var catalog = try host.catalog.read(result.arena.allocator(), io, options.context.catalog_root);
+    var catalog = try host.catalog.readObserved(
+        result.arena.allocator(),
+        io,
+        options.context.catalog_root,
+        result.diag(),
+    );
     defer catalog.deinit();
     for (catalog.value.aliases.map.keys(), catalog.value.aliases.map.values()) |alias, id| {
         if (std.mem.eql(u8, id, selected.store_id) and
@@ -500,14 +600,15 @@ fn registerCoveredOwner(
 ) !CoveredRegistration {
     const allocator = result.arena.allocator();
     try result.setContext(selected);
-    try pending.checkPendingContext(
+    try pending.checkPendingContextObserved(
         allocator,
         io,
         associations,
         options.context.catalog_root,
         selected,
+        result.diag(),
     );
-    var health = try inspect(allocator, io, plan, bindings, selected);
+    var health = try inspect(allocator, io, plan, bindings, selected, result.diag());
     defer health.deinit(allocator);
     if (options.repair_archive and health.pending_transactions != 0) {
         return error.ArchiveRepairRequiresResolvedTransactions;
@@ -569,7 +670,7 @@ fn discoverSources(
 ) !discovery.Sources {
     var diagnostic: discovery.Diagnostic = .{};
     defer diagnostic.deinit(allocator);
-    return discovery.discoverObserved(
+    return discovery.discoverWithDiagnostics(
         allocator,
         io,
         environment,
@@ -579,6 +680,7 @@ fn discoverSources(
         retired,
         archives,
         &diagnostic,
+        result.diag(),
     ) catch |err| {
         try result.putDiscoveryFailure(diagnostic);
         return err;
@@ -665,7 +767,7 @@ fn registerContext(
     try result.beginMutation();
     var cataloged = selected.cataloged;
     defer result.value.object.getPtr("cataloged").?.* = .{ .bool = cataloged };
-    var registered = try host.registerRootObserved(
+    var registered = try host.registerRootObservedDiagnostic(
         result.arena.allocator(),
         io,
         environment,
@@ -673,6 +775,7 @@ fn registerContext(
         selected.store_root,
         selected.store_id,
         &cataloged,
+        result.diag(),
     );
     defer registered.deinit();
     try result.setContext(registered.value);
@@ -684,12 +787,14 @@ fn resolveExisting(
     environment: *const std.process.Environ.Map,
     options: host.Options,
     associations: *const host.workspace.Associations,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !?host.Context {
-    if (host.resolve(
+    if (host.resolveObserved(
         allocator,
         io,
         environment,
         options,
+        diagnostic,
     )) |value| return value else |err| switch (err) {
         error.UnregisteredContext => {},
         else => return err,
@@ -697,12 +802,19 @@ fn resolveExisting(
     if (options.store_id != null) return error.SelectedStoreNotCataloged;
     const common = associations.git_common_dir orelse return null;
     const path = try std.fs.path.join(allocator, &.{ common, host.catalog.registration_name });
-    if (!try host.catalog.exists(io, path)) return null;
-    var registration = try host.readRegistration(allocator, io, path);
+    if (!try host.catalog.existsObserved(io, path, diagnostic)) return null;
+    var registration = try host.readRegistrationObserved(allocator, io, path, diagnostic);
     defer registration.deinit();
-    var registered = try host.catalog.read(allocator, io, options.catalog_root);
+    var registered = try host.catalog.readObserved(allocator, io, options.catalog_root, diagnostic);
     defer registered.deinit();
-    return try host.checkedRoot(
+    const cataloged = try registered.containsStoreRootObserved(
+        allocator,
+        io,
+        registration.value.store_id,
+        registration.value.store_root,
+        diagnostic,
+    );
+    return try host.checkedRootObserved(
         allocator,
         io,
         registration.value.store_root,
@@ -710,12 +822,8 @@ fn resolveExisting(
         associations.workspace_root,
         common,
         false,
-        try registered.containsStoreRoot(
-            allocator,
-            io,
-            registration.value.store_id,
-            registration.value.store_root,
-        ),
+        cataloged,
+        diagnostic,
     );
 }
 
@@ -725,12 +833,15 @@ fn inspect(
     plan: *const compiled.PlanSet,
     bindings: *const parameters.Bindings,
     selected: host.ContextValue,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !doctor.Result {
-    const control = try storage_root.checkedRoot(
+    const control = try host.catalog.openCheckedCustody(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
+        &.{plan.storage_plan.?.slots[0].relative_path},
+        diagnostic,
     );
     defer control.close(io);
     var scope = storage_root.Scope.init(.anchored(io, control));
@@ -814,11 +925,13 @@ fn registerCoveredSources(
     discover_archives: bool,
     publication: ?Options,
 ) !bool {
-    const target_dir = try storage_root.checkedRoot(
+    const target_dir = try host.catalog.openCheckedCustody(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
+        &.{plan.storage_plan.?.slots[0].relative_path},
+        result.diag(),
     );
     defer target_dir.close(io);
     var budget: storage_root.ReadBudget = .{
@@ -852,9 +965,37 @@ fn registerCoveredSources(
         confirm_no_writers,
     );
     var covered = true;
-    for (histories) |*history| if (!target_history.covers(history)) {
-        covered = false;
-    };
+    for (histories) |*history| covered = covered and target_history.covers(history);
+    return finishCoveredRegistration(
+        result,
+        allocator,
+        io,
+        environment,
+        selected,
+        plan,
+        sources,
+        controls,
+        target_dir,
+        discover_archives,
+        covered,
+        publication,
+    );
+}
+
+fn finishCoveredRegistration(
+    result: *Result,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    selected: host.ContextValue,
+    plan: *const compiled.PlanSet,
+    sources: *const discovery.Sources,
+    controls: []const ?std.Io.Dir,
+    target_dir: std.Io.Dir,
+    discover_archives: bool,
+    covered: bool,
+    publication: ?Options,
+) !bool {
     try recheckCoverage(
         result,
         allocator,
@@ -866,7 +1007,7 @@ fn registerCoveredSources(
         controls,
         discover_archives,
     );
-    try recheckTarget(allocator, io, selected, target_dir);
+    try recheckTarget(allocator, io, selected, target_dir, result.diag());
     if (!covered) return false;
     return registerCoveredContext(result, io, environment, publication, selected);
 }
@@ -874,6 +1015,7 @@ fn registerCoveredSources(
 const SourceCoordination = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+    diagnostic: ?*host.catalog.Diagnostic = null,
     held: std.ArrayList(Held) = .empty,
 
     const Failure = struct {
@@ -936,13 +1078,22 @@ const SourceCoordination = struct {
         confirmed: bool,
         failure: *?Failure,
     ) !SourceCoordination {
-        var guards: SourceCoordination = .{ .allocator = result.arena.child_allocator, .io = io };
+        var guards: SourceCoordination = .{
+            .allocator = result.arena.child_allocator,
+            .io = io,
+            .diagnostic = result.diag(),
+        };
         errdefer guards.deinit();
         if (confirmed or plan.storage_plan.?.slots[0].layout == .segmented) return guards;
         for (sources) |source| {
             if (source.archive) continue;
             if (target) |target_control| {
-                if (try openCoverageSource(guards.allocator, io, source)) |source_control| {
+                if (try openCoverageSource(
+                    guards.allocator,
+                    io,
+                    source,
+                    guards.diagnostic,
+                )) |source_control| {
                     defer source_control.close(io);
                     if (try durable.sameDirectoryObject(io, source_control, target_control))
                         continue;
@@ -972,6 +1123,35 @@ const SourceCoordination = struct {
         try result.put("source_coordination_scope", "selected-owner-advisory-locks");
     }
 
+    fn openOrCreateControl(
+        self: *SourceCoordination,
+        root: std.Io.Dir,
+        source: preparation.Source,
+        slot: []const u8,
+        mutated: *bool,
+    ) !std.Io.Dir {
+        const io = self.io;
+        const allocator = self.allocator;
+        var control = try openCoverageSource(allocator, io, source, self.diagnostic);
+        if (control == null) {
+            const fs = durable.Fs.anchored(io, root);
+            try durable.ensureDirectoryPathNoSymlinksObserved(fs, ".ledger", mutated);
+            control = host.catalog.openChildDirectory(io, root, ".ledger", false) catch |err|
+                return host.catalog.failChild(self.diagnostic, source.root, ".ledger", err);
+        }
+        const directory = control.?;
+        errdefer directory.close(io);
+        try host.catalog.checkCustodySymlinks(
+            allocator,
+            io,
+            source.root,
+            &.{slot},
+            true,
+            self.diagnostic,
+        );
+        return directory;
+    }
+
     fn acquireSource(
         self: *SourceCoordination,
         source: preparation.Source,
@@ -980,18 +1160,17 @@ const SourceCoordination = struct {
     ) !Held {
         const io = self.io;
         const allocator = self.allocator;
-        const root = try host.catalog.openDirectory(io, source.root, false);
+        const root = try host.catalog.openDirectoryObserved(
+            io,
+            source.root,
+            false,
+            self.diagnostic,
+        );
         errdefer root.close(io);
-        var control = try openCoverageSource(allocator, io, source);
-        if (control == null) {
-            const fs = durable.Fs.anchored(io, root);
-            try durable.ensureDirectoryPathNoSymlinksObserved(fs, ".ledger", mutated);
-            control = try root.openDir(io, ".ledger", .{ .follow_symlinks = false });
-        }
-        const directory = control.?;
+        const slot = plan.storage_plan.?.slots[0].relative_path;
+        const directory = try self.openOrCreateControl(root, source, slot, mutated);
         errdefer directory.close(io);
         var scope = storage_root.Scope.init(.anchored(io, directory));
-        const slot = plan.storage_plan.?.slots[0].relative_path;
         var paths = try @import("ledger_v1_core").segmented_event_log.Paths.init(
             &scope,
             allocator,
@@ -1096,12 +1275,21 @@ const SourceCoordination = struct {
     }
 
     fn revalidateOne(self: *const SourceCoordination, held: Held) !void {
-        const root = try host.catalog.openDirectory(self.io, held.source.root, false);
+        const root = try host.catalog.openDirectoryObserved(
+            self.io,
+            held.source.root,
+            false,
+            self.diagnostic,
+        );
         defer root.close(self.io);
         if (!try durable.sameDirectoryObject(self.io, held.root, root))
             return error.SourceChangedDuringPreparation;
-        const control = (try openCoverageSource(self.allocator, self.io, held.source)) orelse
-            return error.SourceChangedDuringPreparation;
+        const control = (try openCoverageSource(
+            self.allocator,
+            self.io,
+            held.source,
+            self.diagnostic,
+        )) orelse return error.SourceChangedDuringPreparation;
         defer control.close(self.io);
         if (!try durable.sameDirectoryObject(self.io, held.control, control))
             return error.SourceChangedDuringPreparation;
@@ -1113,16 +1301,42 @@ fn recheckTarget(
     io: std.Io,
     selected: host.ContextValue,
     previous: std.Io.Dir,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !void {
-    const current = try storage_root.checkedRoot(
+    const current = try host.catalog.checkedRootObserved(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
+        diagnostic,
     );
     defer current.close(io);
     if (!try @import("durable_store").sameDirectoryObject(io, previous, current))
         return error.StorageRootChanged;
+}
+
+fn checkSourceCustody(
+    result: *Result,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    source: preparation.Source,
+    plan: *const compiled.PlanSet,
+) !void {
+    host.catalog.checkCustodySymlinks(
+        allocator,
+        io,
+        source.root,
+        &.{plan.storage_plan.?.slots[0].relative_path},
+        true,
+        result.diag(),
+    ) catch |err| {
+        try result.put("source_failure", SourceCoordination.Failure{
+            .source_root = source.root,
+            .owner = plan.definition_plan.id,
+            .error_code = @errorName(err),
+        });
+        return err;
+    };
 }
 
 fn captureCoverageSources(
@@ -1142,7 +1356,7 @@ fn captureCoverageSources(
     for ([_]bool{ true, false }) |archive| {
         for (sources, controls, histories) |source, *control, *history| {
             if (source.archive != archive) continue;
-            control.* = try openCoverageSource(allocator, io, source);
+            control.* = try openCoverageSource(allocator, io, source, result.diag());
             const coordinate = !source.archive and !confirm_no_writers and
                 (if (control.*) |dir| !try durable.sameDirectoryObject(io, dir, target) else true);
             if (coordinate) {
@@ -1163,6 +1377,7 @@ fn captureCoverageSources(
                 continue;
             }
             if (control.*) |dir| {
+                try checkSourceCustody(result, allocator, io, source, plan);
                 var source_scope = storage_root.Scope.init(.anchored(io, dir));
                 source_scope.fs.read_budget = budget;
                 history.* = if (source.archive)
@@ -1209,6 +1424,7 @@ fn captureCoordinatedSource(
     var coordination: SourceCoordination = .{
         .allocator = result.arena.child_allocator,
         .io = io,
+        .diagnostic = result.diag(),
     };
     var held = acquired: for (0..writer_attempts_max) |_| {
         var mutated = false;
@@ -1258,14 +1474,21 @@ fn openCoverageSource(
     allocator: std.mem.Allocator,
     io: std.Io,
     source: preparation.Source,
+    diagnostic: ?*host.catalog.Diagnostic,
 ) !?std.Io.Dir {
-    if (source.store_id) |id| return try storage_root.checkedRoot(allocator, io, source.root, id);
+    if (source.store_id) |id| {
+        return try host.catalog.checkedRootObserved(allocator, io, source.root, id, diagnostic);
+    }
     const path = try std.fs.path.join(allocator, &.{ source.root, ".ledger" });
     defer allocator.free(path);
-    return host.catalog.openDirectory(io, path, false) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
+    return host.catalog.openDirectoryObserved(io, path, false, diagnostic) catch |err|
+        switch (err) {
+            error.FileNotFound => {
+                host.catalog.clearDiagnostic(diagnostic);
+                return null;
+            },
+            else => return err,
+        };
 }
 
 fn recheckCoverage(
@@ -1307,7 +1530,7 @@ fn recheckCoverage(
         if (!std.mem.eql(u8, now.root, before.root) or
             !host.catalog.optionalEqual(now.store_id, before.store_id))
             return error.WorkspaceCoverageChangedAfterPreparation;
-        const control = try openCoverageSource(allocator, io, now);
+        const control = try openCoverageSource(allocator, io, now, result.diag());
         defer if (control) |dir| dir.close(io);
         if ((control == null) != (previous == null)) return error.SourceChangedDuringPreparation;
         if (control) |dir| {
@@ -1337,6 +1560,48 @@ fn captureCoverageHistory(
     );
 }
 
+fn lockSegmentedSource(
+    result: *Result,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    source: preparation.Source,
+    plan: *const compiled.PlanSet,
+    directory: std.Io.Dir,
+    pair: *[2]?durable.CasReadLockPair,
+    confirm_no_writers: bool,
+) !void {
+    try checkSourceCustody(result, allocator, io, source, plan);
+    var scope = storage_root.Scope.init(.anchored(io, directory));
+    var paths = try @import("ledger_v1_core").segmented_event_log.Paths.init(
+        &scope,
+        allocator,
+        ".",
+        plan.storage_plan.?.slots[0].relative_path,
+    );
+    defer paths.deinit(allocator);
+    try durable.ensureNoPendingTransactions(scope.fs, allocator, ".transactions");
+    pair[0] = try durable.acquireCasReadLockPair(
+        scope.fs,
+        allocator,
+        paths.legacy_event,
+        paths.legacy_binding,
+    );
+    pair[1] = try durable.acquireCasReadLockPair(
+        scope.fs,
+        allocator,
+        paths.manifest,
+        paths.manifest,
+    );
+    try durable.ensureNoPendingTransactions(scope.fs, allocator, ".transactions");
+    for ([_][]const u8{ paths.legacy_event, paths.legacy_binding, paths.manifest }) |path| {
+        try durable.rejectSymlinkComponents(scope.fs, path);
+        if (try host.catalog.existsAt(io, directory, path))
+            return error.SegmentedLocalCoverageRequiresMigration;
+    }
+    if (!confirm_no_writers and (pair[0].?.count != 2 or pair[1].?.count != 1))
+        return error.PreparationRequiresQuiescence;
+}
+
 fn registerSegmentedCoverage(
     result: *Result,
     allocator: std.mem.Allocator,
@@ -1359,40 +1624,21 @@ fn registerSegmentedCoverage(
     defer for (guards) |*pair| for (pair) |*guard| if (guard.*) |*held| held.deinit();
     for (sources.sources, controls, guards) |source, *control, *pair| {
         if (source.archive) return error.SegmentedLocalCoverageRequiresMigration;
-        control.* = try openCoverageSource(allocator, io, source);
+        control.* = try openCoverageSource(allocator, io, source, result.diag());
         const directory = control.* orelse {
             if (!confirm_no_writers) return error.PreparationRequiresQuiescence;
             continue;
         };
-        var scope = storage_root.Scope.init(.anchored(io, directory));
-        var paths = try @import("ledger_v1_core").segmented_event_log.Paths.init(
-            &scope,
+        try lockSegmentedSource(
+            result,
             allocator,
-            ".",
-            plan.storage_plan.?.slots[0].relative_path,
+            io,
+            source,
+            plan,
+            directory,
+            pair,
+            confirm_no_writers,
         );
-        defer paths.deinit(allocator);
-        try durable.ensureNoPendingTransactions(scope.fs, allocator, ".transactions");
-        pair[0] = try durable.acquireCasReadLockPair(
-            scope.fs,
-            allocator,
-            paths.legacy_event,
-            paths.legacy_binding,
-        );
-        pair[1] = try durable.acquireCasReadLockPair(
-            scope.fs,
-            allocator,
-            paths.manifest,
-            paths.manifest,
-        );
-        try durable.ensureNoPendingTransactions(scope.fs, allocator, ".transactions");
-        for ([_][]const u8{ paths.legacy_event, paths.legacy_binding, paths.manifest }) |path| {
-            try durable.rejectSymlinkComponents(scope.fs, path);
-            if (try host.catalog.existsAt(io, directory, path))
-                return error.SegmentedLocalCoverageRequiresMigration;
-        }
-        if (!confirm_no_writers and (pair[0].?.count != 2 or pair[1].?.count != 1))
-            return error.PreparationRequiresQuiescence;
     }
     try recheckCoverage(
         result,
@@ -1439,9 +1685,15 @@ fn tryInitializeEmptyOwner(
         options.context.catalog_root,
     );
     const locator = try std.fs.path.join(allocator, &.{ controls_path, "registration.json" });
-    if (try host.catalog.exists(io, locator)) return false;
+    if (try host.catalog.existsObserved(io, locator, result.diag())) return false;
     for (sources.trees) |tree| {
-        if (try host.workspace.hasLegacyHistory(allocator, io, tree, retired)) return false;
+        if (try host.workspace.hasLegacyHistoryObserved(
+            allocator,
+            io,
+            tree,
+            retired,
+            result.diag(),
+        )) return false;
     }
     var coordination = try SourceCoordination.acquire(
         result,
@@ -1456,7 +1708,8 @@ fn tryInitializeEmptyOwner(
     @memset(controls, null);
     defer for (controls) |control| if (control) |dir| dir.close(io);
     for (sources.sources, controls) |source, *control| {
-        control.* = try openCoverageSource(allocator, io, source);
+        control.* = try openCoverageSource(allocator, io, source, result.diag());
+        if (control.* != null) try checkSourceCustody(result, allocator, io, source, plan);
     }
     const history: EmptyOwnerHistory = .{
         .result = result,
@@ -1494,14 +1747,18 @@ const EmptyOwnerHistory = struct {
         var initialize_options = options.context;
         initialize_options.legacy_paths = retired;
         try result.beginMutation();
-        var initialized = host.initializeChecked(
+        var initialized = host.initializeCheckedObserved(
             allocator,
             io,
             environment,
             initialize_options,
             self,
+            result.diag(),
         ) catch |err| switch (err) {
-            error.PendingInitializationRequiresPreparation => return false,
+            error.PendingInitializationRequiresPreparation => {
+                if (result.diag()) |value| value.deinit();
+                return false;
+            },
             else => return err,
         };
         defer initialized.deinit();
@@ -1565,7 +1822,7 @@ const EmptyOwnerHistory = struct {
                 allocator,
                 &.{ common, host.catalog.registration_name },
             );
-            if (try host.catalog.exists(io, registration))
+            if (try host.catalog.existsObserved(io, registration, self.result.diag()))
                 return error.ExistingRegistrationRequiresImport;
         }
         var sources = try discoverSources(
@@ -1586,7 +1843,7 @@ const EmptyOwnerHistory = struct {
             if (!std.mem.eql(u8, now.root, before.root) or
                 !host.catalog.optionalEqual(now.store_id, before.store_id))
                 return error.WorkspaceCoverageChangedAfterPreparation;
-            const control = try openCoverageSource(allocator, io, now);
+            const control = try openCoverageSource(allocator, io, now, self.result.diag());
             defer if (control) |dir| dir.close(io);
             if ((control == null) != (previous == null))
                 return error.SourceChangedDuringPreparation;
@@ -1626,7 +1883,14 @@ fn prepare(
             retired,
         )) return;
         try result.beginMutation();
-        target = try pending.prepareTarget(allocator, io, environment, options.context, true);
+        target = try pending.prepareTargetObserved(
+            allocator,
+            io,
+            environment,
+            options.context,
+            true,
+            result.diag(),
+        );
         const current = target.?.context.value;
         const registration = try registerCoveredOwner(
             result,
@@ -1683,11 +1947,13 @@ fn prepareSelected(
     );
     defer sources.deinit();
     if (options.repair_archive) try requireArchiveEvidence(sources.sources);
-    const control = try storage_root.checkedRoot(
+    const control = try host.catalog.openCheckedCustody(
         allocator,
         io,
         selected.store_root,
         selected.store_id,
+        &.{plan.storage_plan.?.slots[0].relative_path},
+        result.diag(),
     );
     defer control.close(io);
     var coordination = try SourceCoordination.acquire(
@@ -1699,6 +1965,7 @@ fn prepareSelected(
         options.confirm_no_writers,
     );
     defer coordination.deinit();
+    try checkUncoordinatedSources(result, allocator, io, options, plan, sources.sources);
     coordination.lendDirectories(sources.sources);
     try prepareNative(
         result,
@@ -1720,6 +1987,20 @@ fn prepareSelected(
         "source_coverage",
         if (options.context.workspace != null) "checked" else "not_checked",
     );
+}
+
+fn checkUncoordinatedSources(
+    result: *Result,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    options: Options,
+    plan: *const compiled.PlanSet,
+    sources: []const preparation.Source,
+) !void {
+    if (!options.confirm_no_writers and plan.storage_plan.?.slots[0].layout != .segmented) return;
+    for (sources) |source| {
+        if (!source.archive) try checkSourceCustody(result, allocator, io, source, plan);
+    }
 }
 
 fn requireArchiveEvidence(sources: []const preparation.Source) !void {
@@ -1789,13 +2070,14 @@ fn recheckPreparedTrees(
     const allocator = result.arena.allocator();
     var diagnostic: discovery.Diagnostic = .{};
     defer diagnostic.deinit(allocator);
-    var current = discovery.treesForTargetObserved(
+    var current = discovery.treesForTargetWithDiagnostics(
         allocator,
         io,
         environment,
         workspace,
         selected,
         &diagnostic,
+        result.diag(),
     ) catch |err| {
         try result.putDiscoveryFailure(diagnostic);
         return err;
@@ -3456,4 +3738,362 @@ fn testSegmentedCoverageSource(allocator: std.mem.Allocator, directory: std.Io.D
         guard.close(io);
     }
     return allocator.dupe(u8, paths.manifest);
+}
+
+test "owner selection reports SymlinkComponent and custody diagnostic paths" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = try host.workspace.testPlainDirectory();
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try temporary.dir.realPathFileAlloc(io, ".", owned);
+    try testOwnerInputs(temporary.dir);
+    try temporary.dir.symLink(io, "owner", "linked-owner", .{ .is_directory = true });
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const base = try testOwnerOptions(owned, root);
+    const linked_dir = try std.fs.path.join(owned, &.{ root, "linked-owner" });
+    var via_linked_manifest = base;
+    via_linked_manifest.manifest = try std.fs.path.join(owned, &.{ linked_dir, "migration.json" });
+    via_linked_manifest.definition = try std.fs.path.join(
+        owned,
+        &.{ linked_dir, "definition.json" },
+    );
+    var first = try execute(allocator, io, &environment, via_linked_manifest);
+    defer first.deinit();
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        first.value.object.get("error_code").?.string,
+    );
+    try std.testing.expectEqualStrings(
+        linked_dir,
+        first.value.object.get("diagnostic").?.object.get("path").?.string,
+    );
+    var via_linked_def = base;
+    via_linked_def.definition = try std.fs.path.join(owned, &.{ linked_dir, "definition.json" });
+    var second = try execute(allocator, io, &environment, via_linked_def);
+    defer second.deinit();
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        second.value.object.get("error_code").?.string,
+    );
+    try std.testing.expectEqualStrings(
+        linked_dir,
+        second.value.object.get("diagnostic").?.object.get("path").?.string,
+    );
+    try temporary.dir.createDirPath(io, "home/repos/orphan");
+    var ensure_opts = base;
+    ensure_opts.ensure = true;
+    var orphan_blocked = try execute(allocator, io, &environment, ensure_opts);
+    defer orphan_blocked.deinit();
+    try std.testing.expectEqualStrings(
+        "ExistingCustodyWithoutCatalog",
+        orphan_blocked.value.object.get("error_code").?.string,
+    );
+    const orphan_path = try std.fs.path.join(owned, &.{ root, "home/repos/orphan" });
+    try std.testing.expectEqualStrings(
+        orphan_path,
+        orphan_blocked.value.object.get("diagnostic").?.object.get("path").?.string,
+    );
+    try temporary.dir.deleteDir(io, "home/repos/orphan");
+    try temporary.dir.writeFile(io, .{ .sub_path = "home/repos/.DS_Store", .data = "finder\n" });
+    var allowed = try execute(allocator, io, &environment, ensure_opts);
+    defer allowed.deinit();
+    try std.testing.expectEqual(@as(u8, 0), allowed.exit_code);
+}
+
+test "owner read-only store-id and empty-owner locator checks report symlink diagnostic paths" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = try host.workspace.testPlainDirectory();
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try temporary.dir.realPathFileAlloc(io, ".", owned);
+    try testOwnerInputs(temporary.dir);
+    try temporary.dir.createDirPath(io, "home");
+    try temporary.dir.createDir(io, "outside", .default_dir);
+    try temporary.dir.symLink(io, "../outside", "home/preparations", .{ .is_directory = true });
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const preps_path = try std.fs.path.join(owned, &.{ root, "home", "preparations" });
+    var ensure_opts = try testOwnerOptions(owned, root);
+    ensure_opts.ensure = true;
+    var blocked_ensure = try execute(allocator, io, &environment, ensure_opts);
+    defer blocked_ensure.deinit();
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        blocked_ensure.value.object.get("error_code").?.string,
+    );
+    try std.testing.expectEqualStrings(
+        preps_path,
+        blocked_ensure.value.object.get("diagnostic").?.object.get("path").?.string,
+    );
+    var by_id = try testOwnerOptions(owned, root);
+    by_id.context.workspace = null;
+    by_id.context.store_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    var blocked_id = try execute(allocator, io, &environment, by_id);
+    defer blocked_id.deinit();
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        blocked_id.value.object.get("error_code").?.string,
+    );
+    try std.testing.expectEqualStrings(
+        preps_path,
+        blocked_id.value.object.get("diagnostic").?.object.get("path").?.string,
+    );
+}
+
+test "owner registration and reconcile checks report diagnostic paths for symlinks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = try host.workspace.testPlainDirectory();
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try temporary.dir.realPathFileAlloc(io, ".", owned);
+    try testOwnerInputs(temporary.dir);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var options = try testOwnerOptions(owned, root);
+    options.ensure = true;
+    var seed = try execute(allocator, io, &environment, options);
+    defer seed.deinit();
+    try std.testing.expectEqual(@as(u8, 0), seed.exit_code);
+    try temporary.dir.createDir(io, "outside", .default_dir);
+    try temporary.dir.symLink(io, "../outside", "home/preparations", .{ .is_directory = true });
+    var reconcile_opts = options;
+    reconcile_opts.reconcile = true;
+    var blocked_reconcile = try execute(allocator, io, &environment, reconcile_opts);
+    defer blocked_reconcile.deinit();
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        blocked_reconcile.value.object.get("error_code").?.string,
+    );
+    const preps_path = try std.fs.path.join(owned, &.{ root, "home", "preparations" });
+    try std.testing.expectEqualStrings(
+        preps_path,
+        blocked_reconcile.value.object.get("diagnostic").?.object.get("path").?.string,
+    );
+    try temporary.dir.deleteFile(io, "home/preparations");
+    try temporary.dir.deleteFile(io, "home/catalog.lock");
+    try temporary.dir.writeFile(io, .{ .sub_path = "outside/lock", .data = "" });
+    try temporary.dir.symLink(io, "../outside/lock", "home/catalog.lock", .{});
+    const lock_path = try std.fs.path.join(owned, &.{ root, "home", "catalog.lock" });
+    var blocked_lock = try execute(allocator, io, &environment, options);
+    defer blocked_lock.deinit();
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        blocked_lock.value.object.get("error_code").?.string,
+    );
+    try std.testing.expectEqualStrings(
+        lock_path,
+        blocked_lock.value.object.get("diagnostic").?.object.get("path").?.string,
+    );
+}
+
+test "owner flows classify target custody symlinks without mutating workspaces" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = try host.workspace.testPlainDirectory();
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try temporary.dir.realPathFileAlloc(io, ".", owned);
+    try testOwnerInputs(temporary.dir);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    const base = try testOwnerOptions(owned, root);
+    var ensure_opts = base;
+    ensure_opts.ensure = true;
+    var seed_opts = ensure_opts;
+    seed_opts.confirm_no_writers = true;
+    var seed = try execute(allocator, io, &environment, seed_opts);
+    defer seed.deinit();
+    try std.testing.expectEqual(@as(u8, 0), seed.exit_code);
+    const ws_ledger = try std.fs.path.join(owned, &.{ root, "workspace", ".ledger" });
+    try std.testing.expect(!try host.catalog.exists(io, ws_ledger));
+    const store_root = seed.value.object.get("store_root").?.string;
+    const store_dir = try host.catalog.openDirectory(io, store_root, false);
+    defer store_dir.close(io);
+    const ledger_dir = try host.catalog.openDirectory(
+        io,
+        try std.fs.path.join(owned, &.{ store_root, ".ledger" }),
+        false,
+    );
+    defer ledger_dir.close(io);
+    try store_dir.createDir(io, "outside-bindings", .default_dir);
+    try ledger_dir.symLink(io, "../outside-bindings", ".bindings", .{ .is_directory = true });
+    const bad_bindings = try std.fs.path.join(owned, &.{ store_root, ".ledger", ".bindings" });
+    var reconcile_opts = ensure_opts;
+    reconcile_opts.reconcile = true;
+    var repair_opts = ensure_opts;
+    repair_opts.repair_archive = true;
+    for ([_]Options{ base, ensure_opts, reconcile_opts, repair_opts }) |opts| {
+        var blocked = try execute(allocator, io, &environment, opts);
+        defer blocked.deinit();
+        try std.testing.expectEqualStrings(
+            "SymlinkComponent",
+            blocked.value.object.get("error_code").?.string,
+        );
+        try std.testing.expectEqualStrings(
+            bad_bindings,
+            blocked.value.object.get("diagnostic").?.object.get("path").?.string,
+        );
+    }
+    try std.testing.expect(!try host.catalog.exists(io, ws_ledger));
+}
+
+test "owner reconcile reports diagnostic path and source_failure on inner source symlink" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = try host.workspace.testPlainDirectory();
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try temporary.dir.realPathFileAlloc(io, ".", owned);
+    try testOwnerInputs(temporary.dir);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var ensure_opts = try testOwnerOptions(owned, root);
+    ensure_opts.ensure = true;
+    var seed = try execute(allocator, io, &environment, ensure_opts);
+    defer seed.deinit();
+    try std.testing.expectEqual(@as(u8, 0), seed.exit_code);
+    try temporary.dir.createDirPath(io, "workspace/.ledger/example");
+    try temporary.dir.writeFile(io, .{ .sub_path = "outside.jsonl", .data = "{}\n" });
+    try temporary.dir.symLink(
+        io,
+        "../../../outside.jsonl",
+        "workspace/.ledger/example/events.jsonl",
+        .{},
+    );
+    var reconcile_opts = try testOwnerOptions(owned, root);
+    reconcile_opts.ensure = true;
+    reconcile_opts.reconcile = true;
+    reconcile_opts.confirm_no_writers = true;
+    var src_blocked = try execute(allocator, io, &environment, reconcile_opts);
+    defer src_blocked.deinit();
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        src_blocked.value.object.get("error_code").?.string,
+    );
+    const bad_slot = try std.fs.path.join(
+        owned,
+        &.{ root, "workspace/.ledger/example/events.jsonl" },
+    );
+    try std.testing.expectEqualStrings(
+        bad_slot,
+        src_blocked.value.object.get("diagnostic").?.object.get("path").?.string,
+    );
+    try std.testing.expectEqualStrings(
+        reconcile_opts.context.workspace.?,
+        src_blocked.value.object.get("source_failure").?.object.get("source_root").?.string,
+    );
+}
+
+test "owner ensure rejects uncataloged workspace inner custody symlink without pending mutation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = try host.workspace.testPlainDirectory();
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try temporary.dir.realPathFileAlloc(io, ".", owned);
+    try testOwnerInputs(temporary.dir);
+    try temporary.dir.createDirPath(io, "workspace/.ledger/example");
+    try temporary.dir.writeFile(io, .{ .sub_path = "outside.jsonl", .data = "{}\n" });
+    try temporary.dir.symLink(
+        io,
+        "../../../outside.jsonl",
+        "workspace/.ledger/example/events.jsonl",
+        .{},
+    );
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var ensure_opts = try testOwnerOptions(owned, root);
+    ensure_opts.ensure = true;
+    ensure_opts.confirm_no_writers = true;
+    var blocked = try execute(allocator, io, &environment, ensure_opts);
+    defer blocked.deinit();
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        blocked.value.object.get("error_code").?.string,
+    );
+    const bad_slot = try std.fs.path.join(
+        owned,
+        &.{ root, "workspace/.ledger/example/events.jsonl" },
+    );
+    try std.testing.expectEqualStrings(
+        bad_slot,
+        blocked.value.object.get("diagnostic").?.object.get("path").?.string,
+    );
+    try std.testing.expectEqualStrings(
+        ensure_opts.context.workspace.?,
+        blocked.value.object.get("source_failure").?.object.get("source_root").?.string,
+    );
+    try std.testing.expect(!try host.catalog.exists(io, ensure_opts.context.catalog_root));
+}
+
+test "owner recovery rejects live-source custody symlinks under confirm-no-legacy-writers" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = try host.workspace.testPlainDirectory();
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const root = try temporary.dir.realPathFileAlloc(io, ".", owned);
+    try testOwnerInputs(temporary.dir);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var ensure_opts = try testOwnerOptions(owned, root);
+    ensure_opts.ensure = true;
+    ensure_opts.confirm_no_writers = true;
+    var seed = try execute(allocator, io, &environment, ensure_opts);
+    defer seed.deinit();
+    try std.testing.expectEqual(@as(u8, 0), seed.exit_code);
+    const store_root = seed.value.object.get("store_root").?.string;
+    try testAppendOwnerInput(
+        &environment,
+        ensure_opts.definition,
+        store_root,
+        @embedFile("fixtures/event-one.json"),
+    );
+    const store_dir = try host.catalog.openDirectory(io, store_root, false);
+    defer store_dir.close(io);
+    try store_dir.deleteFile(io, ".ledger/example/events.jsonl");
+    try temporary.dir.createDirPath(io, "workspace/.ledger/example");
+    try temporary.dir.writeFile(io, .{ .sub_path = "outside.jsonl", .data = "{}\n" });
+    try temporary.dir.symLink(
+        io,
+        "../../../outside.jsonl",
+        "workspace/.ledger/example/events.jsonl",
+        .{},
+    );
+    var blocked = try execute(allocator, io, &environment, ensure_opts);
+    defer blocked.deinit();
+    try std.testing.expectEqualStrings(
+        "SymlinkComponent",
+        blocked.value.object.get("error_code").?.string,
+    );
+    const bad_slot = try std.fs.path.join(
+        owned,
+        &.{ root, "workspace/.ledger/example/events.jsonl" },
+    );
+    try std.testing.expectEqualStrings(
+        bad_slot,
+        blocked.value.object.get("diagnostic").?.object.get("path").?.string,
+    );
+    try std.testing.expectEqualStrings(
+        ensure_opts.context.workspace.?,
+        blocked.value.object.get("source_failure").?.object.get("source_root").?.string,
+    );
 }

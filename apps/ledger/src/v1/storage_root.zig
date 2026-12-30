@@ -22,7 +22,16 @@ pub const Scope = struct {
         path: []const u8,
         max_bytes: usize,
     ) ![]u8 {
-        return durable_store.readRegularFileNoSymlink(self.fs, allocator, path, max_bytes);
+        if (self.fs.read_budget == null) try durable_store.rejectSymlinkComponents(self.fs, path);
+        return durable_store.readRegularFileNoSymlink(
+            self.fs,
+            allocator,
+            path,
+            max_bytes,
+        ) catch |err| switch (err) {
+            error.SymLinkLoop => return error.SymlinkComponent,
+            else => return err,
+        };
     }
 };
 
@@ -204,7 +213,24 @@ pub fn checkedRoot(
     supplied_root: []const u8,
     expected_id: []const u8,
 ) !std.Io.Dir {
-    return checkedRootBudgeted(allocator, io, supplied_root, expected_id, null);
+    return checkedRootBudgetedObserved(allocator, io, supplied_root, expected_id, null, null);
+}
+
+pub fn checkedRootObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    supplied_root: []const u8,
+    expected_id: []const u8,
+    failed_path: ?*?[]u8,
+) !std.Io.Dir {
+    return checkedRootBudgetedObserved(
+        allocator,
+        io,
+        supplied_root,
+        expected_id,
+        null,
+        failed_path,
+    );
 }
 
 pub fn checkedRootBudgeted(
@@ -214,27 +240,78 @@ pub fn checkedRootBudgeted(
     expected_id: []const u8,
     budget: ?*ReadBudget,
 ) !std.Io.Dir {
+    return checkedRootBudgetedObserved(allocator, io, supplied_root, expected_id, budget, null);
+}
+
+fn recordFailurePath(
+    allocator: std.mem.Allocator,
+    failed_path: ?*?[]u8,
+    path: []const u8,
+) void {
+    const slot = failed_path orelse return;
+    if (slot.*) |old| allocator.free(old);
+    slot.* = allocator.dupe(u8, path) catch null;
+}
+
+fn recordFailureChild(
+    allocator: std.mem.Allocator,
+    failed_path: ?*?[]u8,
+    root: []const u8,
+    child: []const u8,
+) void {
+    const slot = failed_path orelse return;
+    if (slot.*) |old| allocator.free(old);
+    slot.* = std.fs.path.join(allocator, &.{ root, child }) catch null;
+}
+
+fn checkedRootBudgetedObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    supplied_root: []const u8,
+    expected_id: []const u8,
+    budget: ?*ReadBudget,
+    failed_path: ?*?[]u8,
+) !std.Io.Dir {
     if (expected_id.len == 0 or expected_id.len > 256) return error.InvalidStoreIdentity;
-    var root_dir = try openRoot(io, supplied_root);
+    var root_dir = try openRootObserved(allocator, io, supplied_root, failed_path);
     defer root_dir.close(io);
     const control = root_dir.openDir(io, ".ledger", .{
         .follow_symlinks = false,
     }) catch |err| {
-        try checkMarker(allocator, io, root_dir, expected_id, budget);
+        checkMarker(allocator, io, root_dir, expected_id, budget) catch |marker_err| {
+            recordFailureChild(allocator, failed_path, supplied_root, marker_name);
+            return marker_err;
+        };
+        recordFailureChild(allocator, failed_path, supplied_root, ".ledger");
         return switch (err) {
             error.FileNotFound => error.StorageRootMissing,
-            error.NotDir => error.StorageRootNotDirectory,
+            error.NotDir => classifyNotDir(io, root_dir, ".ledger"),
             error.SymLinkLoop => error.SymlinkComponent,
             else => err,
         };
     };
     errdefer control.close(io);
-    try checkMarker(allocator, io, root_dir, expected_id, budget);
+    checkMarker(allocator, io, root_dir, expected_id, budget) catch |marker_err| {
+        recordFailureChild(allocator, failed_path, supplied_root, marker_name);
+        return marker_err;
+    };
     return control;
 }
 
 pub fn openRoot(io: std.Io, supplied_root: []const u8) !std.Io.Dir {
-    if (!std.fs.path.isAbsolute(supplied_root)) return error.StorageRootNotAbsolute;
+    return openRootObserved(null, io, supplied_root, null);
+}
+
+fn openRootObserved(
+    allocator: ?std.mem.Allocator,
+    io: std.Io,
+    supplied_root: []const u8,
+    failed_path: ?*?[]u8,
+) !std.Io.Dir {
+    if (!std.fs.path.isAbsolute(supplied_root)) {
+        if (allocator) |alloc| recordFailurePath(alloc, failed_path, supplied_root);
+        return error.StorageRootNotAbsolute;
+    }
     var root_dir = try std.Io.Dir.openDirAbsolute(io, "/", .{
         .follow_symlinks = false,
     });
@@ -244,20 +321,80 @@ pub fn openRoot(io: std.Io, supplied_root: []const u8) !std.Io.Dir {
         if (std.mem.eql(u8, component.name, ".") or
             std.mem.eql(u8, component.name, ".."))
         {
+            if (allocator) |alloc| recordFailurePath(alloc, failed_path, supplied_root);
             return error.InvalidStorageRootPath;
         }
         const next = root_dir.openDir(io, component.name, .{
             .follow_symlinks = false,
-        }) catch |err| switch (err) {
-            error.FileNotFound => return error.StorageRootMissing,
-            error.NotDir => return error.StorageRootNotDirectory,
-            error.SymLinkLoop => return error.SymlinkComponent,
-            else => return err,
+        }) catch |err| {
+            if (allocator) |alloc| recordFailurePath(alloc, failed_path, component.path);
+            return switch (err) {
+                error.FileNotFound => error.StorageRootMissing,
+                error.NotDir => classifyNotDir(io, root_dir, component.name),
+                error.SymLinkLoop => error.SymlinkComponent,
+                else => err,
+            };
         };
         root_dir.close(io);
         root_dir = next;
     }
     return root_dir;
+}
+
+pub fn openChildDirectory(io: std.Io, dir: std.Io.Dir, name: []const u8) !std.Io.Dir {
+    return dir.openDir(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.SymLinkLoop => return error.SymlinkComponent,
+        error.NotDir => {
+            const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |stat_err| {
+                return switch (stat_err) {
+                    error.FileNotFound, error.NotDir => err,
+                    else => stat_err,
+                };
+            };
+            return if (stat.kind == .sym_link) error.SymlinkComponent else err;
+        },
+        else => return err,
+    };
+}
+
+pub fn openDirNoFollow(
+    fs: durable_store.Fs,
+    path: []const u8,
+    iterate: bool,
+) !std.Io.Dir {
+    try durable_store.rejectSymlinkComponents(fs, path);
+    const io = fs.io;
+    const options: std.Io.Dir.OpenOptions = .{ .iterate = iterate, .follow_symlinks = false };
+    return (if (std.fs.path.isAbsolute(path))
+        std.Io.Dir.openDirAbsolute(io, path, options)
+    else
+        fs.directory().openDir(io, path, options)) catch |err| switch (err) {
+        error.SymLinkLoop => return error.SymlinkComponent,
+        error.NotDir => {
+            const stat = fs.directory().statFile(
+                io,
+                path,
+                .{ .follow_symlinks = false },
+            ) catch |stat_err| {
+                return switch (stat_err) {
+                    error.FileNotFound, error.NotDir => err,
+                    else => stat_err,
+                };
+            };
+            return if (stat.kind == .sym_link) error.SymlinkComponent else err;
+        },
+        else => return err,
+    };
+}
+
+fn classifyNotDir(io: std.Io, dir: std.Io.Dir, name: []const u8) anyerror {
+    const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| {
+        return switch (err) {
+            error.FileNotFound, error.NotDir => error.StorageRootNotDirectory,
+            else => err,
+        };
+    };
+    return if (stat.kind == .sym_link) error.SymlinkComponent else error.StorageRootNotDirectory;
 }
 
 fn checkMarker(
@@ -653,4 +790,40 @@ test "bounded preparation reads reject symlinks and special files before payload
     ));
     try std.testing.expectEqual(@as(usize, 0), budget.bytes);
     try std.testing.expectEqual(@as(usize, 2), budget.files);
+}
+
+test "openRoot and checkedRoot classify symlink components as SymlinkComponent" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(io, "real/.ledger");
+    const marker = "{\"schema\":\"ledger-storage-root/v1\",\"store_id\":\"" ++ id ++ "\"}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/.ledger-root.json", .data = marker });
+    try tmp.dir.symLink(io, "real", "linked_root", .{ .is_directory = true });
+    const linked_root = try std.fs.path.join(allocator, &.{ root, "linked_root" });
+    defer allocator.free(linked_root);
+    try std.testing.expectError(error.SymlinkComponent, openRoot(io, linked_root));
+    try tmp.dir.createDir(io, "linked_control", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "linked_control/.ledger-root.json", .data = marker });
+    try tmp.dir.symLink(io, "../real/.ledger", "linked_control/.ledger", .{ .is_directory = true });
+    const linked_control = try std.fs.path.join(allocator, &.{ root, "linked_control" });
+    defer allocator.free(linked_control);
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        checkedRoot(allocator, io, linked_control, id),
+    );
+    try tmp.dir.createDir(io, "file_control", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "file_control/.ledger-root.json", .data = marker });
+    try tmp.dir.writeFile(io, .{ .sub_path = "file_control/.ledger", .data = "not a dir\n" });
+    const file_control = try std.fs.path.join(allocator, &.{ root, "file_control" });
+    defer allocator.free(file_control);
+    try std.testing.expectError(
+        error.StorageRootNotDirectory,
+        checkedRoot(allocator, io, file_control, id),
+    );
 }

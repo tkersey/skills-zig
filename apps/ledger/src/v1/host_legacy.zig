@@ -69,6 +69,19 @@ pub fn inventory(
     retired: []const []const u8,
     limits: Limits,
 ) !Inventory {
+    return inventoryObserved(allocator, io, roots, slots, retired, limits, null);
+}
+
+pub fn inventoryObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    roots: []const []const u8,
+    slots: []const []const u8,
+    retired: []const []const u8,
+    limits: Limits,
+    diagnostic: ?*catalog.Diagnostic,
+) !Inventory {
+    catalog.clearDiagnostic(diagnostic);
     if (roots.len == 0 or
         roots.len > worktrees_max or
         limits.max_files == 0 or
@@ -86,46 +99,78 @@ pub fn inventory(
     errdefer result.deinit();
     const owned = result.arena.allocator();
     for (roots, 0..) |root, index| {
-        const root_dir = try catalog.openDirectory(io, root, false);
-        root_dir.close(io);
-        var source: Source = .{ .workspace = try owned.dupe(u8, root) };
-        var pending: std.ArrayList([]const u8) = .empty;
-        try pending.append(owned, ".ledger");
-        try pending.appendSlice(owned, retired);
-        while (pending.pop()) |name| {
-            if (source.entries.map.contains(name)) continue;
-            const parent = openParent(owned, io, root, name, false) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                else => return err,
-            };
-            defer parent.close(io);
-            const base = std.fs.path.basename(name);
-            const info = parent.statFile(
-                io,
-                base,
-                .{ .follow_symlinks = false },
-            ) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                else => return err,
-            };
-            if (result.file_count == limits.max_files) return error.MigrationInventoryBoundExceeded;
-            result.file_count += 1;
-            const entry = try inventoryEntry(
-                &result,
-                io,
-                parent,
-                name,
-                info,
-                &pending,
-                slots,
-                retired,
-                limits,
-            );
-            try source.entries.map.put(owned, try owned.dupe(u8, name), entry);
-        }
+        const source = try scanInventoryRoot(
+            &result,
+            io,
+            root,
+            slots,
+            retired,
+            limits,
+            diagnostic,
+        );
         try result.sources.map.put(owned, try std.fmt.allocPrint(owned, "{d}", .{index}), source);
     }
     return result;
+}
+
+fn scanInventoryRoot(
+    result: *Inventory,
+    io: std.Io,
+    root: []const u8,
+    slots: []const []const u8,
+    retired: []const []const u8,
+    limits: Limits,
+    diagnostic: ?*catalog.Diagnostic,
+) !Source {
+    const owned = result.arena.allocator();
+    const root_dir = try catalog.openDirectoryObserved(io, root, false, diagnostic);
+    root_dir.close(io);
+    var source: Source = .{ .workspace = try owned.dupe(u8, root) };
+    var pending: std.ArrayList([]const u8) = .empty;
+    try pending.append(owned, ".ledger");
+    try pending.appendSlice(owned, retired);
+    while (pending.pop()) |name| {
+        if (source.entries.map.contains(name)) continue;
+        const parent = openParentObserved(
+            owned,
+            io,
+            root,
+            name,
+            false,
+            diagnostic,
+        ) catch |err| switch (err) {
+            error.FileNotFound => {
+                catalog.clearDiagnostic(diagnostic);
+                continue;
+            },
+            else => return err,
+        };
+        defer parent.close(io);
+        const base = std.fs.path.basename(name);
+        const info = parent.statFile(
+            io,
+            base,
+            .{ .follow_symlinks = false },
+        ) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return catalog.failChild(diagnostic, root, name, err),
+        };
+        if (result.file_count == limits.max_files) return error.MigrationInventoryBoundExceeded;
+        result.file_count += 1;
+        const entry = try inventoryEntry(
+            result,
+            io,
+            parent,
+            name,
+            info,
+            &pending,
+            slots,
+            retired,
+            limits,
+        );
+        try source.entries.map.put(owned, try owned.dupe(u8, name), entry);
+    }
+    return source;
 }
 
 fn inventoryEntry(
@@ -143,11 +188,7 @@ fn inventoryEntry(
     const base = std.fs.path.basename(name);
     return switch (info.kind) {
         .directory => blk: {
-            const dir = try parent.openDir(
-                io,
-                base,
-                .{ .iterate = true, .follow_symlinks = false },
-            );
+            const dir = try catalog.openChildDirectory(io, parent, base, false);
             defer dir.close(io);
             var iterator = dir.iterate();
             while (try iterator.next(io)) |child| {
@@ -235,21 +276,35 @@ fn openParent(
     path: []const u8,
     create: bool,
 ) !std.Io.Dir {
+    return openParentObserved(allocator, io, root, path, create, null);
+}
+
+fn openParentObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    path: []const u8,
+    create: bool,
+    diagnostic: ?*catalog.Diagnostic,
+) !std.Io.Dir {
     try relative(path);
     const full = try std.fs.path.join(allocator, &.{ root, std.fs.path.dirname(path) orelse "" });
     defer allocator.free(full);
-    return catalog.openDirectory(io, full, create);
+    return catalog.openDirectoryObserved(io, full, create, diagnostic);
 }
 
 fn openRegular(io: std.Io, dir: std.Io.Dir, name: []const u8) !std.Io.File {
     try relative(name);
     if (std.mem.indexOfScalar(u8, name, '/') != null) return error.InvalidLegacyRelativePath;
-    const fd = try std.posix.openat(
+    const fd = std.posix.openat(
         dir.handle,
         name,
         .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true },
         0,
-    );
+    ) catch |err| switch (err) {
+        error.SymLinkLoop => return error.SymlinkComponent,
+        else => return err,
+    };
     const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     errdefer file.close(io);
     if ((try file.stat(io)).kind != .file) return error.UnsupportedSelectedSlot;
@@ -282,10 +337,25 @@ fn verifyFile(
     name: []const u8,
     entry: Entry,
 ) !void {
-    const dir = try openParent(allocator, io, root, name, false);
+    return verifyFileObserved(allocator, io, root, name, entry, null);
+}
+
+fn verifyFileObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    name: []const u8,
+    entry: Entry,
+    diagnostic: ?*catalog.Diagnostic,
+) !void {
+    const dir = try openParentObserved(allocator, io, root, name, false, diagnostic);
     defer dir.close(io);
-    const witness = try hashFile(io, dir, std.fs.path.basename(name), entry.size orelse
-        return error.InvalidLegacyManifest);
+    const witness = hashFile(
+        io,
+        dir,
+        std.fs.path.basename(name),
+        entry.size orelse return error.InvalidLegacyManifest,
+    ) catch |err| return catalog.failChild(diagnostic, root, name, err);
     if (witness.bytes != entry.size.? or
         !std.mem.eql(u8, &witness.sha256, entry.sha256 orelse
             return error.InvalidLegacyManifest))
@@ -327,8 +397,21 @@ pub fn archive(
     destination: []const u8,
     scratch: migration_archive.Scratch,
 ) !void {
+    return archiveObserved(allocator, io, snapshot, destination, scratch, null, null);
+}
+
+pub fn archiveObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    snapshot: *const Inventory,
+    destination: []const u8,
+    scratch: migration_archive.Scratch,
+    root_path: ?[]const u8,
+    diagnostic: ?*catalog.Diagnostic,
+) !void {
+    catalog.clearDiagnostic(diagnostic);
     const parent_path = std.fs.path.dirname(destination) orelse return error.InvalidPath;
-    const parent = try catalog.openDirectory(io, parent_path, true);
+    const parent = try catalog.openDirectoryObserved(io, parent_path, true, diagnostic);
     defer parent.close(io);
     const manifest = try canonicalAlloc(
         allocator,
@@ -337,22 +420,30 @@ pub fn archive(
     defer allocator.free(manifest);
     if (manifest.len >= migration_archive.manifest_bytes_max)
         return error.MigrationInventoryBoundExceeded;
-    if (try catalog.exists(io, destination)) {
-        try verifyArchive(allocator, io, snapshot, destination);
+    if (try catalog.existsObserved(io, destination, diagnostic)) {
+        try verifyArchiveObserved(allocator, io, snapshot, destination, diagnostic);
         try catalog.sync(io, parent);
         try catalog.sync(io, scratch.root);
-        return scratch.clear(allocator, io, snapshot);
+        return scratch.clearObserved(allocator, io, snapshot, root_path, diagnostic);
     }
-    try scratch.restart(allocator, io, snapshot);
+    try scratch.restartObserved(allocator, io, snapshot, root_path, diagnostic);
     const stage = try scratch.root.realPathFileAlloc(
         io,
         migration_archive.directory_name,
         allocator,
     );
     defer allocator.free(stage);
-    const dir = try scratch.root.openDir(io, migration_archive.directory_name, .{
-        .follow_symlinks = false,
-    });
+    const dir = catalog.openChildDirectory(
+        io,
+        scratch.root,
+        migration_archive.directory_name,
+        false,
+    ) catch |err| return catalog.failChild(
+        diagnostic,
+        root_path,
+        migration_archive.directory_name,
+        err,
+    );
     defer dir.close(io);
     const file = try dir.createFile(
         io,
@@ -375,7 +466,7 @@ pub fn archive(
     );
     try catalog.sync(io, parent);
     try catalog.sync(io, scratch.root);
-    try verifyArchive(allocator, io, snapshot, destination);
+    try verifyArchiveObserved(allocator, io, snapshot, destination, diagnostic);
 }
 
 fn copyArchive(
@@ -407,27 +498,38 @@ pub fn verifyArchive(
     snapshot: *const Inventory,
     root: []const u8,
 ) !void {
-    const dir = try catalog.openDirectory(io, root, false);
+    return verifyArchiveObserved(allocator, io, snapshot, root, null);
+}
+
+pub fn verifyArchiveObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    snapshot: *const Inventory,
+    root: []const u8,
+    diagnostic: ?*catalog.Diagnostic,
+) !void {
+    catalog.clearDiagnostic(diagnostic);
+    const dir = try catalog.openDirectoryObserved(io, root, false, diagnostic);
     defer dir.close(io);
     const expected = try canonicalAlloc(
         allocator,
         .{ .schema = "ledger-legacy-archive/v1", .sources = snapshot.sources },
     );
     defer allocator.free(expected);
-    const bytes = try catalog.readBytes(
+    const bytes = catalog.readBytes(
         allocator,
         io,
         dir,
         "manifest.json",
         expected.len + 1048576,
-    );
+    ) catch |err| return catalog.failChild(diagnostic, root, "manifest.json", err);
     defer allocator.free(bytes);
-    const parsed = try std.json.parseFromSlice(
+    const parsed = std.json.parseFromSlice(
         std.json.Value,
         allocator,
         bytes,
         .{ .duplicate_field_behavior = .@"error" },
-    );
+    ) catch |err| return catalog.failChild(diagnostic, root, "manifest.json", err);
     defer parsed.deinit();
     const actual = try canonical_json.canonicalJsonAlloc(allocator, parsed.value);
     defer allocator.free(actual);
@@ -437,21 +539,25 @@ pub fn verifyArchive(
             const target = try std.fmt.allocPrint(allocator, "worktree-{s}/{s}", .{ index, name });
             defer allocator.free(target);
             if (std.mem.eql(u8, entry.kind, "file")) {
-                try verifyFile(allocator, io, root, target, entry);
+                try verifyFileObserved(allocator, io, root, target, entry, diagnostic);
             } else if (std.mem.eql(u8, entry.kind, "directory")) {
                 const path = try std.fs.path.join(allocator, &.{ root, target });
                 defer allocator.free(path);
-                const directory = try catalog.openDirectory(io, path, false);
+                const directory = try catalog.openDirectoryObserved(io, path, false, diagnostic);
                 directory.close(io);
             } else {
-                const parent = openParent(
+                const parent = openParentObserved(
                     allocator,
                     io,
                     root,
                     target,
                     false,
+                    diagnostic,
                 ) catch |err| switch (err) {
-                    error.FileNotFound => continue,
+                    error.FileNotFound => {
+                        catalog.clearDiagnostic(diagnostic);
+                        continue;
+                    },
                     else => return err,
                 };
                 defer parent.close(io);

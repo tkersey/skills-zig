@@ -15,6 +15,135 @@ pub const Document = struct {
     workspace_identities: std.json.ArrayHashMap(?[]const u8) = .{},
 };
 
+pub const Diagnostic = struct {
+    allocator: std.mem.Allocator,
+    path: ?[]const u8 = null,
+    observed: ?u64 = null,
+    limit: ?u64 = null,
+
+    pub const Payload = struct {
+        path: ?[]const u8 = null,
+        observed: ?u64 = null,
+        limit: ?u64 = null,
+
+        pub fn jsonStringify(self: Payload, jws: anytype) !void {
+            try jws.beginObject();
+            if (self.path) |value| {
+                try jws.objectField("path");
+                try jws.write(value);
+            }
+            if (self.observed) |value| {
+                try jws.objectField("observed");
+                try jws.write(value);
+            }
+            if (self.limit) |value| {
+                try jws.objectField("limit");
+                try jws.write(value);
+            }
+            try jws.endObject();
+        }
+    };
+
+    pub fn init(allocator: std.mem.Allocator) Diagnostic {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *Diagnostic) void {
+        if (self.path) |value| self.allocator.free(value);
+        self.path = null;
+        self.observed = null;
+        self.limit = null;
+    }
+
+    pub fn populated(self: Diagnostic) bool {
+        return self.path != null or self.observed != null or self.limit != null;
+    }
+
+    pub fn payload(self: Diagnostic) Payload {
+        return .{ .path = self.path, .observed = self.observed, .limit = self.limit };
+    }
+};
+
+pub fn clearDiagnostic(diagnostic: ?*Diagnostic) void {
+    if (diagnostic) |value| value.deinit();
+}
+
+pub fn failPath(
+    diagnostic: ?*Diagnostic,
+    path: []const u8,
+    err: anyerror,
+) anyerror {
+    const value = diagnostic orelse return err;
+    const copied = value.allocator.dupe(u8, path) catch return error.OutOfMemory;
+    value.deinit();
+    value.path = copied;
+    return err;
+}
+
+pub fn failChild(
+    diagnostic: ?*Diagnostic,
+    parent_path: ?[]const u8,
+    name: []const u8,
+    err: anyerror,
+) anyerror {
+    const value = diagnostic orelse return err;
+    const dir_path = parent_path orelse return err;
+    const joined = std.fs.path.join(value.allocator, &.{ dir_path, name }) catch
+        return error.OutOfMemory;
+    defer value.allocator.free(joined);
+    return failPath(diagnostic, joined, err);
+}
+
+pub fn failDefinitionError(
+    diagnostic: ?*Diagnostic,
+    path: []const u8,
+    err: anyerror,
+) anyerror {
+    const mapped = switch (err) {
+        error.SymlinkDefinitionPath, error.SymLinkLoop => error.SymlinkComponent,
+        else => err,
+    };
+    return failPath(diagnostic, path, mapped);
+}
+
+pub fn checkDefinitionPath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    diagnostic: ?*Diagnostic,
+) !void {
+    const checked = if (std.fs.path.isAbsolute(path))
+        try allocator.dupe(u8, path)
+    else blk: {
+        const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
+        defer allocator.free(cwd);
+        break :blk try std.fmt.allocPrint(allocator, "{s}/{s}", .{ cwd, path });
+    };
+    defer allocator.free(checked);
+    try noSymlinksObserved(io, checked, diagnostic);
+    const resolved = try std.fs.path.resolve(allocator, &.{checked});
+    defer allocator.free(resolved);
+    if (!std.mem.eql(u8, resolved, checked)) {
+        try noSymlinksObserved(io, resolved, diagnostic);
+    }
+}
+
+pub fn failBound(
+    diagnostic: ?*Diagnostic,
+    path: []const u8,
+    observed: ?u64,
+    limit: u64,
+    err: anyerror,
+) anyerror {
+    const value = diagnostic orelse return err;
+    const copied = value.allocator.dupe(u8, path) catch return error.OutOfMemory;
+    value.deinit();
+    value.path = copied;
+    value.observed = observed;
+    value.limit = limit;
+    return err;
+}
+
 pub fn empty() Document {
     return .{ .schema = schema, .stores = .{}, .aliases = .{} };
 }
@@ -35,15 +164,38 @@ pub const Catalog = struct {
         store_id: []const u8,
         root: []const u8,
     ) !bool {
+        return self.containsStoreRootObserved(allocator, io, store_id, root, null);
+    }
+
+    pub fn containsStoreRootObserved(
+        self: *const Catalog,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        store_id: []const u8,
+        root: []const u8,
+        diagnostic: ?*Diagnostic,
+    ) !bool {
+        clearDiagnostic(diagnostic);
         const registered = self.value.stores.map.get(store_id) orelse return false;
         if (std.mem.eql(u8, registered, root)) return true;
-        const selected_control = try checkedRoot(allocator, io, root, store_id);
+        const selected_control = try checkedRootObserved(allocator, io, root, store_id, diagnostic);
         defer selected_control.close(io);
-        const registered_control = try checkedRoot(allocator, io, registered, store_id);
+        const registered_control = try checkedRootObserved(
+            allocator,
+            io,
+            registered,
+            store_id,
+            diagnostic,
+        );
         defer registered_control.close(io);
-        const selected_path = try std.Io.Dir.cwd().realPathFileAlloc(io, root, allocator);
+        const selected_path = std.Io.Dir.cwd().realPathFileAlloc(io, root, allocator) catch |err|
+            return failPath(diagnostic, root, err);
         defer allocator.free(selected_path);
-        const registered_path = try std.Io.Dir.cwd().realPathFileAlloc(io, registered, allocator);
+        const registered_path = std.Io.Dir.cwd().realPathFileAlloc(
+            io,
+            registered,
+            allocator,
+        ) catch |err| return failPath(diagnostic, registered, err);
         defer allocator.free(registered_path);
         return std.mem.eql(u8, selected_path, registered_path);
     }
@@ -188,14 +340,30 @@ fn commonAlias(aliases: []const []const u8) ?[]const u8 {
 }
 
 pub fn read(allocator: std.mem.Allocator, io: std.Io, home: []const u8) !Catalog {
+    return readObserved(allocator, io, home, null);
+}
+
+pub fn readObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    home: []const u8,
+    diagnostic: ?*Diagnostic,
+) !Catalog {
+    clearDiagnostic(diagnostic);
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
-    const dir = openDirectory(io, home, false) catch |err| switch (err) {
-        error.FileNotFound => return .{ .arena = arena, .value = empty() },
+    const dir = openDirectoryObserved(io, home, false, diagnostic) catch |err| switch (err) {
+        error.FileNotFound => {
+            clearDiagnostic(diagnostic);
+            return .{ .arena = arena, .value = empty() };
+        },
         else => return err,
     };
     defer dir.close(io);
-    const value = try readAt(arena.allocator(), io, dir);
+    const value = readAt(arena.allocator(), io, dir) catch |err| {
+        const catalog_path = try std.fs.path.join(arena.allocator(), &.{ home, filename });
+        return failPath(diagnostic, catalog_path, err);
+    };
     return .{ .arena = arena, .value = value };
 }
 
@@ -263,11 +431,22 @@ pub const Lock = struct {
     io: std.Io,
 
     pub fn acquire(io: std.Io, home: []const u8) !Lock {
-        const dir = try openDirectory(io, home, true);
+        return acquireObserved(io, home, null);
+    }
+
+    pub fn acquireObserved(
+        io: std.Io,
+        home: []const u8,
+        diagnostic: ?*Diagnostic,
+    ) !Lock {
+        const dir = try openDirectoryObserved(io, home, true, diagnostic);
         errdefer dir.close(io);
-        const file = try openLock(io, dir, "catalog.lock");
+        const file = openLock(io, dir, "catalog.lock") catch |err|
+            return failChild(diagnostic, home, "catalog.lock", err);
         errdefer file.close(io);
-        if ((try file.stat(io)).kind != .file) return error.InvalidCatalogLock;
+        if ((try file.stat(io)).kind != .file) {
+            return failChild(diagnostic, home, "catalog.lock", error.InvalidCatalogLock);
+        }
         lockExclusive(io, file) catch |err| switch (err) {
             error.LockBusy => return error.CatalogLockBusy,
             else => return err,
@@ -282,9 +461,22 @@ pub const Lock = struct {
     }
 
     pub fn read(self: *const Lock, allocator: std.mem.Allocator) !Catalog {
+        return self.readObserved(allocator, "", null);
+    }
+
+    pub fn readObserved(
+        self: *const Lock,
+        allocator: std.mem.Allocator,
+        home: []const u8,
+        diagnostic: ?*Diagnostic,
+    ) !Catalog {
+        clearDiagnostic(diagnostic);
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
-        const value = try readAt(arena.allocator(), self.io, self.dir);
+        const value = readAt(arena.allocator(), self.io, self.dir) catch |err| {
+            const catalog_path = try std.fs.path.join(arena.allocator(), &.{ home, filename });
+            return failPath(diagnostic, catalog_path, err);
+        };
         return .{ .arena = arena, .value = value };
     }
 
@@ -328,6 +520,7 @@ pub fn openLock(io: std.Io, dir: std.Io.Dir, name: []const u8) !std.Io.File {
                     .CLOEXEC = true,
                 }, 0) catch |open_error| switch (open_error) {
                     error.FileNotFound => continue,
+                    error.SymLinkLoop => return error.SymlinkComponent,
                     else => return open_error,
                 };
                 break :blk .{ .handle = fd, .flags = .{ .nonblocking = true } };
@@ -348,7 +541,19 @@ pub fn lockExclusive(io: std.Io, file: std.Io.File) !void {
 }
 
 pub fn openDirectory(io: std.Io, path: []const u8, create: bool) !std.Io.Dir {
-    if (!std.fs.path.isAbsolute(path)) return error.StorageRootNotAbsolute;
+    return openDirectoryObserved(io, path, create, null);
+}
+
+pub fn openDirectoryObserved(
+    io: std.Io,
+    path: []const u8,
+    create: bool,
+    diagnostic: ?*Diagnostic,
+) !std.Io.Dir {
+    clearDiagnostic(diagnostic);
+    if (!std.fs.path.isAbsolute(path)) {
+        return failPath(diagnostic, path, error.StorageRootNotAbsolute);
+    }
     var current = try std.Io.Dir.openDirAbsolute(
         io,
         "/",
@@ -358,30 +563,10 @@ pub fn openDirectory(io: std.Io, path: []const u8, create: bool) !std.Io.Dir {
     var components = std.fs.path.componentIterator(path);
     while (components.next()) |component| {
         if (std.mem.eql(u8, component.name, ".") or std.mem.eql(u8, component.name, "..")) {
-            return error.InvalidStorageRootPath;
+            return failPath(diagnostic, path, error.InvalidStorageRootPath);
         }
-        const next = current.openDir(
-            io,
-            component.name,
-            .{ .follow_symlinks = false, .iterate = true },
-        ) catch |err| switch (err) {
-            error.FileNotFound => blk: {
-                if (!create) return err;
-                current.createDir(
-                    io,
-                    component.name,
-                    .fromMode(0o700),
-                ) catch |create_error| switch (create_error) {
-                    error.PathAlreadyExists => {},
-                    else => return create_error,
-                };
-                break :blk try current.openDir(
-                    io,
-                    component.name,
-                    .{ .follow_symlinks = false, .iterate = true },
-                );
-            },
-            else => return err,
+        const next = openChildDirectory(io, current, component.name, create) catch |err| {
+            return failPath(diagnostic, component.path, err);
         };
         errdefer next.close(io);
         if (create) try sync(io, current);
@@ -389,6 +574,72 @@ pub fn openDirectory(io: std.Io, path: []const u8, create: bool) !std.Io.Dir {
         current = next;
     }
     return current;
+}
+
+pub fn openChildDirectory(
+    io: std.Io,
+    parent: std.Io.Dir,
+    name: []const u8,
+    create: bool,
+) !std.Io.Dir {
+    return parent.openDir(
+        io,
+        name,
+        .{ .follow_symlinks = false, .iterate = true },
+    ) catch |err| switch (err) {
+        error.FileNotFound => blk: {
+            if (!create) return err;
+            parent.createDir(
+                io,
+                name,
+                .fromMode(0o700),
+            ) catch |create_error| switch (create_error) {
+                error.PathAlreadyExists => {},
+                else => return create_error,
+            };
+            break :blk parent.openDir(
+                io,
+                name,
+                .{ .follow_symlinks = false, .iterate = true },
+            ) catch |retry_err| return classifyOpenDirError(io, parent, name, retry_err);
+        },
+        else => return classifyOpenDirError(io, parent, name, err),
+    };
+}
+
+fn classifyOpenDirError(
+    io: std.Io,
+    parent: std.Io.Dir,
+    name: []const u8,
+    err: anyerror,
+) anyerror {
+    return switch (err) {
+        error.SymLinkLoop => error.SymlinkComponent,
+        error.NotDir => blk: {
+            const stat = parent.statFile(io, name, .{ .follow_symlinks = false }) catch |stat_err| {
+                break :blk switch (stat_err) {
+                    error.FileNotFound, error.NotDir => err,
+                    else => stat_err,
+                };
+            };
+            break :blk if (stat.kind == .sym_link) error.SymlinkComponent else err;
+        },
+        else => err,
+    };
+}
+
+pub fn openChildFile(
+    io: std.Io,
+    parent: std.Io.Dir,
+    name: []const u8,
+    flags: std.Io.Dir.OpenFileOptions,
+) !std.Io.File {
+    var no_follow = flags;
+    no_follow.follow_symlinks = false;
+    return parent.openFile(io, name, no_follow) catch |err| switch (err) {
+        error.SymLinkLoop => return error.SymlinkComponent,
+        else => return err,
+    };
 }
 
 pub fn readBytes(
@@ -411,17 +662,31 @@ pub fn readJson(
     path: []const u8,
     limit: usize,
 ) !std.json.Parsed(T) {
-    const parent = std.fs.path.dirname(path) orelse return error.InvalidPath;
-    const dir = try openDirectory(io, parent, false);
+    return readJsonObserved(T, allocator, io, path, limit, null);
+}
+
+pub fn readJsonObserved(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    limit: usize,
+    diagnostic: ?*Diagnostic,
+) !std.json.Parsed(T) {
+    clearDiagnostic(diagnostic);
+    const parent = std.fs.path.dirname(path) orelse
+        return failPath(diagnostic, path, error.InvalidPath);
+    const dir = try openDirectoryObserved(io, parent, false, diagnostic);
     defer dir.close(io);
-    const bytes = try readBytes(allocator, io, dir, std.fs.path.basename(path), limit);
+    const bytes = readBytes(allocator, io, dir, std.fs.path.basename(path), limit) catch |err|
+        return failPath(diagnostic, path, err);
     defer allocator.free(bytes);
     return std.json.parseFromSlice(
         T,
         allocator,
         bytes,
         .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" },
-    );
+    ) catch |err| return failPath(diagnostic, path, err);
 }
 
 pub fn writeJson(
@@ -449,8 +714,9 @@ fn writeJsonObserved(
     defer allocator.free(bytes);
     if (bytes.len >= limit) return error.CatalogSizeBoundExceeded;
     if (try existsAt(io, dir, name)) {
-        if ((try dir.statFile(io, name, .{ .follow_symlinks = false })).kind != .file)
-            return error.InvalidMetadataFile;
+        const kind = (try dir.statFile(io, name, .{ .follow_symlinks = false })).kind;
+        if (kind == .sym_link) return error.SymlinkComponent;
+        if (kind != .file) return error.InvalidMetadataFile;
     }
     var random: [16]u8 = undefined;
     try io.randomSecure(&random);
@@ -485,12 +751,265 @@ pub fn existsAt(io: std.Io, dir: std.Io.Dir, path: []const u8) !bool {
 }
 
 pub fn exists(io: std.Io, path: []const u8) !bool {
-    try noSymlinks(io, path);
-    return existsAt(io, std.Io.Dir.cwd(), path);
+    return existsObserved(io, path, null);
+}
+
+pub fn existsObserved(io: std.Io, path: []const u8, diagnostic: ?*Diagnostic) !bool {
+    clearDiagnostic(diagnostic);
+    try noSymlinksObserved(io, path, diagnostic);
+    return existsAt(io, std.Io.Dir.cwd(), path) catch |err| return failPath(diagnostic, path, err);
 }
 
 pub fn noSymlinks(io: std.Io, path: []const u8) !void {
-    try durable_store.rejectSymlinkComponents(durable_store.Fs.init(io, std.Io.Dir.cwd()), path);
+    return noSymlinksObserved(io, path, null);
+}
+
+pub fn noSymlinksObserved(
+    io: std.Io,
+    path: []const u8,
+    diagnostic: ?*Diagnostic,
+) !void {
+    clearDiagnostic(diagnostic);
+    var it = std.fs.path.componentIterator(path);
+    while (it.next()) |component| {
+        const stat = std.Io.Dir.cwd().statFile(
+            io,
+            component.path,
+            .{ .follow_symlinks = false },
+        ) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return failPath(diagnostic, component.path, err),
+        };
+        if (stat.kind == .sym_link) {
+            return failPath(diagnostic, component.path, error.SymlinkComponent);
+        }
+        if (stat.kind != .directory and it.peekNext() != null) {
+            return failPath(diagnostic, component.path, error.NotDir);
+        }
+    }
+}
+
+pub const max_transaction_scan_entries: usize = 32768;
+pub const max_control_entries: usize = 100000;
+
+const ScanFrame = struct {
+    dir: std.Io.Dir,
+    iter: std.Io.Dir.Iterator,
+    path: []const u8,
+};
+
+pub fn openCheckedCustody(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    id: []const u8,
+    slots: []const []const u8,
+    diagnostic: ?*Diagnostic,
+) !std.Io.Dir {
+    const control = try checkedRootObserved(allocator, io, root, id, diagnostic);
+    errdefer control.close(io);
+    try checkCustodySymlinks(allocator, io, root, slots, true, diagnostic);
+    return control;
+}
+
+pub fn checkCustodySymlinks(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    slots: []const []const u8,
+    include_controls: bool,
+    diagnostic: ?*Diagnostic,
+) !void {
+    const tx_dir = try std.fs.path.join(allocator, &.{ root, ".ledger", ".transactions" });
+    defer allocator.free(tx_dir);
+    var tx_remaining: usize = max_transaction_scan_entries;
+    try scanDirSymlinks(
+        allocator,
+        io,
+        tx_dir,
+        2,
+        max_transaction_scan_entries,
+        &tx_remaining,
+        diagnostic,
+    );
+    var lock_remaining: usize = max_control_entries;
+    for (slots) |slot| {
+        try checkSlotSymlinks(allocator, io, root, slot, &lock_remaining, diagnostic);
+    }
+    var seg_remaining: usize = max_control_entries;
+    const segments = try std.fs.path.join(allocator, &.{ root, ".ledger", ".segments" });
+    defer allocator.free(segments);
+    try scanDirSymlinks(
+        allocator,
+        io,
+        segments,
+        3,
+        max_control_entries,
+        &seg_remaining,
+        diagnostic,
+    );
+    if (!include_controls) return;
+    try checkCustodyControls(allocator, io, root, diagnostic);
+}
+
+fn checkSlotSymlinks(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    slot: []const u8,
+    lock_remaining: *usize,
+    diagnostic: ?*Diagnostic,
+) !void {
+    const slot_path = try std.fs.path.join(allocator, &.{ root, ".ledger", slot });
+    defer allocator.free(slot_path);
+    const suffixes = [_][]const u8{
+        "",
+        ".cas.lock.advisory",
+        ".cas.lock",
+        ".lock",
+        ".lock.advisory",
+        ".lock.counter",
+        ".lock.counter.lock",
+    };
+    for (suffixes) |suffix| {
+        const path = try std.fmt.allocPrint(allocator, "{s}{s}", .{ slot_path, suffix });
+        defer allocator.free(path);
+        try noSymlinksObserved(io, path, diagnostic);
+    }
+    const parent = std.fs.path.dirname(slot_path) orelse return;
+    const lock_dir = try std.fs.path.join(allocator, &.{ parent, ".durable-store-locks" });
+    defer allocator.free(lock_dir);
+    try scanDirSymlinks(
+        allocator,
+        io,
+        lock_dir,
+        1,
+        max_control_entries,
+        lock_remaining,
+        diagnostic,
+    );
+}
+
+fn checkCustodyControls(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    diagnostic: ?*Diagnostic,
+) !void {
+    const files = [_][]const u8{
+        ".preparation",
+        ".preparation.json",
+        ".preparation.cas.lock.advisory",
+        ".preparation.cas.lock",
+        ".preparation.json.cas.lock.advisory",
+        ".preparation.json.cas.lock",
+        ".preparation.json.lock",
+        ".preparation.json.lock.advisory",
+        ".preparation.json.lock.counter",
+        ".preparation.json.lock.counter.lock",
+        ".fencing.counter",
+        ".fencing.counter.lock",
+        ".fencing.counter.lock.advisory",
+    };
+    for (files) |name| {
+        const path = try std.fs.path.join(allocator, &.{ root, ".ledger", name });
+        defer allocator.free(path);
+        try noSymlinksObserved(io, path, diagnostic);
+    }
+    var remaining: usize = max_control_entries;
+    const dirs = [_][]const u8{ ".bindings", ".definitions", ".revisions", ".durable-store-locks" };
+    for (dirs) |name| {
+        const dir_path = try std.fs.path.join(allocator, &.{ root, ".ledger", name });
+        defer allocator.free(dir_path);
+        try scanDirSymlinks(
+            allocator,
+            io,
+            dir_path,
+            2,
+            max_control_entries,
+            &remaining,
+            diagnostic,
+        );
+    }
+}
+
+fn openScanRoot(
+    io: std.Io,
+    dir_path: []const u8,
+    diagnostic: ?*Diagnostic,
+) !?std.Io.Dir {
+    try noSymlinksObserved(io, dir_path, diagnostic);
+    const root_stat = std.Io.Dir.cwd().statFile(
+        io,
+        dir_path,
+        .{ .follow_symlinks = false },
+    ) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return failPath(diagnostic, dir_path, err),
+    };
+    if (root_stat.kind == .sym_link) return failPath(diagnostic, dir_path, error.SymlinkComponent);
+    if (root_stat.kind != .directory) return null;
+    return openDirectoryObserved(io, dir_path, false, diagnostic) catch |err| switch (err) {
+        error.FileNotFound => {
+            clearDiagnostic(diagnostic);
+            return null;
+        },
+        else => return err,
+    };
+}
+
+fn scanDirSymlinks(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+    max_depth: usize,
+    limit: usize,
+    remaining: *usize,
+    diagnostic: ?*Diagnostic,
+) !void {
+    std.debug.assert(max_depth >= 1 and max_depth <= 3);
+    const root_dir = (try openScanRoot(io, dir_path, diagnostic)) orelse return;
+    var stack: [3]ScanFrame = undefined;
+    stack[0] = .{ .dir = root_dir, .iter = root_dir.iterate(), .path = dir_path };
+    var depth: usize = 1;
+    defer while (depth > 0) {
+        depth -= 1;
+        stack[depth].dir.close(io);
+        if (depth > 0) allocator.free(stack[depth].path);
+    };
+    while (depth > 0) {
+        const frame = &stack[depth - 1];
+        const entry = (frame.iter.next(io) catch |err|
+            return failPath(diagnostic, frame.path, err)) orelse {
+            depth -= 1;
+            frame.dir.close(io);
+            if (depth > 0) allocator.free(frame.path);
+            continue;
+        };
+        if (remaining.* == 0) {
+            return failBound(diagnostic, frame.path, null, @intCast(limit), error.TooManyFiles);
+        }
+        remaining.* -= 1;
+        const stat = frame.dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err|
+            switch (err) {
+                error.FileNotFound => continue,
+                else => return failChild(diagnostic, frame.path, entry.name, err),
+            };
+        if (stat.kind == .sym_link) {
+            return failChild(diagnostic, frame.path, entry.name, error.SymlinkComponent);
+        }
+        if (stat.kind == .directory and depth < max_depth) {
+            const child = openChildDirectory(io, frame.dir, entry.name, false) catch |err|
+                switch (err) {
+                    error.FileNotFound => continue,
+                    else => return failChild(diagnostic, frame.path, entry.name, err),
+                };
+            errdefer child.close(io);
+            const child_path = try std.fs.path.join(allocator, &.{ frame.path, entry.name });
+            stack[depth] = .{ .dir = child, .iter = child.iterate(), .path = child_path };
+            depth += 1;
+        }
+    }
 }
 
 pub fn sync(io: std.Io, dir: std.Io.Dir) !void {
@@ -509,8 +1028,22 @@ pub fn checkedRoot(
     path: []const u8,
     id: []const u8,
 ) !std.Io.Dir {
+    return checkedRootObserved(allocator, io, path, id, null);
+}
+
+pub fn checkedRootObserved(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    id: []const u8,
+    diagnostic: ?*Diagnostic,
+) !std.Io.Dir {
+    clearDiagnostic(diagnostic);
     try validStoreId(id);
-    return storage_root.checkedRoot(allocator, io, path, id);
+    var failed_path: ?[]u8 = null;
+    defer if (failed_path) |value| allocator.free(value);
+    return storage_root.checkedRootObserved(allocator, io, path, id, &failed_path) catch |err|
+        return failPath(diagnostic, failed_path orelse path, err);
 }
 
 test "catalog distinguishes missing Git provenance from plain workspace identity" {
@@ -795,3 +1328,218 @@ pub const TestPublicationFault = struct {
         return std.testing.io.vtable.fileSync(userdata, file);
     }
 };
+
+test "openDirectory and readJson classify symlink components separately from non-directories" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(io, "target/nested");
+    try tmp.dir.writeFile(io, .{ .sub_path = "target/nested/item.json", .data = "{}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "regular", .data = "file\n" });
+    try tmp.dir.symLink(io, "target", "linked", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "item.json", "target/nested/linked.json", .{});
+    const linked_prefix = try std.fs.path.join(allocator, &.{ root, "linked" });
+    defer allocator.free(linked_prefix);
+    const linked_nested = try std.fs.path.join(allocator, &.{ root, "linked", "nested" });
+    defer allocator.free(linked_nested);
+    var diagnostic = Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        openDirectoryObserved(io, linked_nested, false, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(linked_prefix, diagnostic.path.?);
+    const regular_path = try std.fs.path.join(allocator, &.{ root, "regular" });
+    defer allocator.free(regular_path);
+    const regular_nested = try std.fs.path.join(allocator, &.{ root, "regular", "nested" });
+    defer allocator.free(regular_nested);
+    try std.testing.expectError(
+        error.NotDir,
+        openDirectoryObserved(io, regular_nested, false, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(regular_path, diagnostic.path.?);
+    const linked_item = try std.fs.path.join(allocator, &.{ linked_nested, "item.json" });
+    defer allocator.free(linked_item);
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        readJsonObserved(std.json.Value, allocator, io, linked_item, 1024, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(linked_prefix, diagnostic.path.?);
+    const linked_leaf = try std.fs.path.join(allocator, &.{ root, "target/nested/linked.json" });
+    defer allocator.free(linked_leaf);
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        readJsonObserved(std.json.Value, allocator, io, linked_leaf, 1024, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(linked_leaf, diagnostic.path.?);
+    const serialized = try std.json.Stringify.valueAlloc(allocator, diagnostic.payload(), .{});
+    defer allocator.free(serialized);
+    try std.testing.expect(std.mem.indexOf(u8, serialized, "\"observed\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, serialized, "\"limit\"") == null);
+}
+
+test "Lock.acquireObserved maps symlinked catalog.lock to SymlinkComponent with diagnostic" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.createDir(io, "home", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.lock", .data = "" });
+    try tmp.dir.symLink(io, "../outside.lock", "home/catalog.lock", .{});
+    const home = try std.fs.path.join(allocator, &.{ root, "home" });
+    defer allocator.free(home);
+    const lock_path = try std.fs.path.join(allocator, &.{ home, "catalog.lock" });
+    defer allocator.free(lock_path);
+    var diagnostic = Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        Lock.acquireObserved(io, home, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(lock_path, diagnostic.path.?);
+}
+
+test "noSymlinksObserved attributes NotDir to the blocking regular file" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "regular", .data = "file\n" });
+    const regular = try std.fs.path.join(allocator, &.{ root, "regular" });
+    defer allocator.free(regular);
+    const nested = try std.fs.path.join(allocator, &.{ root, "regular", "child", "leaf.json" });
+    defer allocator.free(nested);
+    var diagnostic = Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    try std.testing.expectError(error.NotDir, noSymlinksObserved(io, nested, &diagnostic));
+    try std.testing.expectEqualStrings(regular, diagnostic.path.?);
+    try std.testing.expectError(error.NotDir, noSymlinksObserved(io, nested, null));
+    try std.testing.expectError(error.NotDir, noSymlinks(io, nested));
+    try noSymlinksObserved(io, regular, &diagnostic);
+    try std.testing.expect(diagnostic.path == null);
+    try tmp.dir.symLink(io, "regular", "linked.json", .{});
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        writeJson(allocator, io, tmp.dir, "linked.json", .{ .ok = true }, 1024),
+    );
+}
+
+test "checkCustodySymlinks catches nested transaction, preparation, fencing, and segment symlinks" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.json", .data = "{}\n" });
+    try tmp.dir.createDirPath(io, ".ledger/.transactions/tx-1");
+    try tmp.dir.createDirPath(io, ".ledger/.segments/abc/events");
+    try tmp.dir.createDirPath(io, ".ledger/example/.durable-store-locks");
+    var diagnostic = Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    const cases = [_]struct { rel: []const u8, target: []const u8 }{
+        .{ .rel = ".ledger/.transactions/tx-1/commit.json", .target = "../../../outside.json" },
+        .{ .rel = ".ledger/.preparation.json", .target = "../outside.json" },
+        .{ .rel = ".ledger/.preparation.json.cas.lock.advisory", .target = "../outside.json" },
+        .{ .rel = ".ledger/.preparation.json.lock", .target = "../outside.json" },
+        .{ .rel = ".ledger/example/events.jsonl.lock", .target = "../../outside.json" },
+        .{
+            .rel = ".ledger/example/.durable-store-locks/hash.lock",
+            .target = "../../../outside.json",
+        },
+        .{ .rel = ".ledger/.fencing.counter.lock", .target = "../outside.json" },
+        .{
+            .rel = ".ledger/.segments/abc/events/0000000000000000.jsonl",
+            .target = "../../../../outside.json",
+        },
+    };
+    for (cases) |case| {
+        try tmp.dir.symLink(io, case.target, case.rel, .{});
+        const expected = try std.fs.path.join(allocator, &.{ root, case.rel });
+        defer allocator.free(expected);
+        try std.testing.expectError(
+            error.SymlinkComponent,
+            checkCustodySymlinks(
+                allocator,
+                io,
+                root,
+                &.{"example/events.jsonl"},
+                true,
+                &diagnostic,
+            ),
+        );
+        try std.testing.expectEqualStrings(expected, diagnostic.path.?);
+        try tmp.dir.deleteFile(io, case.rel);
+    }
+    try checkCustodySymlinks(allocator, io, root, &.{"example/events.jsonl"}, true, &diagnostic);
+    const tx_dir = try std.fs.path.join(allocator, &.{ root, ".ledger", ".transactions" });
+    defer allocator.free(tx_dir);
+    var zero: usize = 0;
+    try std.testing.expectError(
+        error.TooManyFiles,
+        scanDirSymlinks(allocator, io, tx_dir, 2, max_transaction_scan_entries, &zero, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(tx_dir, diagnostic.path.?);
+    try std.testing.expectEqual(@as(?u64, max_transaction_scan_entries), diagnostic.limit);
+}
+
+test "checkedRootObserved attributes ancestor, marker, and control failures accurately" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const marker_json = "{\"schema\":\"ledger-storage-root/v1\",\"store_id\":\"" ++ id ++ "\"}\n";
+    try tmp.dir.createDirPath(io, "real/store/.ledger");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/store/.ledger-root.json", .data = marker_json });
+    try tmp.dir.symLink(io, "real", "linked", .{ .is_directory = true });
+    var diagnostic = Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    const linked_store = try std.fs.path.join(allocator, &.{ root, "linked", "store" });
+    defer allocator.free(linked_store);
+    const linked_parent = try std.fs.path.join(allocator, &.{ root, "linked" });
+    defer allocator.free(linked_parent);
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        checkedRootObserved(allocator, io, linked_store, id, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(linked_parent, diagnostic.path.?);
+    const store = try std.fs.path.join(allocator, &.{ root, "real", "store" });
+    defer allocator.free(store);
+    try tmp.dir.deleteDir(io, "real/store/.ledger");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/store/.ledger", .data = "not-a-dir\n" });
+    const bad_control = try std.fs.path.join(allocator, &.{ store, ".ledger" });
+    defer allocator.free(bad_control);
+    try std.testing.expectError(
+        error.StorageRootNotDirectory,
+        checkedRootObserved(allocator, io, store, id, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(bad_control, diagnostic.path.?);
+    try tmp.dir.deleteFile(io, "real/store/.ledger");
+    try tmp.dir.symLink(io, "../../real", "real/store/.ledger", .{ .is_directory = true });
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        checkedRootObserved(allocator, io, store, id, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(bad_control, diagnostic.path.?);
+    try tmp.dir.deleteFile(io, "real/store/.ledger-root.json");
+    try tmp.dir.symLink(io, "../../real", "real/store/.ledger-root.json", .{});
+    const bad_marker = try std.fs.path.join(allocator, &.{ store, ".ledger-root.json" });
+    defer allocator.free(bad_marker);
+    try std.testing.expectError(
+        error.SymlinkComponent,
+        checkedRootObserved(allocator, io, store, id, &diagnostic),
+    );
+    try std.testing.expectEqualStrings(bad_marker, diagnostic.path.?);
+}

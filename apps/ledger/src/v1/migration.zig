@@ -170,15 +170,25 @@ fn migrateLegacyFile(
     target: *const segmented_event_log.Snapshot,
 ) !Result {
     const io = scope.fs.io;
+    try durable_store.rejectSymlinkComponents(scope.fs, legacy.path);
     const event_stat = try scope.fs.directory().statFile(
         io,
         legacy.path,
         .{ .follow_symlinks = false },
     );
+    if (event_stat.kind == .sym_link) return error.SymlinkComponent;
+    if (event_stat.kind != .file) return error.NotFile;
     const event_bytes = std.math.cast(usize, event_stat.size) orelse
         return error.FileTooBig;
     if (event_bytes == 0) return error.InvalidLegacySegmentSource;
-    var event_file = try scope.fs.directory().openFile(io, legacy.path, .{});
+    var event_file = scope.fs.directory().openFile(
+        io,
+        legacy.path,
+        .{ .follow_symlinks = false },
+    ) catch |err| switch (err) {
+        error.SymLinkLoop => return error.SymlinkComponent,
+        else => return err,
+    };
     defer event_file.close(io);
     var event_map = try std.Io.File.MemoryMap.create(io, event_file, .{
         .len = event_bytes,
@@ -480,15 +490,13 @@ fn reconcileExistingTombstones(
     if (event_state != .invalid or binding_state != .invalid) {
         return error.SegmentedLegacyCustodyMismatch;
     }
-    const legacy_events = try durable_store.readRegularFileNoSymlink(
-        scope.fs,
+    const legacy_events = try scope.readFile(
         allocator,
         paths.legacy_event,
         segmented_event_log.legacy_event_max_bytes,
     );
     defer allocator.free(legacy_events);
-    const legacy_bindings = try durable_store.readRegularFileNoSymlink(
-        scope.fs,
+    const legacy_bindings = try scope.readFile(
         allocator,
         paths.legacy_binding,
         custody.binding_max_bytes,
@@ -621,8 +629,7 @@ fn tombstoneState(
     path: []const u8,
     expected: []const u8,
 ) !TombstoneState {
-    const bytes = durable_store.readRegularFileNoSymlink(
-        scope.fs,
+    const bytes = scope.readFile(
         allocator,
         path,
         expected.len,

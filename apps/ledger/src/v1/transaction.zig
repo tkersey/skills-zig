@@ -483,6 +483,7 @@ fn lockRecoveredRepository(io: std.Io, dir: std.Io.Dir, path: []const u8) !std.I
         .lock_nonblocking = true,
     }) catch |err| switch (err) {
         error.WouldBlock => return error.LockBusy,
+        error.SymLinkLoop => return error.SymlinkComponent,
         else => return err,
     };
 }
@@ -498,7 +499,7 @@ pub fn lockPreparationPublication(workspace: *const preparation_work.Workspace) 
         markStorageMutationUnknown(scope);
         return err;
     };
-    const dir = try fs.directory().openDir(fs.io, ".transactions", .{ .follow_symlinks = false });
+    const dir = try storage_root.openChildDirectory(fs.io, fs.directory(), ".transactions");
     defer dir.close(fs.io);
     const file = dir.createFile(fs.io, recovery_lock_name, .{
         .exclusive = true,
@@ -1848,8 +1849,7 @@ fn readExistingContent(
     maximum: usize,
 ) !ExistingContent {
     if (!slot.isSegmented()) {
-        const bytes = try durable_store.readRegularFileNoSymlink(
-            scope.fs,
+        const bytes = try scope.readFile(
             allocator,
             path,
             maximum,
@@ -1857,11 +1857,14 @@ fn readExistingContent(
         return .{ .bytes = bytes, .owned = bytes };
     }
     const io = scope.fs.io;
+    try durable_store.rejectSymlinkComponents(scope.fs, path);
     const file_stat = try scope.fs.directory().statFile(
         io,
         path,
         .{ .follow_symlinks = false },
     );
+    if (file_stat.kind == .sym_link) return error.SymlinkComponent;
+    if (file_stat.kind != .file) return error.NotFile;
     const length = std.math.cast(usize, file_stat.size) orelse
         return error.FileTooBig;
     if (length > maximum) return error.FileTooBig;
@@ -1869,7 +1872,14 @@ fn readExistingContent(
         const bytes = try allocator.alloc(u8, 0);
         return .{ .bytes = bytes, .owned = bytes };
     }
-    var file = try scope.fs.directory().openFile(io, path, .{});
+    var file = scope.fs.directory().openFile(
+        io,
+        path,
+        .{ .follow_symlinks = false },
+    ) catch |err| switch (err) {
+        error.SymLinkLoop => return error.SymlinkComponent,
+        else => return err,
+    };
     defer file.close(io);
     var memory_map = try std.Io.File.MemoryMap.create(io, file, .{
         .len = length,
@@ -3116,8 +3126,7 @@ const EffectSlotSource = struct {
         const before = if (stream_event_log)
             null
         else
-            durable_store.readRegularFileNoSymlink(
-                scope.fs,
+            scope.readFile(
                 allocator,
                 slot_path,
                 slot.max_bytes,
@@ -3465,8 +3474,7 @@ fn validateExistingEffectReplay(
     );
     return streamed catch |err| switch (err) {
         error.ReplayRequiresMaterializedHistory => {
-            source.before = try durable_store.readRegularFileNoSymlink(
-                scope.fs,
+            source.before = try scope.readFile(
                 allocator,
                 source.slot_path,
                 slot.max_bytes,
@@ -3871,8 +3879,7 @@ fn materializeBoundEventInputAlloc(
     binding: *const custody.BindingSnapshot,
 ) !EffectMaterializedInput {
     const owned = if (source.before == null)
-        try durable_store.readRegularFileNoSymlink(
-            scope.fs,
+        try scope.readFile(
             allocator,
             source.slot_path,
             max_bytes,

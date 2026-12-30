@@ -21,33 +21,68 @@ pub const Scratch = struct {
         store_id: []const u8,
         store_root: []const u8,
     ) !Scratch {
+        return openObserved(allocator, io, controls, root, store_id, store_root, null, null);
+    }
+
+    pub fn openObserved(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        controls: std.Io.Dir,
+        root: std.Io.Dir,
+        store_id: []const u8,
+        store_root: []const u8,
+        controls_path: ?[]const u8,
+        diagnostic: ?*catalog.Diagnostic,
+    ) !Scratch {
         const expected: Declaration = .{
             .schema = schema,
             .store_id = store_id,
             .store_root = store_root,
         };
         if (try catalog.existsAt(io, controls, declaration_name)) {
-            const bytes = try catalog.readBytes(allocator, io, controls, declaration_name, 4096);
-            defer allocator.free(bytes);
-            var parsed = try std.json.parseFromSlice(Declaration, allocator, bytes, .{
-                .duplicate_field_behavior = .@"error",
-            });
-            defer parsed.deinit();
-            if (!std.mem.eql(u8, parsed.value.schema, schema) or
-                !std.mem.eql(u8, parsed.value.store_id, store_id) or
-                !std.mem.eql(u8, parsed.value.store_root, store_root))
-                return error.InvalidMigrationArchive;
+            try verifyDeclaration(
+                allocator,
+                io,
+                controls,
+                expected,
+                controls_path,
+                diagnostic,
+            );
         } else {
-            if (try catalog.existsAt(io, root, directory_name))
-                return error.UndeclaredMigrationArchive;
-            try catalog.writeJson(allocator, io, controls, declaration_name, expected, 4096);
+            const archive_stat = root.statFile(
+                io,
+                directory_name,
+                .{ .follow_symlinks = false },
+            ) catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => return catalog.failChild(diagnostic, store_root, directory_name, err),
+            };
+            if (archive_stat) |stat| {
+                return catalog.failChild(
+                    diagnostic,
+                    store_root,
+                    directory_name,
+                    if (stat.kind == .sym_link)
+                        error.SymlinkComponent
+                    else
+                        error.UndeclaredMigrationArchive,
+                );
+            }
+            catalog.writeJson(allocator, io, controls, declaration_name, expected, 4096) catch |err|
+                return catalog.failChild(diagnostic, controls_path, declaration_name, err);
         }
-        const declaration = try controls.openFile(io, declaration_name, .{
-            .follow_symlinks = false,
-        });
+        const declaration = catalog.openChildFile(io, controls, declaration_name, .{}) catch |err|
+            return catalog.failChild(diagnostic, controls_path, declaration_name, err);
         defer declaration.close(io);
         const stat = try declaration.stat(io);
-        if (stat.kind != .file or stat.nlink != 1) return error.InvalidMigrationArchive;
+        if (stat.kind != .file or stat.nlink != 1) {
+            return catalog.failChild(
+                diagnostic,
+                controls_path,
+                declaration_name,
+                error.InvalidMigrationArchive,
+            );
+        }
         try declaration.sync(io);
         try catalog.sync(io, controls);
         return .{ .root = try root.openDir(io, ".", .{ .follow_symlinks = false }) };
@@ -63,7 +98,18 @@ pub const Scratch = struct {
         io: std.Io,
         snapshot: anytype,
     ) !void {
-        try self.clear(allocator, io, snapshot);
+        return self.restartObserved(allocator, io, snapshot, null, null);
+    }
+
+    pub fn restartObserved(
+        self: Scratch,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        snapshot: anytype,
+        root_path: ?[]const u8,
+        diagnostic: ?*catalog.Diagnostic,
+    ) !void {
+        try self.clearObserved(allocator, io, snapshot, root_path, diagnostic);
         try self.root.createDir(io, directory_name, .fromMode(0o700));
         try catalog.sync(io, self.root);
     }
@@ -74,33 +120,47 @@ pub const Scratch = struct {
         io: std.Io,
         snapshot: anytype,
     ) !void {
+        return self.clearObserved(allocator, io, snapshot, null, null);
+    }
+
+    pub fn clearObserved(
+        self: Scratch,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        snapshot: anytype,
+        root_path: ?[]const u8,
+        diagnostic: ?*catalog.Diagnostic,
+    ) !void {
         if (!try catalog.existsAt(io, self.root, directory_name)) return;
-        const stage = try self.root.openDir(io, directory_name, .{
-            .follow_symlinks = false,
-            .iterate = true,
-        });
+        const stage = catalog.openChildDirectory(io, self.root, directory_name, false) catch |err|
+            return catalog.failChild(diagnostic, root_path, directory_name, err);
         defer stage.close(io);
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const owned = arena.allocator();
+        const stage_path: ?[]const u8 = if (root_path) |root|
+            try std.fs.path.join(owned, &.{ root, directory_name })
+        else
+            null;
         var iterator = stage.iterate();
         const first = try iterator.next(io);
         if (first == null or
             (std.mem.eql(u8, first.?.name, "manifest.json") and try iterator.next(io) == null))
         {
-            if (first != null) {
-                const stat = try stage.statFile(io, "manifest.json", .{ .follow_symlinks = false });
-                if (stat.kind != .file or stat.nlink != 1 or stat.size > bytes_max)
-                    return error.UnknownMigrationArchive;
-                try catalog.sync(io, stage);
-                try stage.deleteFile(io, "manifest.json");
-            }
+            if (first != null) try removeSingleManifest(io, stage, stage_path, diagnostic);
             try self.root.deleteDir(io, directory_name);
             try catalog.sync(io, self.root);
             return;
         }
-        const expected = try expectedMembers(@TypeOf(snapshot.sources), owned, io, stage);
-        const members = try inspect(owned, io, stage, &expected);
+        const expected = try expectedMembers(
+            @TypeOf(snapshot.sources),
+            owned,
+            io,
+            stage,
+            stage_path,
+            diagnostic,
+        );
+        const members = try inspect(owned, io, stage, &expected, stage_path, diagnostic);
         var remaining = members.len;
         while (remaining > 0) {
             remaining -= 1;
@@ -119,17 +179,81 @@ pub const Scratch = struct {
     }
 };
 
+fn removeSingleManifest(
+    io: std.Io,
+    stage: std.Io.Dir,
+    stage_path: ?[]const u8,
+    diagnostic: ?*catalog.Diagnostic,
+) !void {
+    const stat = stage.statFile(
+        io,
+        "manifest.json",
+        .{ .follow_symlinks = false },
+    ) catch |err| {
+        return catalog.failChild(diagnostic, stage_path, "manifest.json", err);
+    };
+    if (stat.kind == .sym_link) {
+        return catalog.failChild(diagnostic, stage_path, "manifest.json", error.SymlinkComponent);
+    }
+    if (stat.kind != .file or stat.nlink != 1 or stat.size > bytes_max) {
+        return catalog.failChild(
+            diagnostic,
+            stage_path,
+            "manifest.json",
+            error.UnknownMigrationArchive,
+        );
+    }
+    try catalog.sync(io, stage);
+    try stage.deleteFile(io, "manifest.json");
+}
+
+fn verifyDeclaration(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    controls: std.Io.Dir,
+    expected: Declaration,
+    controls_path: ?[]const u8,
+    diagnostic: ?*catalog.Diagnostic,
+) !void {
+    const bytes = catalog.readBytes(allocator, io, controls, declaration_name, 4096) catch |err|
+        return catalog.failChild(diagnostic, controls_path, declaration_name, err);
+    defer allocator.free(bytes);
+    var parsed = std.json.parseFromSlice(Declaration, allocator, bytes, .{
+        .duplicate_field_behavior = .@"error",
+    }) catch |err| return catalog.failChild(diagnostic, controls_path, declaration_name, err);
+    defer parsed.deinit();
+    if (!std.mem.eql(u8, parsed.value.schema, expected.schema) or
+        !std.mem.eql(u8, parsed.value.store_id, expected.store_id) or
+        !std.mem.eql(u8, parsed.value.store_root, expected.store_root))
+    {
+        return catalog.failChild(
+            diagnostic,
+            controls_path,
+            declaration_name,
+            error.InvalidMigrationArchive,
+        );
+    }
+}
+
 fn expectedMembers(
     comptime Sources: type,
     allocator: std.mem.Allocator,
     io: std.Io,
     stage: std.Io.Dir,
+    stage_path: ?[]const u8,
+    diagnostic: ?*catalog.Diagnostic,
 ) !std.StringHashMap(Expected) {
     const Manifest = struct { schema: []const u8, sources: Sources };
-    const bytes = try catalog.readBytes(allocator, io, stage, "manifest.json", manifest_bytes_max);
-    const prior = try std.json.parseFromSlice(Manifest, allocator, bytes, .{
+    const bytes = catalog.readBytes(
+        allocator,
+        io,
+        stage,
+        "manifest.json",
+        manifest_bytes_max,
+    ) catch |err| return catalog.failChild(diagnostic, stage_path, "manifest.json", err);
+    const prior = std.json.parseFromSlice(Manifest, allocator, bytes, .{
         .duplicate_field_behavior = .@"error",
-    });
+    }) catch |err| return catalog.failChild(diagnostic, stage_path, "manifest.json", err);
     if (!std.mem.eql(u8, prior.value.schema, "ledger-legacy-archive/v1") or
         prior.value.sources.map.count() > 128)
         return error.UnknownMigrationArchive;
@@ -187,6 +311,8 @@ fn inspect(
     io: std.Io,
     stage: std.Io.Dir,
     expected: *const std.StringHashMap(Expected),
+    stage_path: ?[]const u8,
+    diagnostic: ?*catalog.Diagnostic,
 ) ![]const Member {
     var directories: std.ArrayList([]const u8) = .empty;
     try directories.append(allocator, ".");
@@ -194,7 +320,8 @@ fn inspect(
     var cursor: usize = 0;
     while (cursor < directories.items.len) : (cursor += 1) {
         const prefix = directories.items[cursor];
-        const dir = try stage.openDir(io, prefix, .{ .follow_symlinks = false, .iterate = true });
+        const dir = catalog.openChildDirectory(io, stage, prefix, false) catch |err|
+            return catalog.failChild(diagnostic, stage_path, prefix, err);
         defer dir.close(io);
         var iterator = dir.iterate();
         while (try iterator.next(io)) |entry| {
@@ -417,4 +544,41 @@ test "archive cleanup retains payload until its persisted file witness is valid"
     });
     try scratch.clear(allocator, io, &snapshot);
     try std.testing.expect(!try catalog.existsAt(io, tmp.dir, directory_name));
+}
+
+test "archive open classifies undeclared symlinked scratch directory as SymlinkComponent" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.createDir(io, "controls", .default_dir);
+    try tmp.dir.createDir(io, "store", .default_dir);
+    try tmp.dir.createDir(io, "outside", .default_dir);
+    try tmp.dir.symLink(io, "../outside", "store/" ++ directory_name, .{ .is_directory = true });
+    const controls = try tmp.dir.openDir(io, "controls", .{});
+    defer controls.close(io);
+    const store = try tmp.dir.openDir(io, "store", .{});
+    defer store.close(io);
+    const controls_path = try std.fs.path.join(allocator, &.{ root, "controls" });
+    defer allocator.free(controls_path);
+    const store_path = try std.fs.path.join(allocator, &.{ root, "store" });
+    defer allocator.free(store_path);
+    const bad = try std.fs.path.join(allocator, &.{ store_path, directory_name });
+    defer allocator.free(bad);
+    var diagnostic = catalog.Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    try std.testing.expectError(error.SymlinkComponent, Scratch.openObserved(
+        allocator,
+        io,
+        controls,
+        store,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        store_path,
+        controls_path,
+        &diagnostic,
+    ));
+    try std.testing.expectEqualStrings(bad, diagnostic.path.?);
 }
