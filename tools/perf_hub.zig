@@ -126,10 +126,6 @@ fn driverSourceBytes(kind: DriverKind) []const u8 {
     };
 }
 
-fn driverKindForCase(descriptor: perf_contract.CaseDescriptor) DriverKind {
-    return if (std.mem.eql(u8, descriptor.family, "optimization")) .optimization else .seq_replay;
-}
-
 const driver_overlay_path = "tools/perf_hub.zig";
 const legacy_generic_driver_v1 = DriverSourceIdentity{
     .revision = "ddf201901391ea625e4ac9b0c9649570bc56e58f",
@@ -918,13 +914,6 @@ const SealedFile = struct {
     path: [:0]u8,
     sha256: [64]u8,
 
-    fn clone(self: SealedFile, allocator: std.mem.Allocator) !SealedFile {
-        return .{
-            .path = try allocator.dupeSentinel(u8, self.path, 0),
-            .sha256 = self.sha256,
-        };
-    }
-
     fn deinit(self: *SealedFile, allocator: std.mem.Allocator) void {
         allocator.free(self.path);
         self.* = undefined;
@@ -936,19 +925,6 @@ const CompilerEvidence = struct {
     file: SealedFile,
     version: []u8,
 
-    fn clone(self: CompilerEvidence, allocator: std.mem.Allocator) !CompilerEvidence {
-        const approved_path = try allocator.dupeSentinel(u8, self.approved_path, 0);
-        errdefer allocator.free(approved_path);
-        var file = try self.file.clone(allocator);
-        errdefer file.deinit(allocator);
-        const version = try allocator.dupe(u8, self.version);
-        return .{
-            .approved_path = approved_path,
-            .file = file,
-            .version = version,
-        };
-    }
-
     fn deinit(self: *CompilerEvidence, allocator: std.mem.Allocator) void {
         allocator.free(self.approved_path);
         self.file.deinit(allocator);
@@ -958,52 +934,50 @@ const CompilerEvidence = struct {
 };
 
 const BuiltSource = struct {
-    driver_kind: DriverKind = .seq_replay,
-    driver_build_source_file: ?SealedFile = null,
+    allocator: std.mem.Allocator,
+    root: []u8,
+    revision: []u8,
+    tree: []u8,
+    archive: SealedFile,
+    compiler: CompilerEvidence,
     seq: SealedFile,
     ledger: SealedFile,
-    perf_hub: SealedFile,
-    source_sha: []u8,
-    source_tree_sha: []u8,
-    source_archive: SealedFile,
-    driver_source_tree_sha: []u8,
-    driver_source_file: SealedFile,
-    compiler: CompilerEvidence,
+    drivers: std.EnumArray(DriverKind, ?DriverEvidence) = .initFill(null),
 
-    fn executable(self: BuiltSource, binary: []const u8) !SealedFile {
-        if (std.mem.eql(u8, binary, "seq")) return self.seq;
-        if (std.mem.eql(u8, binary, "ledger")) return self.ledger;
-        if (std.mem.eql(u8, binary, "perf_hub")) return self.perf_hub;
+    fn executable(self: *const BuiltSource, binary: []const u8) !*const SealedFile {
+        if (std.mem.eql(u8, binary, "seq")) return &self.seq;
+        if (std.mem.eql(u8, binary, "ledger")) return &self.ledger;
         return error.UnsupportedIsolatedProduct;
     }
 
-    fn deinit(self: *BuiltSource, allocator: std.mem.Allocator) void {
+    fn deinit(self: *BuiltSource) void {
+        const allocator = self.allocator;
+        for (&self.drivers.values) |*slot| {
+            if (slot.*) |*driver| driver.deinit(allocator);
+        }
         self.seq.deinit(allocator);
         self.ledger.deinit(allocator);
-        self.perf_hub.deinit(allocator);
-        allocator.free(self.source_sha);
-        allocator.free(self.source_tree_sha);
-        self.source_archive.deinit(allocator);
-        allocator.free(self.driver_source_tree_sha);
-        self.driver_source_file.deinit(allocator);
-        if (self.driver_build_source_file) |*file| file.deinit(allocator);
         self.compiler.deinit(allocator);
+        self.archive.deinit(allocator);
+        allocator.free(self.tree);
+        allocator.free(self.revision);
+        allocator.free(self.root);
         self.* = undefined;
     }
 };
 
 const BuiltState = struct {
-    sources: std.StringHashMap(BuiltSource),
+    sources: std.StringHashMap(*BuiltSource),
 
     fn init(allocator: std.mem.Allocator) BuiltState {
-        return .{ .sources = std.StringHashMap(BuiltSource).init(allocator) };
+        return .{ .sources = .init(allocator) };
     }
 
     fn deinit(self: *BuiltState) void {
-        var sources = self.sources.iterator();
-        while (sources.next()) |entry| {
-            self.sources.allocator.free(entry.key_ptr.*);
-            entry.value_ptr.deinit(self.sources.allocator);
+        var sources = self.sources.valueIterator();
+        while (sources.next()) |source| {
+            source.*.deinit();
+            self.sources.allocator.destroy(source.*);
         }
         self.sources.deinit();
     }
@@ -1296,7 +1270,6 @@ fn compareDeepCase(
         fs,
         environ,
         allocator,
-        built,
         case_cfg,
         baseline_evidence,
         candidate_evidence,
@@ -1584,7 +1557,7 @@ fn requireExpectedPairedSources(
 ) !void {
     const environment = environ orelse
         return error.ExpectedSourceShaRequired;
-    try requireExpectedSourceShas(environment, baseline.source_sha, candidate.source_sha);
+    try requireExpectedSourceShas(environment, baseline.source.revision, candidate.source.revision);
 }
 
 fn requireExpectedSourceShas(
@@ -1611,14 +1584,12 @@ const PairedMetrics = struct {
     workload_digest: [64]u8,
     baseline_execution: MeasuredOutputEvidence,
     candidate_execution: MeasuredOutputEvidence,
-    baseline_driver: ?DriverEvidence = null,
-    candidate_driver: ?DriverEvidence = null,
+    baseline_driver: ?*const DriverEvidence = null,
+    candidate_driver: ?*const DriverEvidence = null,
 
     fn deinit(self: *PairedMetrics, allocator: std.mem.Allocator) void {
         self.baseline.deinit(allocator);
         self.candidate.deinit(allocator);
-        if (self.baseline_driver) |*driver| driver.deinit(allocator);
-        if (self.candidate_driver) |*driver| driver.deinit(allocator);
         self.* = undefined;
     }
 };
@@ -1639,47 +1610,27 @@ const MeasuredOutputEvidence = struct {
 };
 
 const BinaryEvidence = struct {
-    file: SealedFile,
+    source: *BuiltSource,
+    file: *const SealedFile,
     version: []u8,
-    source_sha: []u8,
-    source_tree_sha: []u8,
-    source_root: []u8,
-    source_archive: SealedFile,
-    compiler: CompilerEvidence,
-    build_step: []const u8,
 
     fn deinit(self: *BinaryEvidence, allocator: std.mem.Allocator) void {
-        self.file.deinit(allocator);
         allocator.free(self.version);
-        allocator.free(self.source_sha);
-        allocator.free(self.source_tree_sha);
-        allocator.free(self.source_root);
-        self.source_archive.deinit(allocator);
-        self.compiler.deinit(allocator);
         self.* = undefined;
     }
 };
 
 const DriverEvidence = struct {
-    kind: DriverKind = .seq_replay,
-    build_source_file: ?SealedFile = null,
+    product: *const BuiltSource,
+    kind: DriverKind,
     file: SealedFile,
-    source_sha: []const u8,
-    source_tree_sha: []u8,
     source_file: SealedFile,
-    product_source_sha: []u8,
-    product_source_tree_sha: []u8,
-    product_source_archive_sha256: [64]u8,
-    compiler: CompilerEvidence,
+    build_source_file: ?SealedFile,
 
     fn deinit(self: *DriverEvidence, allocator: std.mem.Allocator) void {
         self.file.deinit(allocator);
-        allocator.free(self.source_tree_sha);
         self.source_file.deinit(allocator);
         if (self.build_source_file) |*file| file.deinit(allocator);
-        allocator.free(self.product_source_sha);
-        allocator.free(self.product_source_tree_sha);
-        self.compiler.deinit(allocator);
         self.* = undefined;
     }
 };
@@ -1696,29 +1647,9 @@ fn binaryEvidence(
     const original_path = try fs.directory().realPathFileAlloc(fs.io, resolved, allocator);
     defer allocator.free(original_path);
     const source_root = try sourceRootForBinaryAlloc(fs, allocator, original_path);
-    errdefer allocator.free(source_root);
-    try requireCleanSourceRoot(fs, environ, allocator, source_root);
-    const source_sha = try sourceShaForRootAlloc(fs, environ, allocator, source_root);
-    errdefer allocator.free(source_sha);
-    const source_tree_sha = try sourceTreeShaForRootAlloc(fs, environ, allocator, source_root);
-    errdefer allocator.free(source_tree_sha);
-    const isolated = try ensureSourceBuilt(
-        fs,
-        environ,
-        allocator,
-        built,
-        source_root,
-        source_sha,
-        driverKindForCase(case_cfg.descriptor),
-    );
-    if (!std.mem.eql(u8, isolated.source_tree_sha, source_tree_sha))
-        return error.ProductSourceChanged;
-    var file = try (try isolated.executable(case_cfg.descriptor.binary)).clone(allocator);
-    errdefer file.deinit(allocator);
-    var source_archive = try isolated.source_archive.clone(allocator);
-    errdefer source_archive.deinit(allocator);
-    var compiler = try isolated.compiler.clone(allocator);
-    errdefer compiler.deinit(allocator);
+    defer allocator.free(source_root);
+    const isolated = try ensureSourceBuilt(fs, environ, built, source_root);
+    const file = try isolated.executable(case_cfg.descriptor.binary);
     const original_sha = try sha256BuildOutput(fs, original_path);
     if (!std.mem.eql(u8, &original_sha, &file.sha256)) return error.ProductBinaryChanged;
     const result = try runChildCaptureOutput(
@@ -1740,19 +1671,10 @@ fn binaryEvidence(
         environ,
         allocator,
         source_root,
-        source_sha,
-        source_tree_sha,
+        isolated.revision,
+        isolated.tree,
     );
-    return .{
-        .file = file,
-        .version = version,
-        .source_sha = source_sha,
-        .source_tree_sha = source_tree_sha,
-        .source_root = source_root,
-        .source_archive = source_archive,
-        .compiler = compiler,
-        .build_step = "install",
-    };
+    return .{ .source = isolated, .file = file, .version = version };
 }
 
 fn requireSourceIdentityUnchanged(
@@ -1775,46 +1697,14 @@ fn requireSourceIdentityUnchanged(
     }
 }
 
-fn driverEvidence(allocator: std.mem.Allocator, built: BuiltSource) !DriverEvidence {
-    var file = try built.perf_hub.clone(allocator);
-    errdefer file.deinit(allocator);
-    const source_tree_sha = try allocator.dupe(u8, built.driver_source_tree_sha);
-    errdefer allocator.free(source_tree_sha);
-    var source_file = try built.driver_source_file.clone(allocator);
-    errdefer source_file.deinit(allocator);
-    const product_source_sha = try allocator.dupe(u8, built.source_sha);
-    errdefer allocator.free(product_source_sha);
-    const product_source_tree_sha = try allocator.dupe(u8, built.source_tree_sha);
-    errdefer allocator.free(product_source_tree_sha);
-    var compiler = try built.compiler.clone(allocator);
-    errdefer compiler.deinit(allocator);
-    var build_file = if (built.driver_build_source_file) |source_build|
-        try source_build.clone(allocator)
-    else
-        null;
-    errdefer if (build_file) |*source_build| source_build.deinit(allocator);
-    return .{
-        .file = file,
-        .kind = built.driver_kind,
-        .build_source_file = build_file,
-        .source_sha = driverIdentity(built.driver_kind).revision,
-        .source_tree_sha = source_tree_sha,
-        .source_file = source_file,
-        .product_source_sha = product_source_sha,
-        .product_source_tree_sha = product_source_tree_sha,
-        .product_source_archive_sha256 = built.source_archive.sha256,
-        .compiler = compiler,
-    };
-}
-
-fn requireDriverUnchanged(fs: durable_store.Fs, driver: DriverEvidence) !void {
+fn requireDriverUnchanged(fs: durable_store.Fs, driver: *const DriverEvidence) !void {
     verifySealedFile(fs, driver.file) catch return error.DriverBinaryChanged;
     try verifySealedFile(fs, driver.source_file);
     if (driver.build_source_file) |file| try verifySealedFile(fs, file);
 }
 
 fn requireBinaryUnchanged(fs: durable_store.Fs, evidence: BinaryEvidence) !void {
-    verifySealedFile(fs, evidence.file) catch return error.ProductBinaryChanged;
+    verifySealedFile(fs, evidence.file.*) catch return error.ProductBinaryChanged;
 }
 
 fn requireCompilerDigestAtPath(
@@ -2497,7 +2387,7 @@ const MetricSamples = struct {
         allocator: std.mem.Allocator,
         case_cfg: DeepCase,
         root: []const u8,
-        driver: DriverEvidence,
+        driver: *const DriverEvidence,
     ) !void {
         try appendSourceDeepMetrics(
             fs,
@@ -2659,33 +2549,24 @@ fn runPairedDeepCases(
     fs: durable_store.Fs,
     environ: ?*const std.process.Environ.Map,
     allocator: std.mem.Allocator,
-    built: *BuiltState,
     case_cfg: DeepCase,
     baseline_evidence: BinaryEvidence,
     candidate_evidence: BinaryEvidence,
 ) !PairedMetrics {
     try requireBinaryUnchanged(fs, baseline_evidence);
     try requireBinaryUnchanged(fs, candidate_evidence);
-    var baseline_driver = try loadDeepDriver(
+    const baseline_driver = loadDeepDriver(
         fs,
         environ,
-        allocator,
-        built,
-        baseline_evidence,
+        baseline_evidence.source,
         case_cfg.driver_kind,
-        "baseline",
-    );
-    errdefer baseline_driver.deinit(allocator);
-    var candidate_driver = try loadDeepDriver(
+    ) catch |err| return deepStageError(fs.io, "baseline-driver-build", err);
+    const candidate_driver = loadDeepDriver(
         fs,
         environ,
-        allocator,
-        built,
-        candidate_evidence,
+        candidate_evidence.source,
         case_cfg.driver_kind,
-        "candidate",
-    );
-    errdefer candidate_driver.deinit(allocator);
+    ) catch |err| return deepStageError(fs.io, "candidate-driver-build", err);
     try requireBinaryUnchanged(fs, baseline_evidence);
     try requireBinaryUnchanged(fs, candidate_evidence);
     if (case_cfg.driver_kind == .optimization) return runOptimizationMeasurements(
@@ -2717,11 +2598,11 @@ fn runSeqReplayMeasurements(
     case_cfg: DeepCase,
     baseline_evidence: BinaryEvidence,
     candidate_evidence: BinaryEvidence,
-    baseline_driver: DriverEvidence,
-    candidate_driver: DriverEvidence,
+    baseline_driver: *const DriverEvidence,
+    candidate_driver: *const DriverEvidence,
 ) !PairedMetrics {
-    const baseline_root = baseline_evidence.source_root;
-    const candidate_root = candidate_evidence.source_root;
+    const baseline_root = baseline_evidence.source.root;
+    const candidate_root = candidate_evidence.source.root;
     const baseline_workload = deepWorkloadDigestForRoot(
         fs,
         allocator,
@@ -2782,22 +2663,12 @@ fn runSeqReplayMeasurements(
 fn loadDeepDriver(
     fs: durable_store.Fs,
     environ: ?*const std.process.Environ.Map,
-    allocator: std.mem.Allocator,
-    built: *BuiltState,
-    evidence: BinaryEvidence,
+    source: *BuiltSource,
     kind: DriverKind,
-    comptime side: []const u8,
-) !DriverEvidence {
-    const source = ensureSourceBuilt(
-        fs,
-        environ,
-        allocator,
-        built,
-        evidence.source_root,
-        evidence.source_sha,
-        kind,
-    ) catch |err| return deepStageError(fs.io, side ++ "-driver-build", err);
-    return driverEvidence(allocator, source.*);
+) !*const DriverEvidence {
+    const slot = source.drivers.getPtr(kind);
+    if (slot.* == null) slot.* = try buildIsolatedDriver(fs, environ, source, kind);
+    return &slot.*.?;
 }
 
 const OptimizationOracle = struct {
@@ -2856,8 +2727,8 @@ fn runOptimizationMeasurements(
     case_cfg: DeepCase,
     baseline_evidence: BinaryEvidence,
     candidate_evidence: BinaryEvidence,
-    baseline_driver: DriverEvidence,
-    candidate_driver: DriverEvidence,
+    baseline_driver: *const DriverEvidence,
+    candidate_driver: *const DriverEvidence,
 ) !PairedMetrics {
     if (builtin.target.os.tag != .macos or builtin.target.cpu.arch != .aarch64) {
         return error.UnsupportedOptimizationMeasurement;
@@ -2882,8 +2753,8 @@ fn runOptimizationMeasurements(
         environ,
         allocator,
         case_cfg,
-        baseline_evidence.source_root,
-        candidate_evidence.source_root,
+        baseline_evidence.source.root,
+        candidate_evidence.source.root,
         baseline_driver,
         candidate_driver,
     );
@@ -2915,7 +2786,7 @@ fn requireOptimizationUnchanged(
     environ: ?*const std.process.Environ.Map,
     allocator: std.mem.Allocator,
     case_cfg: DeepCase,
-    driver: DriverEvidence,
+    driver: *const DriverEvidence,
     original: OptimizationOracle,
 ) !void {
     try requireDriverUnchanged(fs, driver);
@@ -2943,14 +2814,14 @@ fn deepSemanticPair(
         environ,
         allocator,
         baseline.file.path,
-        baseline.source_root,
+        baseline.source.root,
     ) catch |err| return deepStageError(fs.io, "baseline-semantic", err);
     const candidate_semantic = productDeepSemanticOutputEvidence(
         fs,
         environ,
         allocator,
         candidate.file.path,
-        candidate.source_root,
+        candidate.source.root,
     ) catch |err| return deepStageError(fs.io, "candidate-semantic", err);
     if (!std.mem.eql(u8, &baseline_semantic.output_sha256, &candidate_semantic.output_sha256)) {
         return error.PerfSemanticOutputMismatch;
@@ -2982,8 +2853,8 @@ fn measureDeepPair(
     case_cfg: DeepCase,
     baseline_root: []const u8,
     candidate_root: []const u8,
-    baseline_driver: DriverEvidence,
-    candidate_driver: DriverEvidence,
+    baseline_driver: *const DriverEvidence,
+    candidate_driver: *const DriverEvidence,
 ) !MeasuredPair {
     const count = std.math.mul(usize, case_cfg.samples, paired_comparison_rounds) catch
         return error.PerfSampleCountOverflow;
@@ -3051,8 +2922,8 @@ fn primeDeepPair(
     case_cfg: DeepCase,
     baseline_root: []const u8,
     candidate_root: []const u8,
-    baseline_driver: DriverEvidence,
-    candidate_driver: DriverEvidence,
+    baseline_driver: *const DriverEvidence,
+    candidate_driver: *const DriverEvidence,
 ) !void {
     primeSourceDeepCase(
         fs,
@@ -3089,7 +2960,7 @@ fn primeSourceDeepCase(
     allocator: std.mem.Allocator,
     source_root: []const u8,
     case_cfg: DeepCase,
-    driver: DriverEvidence,
+    driver: *const DriverEvidence,
 ) !void {
     var samples: std.ArrayList(u64) = .empty;
     defer samples.deinit(allocator);
@@ -3113,46 +2984,28 @@ fn primeSourceDeepCase(
 fn ensureSourceBuilt(
     fs: durable_store.Fs,
     environ: ?*const std.process.Environ.Map,
-    allocator: std.mem.Allocator,
     built: *BuiltState,
-    source_root: []const u8,
-    expected_source_sha: []const u8,
-    kind: DriverKind,
-) !*const BuiltSource {
-    if (!validFullRevision(expected_source_sha)) return error.DriverSourceRevisionMismatch;
-    const key = try allocator.print(
-        "{s}:isolated-source:{s}",
-        .{ source_root, @tagName(kind) },
-    );
-    defer allocator.free(key);
-    if (built.sources.getPtr(key)) |driver| {
-        if (!std.mem.eql(u8, driver.source_sha, expected_source_sha)) {
-            return error.DriverSourceRevisionMismatch;
-        }
-        return driver;
+    root: []const u8,
+) !*BuiltSource {
+    const allocator = built.sources.allocator;
+    if (built.sources.get(root)) |source| {
+        try requireSourceIdentityUnchanged(
+            fs,
+            environ,
+            allocator,
+            root,
+            source.revision,
+            source.tree,
+        );
+        return source;
     }
-    try requireCleanSourceRoot(fs, environ, allocator, source_root);
-    const observed_source_sha = try sourceShaForRootAlloc(fs, environ, allocator, source_root);
-    defer allocator.free(observed_source_sha);
-    if (!std.mem.eql(u8, observed_source_sha, expected_source_sha)) {
-        return error.DriverSourceRevisionMismatch;
-    }
-    const source_tree_sha = try sourceTreeShaForRootAlloc(fs, environ, allocator, source_root);
-    defer allocator.free(source_tree_sha);
-    var source = try buildIsolatedSource(
-        fs,
-        environ,
-        allocator,
-        source_root,
-        expected_source_sha,
-        source_tree_sha,
-        kind,
-    );
-    errdefer source.deinit(allocator);
-    const owned_key = try allocator.dupe(u8, key);
-    errdefer allocator.free(owned_key);
-    try built.sources.put(owned_key, source);
-    return built.sources.getPtr(key) orelse unreachable;
+    try requireCleanSourceRoot(fs, environ, allocator, root);
+    const source = try allocator.create(BuiltSource);
+    errdefer allocator.destroy(source);
+    source.* = try buildIsolatedSource(fs, environ, allocator, root);
+    errdefer source.deinit();
+    try built.sources.putNoClobber(source.root, source);
+    return source;
 }
 
 fn buildIsolatedSource(
@@ -3160,24 +3013,21 @@ fn buildIsolatedSource(
     environ: ?*const std.process.Environ.Map,
     allocator: std.mem.Allocator,
     root: []const u8,
-    revision: []const u8,
-    tree: []const u8,
-    kind: DriverKind,
 ) !BuiltSource {
+    const owned_root = try allocator.dupe(u8, root);
+    errdefer allocator.free(owned_root);
+    const revision = try sourceShaForRootAlloc(fs, environ, allocator, root);
+    errdefer allocator.free(revision);
+    if (!validFullRevision(revision)) return error.DriverSourceRevisionMismatch;
+    const tree = try sourceTreeShaForRootAlloc(fs, environ, allocator, root);
+    errdefer allocator.free(tree);
     const machine = try absoluteMachineDir(fs, allocator);
     defer allocator.free(machine);
-    const driver_bytes = driverSourceBytes(kind);
-    var driver_file = try sealDriverSource(fs, allocator, machine, driver_bytes, kind);
-    errdefer driver_file.deinit(allocator);
-    var build_file = try sealDriverBuildSource(fs, allocator, machine, kind);
-    errdefer if (build_file) |*file| file.deinit(allocator);
     const staging = try sourceStagingDir(fs, allocator, machine, revision);
     defer allocator.free(staging);
     defer removeBuildStaging(fs, staging);
     var compiler = try approvedCompilerEvidence(fs, environ, allocator, machine);
     errdefer compiler.deinit(allocator);
-    const snapshot = try std.fs.path.join(allocator, &.{ staging, "source" });
-    defer allocator.free(snapshot);
     var archive = try snapshotProductSource(
         fs,
         environ,
@@ -3186,43 +3036,82 @@ fn buildIsolatedSource(
         revision,
         machine,
         staging,
-        snapshot,
     );
     errdefer archive.deinit(allocator);
+    const snapshot = try extractSnapshot(fs, environ, allocator, staging, archive);
+    defer allocator.free(snapshot);
     const prefix = try std.fs.path.join(allocator, &.{ snapshot, "zig-out" });
     defer allocator.free(prefix);
     const zig = compiler.approved_path;
-    try runIsolatedBuild(fs, environ, allocator, snapshot, staging, prefix, zig, "", kind);
-    try requireBuildSourceUnchanged(fs, environ, allocator, root, revision, tree);
-    try verifySealedFile(fs, compiler.file);
-    try requireCompilerDigestAtPath(fs, compiler.approved_path, &compiler.file.sha256);
+    try runIsolatedBuild(fs, environ, allocator, snapshot, staging, prefix, zig, null);
+    try requireCompilerDigestAtPath(fs, zig, &compiler.file.sha256);
     var seq = try sealBuiltExecutable(fs, allocator, machine, prefix, "seq");
     errdefer seq.deinit(allocator);
     var ledger = try sealBuiltExecutable(fs, allocator, machine, prefix, "ledger");
     errdefer ledger.deinit(allocator);
-    try overlayReplayDriver(fs, allocator, snapshot, driver_bytes, driver_file);
-    if (build_file) |file| try overlayDriverBuild(fs, allocator, snapshot, file);
-    try runIsolatedBuild(fs, environ, allocator, snapshot, staging, prefix, zig, "driver-", kind);
-    try verifySealedFile(fs, driver_file);
-    if (build_file) |file| try verifySealedFile(fs, file);
-    try requireCompilerDigestAtPath(fs, compiler.approved_path, &compiler.file.sha256);
-    var driver = try sealBuiltExecutable(fs, allocator, machine, prefix, "perf_hub");
-    errdefer driver.deinit(allocator);
     try requireBuildSourceUnchanged(fs, environ, allocator, root, revision, tree);
     try verifySealedFile(fs, compiler.file);
-    return ownBuiltSource(
+    return .{
+        .allocator = allocator,
+        .root = owned_root,
+        .revision = revision,
+        .tree = tree,
+        .archive = archive,
+        .compiler = compiler,
+        .seq = seq,
+        .ledger = ledger,
+    };
+}
+
+fn buildIsolatedDriver(
+    fs: durable_store.Fs,
+    environ: ?*const std.process.Environ.Map,
+    product: *const BuiltSource,
+    kind: DriverKind,
+) !DriverEvidence {
+    const allocator = product.allocator;
+    const machine = try absoluteMachineDir(fs, allocator);
+    defer allocator.free(machine);
+    const staging = try sourceStagingDir(fs, allocator, machine, product.revision);
+    defer allocator.free(staging);
+    defer removeBuildStaging(fs, staging);
+    const snapshot = try extractSnapshot(fs, environ, allocator, staging, product.archive);
+    defer allocator.free(snapshot);
+    const prefix = try std.fs.path.join(allocator, &.{ snapshot, "zig-out" });
+    defer allocator.free(prefix);
+    const driver_bytes = driverSourceBytes(kind);
+    var driver_file = try sealDriverSource(fs, allocator, machine, driver_bytes, kind);
+    errdefer driver_file.deinit(allocator);
+    var build_file = try sealDriverBuildSource(fs, allocator, machine, kind);
+    errdefer if (build_file) |*file| file.deinit(allocator);
+    try overlayReplayDriver(fs, allocator, snapshot, driver_bytes, driver_file);
+    if (build_file) |file| try overlayDriverBuild(fs, allocator, snapshot, file);
+    const compiler = product.compiler;
+    const zig = compiler.approved_path;
+    try verifySealedFile(fs, compiler.file);
+    try requireCompilerDigestAtPath(fs, zig, &compiler.file.sha256);
+    try runIsolatedBuild(fs, environ, allocator, snapshot, staging, prefix, zig, kind);
+    try verifySealedFile(fs, driver_file);
+    if (build_file) |file| try verifySealedFile(fs, file);
+    try requireCompilerDigestAtPath(fs, zig, &compiler.file.sha256);
+    var driver = try sealBuiltExecutable(fs, allocator, machine, prefix, "perf_hub");
+    errdefer driver.deinit(allocator);
+    try requireBuildSourceUnchanged(
+        fs,
+        environ,
         allocator,
-        revision,
-        tree,
-        seq,
-        ledger,
-        driver,
-        archive,
-        driver_file,
-        compiler,
-        kind,
-        build_file,
+        product.root,
+        product.revision,
+        product.tree,
     );
+    try verifySealedFile(fs, compiler.file);
+    return .{
+        .kind = kind,
+        .product = product,
+        .file = driver,
+        .source_file = driver_file,
+        .build_source_file = build_file,
+    };
 }
 
 fn absoluteMachineDir(fs: durable_store.Fs, allocator: std.mem.Allocator) ![:0]u8 {
@@ -3332,11 +3221,9 @@ fn snapshotProductSource(
     source_sha: []const u8,
     machine_dir: []const u8,
     staging_dir: []const u8,
-    snapshot: []const u8,
 ) !SealedFile {
     const archive_path = try std.fs.path.join(allocator, &.{ staging_dir, "source.tar" });
     defer allocator.free(archive_path);
-    try durable_store.ensurePrivateDirectoryPathNoSymlinks(fs, snapshot);
     const result = try runChildCapture(
         fs,
         environ,
@@ -3347,7 +3234,7 @@ fn snapshotProductSource(
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
     if (result.exit_code != 0) return error.SourceSnapshotFailed;
-    var archive = try sealEvidenceFile(
+    return sealEvidenceFile(
         fs,
         allocator,
         machine_dir,
@@ -3356,7 +3243,19 @@ fn snapshotProductSource(
         max_sealed_evidence_bytes,
         0o600,
     );
-    errdefer archive.deinit(allocator);
+}
+
+fn extractSnapshot(
+    fs: durable_store.Fs,
+    environ: ?*const std.process.Environ.Map,
+    allocator: std.mem.Allocator,
+    staging_dir: []const u8,
+    archive: SealedFile,
+) ![]u8 {
+    try verifySealedFile(fs, archive);
+    const snapshot = try std.fs.path.join(allocator, &.{ staging_dir, "source" });
+    errdefer allocator.free(snapshot);
+    try durable_store.ensurePrivateDirectoryPathNoSymlinks(fs, snapshot);
     const extract = try runChildCapture(
         fs,
         environ,
@@ -3367,7 +3266,7 @@ fn snapshotProductSource(
     defer allocator.free(extract.stdout);
     defer allocator.free(extract.stderr);
     if (extract.exit_code != 0) return error.SourceSnapshotFailed;
-    return archive;
+    return snapshot;
 }
 
 fn runIsolatedBuild(
@@ -3378,21 +3277,23 @@ fn runIsolatedBuild(
     staging_dir: []const u8,
     prefix: []const u8,
     compiler_path: []const u8,
-    comptime cache_prefix: []const u8,
-    kind: DriverKind,
+    driver: ?DriverKind,
 ) !void {
-    const cache = try std.fs.path.join(allocator, &.{ staging_dir, cache_prefix ++ "cache" });
+    const cache = try std.fs.path.join(
+        allocator,
+        &.{ staging_dir, if (driver == null) "cache" else "driver-cache" },
+    );
     defer allocator.free(cache);
     const global = try std.fs.path.join(
         allocator,
-        &.{ staging_dir, cache_prefix ++ "global-cache" },
+        &.{ staging_dir, if (driver == null) "global-cache" else "driver-global-cache" },
     );
     defer allocator.free(global);
     try durable_store.ensurePrivateDirectoryPathNoSymlinks(fs, prefix);
     try durable_store.ensurePrivateDirectoryPathNoSymlinks(fs, cache);
     const packages = try std.fs.path.join(
         allocator,
-        &.{ staging_dir, cache_prefix ++ "packages" },
+        &.{ staging_dir, if (driver == null) "packages" else "driver-packages" },
     );
     defer allocator.free(packages);
     const global_tmp = try std.fs.path.join(allocator, &.{ global, "tmp" });
@@ -3418,7 +3319,7 @@ fn runIsolatedBuild(
     const driver_argv = argv ++ [_][]const u8{
         "optimization-driver", "-Dtarget=aarch64-macos", "-Dcpu=baseline",
     };
-    const command = if (kind == .optimization and cache_prefix.len != 0) &driver_argv else &argv;
+    const command = if (driver == .optimization) &driver_argv else &argv;
     const result = try runChildCapture(fs, environ, allocator, snapshot, command);
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
@@ -3469,40 +3370,6 @@ fn overlayReplayDriver(
     try writeEvidenceFileAtomic(fs, allocator, path, bytes, 0o400);
     const digest = try sha256FileBounded(fs, path, max_sealed_evidence_bytes);
     if (!std.mem.eql(u8, &digest, &source.sha256)) return error.DriverSourceChangedDuringBuild;
-}
-
-fn ownBuiltSource(
-    allocator: std.mem.Allocator,
-    source_sha: []const u8,
-    source_tree_sha: []const u8,
-    seq: SealedFile,
-    ledger: SealedFile,
-    driver: SealedFile,
-    archive: SealedFile,
-    driver_source: SealedFile,
-    compiler: CompilerEvidence,
-    kind: DriverKind,
-    build_file: ?SealedFile,
-) !BuiltSource {
-    const owned_sha = try allocator.dupe(u8, source_sha);
-    errdefer allocator.free(owned_sha);
-    const owned_tree = try allocator.dupe(u8, source_tree_sha);
-    errdefer allocator.free(owned_tree);
-    const driver_tree = try allocator.dupe(u8, driverIdentity(kind).tree);
-    errdefer allocator.free(driver_tree);
-    return .{
-        .driver_kind = kind,
-        .driver_build_source_file = build_file,
-        .seq = seq,
-        .ledger = ledger,
-        .perf_hub = driver,
-        .source_sha = owned_sha,
-        .source_tree_sha = owned_tree,
-        .source_archive = archive,
-        .driver_source_tree_sha = driver_tree,
-        .driver_source_file = driver_source,
-        .compiler = compiler,
-    };
 }
 
 fn validFullRevision(revision: []const u8) bool {
@@ -3602,7 +3469,7 @@ fn appendSourceDeepMetrics(
     allocator: std.mem.Allocator,
     source_root: []const u8,
     case_cfg: DeepCase,
-    driver: DriverEvidence,
+    driver: *const DriverEvidence,
     samples: *std.ArrayList(u64),
     alloc_samples: *std.ArrayList(u64),
     rss_samples: *std.ArrayList(u64),
@@ -3649,7 +3516,7 @@ fn appendSourceDeepMetrics(
     defer allocator.free(bytes);
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
-    try validateSharedDriverArtifact(parsed.value, case_cfg, driver.product_source_sha);
+    try validateSharedDriverArtifact(parsed.value, case_cfg, driver.product.revision);
     const metrics = try captureMetricsObject(parsed.value);
     const raw_samples = switch (metrics.get("samples_ns") orelse return error.InvalidData) {
         .array => |value| value.items,
@@ -3682,7 +3549,7 @@ fn validateOptimizationCapture(
     allocator: std.mem.Allocator,
     artifact: std.json.Value,
     case_cfg: DeepCase,
-    driver: DriverEvidence,
+    driver: *const DriverEvidence,
 ) !void {
     const oracle = try optimizationOracle(
         fs,
@@ -4554,25 +4421,25 @@ fn writeSealedFile(writer: *std.Io.Writer, file: SealedFile) !void {
 
 fn writeBinaryEvidence(writer: *std.Io.Writer, evidence: BinaryEvidence) !void {
     try writer.writeAll("{\"file\":");
-    try writeSealedFile(writer, evidence.file);
+    try writeSealedFile(writer, evidence.file.*);
     try writer.writeAll(",\"version\":");
     try writeJsonString(writer, evidence.version);
     try writer.writeAll(",\"source\":{\"revision\":");
-    try writeJsonString(writer, evidence.source_sha);
+    try writeJsonString(writer, evidence.source.revision);
     try writer.writeAll(",\"tree\":");
-    try writeJsonString(writer, evidence.source_tree_sha);
+    try writeJsonString(writer, evidence.source.tree);
     try writer.writeAll(",\"root\":");
-    try writeJsonString(writer, evidence.source_root);
+    try writeJsonString(writer, evidence.source.root);
     try writer.writeAll(",\"clean\":true,\"archive\":");
-    try writeSealedFile(writer, evidence.source_archive);
+    try writeSealedFile(writer, evidence.source.archive);
     try writer.writeAll("},\"compiler\":");
-    try writeCompilerEvidence(writer, evidence.compiler);
+    try writeCompilerEvidence(writer, evidence.source.compiler);
     try writer.writeAll(
         ",\"build\":{\"optimize\":\"ReleaseFast\"," ++
             "\"repo_local_prefix\":true,\"isolated_caches\":true," ++
             "\"product_output_isolated\":true,\"step\":",
     );
-    try writeJsonString(writer, evidence.build_step);
+    try writeJsonString(writer, "install");
     try writer.writeAll("}}");
 }
 
@@ -4586,15 +4453,16 @@ fn writeCompilerEvidence(writer: *std.Io.Writer, compiler: CompilerEvidence) !vo
     try writer.writeByte('}');
 }
 
-fn writeDriverEvidence(writer: *std.Io.Writer, evidence: DriverEvidence) !void {
+fn writeDriverEvidence(writer: *std.Io.Writer, evidence: *const DriverEvidence) !void {
+    const identity = driverIdentity(evidence.kind);
     try writer.writeAll("{\"file\":");
     try writeSealedFile(writer, evidence.file);
     try writer.writeAll(",\"source\":{\"revision\":");
-    try writeJsonString(writer, evidence.source_sha);
+    try writeJsonString(writer, identity.revision);
     try writer.writeAll(",\"tree\":");
-    try writeJsonString(writer, evidence.source_tree_sha);
+    try writeJsonString(writer, identity.tree);
     try writer.writeAll(",\"path\":");
-    try writeJsonString(writer, driverIdentity(evidence.kind).locator);
+    try writeJsonString(writer, identity.locator);
     try writer.writeAll(",\"file\":");
     try writeSealedFile(writer, evidence.source_file);
     if (evidence.build_source_file) |build_file| {
@@ -4602,14 +4470,14 @@ fn writeDriverEvidence(writer: *std.Io.Writer, evidence: DriverEvidence) !void {
         try writeSealedFile(writer, build_file);
     }
     try writer.writeAll("},\"product_source\":{\"revision\":");
-    try writeJsonString(writer, evidence.product_source_sha);
+    try writeJsonString(writer, evidence.product.revision);
     try writer.writeAll(",\"tree\":");
-    try writeJsonString(writer, evidence.product_source_tree_sha);
+    try writeJsonString(writer, evidence.product.tree);
     try writer.writeAll(",\"archive_sha256\":\"sha256:");
-    try writer.writeAll(&evidence.product_source_archive_sha256);
+    try writer.writeAll(&evidence.product.archive.sha256);
     try writer.writeByte('"');
     try writer.writeAll("},\"compiler\":");
-    try writeCompilerEvidence(writer, evidence.compiler);
+    try writeCompilerEvidence(writer, evidence.product.compiler);
     try writer.writeAll(",\"build\":{\"optimize\":\"ReleaseFast\",\"step\":");
     try writeJsonString(writer, switch (evidence.kind) {
         .seq_replay => "install",
@@ -4629,8 +4497,8 @@ fn writePairedMetricsArtifact(
     case_cfg: CompatCase,
     baseline_evidence: BinaryEvidence,
     candidate_evidence: BinaryEvidence,
-    baseline_driver: ?DriverEvidence,
-    candidate_driver: ?DriverEvidence,
+    baseline_driver: ?*const DriverEvidence,
+    candidate_driver: ?*const DriverEvidence,
     baseline: Metrics,
     candidate: Metrics,
     workload_digest: [64]u8,
@@ -4694,7 +4562,7 @@ fn writePairedMetricsArtifact(
 fn writePairedSide(
     writer: *std.Io.Writer,
     binary: BinaryEvidence,
-    driver: ?DriverEvidence,
+    driver: ?*const DriverEvidence,
     metrics: Metrics,
     execution: MeasuredOutputEvidence,
     include_allocations: bool,
@@ -4702,6 +4570,7 @@ fn writePairedSide(
     try writer.writeAll("{\"binary\":");
     try writeBinaryEvidence(writer, binary);
     if (driver) |evidence| {
+        if (evidence.product != binary.source) return error.PerfEvidenceIdentityMismatch;
         try writer.writeAll(",\"driver\":");
         try writeDriverEvidence(writer, evidence);
     }
@@ -6848,6 +6717,187 @@ const isolated_build_fixture =
     \\}
 ;
 
+const demand_build_fixture =
+    \\#!/bin/sh
+    \\set -eu
+    \\if test "$1" = version; then echo "$VERSION"; exit 0; fi
+    \\test "$1" = build
+    \\test "$4" = "$PWD/zig-out"
+    \\mkdir zig-out/bin
+    \\case "$ZIG_GLOBAL_CACHE_DIR" in
+    \\  */global-cache)
+    \\    printf P >> "$TRACE"
+    \\    grep -qx product tools/perf_hub.zig
+    \\    cp cli zig-out/bin/seq
+    \\    cp cli zig-out/bin/ledger
+    \\    exit 0 ;;
+    \\  */driver-global-cache)
+    \\    if test "$#" = 6; then
+    \\      printf S >> "$TRACE"
+    \\      grep -qx product build.zig
+    \\      test ! -e build_product.zig
+    \\    else
+    \\      printf O >> "$TRACE"
+    \\      test "$7" = optimization-driver
+    \\      grep -qx product build_product.zig
+    \\    fi ;;
+    \\  *) exit 1 ;;
+    \\esac
+    \\cp tools/perf_hub.zig zig-out/bin/perf_hub
+    \\test "$FAIL" = no
+;
+
+fn setupDemandBuild(fs: durable_store.Fs, env: *std.process.Environ.Map) !void {
+    const allocator = std.testing.allocator;
+    const root = try fs.directory().realPathFileAlloc(fs.io, ".", allocator);
+    defer allocator.free(root);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try env.put("VERSION", builtin.zig_version_string);
+    try env.put("FAIL", "no");
+    const trace = try std.fs.path.join(allocator, &.{ root, "trace" });
+    defer allocator.free(trace);
+    try env.put("TRACE", trace);
+    const zig = try std.fs.path.join(allocator, &.{ root, "zig" });
+    defer allocator.free(zig);
+    try writeEvidenceFileAtomic(fs, allocator, zig, demand_build_fixture, 0o700);
+    try env.put("PERF_ZIG_BINARY", zig);
+    const cli = try std.fs.path.join(allocator, &.{ root, "cli" });
+    defer allocator.free(cli);
+    try writeEvidenceFileAtomic(fs, allocator, cli, "#!/bin/sh\necho 1.0.0\n", 0o700);
+    try env.put("PERF_LEDGER_BINARY", cli);
+    try env.put("PERF_SEQ_BINARY", cli);
+    const setup =
+        \\mkdir tools
+        \\echo product > tools/perf_hub.zig
+        \\echo product > build.zig
+        \\git init -q
+        \\git add tools/perf_hub.zig build.zig cli
+        \\git -c user.name=test -c user.email=test@example.invalid commit -qm fixture
+    ;
+    const result = try runChildCapture(fs, env, allocator, root, &.{ "/bin/sh", "-ec", setup });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    try std.testing.expectEqual(0, result.exit_code);
+}
+
+fn expectBuildTrace(fs: durable_store.Fs, expected: []const u8) !void {
+    const a = std.testing.allocator;
+    const actual = try fs.directory().readFileAlloc(fs.io, "trace", a, .limited(32));
+    defer a.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
+fn expectDriverEvidence(
+    fs: durable_store.Fs,
+    case: DeepCase,
+    binary: BinaryEvidence,
+    driver: *const DriverEvidence,
+) !void {
+    const a = std.testing.allocator;
+    var metrics = try makeTestRoundMetrics(case, 100);
+    defer metrics.deinit(a);
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    const execution: MeasuredOutputEvidence = .{
+        .output_sha256 = evidenceDigest("fixture"),
+        .semantic_output_sha256 = evidenceDigest("fixture"),
+    };
+    try writePairedSide(&output.writer, binary, driver, metrics, execution, true);
+    const side = try std.json.parseFromSlice(CapsuleSide, a, output.written(), .{});
+    defer side.deinit();
+    try validateProductEvidence(fs, a, side.value.binary, binary.source.revision);
+    try validateDriverEvidence(fs, a, side.value.driver.?, side.value.binary);
+    var foreign = driver.*;
+    var other = binary.source.*;
+    foreign.product = &other;
+    try std.testing.expectError(
+        error.PerfEvidenceIdentityMismatch,
+        writePairedSide(&output.writer, binary, &foreign, metrics, execution, true),
+    );
+}
+
+test "a comparison builds one product per root and one fresh overlay per demanded driver" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fs = durable_store.Fs.init(std.testing.io, tmp.dir);
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    try setupDemandBuild(fs, &env);
+    var built = BuiltState.init(a);
+    defer built.deinit();
+    var ledger = try binaryEvidence(fs, &env, a, &built, CompatCases[5]);
+    defer ledger.deinit(a);
+    try built.sources.ensureTotalCapacity(128);
+    var seq = try binaryEvidence(fs, &env, a, &built, CompatCases[0]);
+    defer seq.deinit(a);
+    try std.testing.expect(ledger.source == seq.source);
+    try std.testing.expect(ledger.file == &ledger.source.ledger);
+    try std.testing.expect(seq.file == &seq.source.seq);
+    try expectBuildTrace(fs, "P");
+
+    for (DeepCases) |case| {
+        const binary = if (std.mem.eql(u8, case.descriptor.binary, "seq")) seq else ledger;
+        const driver = try loadDeepDriver(fs, &env, binary.source, case.driver_kind);
+        try std.testing.expect(driver.product == seq.source);
+        try std.testing.expectEqual(case.driver_kind, driver.kind);
+        const optimization = driver.kind == .optimization;
+        try std.testing.expect((driver.build_source_file != null) == optimization);
+        try requireDriverUnchanged(fs, driver);
+        try expectDriverEvidence(fs, case, binary, driver);
+    }
+    try expectBuildTrace(fs, "PSO");
+    try requireBinaryUnchanged(fs, ledger);
+    try requireBinaryUnchanged(fs, seq);
+    try tmp.dir.writeFile(fs.io, .{ .sub_path = "build.zig", .data = "changed" });
+    try std.testing.expectError(
+        error.BinarySourceDirty,
+        binaryEvidence(fs, &env, a, &built, CompatCases[5]),
+    );
+}
+
+test "failed driver builds leave the product reusable and the requested slot empty" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fs = durable_store.Fs.init(std.testing.io, tmp.dir);
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    try setupDemandBuild(fs, &env);
+    var built = BuiltState.init(a);
+    defer built.deinit();
+    var product = try binaryEvidence(fs, &env, a, &built, CompatCases[5]);
+    defer product.deinit(a);
+    const source = product.source;
+    source.archive.sha256[0] ^= 1;
+    try std.testing.expectError(
+        error.PerfEvidenceDigestMismatch,
+        loadDeepDriver(fs, &env, source, .optimization),
+    );
+    source.archive.sha256[0] ^= 1;
+    try env.put("FAIL", "yes");
+    try std.testing.expectError(
+        error.BuildFailed,
+        loadDeepDriver(fs, &env, source, .optimization),
+    );
+    try std.testing.expect(source.drivers.get(.optimization) == null);
+    try expectBuildTrace(fs, "PO");
+    try env.put("FAIL", "no");
+    const recovered = try loadDeepDriver(fs, &env, source, .optimization);
+    try requireDriverUnchanged(fs, recovered);
+    try requireBinaryUnchanged(fs, product);
+    try expectBuildTrace(fs, "POO");
+    try writeEvidenceFileAtomic(fs, a, source.compiler.approved_path, "changed", 0o700);
+    try std.testing.expectError(
+        error.CompilerBinaryChanged,
+        loadDeepDriver(fs, &env, source, .seq_replay),
+    );
+    try std.testing.expect(source.drivers.get(.seq_replay) == null);
+    try expectBuildTrace(fs, "POO");
+}
+
 test "isolated product and driver builds use supported private compiler caches" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6865,7 +6915,7 @@ test "isolated product and driver builds use supported private compiler caches" 
     const observed_path = try std.fs.path.join(allocator, &.{ prefix, "cache-environment" });
     defer allocator.free(observed_path);
     inline for (.{ "", "driver-" }) |cache_prefix| {
-        const kind: DriverKind = if (cache_prefix.len == 0) .seq_replay else .optimization;
+        const kind: ?DriverKind = if (cache_prefix.len == 0) null else .optimization;
         try runIsolatedBuild(
             durable_store.Fs.init(std.testing.io, std.Io.Dir.cwd()),
             &environment,
@@ -6874,7 +6924,6 @@ test "isolated product and driver builds use supported private compiler caches" 
             root,
             prefix,
             configured,
-            cache_prefix,
             kind,
         );
         const observed = try std.Io.Dir.cwd().readFileAlloc(
