@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 import platform
 import runpy
+import selectors
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 BINARY_LIMIT = 64 << 20
 FIXTURE_LIMIT = 1 << 20
@@ -71,24 +73,33 @@ def payload_cases(root, fixtures):
     source = read_input(fixtures / "shared-filter.json", FIXTURE_LIMIT).decode()
     template = source.replace('"messages"', '"source_events"').replace("role", "event_type")
     template = template.replace('"text"', '"session_id"').replace('"user"', '"function_call_output"')
-    definitions = []
-    for name in ("payload-metadata", "payload-requested"):
-        definition = json.loads(template)
+    lineage = read_input(fixtures / "lineage-observation.json", FIXTURE_LIMIT)
+
+    def write_definition(name, definition, relation):
         definition["id"] = f"test/{name}"
         definition["bounds"].update(max_rows=10000, max_output_bytes=4 << 20, max_input_bytes=128 << 20)
-        if name == "payload-requested":
-            definition["relations"][0]["fields"].append("payload_json")
+        if name.endswith("-requested"):
+            definition["relations"][relation]["fields"].append("payload_json")
             definition["pipeline"][-1]["fields"].append(
                 dict(source=0, field="payload_json", name="payload_json", type="json", nullable=True))
             definition["projections"]["rows"]["fields"].append("payload_json")
         path = root / f"{name}.json"
         path.write_text(compact(definition))
-        definitions.append(path)
+        return path
+
+    definitions = [write_definition(f"payload-{kind}", json.loads(template), 0)
+                   for kind in ("metadata", "requested")]
     for count in (8, 256, 1024):
         trace = root / f"payload-{count}.jsonl"
         payload_trace(trace, count)
         for path in definitions if count == 8 else definitions[:1]:
             yield f"{path.stem}-{count}", observe(path, trace)
+    for kind, count in (("metadata", 1024), ("requested", 8)):
+        definition = json.loads(lineage)
+        definition["relations"][1]["name"] = "source_events"
+        definition["pipeline"][1]["relation"] = "source_events"
+        path = write_definition(f"lineage-{kind}", definition, 1)
+        yield f"{path.stem}-{count}", observe(path, root / f"payload-{count}.jsonl")
 
 
 def turns(count, named):
@@ -178,14 +189,47 @@ def set_cases(root):
     yield case("subset", "subset-16-first-of-16384", [ids[0]] * 16, ids)
 
 
+def capture(argv, timeout, limit, env=None):
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return left
+
+    stdout, stderr = bytearray(), bytearray()
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          bufsize=0) as child:
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(child.stdout, selectors.EVENT_READ, stdout)
+                ready.register(child.stderr, selectors.EVENT_READ, stderr)
+                while ready.get_map():
+                    for key, _ in ready.select(remaining()):
+                        room = limit - len(key.data)
+                        chunk = os.read(key.fd, min(65536, room + 1))
+                        if len(chunk) > room:
+                            raise ValueError(f"{argv[:2]} exceeded {limit} bytes on one stream")
+                        if chunk:
+                            key.data.extend(chunk)
+                        else:
+                            ready.unregister(key.fd)
+            status = child.wait(timeout=remaining())
+        except BaseException:
+            child.kill()
+            raise
+    result = subprocess.CompletedProcess(argv, status, bytes(stdout), bytes(stderr))
+    result.check_returncode()
+    return result
+
+
 def check_versions(roots, bins, timeout):
     versions = {}
     for side, path in bins.items():
         versions[side] = {}
         for app in ("seq", "ledger"):
             expected = read_input(roots[side] / "apps" / app / "VERSION", 128).decode().strip()
-            result = subprocess.run([path / app, "--version"], capture_output=True,
-                                    timeout=timeout, check=True)
+            result = capture([path / app, "--version"], timeout, 4 << 10)
             if not expected or result.stdout.decode().strip() != expected:
                 raise ValueError(f"{side} {app} version mismatch, expected {expected}")
             versions[side][app] = expected
@@ -195,8 +239,7 @@ def check_versions(roots, bins, timeout):
 def check_case(name, argv, versions, bins, env, common, warm):
     pair = []
     for side, path in bins.items():
-        result = subprocess.run([path / argv[0], *argv[1:]], env=env[side], capture_output=True,
-                                timeout=common["TIMEOUT"], check=True)
+        result = capture([path / argv[0], *argv[1:]], common["TIMEOUT"], 8 << 20, env[side])
         body = json.loads(result.stdout)
         if warm is not None:
             stats = body["stats" if argv[1] == "observe" else "compile_stats"]
@@ -207,6 +250,8 @@ def check_case(name, argv, versions, bins, env, common, warm):
             if name.startswith("payload-"):
                 count = int(name.split("-")[-1])
                 expected += 2 * count + 4 * (count // 8)
+            elif name.startswith("lineage-"):
+                expected = int(name.split("-")[-1]) // 8
             if body["seq_version"] != versions[side]["seq"] or len(body["data"]["rows"]) != expected:
                 raise ValueError(f"{name} wrong Seq version or row count")
         if argv[1] == "validate" and not body["valid"]:

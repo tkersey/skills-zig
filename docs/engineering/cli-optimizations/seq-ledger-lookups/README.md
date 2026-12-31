@@ -11,7 +11,11 @@ Their relative frequency in user traffic is unknown.
 - **Seq event metadata.** A shared scan and left join read event types and session IDs.
   The 1,024-output trace contains 32.4 MiB of input and returns 2,561 rows. Skipping
   serialization of unused payloads reduces peak memory while keeping every row.
-  The requested-payload control includes the JSON column.
+  The requested-payload control includes the JSON column. The streaming
+  lineage cases pass the partition scan fields into parsing. An anti-join
+  selects assistant rows from the same traces. The 1,024-output metadata
+  case returns 128 rows. The eight-output control returns one row with
+  the requested payload.
 - **Seq message search.** With a turn ID on each message, looking up the first
   matching turn repeatedly scanned the growing list. The parser now indexes IDs
   as searches reach them, retaining the first position for duplicates. A message
@@ -40,47 +44,47 @@ before rounding. A negative value means the candidate used more time or memory.
 
 | Workload | Median time (ms) | Time saved | Median peak RSS (MiB) | RSS saved |
 | --- | ---: | ---: | ---: | ---: |
-| `payload-metadata-8` | 8.45 → 9.46 | -12.0% | 3.64 → 3.23 | 11.2% |
-| `payload-requested-8` | 10.14 → 8.28 | 18.3% | 4.47 → 4.45 | 0.3% |
-| `payload-metadata-256` | 30.10 → 20.40 | 32.2% | 17.19 → 5.11 | 70.3% |
-| `payload-metadata-1024` | 71.33 → 56.53 | 20.7% | 54.69 → 6.58 | 88.0% |
-| `seq-explicit-32` | 7.46 → 7.42 | 0.6% | 3.33 → 3.33 | 0.0% |
-| `seq-explicit-512` | 12.01 → 11.98 | 0.3% | 5.17 → 5.23 | -1.2% |
-| `seq-explicit-2048` | 39.30 → 20.72 | 47.3% | 11.34 → 11.39 | -0.4% |
-| `seq-explicit-8192` | 365.87 → 59.27 | 83.8% | 29.95 → 29.59 | 1.2% |
-| `seq-boundary-8192` | 52.82 → 56.34 | -6.7% | 29.41 → 28.97 | 1.5% |
-| `seq-mixed-ids` | 6.08 → 6.55 | -7.7% | 2.50 → 2.52 | -0.6% |
-| `seq-tool-heavy-512` | 41.92 → 39.54 | 5.7% | 6.22 → 6.17 | 0.8% |
-| `disjoint-32` | 7.93 → 6.24 | 21.2% | 2.52 → 2.53 | -0.6% |
-| `set-equality-32` | 7.89 → 7.72 | 2.2% | 2.52 → 2.53 | -0.6% |
-| `disjoint-512` | 9.52 → 8.48 | 10.8% | 2.66 → 2.72 | -2.4% |
-| `set-equality-512` | 10.12 → 7.37 | 27.2% | 2.66 → 2.72 | -2.4% |
-| `disjoint-2048` | 28.07 → 8.47 | 69.8% | 2.92 → 3.02 | -3.2% |
-| `set-equality-2048` | 27.06 → 8.95 | 66.9% | 2.92 → 3.02 | -3.2% |
-| `disjoint-4096` | 91.82 → 11.28 | 87.7% | 3.28 → 3.45 | -5.2% |
-| `set-equality-4096` | 92.91 → 9.52 | 89.7% | 3.28 → 3.44 | -4.8% |
-| `subset-2048-of-4096` | 36.27 → 8.07 | 77.8% | 3.05 → 3.20 | -5.1% |
-| `superset-4096-of-2048` | 35.56 → 8.75 | 75.4% | 3.14 → 3.30 | -5.0% |
-| `equal-duplicates` | 7.01 → 8.66 | -23.7% | 2.52 → 2.55 | -1.2% |
-| `disjoint-empty` | 6.84 → 8.27 | -20.9% | 2.48 → 2.47 | 0.6% |
-| `equal-mixed` | 9.67 → 8.18 | 15.5% | 2.59 → 2.59 | 0.0% |
-| `disjoint-mixed` | 6.71 → 7.01 | -4.5% | 2.58 → 2.58 | 0.0% |
-| `subset-16-first-of-16384` | 8.54 → 7.89 | 7.6% | 4.03 → 4.03 | 0.0% |
+| `payload-metadata-8` | 2.88 → 2.74 | 4.7% | 3.62 → 3.23 | 10.8% |
+| `payload-requested-8` | 3.50 → 3.52 | -0.5% | 4.48 → 4.45 | 0.7% |
+| `payload-metadata-256` | 14.06 → 9.36 | 33.5% | 17.09 → 5.00 | 70.7% |
+| `payload-metadata-1024` | 46.66 → 28.22 | 39.5% | 54.55 → 6.45 | 88.2% |
+| `lineage-metadata-1024` | 62.14 → 40.10 | 35.5% | 105.33 → 8.70 | 91.7% |
+| `lineage-requested-8` | 15.44 → 15.33 | 0.7% | 6.36 → 5.94 | 6.6% |
+| `seq-explicit-32` | 2.74 → 2.74 | 0.2% | 3.34 → 3.31 | 0.9% |
+| `seq-explicit-512` | 6.03 → 5.17 | 14.2% | 5.17 → 5.16 | 0.3% |
+| `seq-explicit-2048` | 28.79 → 13.20 | 54.1% | 11.31 → 12.09 | -6.9% |
+| `seq-explicit-8192` | 289.98 → 41.63 | 85.6% | 29.39 → 29.31 | 0.3% |
+| `seq-boundary-8192` | 39.84 → 39.37 | 1.2% | 29.36 → 29.28 | 0.3% |
+| `seq-mixed-ids` | 2.49 → 2.45 | 1.7% | 2.50 → 2.52 | -0.6% |
+| `seq-tool-heavy-512` | 14.14 → 14.23 | -0.7% | 6.17 → 6.22 | -0.8% |
+| `disjoint-32` | 2.60 → 2.69 | -3.3% | 2.52 → 2.53 | -0.6% |
+| `set-equality-32` | 2.37 → 2.30 | 3.0% | 2.52 → 2.53 | -0.6% |
+| `disjoint-512` | 3.38 → 2.44 | 27.9% | 2.66 → 2.72 | -2.4% |
+| `set-equality-512` | 3.50 → 2.41 | 31.1% | 2.66 → 2.72 | -2.4% |
+| `disjoint-2048` | 19.21 → 2.60 | 86.5% | 2.92 → 3.02 | -3.2% |
+| `set-equality-2048` | 19.28 → 2.90 | 84.9% | 2.92 → 3.02 | -3.2% |
+| `disjoint-4096` | 69.14 → 3.10 | 95.5% | 3.28 → 3.44 | -4.8% |
+| `set-equality-4096` | 69.03 → 3.41 | 95.1% | 3.28 → 3.44 | -4.8% |
+| `subset-2048-of-4096` | 27.44 → 2.85 | 89.6% | 3.05 → 3.20 | -5.1% |
+| `superset-4096-of-2048` | 27.44 → 2.82 | 89.7% | 3.14 → 3.30 | -5.0% |
+| `equal-duplicates` | 2.29 → 2.32 | -1.2% | 2.52 → 2.55 | -1.2% |
+| `disjoint-empty` | 2.25 → 2.22 | 1.2% | 2.48 → 2.47 | 0.6% |
+| `equal-mixed` | 2.33 → 2.33 | -0.3% | 2.59 → 2.59 | 0.0% |
+| `disjoint-mixed` | 2.32 → 2.31 | 0.5% | 2.58 → 2.58 | 0.0% |
+| `subset-16-first-of-16384` | 2.63 → 2.63 | -0.1% | 4.03 → 4.03 | 0.0% |
 
-In 9 of 26 cases the median time or peak RSS fell by at least 50%. Across the
-21 pairs, `payload-metadata-1024` saved 86.2–88.8% of peak RSS,
-`seq-explicit-8192` saved 74.6–87.7% of elapsed time, and
-`disjoint-4096` saved 69.8–95.2% of elapsed time. Median peak RSS
-changed by +0.05 MiB and -0.36 MiB at 2,048 and 8,192 explicit IDs.
-The 4,096-ID Ledger changes were +0.17 MiB for disjointness and +0.16 MiB
+In 11 of 28 cases the median time or peak RSS fell by at least 50%. Across the
+21 pairs, `payload-metadata-1024` saved 86.3–89.1% of peak RSS,
+`seq-explicit-8192` saved 84.0–86.2% of elapsed time, and
+`disjoint-4096` saved 87.7–96.3% of elapsed time. Median peak RSS
+changed by +0.78 MiB and -0.08 MiB at 2,048 and 8,192 explicit IDs.
+The 4,096-ID Ledger changes were +0.16 MiB for disjointness and +0.16 MiB
 for equality.
 
-The tool-heavy control measured 41.92 → 39.54 ms in the suite. A separate
-[61-pair follow-up](control.json) with the same binaries measured 34.76 → 35.37 ms
-and 6.16 → 6.05 MiB. The run reported here followed the local test suites.
-An earlier run during compilation also had nine cases above 50%. The shared
-host remained busy in both runs. The tool-heavy and other short controls
-varied enough that their timing differences are inconclusive.
+The tool-heavy control measured 14.14 → 14.23 ms in the suite. A separate
+[61-pair follow-up](control.json) with the same binaries measured 14.49 → 14.52 ms
+and 6.19 → 6.22 MiB. The shared host was busy during these runs.
+Small timing differences are inconclusive.
 
 ## Seq sparse lookups and large IDs
 
@@ -92,11 +96,11 @@ IDs can still take linear time per search.
 
 | Workload | Base ms | Previous → revised ms | Time saved | Base MiB | Previous → revised MiB | RSS saved |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `early` | 57.43 | 64.21 → 58.05 | 9.6% | 59.38 | 62.66 → 59.39 | 5.2% |
-| `late` | 59.55 | 63.34 → 58.63 | 7.4% | 59.38 | 63.03 → 59.39 | 5.8% |
-| `absent` | 59.93 | 65.99 → 58.50 | 11.3% | 59.39 | 64.16 → 59.41 | 7.4% |
-| `large-first` | 11.76 | 15.45 → 10.78 | 30.2% | 20.84 | 21.08 → 20.91 | 0.8% |
-| `large-last` | 11.86 | 10.26 → 10.05 | 2.0% | 22.16 | 22.22 → 22.22 | 0.0% |
+| `early` | 54.91 | 60.41 → 54.08 | 10.5% | 59.34 | 62.58 → 59.41 | 5.1% |
+| `late` | 56.30 | 60.86 → 56.03 | 7.9% | 59.36 | 62.62 → 59.41 | 5.1% |
+| `absent` | 55.39 | 60.99 → 55.22 | 9.4% | 59.36 | 62.58 → 59.39 | 5.1% |
+| `large-first` | 9.11 | 12.68 → 7.43 | 41.4% | 20.81 | 20.86 → 20.88 | -0.1% |
+| `large-last` | 9.03 | 7.60 → 7.28 | 4.2% | 22.14 | 22.19 → 22.19 | 0.0% |
 
 Use a JSONL session with ID `s`, followed by `event_msg` records with no
 timestamps. Each `task_started` names a turn `t0`, `t1` and so on. Each
@@ -171,7 +175,7 @@ no cache write failures and a cache hit on the second run.
 
 ## Method
 
-For the 26 cases and the follow-up, the runner copies both sets of binaries
+For the 28 cases and the follow-up, the runner copies both sets of binaries
 to private directories and checks the copies against the original SHA-256
 hashes before use. It rechecks the originals after timing. Each copy must
 report the version in the corresponding checkout before any cases run.
@@ -180,13 +184,17 @@ Executable, fixture and version inputs are regular files capped at 64 MiB,
 from the same baseline fixtures. Each side has a separate cache. The runner
 checks each observation and validation twice, rejects cache write failures
 and requires a hit on the second run. It checks `seq turns` once. The full
-suite runs 51 checks per side in addition to the two version checks. These
+suite runs 55 checks per side in addition to the two version checks. These
 compare exit status, stderr and normalized output before timing, verifying Seq
 observation versions, row counts, output lengths and Ledger verdicts. The
 [existing helper](../seq-ledger/measure.py) masks version, clock, cache and
 timing fields and the checked length. Both Seq changes run together. The
 metadata graph has no explicit IDs on messages. Linear message search retains
 message text and skips serialized event payloads.
+
+Before timing, the runner drains both output streams concurrently. It allows
+4 KiB per stream for version checks and 8 MiB per stream for workload checks.
+A failed command, excess output or a 30-second timeout stops the run.
 
 Every timed sample starts a fresh process, renders to the null device and checks
 for successful exit. The runner alternates which build runs first and rotates the

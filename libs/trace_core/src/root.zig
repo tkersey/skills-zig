@@ -7270,6 +7270,42 @@ test "Codex turn lookup skips unsearched suffixes and hashes only short IDs" {
     }
 }
 
+test "Codex indexing preserves the first duplicate and cleans up on allocation failure" {
+    for ([_]bool{ false, true }) |occurrences| {
+        try @import("test_support").checkAllAllocationFailures(
+            std.testing.allocator,
+            checkTurnIndexAllocation,
+            .{occurrences},
+        );
+    }
+}
+
+fn checkTurnIndexAllocation(allocator: std.mem.Allocator, occurrences: bool) !void {
+    const source =
+        \\{"type":"session_meta","payload":{"id":"s"}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"b"}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"c"}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"d"}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"e"}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"f"}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"g"}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}
+        \\{"type":"event_msg","payload":{"type":"agent_message","turn_id":"x","message":"one"}}
+        \\{"type":"event_msg","payload":{"type":"agent_message","turn_id":"x","message":"two"}}
+        \\{"type":"event_msg","payload":{"type":"agent_message","turn_id":"x","message":"last"}}
+        \\{"type":"event_msg","payload":{"type":"agent_message","turn_id":"a","message":"first"}}
+    ;
+    var trace = try parseSessionTraceBytes(std.testing.io, allocator, "s.jsonl", source, 0, .{
+        .include_occurrences = occurrences,
+        .include_occurrence_payloads = false,
+    });
+    defer trace.deinit(allocator);
+    try std.testing.expectEqual(8, trace.turns.items.len);
+    try std.testing.expectEqualStrings("first", trace.turns.items[0].final_answer.?);
+    try std.testing.expectEqualStrings("last", trace.turns.items[7].final_answer.?);
+}
+
 test "Codex duplicate IDs name the first turn and unknown IDs keep the cursor" {
     const source =
         \\{"type":"session_meta","payload":{"id":"s"}}
