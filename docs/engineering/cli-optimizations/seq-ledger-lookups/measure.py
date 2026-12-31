@@ -1,0 +1,226 @@
+"""Compare macOS Seq and Ledger builds on synthetic traces and set constraints."""
+
+import argparse
+from datetime import datetime, timedelta
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import runpy
+import signal
+import subprocess
+import sys
+import tempfile
+
+
+def compact(value):
+    return json.dumps(value, separators=(",", ":"))
+
+
+def observe(definition, path, *params):
+    return ["seq", "observe", "--definition", str(definition), "--path", str(path),
+            *params, "--projection", "rows", "--format", "json"]
+
+
+def payload_trace(path, count):
+    with path.open("w") as out:
+        def emit(kind, **payload):
+            row = dict(timestamp="2026-07-26T10:00:00Z", type=kind, payload=payload)
+            out.write(compact(row) + "\n")
+
+        emit("session_meta", id="payload-fixture", cwd="/example")
+        for i in range(count):
+            turn = f"turn-{i // 8}"
+            if i % 8 == 0:
+                emit("event_msg", type="task_started", turn_id=turn)
+                emit("event_msg", type="user_message", message=f"Inspect batch {i // 8}.")
+            emit("response_item", type="function_call", name="exec_command",
+                 arguments=compact(dict(cmd=f"cat src/unit{i}.zig")), call_id=f"call-{i}")
+            line = f'pub const field{i:04d} = "fixture"; // sample source file contents\n'
+            body = line * (32768 // (len(compact(line)) - 2))
+            emit("response_item", type="function_call_output", call_id=f"call-{i}",
+                 output="Process exited with code 0\nOutput:\n" + body)
+            if i % 8 == 7:
+                emit("event_msg", type="agent_message", message=f"Checked batch {i // 8}.")
+                emit("event_msg", type="task_complete", turn_id=turn)
+
+
+def payload_cases(root, fixtures):
+    # Retain the shared scan, distinct and left join to exercise graph execution.
+    source = (fixtures / "shared-filter.json").read_text()
+    template = source.replace('"messages"', '"source_events"').replace("role", "event_type")
+    template = template.replace('"text"', '"session_id"').replace('"user"', '"function_call_output"')
+    definitions = []
+    for name in ("payload-metadata", "payload-requested"):
+        definition = json.loads(template)
+        definition["id"] = f"test/{name}"
+        definition["bounds"].update(max_rows=10000, max_output_bytes=4 << 20, max_input_bytes=128 << 20)
+        if name == "payload-requested":
+            definition["relations"][0]["fields"].append("payload_json")
+            definition["pipeline"][-1]["fields"].append(
+                dict(source=0, field="payload_json", name="payload_json", type="json", nullable=True))
+            definition["projections"]["rows"]["fields"].append("payload_json")
+        path = root / f"{name}.json"
+        path.write_text(compact(definition))
+        definitions.append(path)
+    for count in (8, 256, 1024):
+        trace = root / f"payload-{count}.jsonl"
+        payload_trace(trace, count)
+        for path in definitions if count == 8 else definitions[:1]:
+            yield f"{path.stem}-{count}", observe(path, trace)
+
+
+def turns(count, named):
+    for i in range(count):
+        turn = dict(turn_id=f"019f0000-{i:04x}-7a31-852e-{i * 123457:012x}")
+        explicit = turn if named else {}
+        yield dict(type="task_started", **turn)
+        yield dict(type="user_message", message=f"Inspect unit {i} and verify changes.", **explicit)
+        message = f"Verified unit {i}." if i != count - 1 else f"Final checkpoint passed for unit {i}."
+        yield dict(type="agent_message", message=message, **explicit)
+        yield dict(type="task_complete", **turn)
+
+
+def write_events(path, events):
+    start = datetime(2026, 8, 1, 10)
+    with path.open("w") as out:
+        def emit(i, kind, payload):
+            ts = (start + timedelta(seconds=i)).isoformat() + "Z"
+            out.write(compact(dict(timestamp=ts, type=kind, payload=payload)) + "\n")
+
+        emit(0, "session_meta", dict(id="synthetic-turns", cwd="/synthetic/repo", model="gpt-test"))
+        for i, payload in enumerate(events, 1):
+            emit(i, "event_msg", payload)
+
+
+def turn_cases(root, fixtures, write_trace):
+    definition = fixtures / "message-observation.json"
+    for n in (32, 512, 2048, 8192):
+        path = root / f"explicit-ids-{n}.jsonl"
+        write_events(path, turns(n, True))
+        yield f"seq-explicit-{n}", observe(definition, path, "--param", "needle=Final checkpoint")
+    path = root / "boundary-ids-8192.jsonl"
+    write_events(path, turns(8192, False))
+    yield "seq-boundary-8192", observe(definition, path, "--param", "needle=Final checkpoint")
+    path = root / "mixed-turn-ids.jsonl"
+    write_events(path, [
+        dict(type="user_message", message="Synthetic prompt"),
+        dict(type="task_started", turn_id="repeat"),
+        dict(type="user_message", message="First prompt", turn_id="repeat"),
+        dict(type="task_started", turn_id="late"),
+        dict(type="task_started", turn_id="repeat"),
+        dict(type="user_message", message="Second prompt", turn_id="unknown"),
+        dict(type="agent_message", message="First answer", turn_id="repeat"),
+        dict(type="task_complete", turn_id="repeat"),
+        dict(type="agent_message", message="Late answer", turn_id="late"),
+        dict(type="agent_message", message="Synthetic answer", turn_id="turn-1"),
+        dict(type="task_complete", turn_id="turn-1"),
+    ])
+    os.utime(path, (1785580000, 1785580000))  # Keep unfinished turns past the freshness cutoff.
+    yield "seq-mixed-ids", ["seq", "turns", "--path", str(path), "--format", "json"]
+    path = root / "tool-heavy-512.jsonl"
+    write_trace(path, 512)
+    yield "seq-tool-heavy-512", observe(definition, path, "--param", "needle=Verified unit 511.")
+
+
+def set_cases(root):
+    def case(op, name, left, right):
+        definition = root / f"set-rule-{op}.json"
+        definition.write_text(compact({
+            "schema": "ledger-artifact-definition/v1", "id": f"example/{op}", "owner": "example",
+            "requires": {"abi": "ledger-artifact-abi/v1", "operators": [op]},
+            "inputs": {"record": {"codec": "json", "max_bytes": 1 << 20}},
+            "canonicalization": {}, "shape": {},
+            "constraints": {"laws": [[op, {"left": "/include", "right": "/exclude"}]]},
+            "identity": {}, "storage": {"kind": "pure"}, "operations": {}, "projections": {},
+            "bounds": {"max_input_bytes": 1 << 20, "max_store_bytes": 1 << 20,
+                       "max_records": 16384, "max_output_bytes": 4096,
+                       "max_diagnostics": 4, "max_reducer_states": 1},
+        }) + "\n")
+        record = root / f"set-input-{name}.json"
+        record.write_text(compact(dict(include=left, exclude=right)) + "\n")
+        return name, ["ledger", "validate", "--definition", str(definition),
+                      "--input", f"record={record}", "--format", "json"]
+
+    ids = [f"record-{i:08d}" for i in range(16384)]
+    for n in (32, 512, 2048, 4096):
+        yield case("disjoint", f"disjoint-{n}", ids[:n], ids[n:2 * n])
+        yield case("set-equality", f"set-equality-{n}", ids[:n], ids[:n][::-1])
+    yield case("subset", "subset-2048-of-4096", ids[:2048], ids[:4096][::-1])
+    yield case("superset", "superset-4096-of-2048", ids[:4096][::-1], ids[:2048])
+    yield case("set-equality", "equal-duplicates", ids[:64] * 2, ids[63::-1])
+    yield case("disjoint", "disjoint-empty", [], ids[:64])
+    mixed = [False, None, 2, ["abc"], {"x": "alpha"}, *ids[:64]]
+    yield case("set-equality", "equal-mixed", mixed, mixed[::-1])
+    yield case("disjoint", "disjoint-mixed", mixed, [True, 3, "abc", *ids[64:128]])
+    yield case("subset", "subset-16-first-of-16384", [ids[0]] * 16, ids)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for flag in ("--base", "--candidate", "--output"):
+        parser.add_argument(flag, type=Path, required=True)
+    parser.add_argument("--rounds", type=int, default=21)
+    args = parser.parse_args()
+    if sys.platform != "darwin" or not 1 <= args.rounds <= 101:
+        parser.error("use macOS (wait4 reports bytes) and 1 to 101 paired rounds")
+    roots = {"baseline": args.base.resolve(), "candidate": args.candidate.resolve()}
+    bins = {side: root / "zig-out/bin" for side, root in roots.items()}
+    common = runpy.run_path(str(Path(__file__).resolve().parents[1] / "seq-ledger/measure.py"))
+    signal.signal(signal.SIGALRM, common["deadline"])
+
+    def hashes():
+        return {side: {app: hashlib.sha256((path / app).read_bytes()).hexdigest()
+                       for app in ("seq", "ledger")} for side, path in bins.items()}
+
+    report = dict(macOS=platform.mac_ver()[0], arch=platform.machine(), rounds=args.rounds,
+                  binaries_sha256=hashes())
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp).resolve()
+        fixtures = roots["baseline"] / "apps/seq/src/v1/fixtures"
+        env = {side: dict(os.environ, SEQ_CACHE_DIR=str(work / side / "seq"),
+                          LEDGER_CACHE_DIR=str(work / side / "ledger")) for side in bins}
+        cases = [*payload_cases(work, fixtures), *turn_cases(work, fixtures, common["write_trace"]),
+                 *set_cases(work)]
+        samples = {name: [] for name, _ in cases}
+        for name, argv in cases:
+            pair = []
+            for side, path in bins.items():
+                result = subprocess.run([path / argv[0], *argv[1:]], env=env[side], capture_output=True,
+                                        timeout=common["TIMEOUT"], check=True)
+                body = json.loads(result.stdout)
+                if argv[1] == "observe":
+                    version = (roots[side] / "apps/seq/VERSION").read_text().strip()
+                    # The graph returns one row per input record. Each search has one hit.
+                    expected = 1
+                    if name.startswith("payload-"):
+                        count = int(name.split("-")[-1])
+                        expected += 2 * count + 4 * (count // 8)
+                    if body["seq_version"] != version or len(body["data"]["rows"]) != expected:
+                        raise ValueError(f"{name} wrong Seq version or row count")
+                if argv[1] == "validate" and not body["valid"]:
+                    raise ValueError(f"{name} rejected input")
+                pair.append((common["stable_output"](argv, result.stdout), result.stderr))
+            if pair[0] != pair[1]:
+                raise ValueError(f"{name} output mismatch")
+        for i in range(args.rounds):
+            order = list(bins)[::-1] if i % 2 else list(bins)
+            for name, argv in cases:
+                samples[name].append({
+                    side: common["measure"]([str(bins[side] / argv[0]), *argv[1:]], env[side])
+                    for side in order
+                })
+            cases = cases[1:] + cases[:1]
+    if hashes() != report["binaries_sha256"]:
+        raise ValueError("binaries changed during measurement")
+    common["summarize"](samples)
+    for name, pairs in samples.items():
+        report[name] = {f"{side}_{metric}": [pair[side][metric] for pair in pairs]
+                        for side in bins for metric in ("wall_ns", "rss_bytes")}
+    lines = [f"  {compact(key)}: {compact(value)}" for key, value in report.items()]
+    args.output.write_text("{\n" + ",\n".join(lines) + "\n}\n")
+
+
+if __name__ == "__main__":
+    main()

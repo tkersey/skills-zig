@@ -7016,11 +7016,11 @@ fn compareValues(
     return switch (operator) {
         .field_equal, .cross_input_equal => valuesEqual(allocator, left, right),
         .field_not_equal => !try valuesEqual(allocator, left, right),
-        .set_equality => try setSubset(allocator, left, right, max_records) and
-            try setSubset(allocator, right, left, max_records),
-        .subset => setSubset(allocator, left, right, max_records),
-        .superset => setSubset(allocator, right, left, max_records),
-        .disjoint => setsDisjoint(allocator, left, right, max_records),
+        .set_equality => try compareSets(allocator, .subset, left, right, max_records) and
+            try compareSets(allocator, .subset, right, left, max_records),
+        .subset => compareSets(allocator, .subset, left, right, max_records),
+        .superset => compareSets(allocator, .subset, right, left, max_records),
+        .disjoint => compareSets(allocator, .disjoint, left, right, max_records),
         .path_scope_subset => pathScopesContain(
             left,
             right,
@@ -8818,8 +8818,11 @@ fn scalarKeyDigest(value: std.json.Value) ?[32]u8 {
     return digest;
 }
 
-fn setSubset(
+const SetRelation = enum { subset, disjoint };
+
+fn compareSets(
     allocator: std.mem.Allocator,
+    relation: SetRelation,
     left: std.json.Value,
     right: std.json.Value,
     max_records: usize,
@@ -8835,42 +8838,89 @@ fn setSubset(
     if (left_items.len > max_records or right_items.len > max_records) {
         return false;
     }
-    for (left_items) |item| {
+    // Build an index only once the scans have done a full array's worth of
+    // comparisons. Repeated hits near the front can be cheaper without one.
+    var budget: ?usize = if (left_items.len >= 16 and right_items.len >= 16)
+        right_items.len
+    else
+        null;
+    for (left_items, 0..) |item, index| {
+        var probes = right_items.len;
         var found = false;
-        for (right_items) |candidate| {
+        for (right_items, 0..) |candidate, i| {
             if (try valuesEqual(allocator, item, candidate)) {
                 found = true;
+                probes = i + 1;
                 break;
             }
         }
-        if (!found) return false;
+        if (found != (relation == .subset)) return false;
+        if (budget) |*remaining| {
+            remaining.* -|= probes;
+            if (remaining.* == 0 and index + 1 < left_items.len) {
+                const rest = left_items[index + 1 ..];
+                if (compareStringSets(allocator, relation, rest, right_items)) |result| {
+                    return result;
+                }
+                budget = null;
+            }
+        }
     }
     return true;
 }
 
-fn setsDisjoint(
+fn compareStringSets(
     allocator: std.mem.Allocator,
-    left: std.json.Value,
-    right: std.json.Value,
-    max_records: usize,
-) !bool {
-    const left_items = switch (left) {
-        .array => |array| array.items,
-        else => return false,
-    };
-    const right_items = switch (right) {
-        .array => |array| array.items,
-        else => return false,
-    };
-    if (left_items.len > max_records or right_items.len > max_records) {
-        return false;
+    relation: SetRelation,
+    left: []const std.json.Value,
+    right: []const std.json.Value,
+) ?bool {
+    for (left) |item| {
+        if (item != .string) return null;
     }
-    for (left_items) |item| {
-        for (right_items) |candidate| {
-            if (try valuesEqual(allocator, item, candidate)) return false;
-        }
+    for (right) |item| {
+        if (item != .string) return null;
+    }
+    var scratch: [4096]u8 = undefined;
+    var fallback: std.heap.BufferFirstAllocator = .init(&scratch, allocator);
+    const alloc = fallback.allocator();
+    var members: std.StringHashMapUnmanaged(void) = .empty;
+    defer members.deinit(alloc);
+    members.ensureTotalCapacity(alloc, @intCast(right.len)) catch return null;
+    for (right) |item| _ = members.getOrPutAssumeCapacity(item.string);
+    for (left) |item| {
+        if (members.contains(item.string) != (relation == .subset)) return false;
     }
     return true;
+}
+
+test "set comparisons preserve duplicate membership, bounds and exact fallback" {
+    const alloc = std.testing.allocator;
+    var left: std.json.Value = .{ .array = std.json.Array.init(alloc) };
+    defer left.array.deinit();
+    var right: std.json.Value = .{ .array = std.json.Array.init(alloc) };
+    defer right.array.deinit();
+    for (0..256) |_| {
+        try left.array.append(.{ .string = "a" });
+        try right.array.append(.{ .string = "A" });
+    }
+    try std.testing.expect(try compareValues(alloc, .disjoint, left, right, 256));
+    try std.testing.expect(!try compareValues(alloc, .disjoint, left, right, 255));
+    left.array.items[255] = .{ .string = "A" };
+    try std.testing.expect(!try compareValues(alloc, .disjoint, left, right, 256));
+    try std.testing.expect(try compareValues(alloc, .superset, left, right, 256));
+    try std.testing.expect(!try compareValues(alloc, .set_equality, left, right, 256));
+    right.array.items[0] = .{ .string = "a" };
+    try std.testing.expect(try compareValues(alloc, .set_equality, left, right, 256));
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expect(try compareValues(failing.allocator(), .subset, left, right, 256));
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expect(try compareValues(failing.allocator(), .superset, left, right, 256));
+    try std.testing.expect(failing.has_induced_failure);
+    left.array.items[254] = .{ .integer = 1 };
+    try std.testing.expect(!try compareValues(alloc, .subset, left, right, 256));
+    right.array.items[254] = .{ .number_string = "1.0" };
+    try std.testing.expect(try compareValues(alloc, .set_equality, left, right, 256));
 }
 
 fn valueMemberOf(

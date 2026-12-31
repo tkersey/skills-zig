@@ -1382,6 +1382,7 @@ pub fn parseSessionTraceReaderWithVisitorMetrics(
         .tool_lookup = .{ .enabled = options.max_tools == null },
     };
     defer parser.seen_messages.deinit();
+    defer parser.turn_ids.deinit(allocator);
     defer parser.tool_lookup.deinit(allocator);
     var pi_parser = PiParser.init(allocator, &trace, options, false);
     defer pi_parser.deinit();
@@ -2654,6 +2655,27 @@ const TraceParser = struct {
     saw_task_started: bool = false,
     seen_messages: MessageDigestMap,
     tool_lookup: ToolLookup,
+    turn_ids: std.StringHashMapUnmanaged(usize) = .empty,
+    indexed_turns: usize = 0,
+
+    /// Index the append-only prefix on demand, borrowing the turns' owned IDs.
+    /// A duplicate, including a synthetic ID, still names its first occurrence.
+    fn findTurn(self: *TraceParser, turn_id: ?[]const u8) !?usize {
+        const id = turn_id orelse return null;
+        const turns = self.trace.turns.items;
+        // Leave room for the hash map's load factor and power-of-two u32 capacity.
+        const end = @min(turns.len, 1 << 30);
+        for (turns[self.indexed_turns..end]) |turn| {
+            const entry = try self.turn_ids.getOrPut(self.allocator, turn.turn_id);
+            if (!entry.found_existing) entry.value_ptr.* = self.indexed_turns;
+            self.indexed_turns += 1;
+        }
+        if (self.turn_ids.get(id)) |index| return index;
+        for (turns[end..], end..) |turn, index| {
+            if (std.mem.eql(u8, turn.turn_id, id)) return index;
+        }
+        return null;
+    }
 
     fn turnIndex(self: *const TraceParser) ?usize {
         return self.current_turn_index;
@@ -2701,15 +2723,7 @@ const TraceParser = struct {
         const ts = scanned.timestamp orelse scanned.payload.timestamp;
         try applySessionTimestamp(self.allocator, &self.trace.session, ts);
         if (!is_item_done) {
-            const idx = try ensureTurn(
-                self.allocator,
-                self.trace,
-                self.trace.session.path,
-                &self.current_turn_index,
-                &self.synthetic_turns,
-                ts,
-                scanned.payload.turn_id,
-            );
+            const idx = try self.ensureAt(ts, scanned.payload.turn_id);
             if (omitted) |id| try self.options.omitTool(self.allocator, self.trace, idx, id);
         }
         if (self.options.include_occurrences) self.trace.occurrences_omitted += 1;
@@ -2717,14 +2731,19 @@ const TraceParser = struct {
     }
 
     fn ensure(self: *TraceParser, record: ParsedRecord, turn_id: ?[]const u8) !usize {
-        return ensureTurn(
+        return self.ensureAt(record.timestamp, turn_id);
+    }
+
+    fn ensureAt(self: *TraceParser, timestamp: ?[]const u8, turn_id: ?[]const u8) !usize {
+        if (try self.findTurn(turn_id)) |idx| self.current_turn_index = idx;
+        if (self.current_turn_index) |idx| return idx;
+        return startSyntheticTurn(
             self.allocator,
             self.trace,
             self.trace.session.path,
             &self.current_turn_index,
             &self.synthetic_turns,
-            record.timestamp,
-            turn_id,
+            timestamp,
         );
     }
 
@@ -2736,21 +2755,7 @@ const TraceParser = struct {
 
     fn apply(self: *TraceParser, record: ParsedRecord) !void {
         const occurrence_index = if (self.options.include_occurrences)
-            try appendOccurrence(
-                self.allocator,
-                self.trace,
-                record.root,
-                record.root_type,
-                record.payload,
-                record.timestamp,
-                self.current_turn_index,
-                record.line_number,
-                record.line,
-                self.options.include_raw,
-                self.options.include_occurrence_payloads,
-                self.saw_task_started,
-                &self.seen_messages,
-            )
+            try appendOccurrence(self, record)
         else
             null;
         if (record.isState()) return;
@@ -2790,19 +2795,7 @@ const TraceParser = struct {
             .custom_tool_call_output,
             => {
                 const payload = if (kind == .response_item) record.payload.? else record.root;
-                try applyResponseItem(
-                    self.allocator,
-                    self.trace,
-                    &self.tool_lookup,
-                    self.trace.session.path,
-                    &self.current_turn_index,
-                    &self.synthetic_turns,
-                    self.saw_task_started,
-                    payload,
-                    record.timestamp,
-                    record.line_number,
-                    self.options,
-                );
+                try applyResponseItem(self, payload, record.timestamp, record.line_number);
             },
             .token_usage_record => try self.usageRecord(record, record.payload.?, occurrence_index),
         }
@@ -2934,7 +2927,7 @@ const TraceParser = struct {
         var event = try usageRecordEvent(
             self.allocator,
             occurrence_index orelse return error.TokenEventOccurrenceMissing,
-            self.namedTurnIndex(stringField(payload, "turn_id")),
+            try self.namedTurnIndex(stringField(payload, "turn_id")),
             self.trace.session,
             payload,
         );
@@ -2945,13 +2938,9 @@ const TraceParser = struct {
 
     /// Read-only turn attribution: the turn with this id, else the current turn,
     /// else none. Unlike `ensure`, it never moves the cursor or creates a turn.
-    fn namedTurnIndex(self: *const TraceParser, turn_id: ?[]const u8) ?i64 {
-        if (turn_id) |id| {
-            for (self.trace.turns.items) |turn| {
-                if (std.mem.eql(u8, turn.turn_id, id)) return turn.turn_index;
-            }
-        }
-        const current = self.current_turn_index orelse return null;
+    fn namedTurnIndex(self: *TraceParser, turn_id: ?[]const u8) !?i64 {
+        const current = try self.findTurn(turn_id) orelse
+            self.current_turn_index orelse return null;
         return self.trace.turns.items[current].turn_index;
     }
 
@@ -3473,40 +3462,19 @@ fn occurrenceEntryType(
     return "unknown";
 }
 
-fn appendOccurrence(
-    allocator: std.mem.Allocator,
-    trace: *CanonicalSessionTrace,
-    root: std.json.ObjectMap,
-    root_type: ?[]const u8,
-    payload: ?std.json.ObjectMap,
-    timestamp: ?[]const u8,
-    current_turn_index: ?usize,
-    line_number: usize,
-    raw_json: []const u8,
-    include_raw: bool,
-    include_payload: bool,
-    saw_task_started: bool,
-    seen_messages: *MessageDigestMap,
-) !usize {
-    const source = OccurrenceSource.init(root, root_type, payload);
+fn appendOccurrence(parser: *TraceParser, record: ParsedRecord) !usize {
+    const allocator = parser.allocator;
+    const trace = parser.trace;
+    const source = OccurrenceSource.init(record.root, record.root_type, record.payload);
     var text = try source.textAlloc(allocator);
     defer freeOpt(allocator, text);
-    const visible = try occurrenceMessageVisible(
-        allocator,
-        trace,
-        source,
-        &text,
-        current_turn_index,
-        saw_task_started,
-        timestamp,
-        seen_messages,
-    );
+    const visible = try occurrenceMessageVisible(parser, source, &text, record.timestamp);
     var occurrence = try TraceOccurrence.init(
         allocator,
         trace.session.path,
-        line_number,
+        record.line_number,
         trace.occurrences.items.len + trace.occurrences_omitted,
-        if (current_turn_index) |index| trace.turns.items[index].turn_index else null,
+        if (parser.current_turn_index) |index| trace.turns.items[index].turn_index else null,
         source.entry_type,
         source.event_type,
         source.role,
@@ -3515,33 +3483,36 @@ fn appendOccurrence(
     );
     errdefer occurrence.deinit(allocator);
     occurrence.message_visible = visible;
-    occurrence.timestamp = if (timestamp) |value|
+    occurrence.timestamp = if (record.timestamp) |value|
         try normalizeTimestampAlloc(allocator, value)
     else
         null;
-    occurrence.payload_json = if (!source.private and include_payload)
+    occurrence.payload_json = if (!source.private and parser.options.include_occurrence_payloads)
         try stringifyJsonValue(
             allocator,
-            if (payload != null) root.get("payload").? else std.json.Value{ .object = root },
+            if (record.payload != null)
+                record.root.get("payload").?
+            else
+                std.json.Value{ .object = record.root },
         )
     else
         null;
-    occurrence.raw_json = if (include_raw) try allocator.dupe(u8, raw_json) else null;
-    occurrence.format = traceFormat(root, root_type, payload);
+    occurrence.raw_json = if (parser.options.include_raw)
+        try allocator.dupe(u8, record.line)
+    else
+        null;
+    occurrence.format = traceFormat(record.root, record.root_type, record.payload);
     try trace.occurrences.append(allocator, occurrence);
     return trace.occurrences.items.len - 1;
 }
 
 fn occurrenceMessageVisible(
-    allocator: std.mem.Allocator,
-    trace: *CanonicalSessionTrace,
+    parser: *TraceParser,
     source: OccurrenceSource,
     text: *?[]u8,
-    current_turn_index: ?usize,
-    saw_task_started: bool,
     timestamp: ?[]const u8,
-    seen_messages: *MessageDigestMap,
 ) !bool {
+    const allocator = parser.allocator;
     const role = source.role orelse return false;
     const message = text.* orelse return false;
     if (!oneOfString(role, &.{ "user", "assistant" })) return false;
@@ -3556,17 +3527,10 @@ fn occurrenceMessageVisible(
     const digest = messageMirrorDigest(
         role,
         normalized,
-        messageTurnKey(
-            trace,
-            source.source,
-            source.entry_type,
-            role,
-            current_turn_index,
-            saw_task_started,
-        ),
+        try messageTurnKey(parser, source.source, source.entry_type, role),
         timestamp,
     );
-    const entry = try seen_messages.getOrPut(digest);
+    const entry = try parser.seen_messages.getOrPut(digest);
     if (!entry.found_existing) entry.value_ptr.* = 0;
     const visible = entry.value_ptr.* & counterpart == 0;
     entry.value_ptr.* |= carrier;
@@ -4033,34 +3997,6 @@ fn startSyntheticTurn(
     const turn_id = try allocator.print("turn-{d}", .{synthetic_turns.*});
     defer allocator.free(turn_id);
     return startTurn(allocator, trace, path, current_turn_index, turn_id, timestamp);
-}
-
-fn ensureTurn(
-    allocator: std.mem.Allocator,
-    trace: *CanonicalSessionTrace,
-    path: []const u8,
-    current_turn_index: *?usize,
-    synthetic_turns: *i64,
-    timestamp: ?[]const u8,
-    turn_id: ?[]const u8,
-) !usize {
-    if (turn_id) |id| {
-        for (trace.turns.items, 0..) |turn, idx| {
-            if (std.mem.eql(u8, turn.turn_id, id)) {
-                current_turn_index.* = idx;
-                return idx;
-            }
-        }
-    }
-    if (current_turn_index.*) |idx| return idx;
-    return startSyntheticTurn(
-        allocator,
-        trace,
-        path,
-        current_turn_index,
-        synthetic_turns,
-        timestamp,
-    );
 }
 
 fn attachUserMessage(allocator: std.mem.Allocator, turn: *TurnRecord, text: []const u8) !void {
@@ -4639,42 +4575,31 @@ test "cumulative token snapshots become per-turn deltas" {
 }
 
 fn applyResponseItem(
-    allocator: std.mem.Allocator,
-    trace: *CanonicalSessionTrace,
-    lookup: *ToolLookup,
-    path: []const u8,
-    current_turn_index: *?usize,
-    synthetic_turns: *i64,
-    saw_task_started: bool,
+    parser: *TraceParser,
     payload: std.json.ObjectMap,
     timestamp: ?[]const u8,
     line_number: usize,
-    options: TraceParseOptions,
 ) !void {
+    const allocator = parser.allocator;
+    const trace = parser.trace;
+    const lookup = &parser.tool_lookup;
+    const options = parser.options;
     const payload_type = stringField(payload, "type") orelse return;
     const is_message = std.mem.eql(u8, payload_type, "message");
     const role = stringField(payload, "role") orelse "";
     const is_user = is_message and std.mem.eql(u8, role, "user");
     if (is_user and !try recordCodexUserMessage(allocator, &trace.session, payload)) return;
-    const idx = if (is_user and !saw_task_started)
+    const idx = if (is_user and !parser.saw_task_started)
         try startSyntheticTurn(
             allocator,
             trace,
-            path,
-            current_turn_index,
-            synthetic_turns,
+            trace.session.path,
+            &parser.current_turn_index,
+            &parser.synthetic_turns,
             timestamp,
         )
     else
-        try ensureTurn(
-            allocator,
-            trace,
-            path,
-            current_turn_index,
-            synthetic_turns,
-            timestamp,
-            stringField(payload, "turn_id"),
-        );
+        try parser.ensureAt(timestamp, stringField(payload, "turn_id"));
     if (is_message) {
         if (options.include_message_bodies) {
             try applyResponseMessage(
@@ -4874,26 +4799,20 @@ fn messageMirrorDigest(
 }
 
 fn messageTurnKey(
-    trace: *const CanonicalSessionTrace,
+    parser: *TraceParser,
     source: std.json.ObjectMap,
     entry_type: []const u8,
     role: []const u8,
-    current_turn_index: ?usize,
-    saw_task_started: bool,
-) usize {
+) !usize {
     if (std.mem.eql(u8, role, "user") and
         ((std.mem.eql(u8, entry_type, "response_item") and
-            !saw_task_started) or
+            !parser.saw_task_started) or
             std.mem.eql(u8, entry_type, "message")))
     {
-        return trace.turns.items.len;
+        return parser.trace.turns.items.len;
     }
-    if (stringField(source, "turn_id")) |turn_id| {
-        for (trace.turns.items, 0..) |turn, index| {
-            if (std.mem.eql(u8, turn.turn_id, turn_id)) return index;
-        }
-    }
-    return current_turn_index orelse trace.turns.items.len;
+    return try parser.findTurn(stringField(source, "turn_id")) orelse
+        parser.current_turn_index orelse parser.trace.turns.items.len;
 }
 
 fn messageTextPartsAlloc(allocator: std.mem.Allocator, obj: std.json.ObjectMap) ![]MessageTextPart {
@@ -7260,6 +7179,25 @@ const codex_record_turn_trace =
     \\{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t2"}}
     \\
 ;
+
+test "Codex duplicate IDs name the first turn and unknown IDs keep the cursor" {
+    const source =
+        \\{"type":"session_meta","payload":{"id":"s"}}
+        \\{"type":"event_msg","payload":{"type":"user_message","message":"synthetic"}}
+        \\{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}
+        \\{"type":"token_usage_record","payload":{"thread_id":"s","turn_id":"turn-1","response_id":"r","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}
+        \\{"type":"event_msg","payload":{"type":"agent_message","turn_id":"unknown","message":"second"}}
+        \\{"type":"event_msg","payload":{"type":"agent_message","turn_id":"turn-1","message":"first"}}
+        \\
+    ;
+    var trace = try parseCodexUsage(std.testing.allocator, source, true);
+    defer trace.deinit(std.testing.allocator);
+    try std.testing.expectEqual(2, trace.turns.items.len);
+    try std.testing.expectEqualStrings("first", trace.turns.items[0].final_answer.?);
+    try std.testing.expectEqualStrings("second", trace.turns.items[1].final_answer.?);
+    try std.testing.expectEqual(1, trace.token_events.items.len);
+    try std.testing.expectEqual(@as(?i64, 1), trace.token_events.items[0].turn_index);
+}
 
 test "Codex usage records never change turn structure" {
     const bare = try withoutUsageRecords(std.testing.allocator, codex_record_turn_trace);
