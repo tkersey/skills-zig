@@ -2662,9 +2662,13 @@ const TraceParser = struct {
     /// A duplicate, including a synthetic ID, still names its first occurrence.
     fn findTurn(self: *TraceParser, turn_id: ?[]const u8) !?usize {
         const id = turn_id orelse return null;
-        const turns = self.trace.turns.items;
         // Leave room for the hash map's load factor and power-of-two u32 capacity.
-        const end = @min(turns.len, 1 << 30);
+        return self.findTurnWithLimit(id, 1 << 30);
+    }
+
+    fn findTurnWithLimit(self: *TraceParser, id: []const u8, comptime limit: usize) !?usize {
+        const turns = self.trace.turns.items;
+        const end = @min(turns.len, limit);
         for (turns[self.indexed_turns..end]) |turn| {
             const entry = try self.turn_ids.getOrPut(self.allocator, turn.turn_id);
             if (!entry.found_existing) entry.value_ptr.* = self.indexed_turns;
@@ -7179,6 +7183,37 @@ const codex_record_turn_trace =
     \\{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t2"}}
     \\
 ;
+
+test "Codex turn lookup preserves first matches across the indexed prefix" {
+    const alloc = std.testing.allocator;
+    var trace = CanonicalSessionTrace{ .session = try SessionRecord.init(alloc, "s.jsonl") };
+    defer trace.deinit(alloc);
+    var parser = TraceParser{
+        .allocator = alloc,
+        .trace = &trace,
+        .options = .{},
+        .seen_messages = MessageDigestMap.init(alloc),
+        .tool_lookup = .{ .enabled = false },
+    };
+    defer parser.seen_messages.deinit();
+    defer parser.turn_ids.deinit(alloc);
+    defer parser.tool_lookup.deinit(alloc);
+    const ids = [_][]const u8{ "first", "boundary", "tail", "boundary", "tail", "last" };
+    const queries = [_][]const u8{ "first", "boundary", "tail", "last", "unknown" };
+    const prefix_lengths = [_]usize{ 1, 2, 2, 2, 2, 2 };
+    for (ids, prefix_lengths, 0..) |id, indexed, i| {
+        const cursor = &parser.current_turn_index;
+        _ = try startTurn(alloc, &trace, trace.session.path, cursor, id, null);
+        for (queries) |query| {
+            const expected: ?usize = for (ids[0 .. i + 1], 0..) |seen, index| {
+                if (std.mem.eql(u8, seen, query)) break index;
+            } else null;
+            try std.testing.expectEqual(expected, try parser.findTurnWithLimit(query, 2));
+            try std.testing.expectEqual(indexed, parser.indexed_turns);
+            try std.testing.expectEqual(@as(?usize, i), cursor.*);
+        }
+    }
+}
 
 test "Codex duplicate IDs name the first turn and unknown IDs keep the cursor" {
     const source =

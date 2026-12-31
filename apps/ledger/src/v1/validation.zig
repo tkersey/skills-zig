@@ -8819,6 +8819,7 @@ fn scalarKeyDigest(value: std.json.Value) ?[32]u8 {
 }
 
 const SetRelation = enum { subset, disjoint };
+const indexed_string_bytes_max = 128;
 
 fn compareSets(
     allocator: std.mem.Allocator,
@@ -8876,18 +8877,36 @@ fn compareStringSets(
     left: []const std.json.Value,
     right: []const std.json.Value,
 ) ?bool {
+    var long_count: usize = 0;
     for (right) |item| {
         if (item != .string) return null;
+        if (item.string.len > indexed_string_bytes_max) long_count += 1;
     }
+    if (long_count == right.len) return null;
     var scratch: [4096]u8 = undefined;
     var fallback: std.heap.BufferFirstAllocator = .init(&scratch, allocator);
     const alloc = fallback.allocator();
     var members: std.StringHashMapUnmanaged(void) = .empty;
     defer members.deinit(alloc);
-    members.ensureTotalCapacity(alloc, @intCast(right.len)) catch return null;
-    for (right) |item| _ = members.getOrPutAssumeCapacity(item.string);
+    members.ensureTotalCapacity(alloc, @intCast(right.len - long_count)) catch return null;
+    var long: std.ArrayList([]const u8) = .empty;
+    defer long.deinit(alloc);
+    long.ensureTotalCapacityPrecise(alloc, long_count) catch return null;
+    for (right) |item| {
+        if (item.string.len > indexed_string_bytes_max) {
+            long.appendAssumeCapacity(item.string);
+        } else {
+            _ = members.getOrPutAssumeCapacity(item.string);
+        }
+    }
     for (left) |item| {
-        const found = item == .string and members.contains(item.string);
+        const found = if (item != .string)
+            false
+        else if (item.string.len <= indexed_string_bytes_max)
+            members.contains(item.string)
+        else for (long.items) |candidate| {
+            if (std.mem.eql(u8, item.string, candidate)) break true;
+        } else false;
         if (found != (relation == .subset)) return false;
     }
     return true;
@@ -8922,7 +8941,7 @@ test "set comparisons preserve duplicate membership, bounds and exact fallback" 
     try std.testing.expect(try compareValues(alloc, .set_equality, left, right, 256));
 }
 
-test "set comparisons skip the index for isolated deep probes and short tails" {
+test "set comparisons skip isolated deep probes and require enough remaining lookups" {
     const alloc = std.testing.allocator;
     var left: std.json.Value = .{ .array = std.json.Array.init(alloc) };
     defer left.array.deinit();
@@ -8941,13 +8960,40 @@ test "set comparisons skip the index for isolated deep probes and short tails" {
         try std.testing.expect(try compareValues(failing.allocator(), .superset, right, left, 256));
         try std.testing.expect(!failing.has_induced_failure);
     }
-    for (1..16) |remaining| {
+    for (1..18) |remaining| {
         @memset(left.array.items, right.array.items[0]);
         @memset(left.array.items[256 - remaining - 9 .. 256 - remaining], right.array.items[255]);
         var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
         try std.testing.expect(try compareValues(failing.allocator(), .subset, left, right, 256));
-        try std.testing.expect(!failing.has_induced_failure);
+        try std.testing.expectEqual(remaining >= 16, failing.has_induced_failure);
     }
+}
+
+test "string membership bounds hashing and compares longer keys exactly" {
+    const alloc = std.testing.allocator;
+    const bytes: [129]u8 = @splat('a');
+    var distinct = bytes;
+    distinct[128] = 'b';
+    const other = std.json.Value{ .string = &distinct };
+    const small = std.json.Value{ .string = "x" };
+    for (127..130) |len| {
+        const item = std.json.Value{ .string = bytes[0..len] };
+        var right: [256]std.json.Value = @splat(item);
+        const only = compareStringSets(alloc, .subset, &.{item}, &right);
+        try std.testing.expectEqual(if (len <= 128) @as(?bool, true) else null, only);
+        right[0] = small;
+        const both = [_]std.json.Value{ small, item };
+        try std.testing.expectEqual(true, compareStringSets(alloc, .subset, &both, &right));
+        try std.testing.expectEqual(true, compareStringSets(alloc, .disjoint, &.{other}, &right));
+        try std.testing.expectEqual(false, compareStringSets(alloc, .disjoint, &.{item}, &right));
+        try std.testing.expectEqual(false, compareStringSets(alloc, .subset, &.{other}, &right));
+    }
+    var right: [512]std.json.Value = @splat(other);
+    right[0] = small;
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    const result = compareStringSets(failing.allocator(), .subset, &.{other}, &right);
+    try std.testing.expectEqual(null, result);
+    try std.testing.expect(failing.has_induced_failure);
 }
 
 test "indexed membership decides at the first mismatch even with mixed tails" {

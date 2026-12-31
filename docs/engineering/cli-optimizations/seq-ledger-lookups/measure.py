@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import runpy
+import shutil
 import signal
 import subprocess
 import sys
@@ -157,6 +158,31 @@ def set_cases(root):
     yield case("subset", "subset-16-first-of-16384", [ids[0]] * 16, ids)
 
 
+def check_case(name, argv, roots, bins, env, common, warm):
+    pair = []
+    for side, path in bins.items():
+        result = subprocess.run([path / argv[0], *argv[1:]], env=env[side], capture_output=True,
+                                timeout=common["TIMEOUT"], check=True)
+        body = json.loads(result.stdout)
+        if warm is not None:
+            stats = body["stats" if argv[1] == "observe" else "compile_stats"]
+            if stats["cache_write_failed"] or (warm and not stats["cache_hit"]):
+                raise ValueError(f"{name} {side} cache warmup failed")
+        if argv[1] == "observe":
+            version = (roots[side] / "apps/seq/VERSION").read_text().strip()
+            expected = 1
+            if name.startswith("payload-"):
+                count = int(name.split("-")[-1])
+                expected += 2 * count + 4 * (count // 8)
+            if body["seq_version"] != version or len(body["data"]["rows"]) != expected:
+                raise ValueError(f"{name} wrong Seq version or row count")
+        if argv[1] == "validate" and not body["valid"]:
+            raise ValueError(f"{name} rejected input")
+        pair.append((common["stable_output"](argv, result.stdout), result.stderr))
+    if pair[0] != pair[1]:
+        raise ValueError(f"{name} output mismatch")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("--base", "--candidate", "--output"):
@@ -166,18 +192,25 @@ def main():
     if sys.platform != "darwin" or not 1 <= args.rounds <= 101:
         parser.error("use macOS (wait4 reports bytes) and 1 to 101 paired rounds")
     roots = {"baseline": args.base.resolve(), "candidate": args.candidate.resolve()}
-    bins = {side: root / "zig-out/bin" for side, root in roots.items()}
+    sources = {side: root / "zig-out/bin" for side, root in roots.items()}
     common = runpy.run_path(str(Path(__file__).resolve().parents[1] / "seq-ledger/measure.py"))
     signal.signal(signal.SIGALRM, common["deadline"])
 
-    def hashes():
+    def hashes(bins):
         return {side: {app: hashlib.sha256((path / app).read_bytes()).hexdigest()
                        for app in ("seq", "ledger")} for side, path in bins.items()}
 
     report = dict(macOS=platform.mac_ver()[0], arch=platform.machine(), rounds=args.rounds,
-                  binaries_sha256=hashes())
+                  binaries_sha256=hashes(sources))
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp).resolve()
+        bins = {side: work / side / "bin" for side in roots}
+        for side, path in bins.items():
+            path.mkdir(parents=True)
+            for app in report["binaries_sha256"][side]:
+                shutil.copy(sources[side] / app, path / app)
+        if hashes(bins) != report["binaries_sha256"]:
+            raise ValueError("binaries changed during copy")
         fixtures = roots["baseline"] / "apps/seq/src/v1/fixtures"
         env = {side: dict(os.environ, SEQ_CACHE_DIR=str(work / side / "seq"),
                           LEDGER_CACHE_DIR=str(work / side / "ledger")) for side in bins}
@@ -185,25 +218,8 @@ def main():
                  *set_cases(work)]
         samples = {name: [] for name, _ in cases}
         for name, argv in cases:
-            pair = []
-            for side, path in bins.items():
-                result = subprocess.run([path / argv[0], *argv[1:]], env=env[side], capture_output=True,
-                                        timeout=common["TIMEOUT"], check=True)
-                body = json.loads(result.stdout)
-                if argv[1] == "observe":
-                    version = (roots[side] / "apps/seq/VERSION").read_text().strip()
-                    # The graph returns one row per input record. Each search has one hit.
-                    expected = 1
-                    if name.startswith("payload-"):
-                        count = int(name.split("-")[-1])
-                        expected += 2 * count + 4 * (count // 8)
-                    if body["seq_version"] != version or len(body["data"]["rows"]) != expected:
-                        raise ValueError(f"{name} wrong Seq version or row count")
-                if argv[1] == "validate" and not body["valid"]:
-                    raise ValueError(f"{name} rejected input")
-                pair.append((common["stable_output"](argv, result.stdout), result.stderr))
-            if pair[0] != pair[1]:
-                raise ValueError(f"{name} output mismatch")
+            for warm in (False, True) if argv[1] in ("observe", "validate") else (None,):
+                check_case(name, argv, roots, bins, env, common, warm)
         for i in range(args.rounds):
             order = list(bins)[::-1] if i % 2 else list(bins)
             for name, argv in cases:
@@ -212,7 +228,7 @@ def main():
                     for side in order
                 })
             cases = cases[1:] + cases[:1]
-    if hashes() != report["binaries_sha256"]:
+    if hashes(sources) != report["binaries_sha256"]:
         raise ValueError("binaries changed during measurement")
     common["summarize"](samples)
     for name, pairs in samples.items():
