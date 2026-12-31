@@ -189,7 +189,7 @@ def set_cases(root):
     yield case("subset", "subset-16-first-of-16384", [ids[0]] * 16, ids)
 
 
-def capture(argv, timeout, limit, env=None):
+def capture(argv, timeout, limit, env):
     def remaining():
         left = deadline - time.monotonic()
         if left <= 0:
@@ -223,13 +223,13 @@ def capture(argv, timeout, limit, env=None):
     return result
 
 
-def check_versions(roots, bins, timeout):
+def check_versions(roots, bins, timeout, env):
     versions = {}
     for side, path in bins.items():
         versions[side] = {}
         for app in ("seq", "ledger"):
             expected = read_input(roots[side] / "apps" / app / "VERSION", 128).decode().strip()
-            result = capture([path / app, "--version"], timeout, 4 << 10)
+            result = capture([path / app, "--version"], timeout, 4 << 10, env[side])
             if not expected or result.stdout.decode().strip() != expected:
                 raise ValueError(f"{side} {app} version mismatch, expected {expected}")
             versions[side][app] = expected
@@ -290,10 +290,10 @@ def main():
                 (path / app).chmod(0o500)
         if hashes(bins) != report["binaries_sha256"]:
             raise ValueError("binaries changed during copy")
-        versions = check_versions(roots, bins, common["TIMEOUT"])
-        fixtures = roots["baseline"] / "apps/seq/src/v1/fixtures"
-        env = {side: dict(os.environ, SEQ_CACHE_DIR=str(work / side / "seq"),
+        env = {side: dict(HOME=str(work), SEQ_CACHE_DIR=str(work / side / "seq"),
                           LEDGER_CACHE_DIR=str(work / side / "ledger")) for side in bins}
+        versions = check_versions(roots, bins, common["TIMEOUT"], env)
+        fixtures = roots["baseline"] / "apps/seq/src/v1/fixtures"
         cases = [*payload_cases(work, fixtures), *turn_cases(work, fixtures, common["write_trace"]),
                  *set_cases(work)]
         samples = {name: [] for name, _ in cases}

@@ -44,46 +44,46 @@ before rounding. A negative value means the candidate used more time or memory.
 
 | Workload | Median time (ms) | Time saved | Median peak RSS (MiB) | RSS saved |
 | --- | ---: | ---: | ---: | ---: |
-| `payload-metadata-8` | 2.88 → 2.74 | 4.7% | 3.62 → 3.23 | 10.8% |
-| `payload-requested-8` | 3.50 → 3.52 | -0.5% | 4.48 → 4.45 | 0.7% |
-| `payload-metadata-256` | 14.06 → 9.36 | 33.5% | 17.09 → 5.00 | 70.7% |
-| `payload-metadata-1024` | 46.66 → 28.22 | 39.5% | 54.55 → 6.45 | 88.2% |
-| `lineage-metadata-1024` | 62.14 → 40.10 | 35.5% | 105.33 → 8.70 | 91.7% |
-| `lineage-requested-8` | 15.44 → 15.33 | 0.7% | 6.36 → 5.94 | 6.6% |
-| `seq-explicit-32` | 2.74 → 2.74 | 0.2% | 3.34 → 3.31 | 0.9% |
-| `seq-explicit-512` | 6.03 → 5.17 | 14.2% | 5.17 → 5.16 | 0.3% |
-| `seq-explicit-2048` | 28.79 → 13.20 | 54.1% | 11.31 → 12.09 | -6.9% |
-| `seq-explicit-8192` | 289.98 → 41.63 | 85.6% | 29.39 → 29.31 | 0.3% |
-| `seq-boundary-8192` | 39.84 → 39.37 | 1.2% | 29.36 → 29.28 | 0.3% |
-| `seq-mixed-ids` | 2.49 → 2.45 | 1.7% | 2.50 → 2.52 | -0.6% |
-| `seq-tool-heavy-512` | 14.14 → 14.23 | -0.7% | 6.17 → 6.22 | -0.8% |
-| `disjoint-32` | 2.60 → 2.69 | -3.3% | 2.52 → 2.53 | -0.6% |
-| `set-equality-32` | 2.37 → 2.30 | 3.0% | 2.52 → 2.53 | -0.6% |
-| `disjoint-512` | 3.38 → 2.44 | 27.9% | 2.66 → 2.72 | -2.4% |
-| `set-equality-512` | 3.50 → 2.41 | 31.1% | 2.66 → 2.72 | -2.4% |
-| `disjoint-2048` | 19.21 → 2.60 | 86.5% | 2.92 → 3.02 | -3.2% |
-| `set-equality-2048` | 19.28 → 2.90 | 84.9% | 2.92 → 3.02 | -3.2% |
-| `disjoint-4096` | 69.14 → 3.10 | 95.5% | 3.28 → 3.44 | -4.8% |
-| `set-equality-4096` | 69.03 → 3.41 | 95.1% | 3.28 → 3.44 | -4.8% |
-| `subset-2048-of-4096` | 27.44 → 2.85 | 89.6% | 3.05 → 3.20 | -5.1% |
-| `superset-4096-of-2048` | 27.44 → 2.82 | 89.7% | 3.14 → 3.30 | -5.0% |
-| `equal-duplicates` | 2.29 → 2.32 | -1.2% | 2.52 → 2.55 | -1.2% |
-| `disjoint-empty` | 2.25 → 2.22 | 1.2% | 2.48 → 2.47 | 0.6% |
-| `equal-mixed` | 2.33 → 2.33 | -0.3% | 2.59 → 2.59 | 0.0% |
-| `disjoint-mixed` | 2.32 → 2.31 | 0.5% | 2.58 → 2.58 | 0.0% |
-| `subset-16-first-of-16384` | 2.63 → 2.63 | -0.1% | 4.03 → 4.03 | 0.0% |
+| `payload-metadata-8` | 2.91 → 2.63 | 9.8% | 3.62 → 3.23 | 10.8% |
+| `payload-requested-8` | 3.36 → 3.43 | -2.2% | 4.45 → 4.44 | 0.4% |
+| `payload-metadata-256` | 13.73 → 9.21 | 32.9% | 17.11 → 4.98 | 70.9% |
+| `payload-metadata-1024` | 45.77 → 27.79 | 39.3% | 54.52 → 6.45 | 88.2% |
+| `lineage-metadata-1024` | 49.47 → 27.46 | 44.5% | 103.92 → 7.23 | 93.0% |
+| `lineage-requested-8` | 3.28 → 3.22 | 1.6% | 4.78 → 4.39 | 8.2% |
+| `seq-explicit-32` | 2.46 → 2.47 | -0.6% | 3.28 → 3.30 | -0.5% |
+| `seq-explicit-512` | 5.67 → 4.79 | 15.5% | 5.14 → 5.16 | -0.3% |
+| `seq-explicit-2048` | 27.47 → 12.31 | 55.2% | 11.27 → 12.06 | -7.1% |
+| `seq-explicit-8192` | 286.50 → 39.75 | 86.1% | 29.33 → 29.30 | 0.1% |
+| `seq-boundary-8192` | 38.36 → 38.02 | 0.9% | 29.28 → 29.23 | 0.2% |
+| `seq-mixed-ids` | 2.21 → 2.18 | 1.2% | 2.47 → 2.48 | -0.6% |
+| `seq-tool-heavy-512` | 13.80 → 13.78 | 0.2% | 6.16 → 6.20 | -0.8% |
+| `disjoint-32` | 2.37 → 2.39 | -0.7% | 2.50 → 2.50 | 0.0% |
+| `set-equality-32` | 2.10 → 2.15 | -2.5% | 2.50 → 2.50 | 0.0% |
+| `disjoint-512` | 3.10 → 2.18 | 29.8% | 2.64 → 2.69 | -1.8% |
+| `set-equality-512` | 3.16 → 2.23 | 29.5% | 2.64 → 2.69 | -1.8% |
+| `disjoint-2048` | 18.81 → 2.47 | 86.9% | 2.91 → 2.98 | -2.7% |
+| `set-equality-2048` | 18.84 → 2.61 | 86.1% | 2.91 → 2.98 | -2.7% |
+| `disjoint-4096` | 68.17 → 2.86 | 95.8% | 3.27 → 3.41 | -4.3% |
+| `set-equality-4096` | 69.20 → 3.28 | 95.3% | 3.27 → 3.41 | -4.3% |
+| `subset-2048-of-4096` | 27.50 → 2.92 | 89.4% | 3.03 → 3.17 | -4.6% |
+| `superset-4096-of-2048` | 27.35 → 2.77 | 89.9% | 3.12 → 3.27 | -4.5% |
+| `equal-duplicates` | 2.28 → 2.23 | 2.2% | 2.52 → 2.52 | 0.0% |
+| `disjoint-empty` | 2.12 → 2.13 | -0.4% | 2.48 → 2.45 | 1.3% |
+| `equal-mixed` | 2.27 → 2.23 | 1.7% | 2.59 → 2.58 | 0.6% |
+| `disjoint-mixed` | 2.23 → 2.20 | 1.2% | 2.58 → 2.55 | 1.2% |
+| `subset-16-first-of-16384` | 2.71 → 2.69 | 1.0% | 4.02 → 4.00 | 0.4% |
 
 In 11 of 28 cases the median time or peak RSS fell by at least 50%. Across the
-21 pairs, `payload-metadata-1024` saved 86.3–89.1% of peak RSS,
-`seq-explicit-8192` saved 84.0–86.2% of elapsed time, and
-`disjoint-4096` saved 87.7–96.3% of elapsed time. Median peak RSS
-changed by +0.78 MiB and -0.08 MiB at 2,048 and 8,192 explicit IDs.
-The 4,096-ID Ledger changes were +0.16 MiB for disjointness and +0.16 MiB
+21 pairs, `payload-metadata-1024` saved 86.3–88.9% of peak RSS,
+`seq-explicit-8192` saved 85.1–86.6% of elapsed time, and
+`disjoint-4096` saved 94.8–96.1% of elapsed time. Median peak RSS
+changed by +0.80 MiB and -0.03 MiB at 2,048 and 8,192 explicit IDs.
+The 4,096-ID Ledger changes were +0.14 MiB for disjointness and +0.14 MiB
 for equality.
 
-The tool-heavy control measured 14.14 → 14.23 ms in the suite. A separate
-[61-pair follow-up](control.json) with the same binaries measured 14.49 → 14.52 ms
-and 6.19 → 6.22 MiB. The shared host was busy during these runs.
+The tool-heavy control measured 13.80 → 13.78 ms in the suite. A separate
+[61-pair follow-up](control.json) with the same binaries measured 14.01 → 13.99 ms
+and 6.16 → 6.19 MiB. These runs used a shared host.
 Small timing differences are inconclusive.
 
 ## Seq sparse lookups and large IDs
@@ -181,8 +181,10 @@ hashes before use. It rechecks the originals after timing. Each copy must
 report the version in the corresponding checkout before any cases run.
 Executable, fixture and version inputs are regular files capped at 64 MiB,
 1 MiB and 128 bytes respectively. Both builds use private inputs derived
-from the same baseline fixtures. Each side has a separate cache. The runner
-checks each observation and validation twice, rejects cache write failures
+from the same baseline fixtures. Each side has a separate cache. Both builds
+use an empty, private Codex home for discovery during preflight and timing.
+This keeps the caller's live and archived sessions out of lineage scans.
+The runner checks each observation and validation twice, rejects cache write failures
 and requires a hit on the second run. It checks `seq turns` once. The full
 suite runs 55 checks per side in addition to the two version checks. These
 compare exit status, stderr and normalized output before timing, verifying Seq
