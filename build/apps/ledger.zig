@@ -48,11 +48,7 @@ pub fn build(ctx: BuildContext, shared: SharedModules) DefinitionApp {
     test_ledger.dependOn(&run_ledger_core_tests.step);
     test_ledger.dependOn(run_ledger_cli_smoke);
     test_ledger.dependOn(ledger_anchor_probe_step);
-    addLedgerReleaseGate(ctx, ledger, ledger_v1_core, &.{
-        &run_ledger_tests.step,      &run_storage_root_tests.step,
-        &run_ledger_core_tests.step, run_ledger_cli_smoke,
-        ledger_anchor_probe_step,
-    });
+    addLedgerReleaseGate(ctx, ledger, ledger_v1_core, test_ledger);
     support.addRunStep(b, ledger.exe, "run-ledger", "Run ledger");
     return .{
         .core = ledger_v1_core,
@@ -61,11 +57,7 @@ pub fn build(ctx: BuildContext, shared: SharedModules) DefinitionApp {
             .build_step_name = "build-ledger",
             .build_description = "Build ledger binary",
             .build_deps = &.{&ledger.install.step},
-            .test_deps = &.{
-                &run_ledger_tests.step,      &run_storage_root_tests.step,
-                &run_ledger_core_tests.step, run_ledger_cli_smoke,
-                ledger_anchor_probe_step,
-            },
+            .test_deps = &.{test_ledger},
         }),
     };
 }
@@ -190,7 +182,7 @@ fn addLedgerReleaseGate(
     ctx: BuildContext,
     ledger: InstalledExecutable,
     ledger_v1_core: *std.Build.Module,
-    routine: []const *std.Build.Step,
+    routine: *std.Build.Step,
 ) void {
     const b = ctx.b;
     const run_ledger_segmented_tests = support.addTestStepWithOptions(
@@ -212,7 +204,7 @@ fn addLedgerReleaseGate(
         "Run the Ledger release-safety gate",
     );
     release_ledger_safe.dependOn(&ledger.install.step);
-    for (routine) |step| release_ledger_safe.dependOn(step);
+    release_ledger_safe.dependOn(routine);
     release_ledger_safe.dependOn(&run_ledger_segmented_tests.step);
     release_ledger_safe.dependOn(&run_ledger_segmented_falsifiers.step);
     const ledger_command_surface = b.addSystemCommand(&.{

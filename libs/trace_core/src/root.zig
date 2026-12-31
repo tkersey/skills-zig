@@ -773,28 +773,6 @@ pub fn freeMessageTextParts(allocator: std.mem.Allocator, parts: []MessageTextPa
     allocator.free(parts);
 }
 
-pub const CutBoundContext = struct {
-    cwd: ?[]u8 = null,
-    git_commit_hash: ?[]u8 = null,
-    cli_version: ?[]u8 = null,
-    model: ?[]u8 = null,
-    model_provider: ?[]u8 = null,
-    reasoning_effort: ?[]u8 = null,
-    context_window_json: ?[]u8 = null,
-    compaction_identity: ?[]u8 = null,
-
-    pub fn deinit(self: *CutBoundContext, allocator: std.mem.Allocator) void {
-        freeOpt(allocator, self.cwd);
-        freeOpt(allocator, self.git_commit_hash);
-        freeOpt(allocator, self.cli_version);
-        freeOpt(allocator, self.model);
-        freeOpt(allocator, self.model_provider);
-        freeOpt(allocator, self.reasoning_effort);
-        freeOpt(allocator, self.context_window_json);
-        freeOpt(allocator, self.compaction_identity);
-    }
-};
-
 pub const CanonicalSessionTrace = struct {
     session: SessionRecord,
     turns: std.ArrayList(TurnRecord) = .empty,
@@ -2073,16 +2051,14 @@ const PiParser = struct {
             }
             const index = try self.newTurn(record, context);
             const prompt_text = try messageTextAlloc(self.allocator, message);
-            defer self.allocator.free(prompt_text);
+            errdefer self.allocator.free(prompt_text);
             try recordPromptExcerpt(self.allocator, &self.trace.session, prompt_text);
             if (!self.summary and self.options.include_message_bodies) {
-                try applyResponseMessage(
-                    self.allocator,
-                    &self.trace.turns.items[index],
-                    message,
-                    role,
-                    record.line_number,
-                );
+                const turn = &self.trace.turns.items[index];
+                turn.user_preview = try previewAlloc(self.allocator, prompt_text);
+                turn.user_message = prompt_text;
+            } else {
+                self.allocator.free(prompt_text);
             }
             return index;
         }
@@ -2300,8 +2276,8 @@ const PiParser = struct {
             }
         }
         const output = try messageTextAlloc(self.allocator, message);
-        defer self.allocator.free(output);
-        try replaceOpt(self.allocator, &tool.output_text, output);
+        freeOpt(self.allocator, tool.output_text);
+        tool.output_text = output;
         if (record.timestamp) |timestamp| {
             try replaceOpt(self.allocator, &tool.completed_at, timestamp);
         }
@@ -3633,84 +3609,6 @@ fn traceFormat(
     return .unknown;
 }
 
-pub fn cutBoundContextAlloc(
-    allocator: std.mem.Allocator,
-    trace: CanonicalSessionTrace,
-    last_fixed_line: usize,
-) !CutBoundContext {
-    var context = CutBoundContext{};
-    errdefer context.deinit(allocator);
-    for (trace.occurrences.items) |occurrence| {
-        if (occurrence.line_number > last_fixed_line) break;
-        const payload_json = occurrence.payload_json orelse continue;
-        var parsed = std.json.parseFromSlice(
-            std.json.Value,
-            allocator,
-            payload_json,
-            .{},
-        ) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            continue;
-        };
-        defer parsed.deinit();
-        const payload = switch (parsed.value) {
-            .object => |map| map,
-            else => continue,
-        };
-        if (std.mem.eql(u8, occurrence.entry_type, "session_meta")) {
-            if (!primaryLine(occurrence.line_number)) continue;
-            try applyCutSessionContext(allocator, &context, payload);
-        } else if (std.mem.eql(u8, occurrence.entry_type, "turn_context")) {
-            try applyCutTurnContext(allocator, &context, payload);
-        }
-    }
-    return context;
-}
-
-fn applyCutSessionContext(
-    allocator: std.mem.Allocator,
-    context: *CutBoundContext,
-    payload: std.json.ObjectMap,
-) !void {
-    if (stringField(payload, "cwd")) |v| try replaceOpt(allocator, &context.cwd, v);
-    if (stringField(payload, "cli_version")) |v| try replaceOpt(allocator, &context.cli_version, v);
-    if (stringField(payload, "model")) |v| try replaceOpt(allocator, &context.model, v);
-    if (stringField(payload, "model_provider")) |v| {
-        try replaceOpt(allocator, &context.model_provider, v);
-    }
-    if (stringField(payload, "git_commit_hash")) |v| {
-        try replaceOpt(allocator, &context.git_commit_hash, v);
-    }
-    if (objectField(payload, "git")) |git| {
-        if (stringField(git, "commit_hash")) |v| {
-            try replaceOpt(allocator, &context.git_commit_hash, v);
-        }
-    }
-    if (payload.get("context_window")) |value| {
-        const encoded = try stringifyJsonValue(allocator, value);
-        defer allocator.free(encoded);
-        try replaceOpt(allocator, &context.context_window_json, encoded);
-    }
-}
-
-fn applyCutTurnContext(
-    allocator: std.mem.Allocator,
-    context: *CutBoundContext,
-    payload: std.json.ObjectMap,
-) !void {
-    if (stringField(payload, "cwd")) |v| try replaceOpt(allocator, &context.cwd, v);
-    if (stringField(payload, "model")) |v| try replaceOpt(allocator, &context.model, v);
-    if (stringField(payload, "model_provider")) |v| {
-        try replaceOpt(allocator, &context.model_provider, v);
-    }
-    if (stringField(payload, "reasoning_effort") orelse stringField(payload, "effort")) |v| {
-        try replaceOpt(allocator, &context.reasoning_effort, v);
-    }
-    if (stringField(payload, "comp_hash")) |v| {
-        try replaceOpt(allocator, &context.compaction_identity, v);
-    }
-}
-
 fn oneOfString(value: []const u8, allowed: []const []const u8) bool {
     for (allowed) |candidate| if (std.mem.eql(u8, value, candidate)) return true;
     return false;
@@ -4822,13 +4720,53 @@ fn applyResponseMessage(
     }
 }
 
+// Borrow only public text from the parsed record. Empty blocks are still distinct parts.
+const MessageTextIterator = struct {
+    plain: ?[]const u8 = null,
+    blocks: []const std.json.Value = &.{},
+
+    fn init(obj: std.json.ObjectMap) MessageTextIterator {
+        return switch (obj.get("content") orelse return .{}) {
+            .string => |text| .{ .plain = text },
+            .array => |array| .{ .blocks = array.items },
+            else => .{},
+        };
+    }
+
+    fn next(self: *MessageTextIterator) ?[]const u8 {
+        if (self.plain) |text| {
+            self.plain = null;
+            return text;
+        }
+        while (self.blocks.len > 0) {
+            const block = self.blocks[0];
+            self.blocks = self.blocks[1..];
+            const obj = valueObject(block) orelse continue;
+            const kind = stringField(obj, "type") orelse continue;
+            if (!oneOfString(kind, &.{ "input_text", "output_text", "text" })) continue;
+            if (stringField(obj, "text")) |text| return text;
+        }
+        return null;
+    }
+};
+
 fn messageTextAlloc(allocator: std.mem.Allocator, obj: std.json.ObjectMap) ![]u8 {
-    const parts = try messageTextPartsAlloc(allocator, obj);
-    defer freeMessageTextParts(allocator, parts);
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(allocator);
-    for (parts) |part| try out.appendSlice(allocator, part.text);
-    return out.toOwnedSlice(allocator);
+    var parts = MessageTextIterator.init(obj);
+    const first = parts.next() orelse return &.{};
+    var rest = parts;
+    var size = first.len;
+    while (rest.next()) |text| {
+        size = std.math.add(usize, size, text.len) catch return error.OutOfMemory;
+    }
+    const joined = try allocator.alloc(u8, size);
+    @memcpy(joined[0..first.len], first);
+    var offset = first.len;
+    while (parts.next()) |text| {
+        @memcpy(joined[offset..][0..text.len], text);
+        offset += text.len;
+    }
+    std.debug.assert(offset == joined.len);
+    return joined;
 }
 
 fn stripEchoView(text: []const u8) []const u8 {
@@ -4964,31 +4902,13 @@ fn messageTextPartsAlloc(allocator: std.mem.Allocator, obj: std.json.ObjectMap) 
         for (parts.items) |*part| part.deinit(allocator);
         parts.deinit(allocator);
     }
-    if (stringField(obj, "content")) |text| {
-        try appendMessageTextPart(allocator, &parts, text);
-        return parts.toOwnedSlice(allocator);
-    }
-    const content = obj.get("content") orelse return parts.toOwnedSlice(allocator);
-    const arr = valueArray(content) orelse return parts.toOwnedSlice(allocator);
-    for (arr.items) |part| {
-        const part_obj = valueObject(part) orelse continue;
-        const part_type = stringField(part_obj, "type") orelse "";
-        if (!oneOfString(part_type, &.{ "input_text", "output_text", "text" })) continue;
-        if (stringField(part_obj, "text")) |text| {
-            try appendMessageTextPart(allocator, &parts, text);
-        }
+    var texts = MessageTextIterator.init(obj);
+    while (texts.next()) |text| {
+        const owned = try allocator.dupe(u8, text);
+        errdefer allocator.free(owned);
+        try parts.append(allocator, .{ .text = owned });
     }
     return parts.toOwnedSlice(allocator);
-}
-
-fn appendMessageTextPart(
-    allocator: std.mem.Allocator,
-    parts: *std.ArrayList(MessageTextPart),
-    text: []const u8,
-) !void {
-    const owned = try allocator.dupe(u8, text);
-    errdefer allocator.free(owned);
-    try parts.append(allocator, .{ .text = owned });
 }
 
 test "message text parts retain one owner across allocation failures" {
@@ -5012,138 +4932,6 @@ fn checkMessagePartAllocationFailures(allocator: std.mem.Allocator) !void {
     }
 }
 
-pub fn completeTraceDigest(
-    allocator: std.mem.Allocator,
-    trace: CanonicalSessionTrace,
-) ![]u8 {
-    return retainedTraceDigest(
-        allocator,
-        trace,
-        @intCast(trace.turns.items.len),
-    );
-}
-
-pub fn retainedTraceDigest(
-    allocator: std.mem.Allocator,
-    trace: CanonicalSessionTrace,
-    keep_through_turn_index: i64,
-) ![]u8 {
-    var writer_alloc = std.Io.Writer.Allocating.init(allocator);
-    defer writer_alloc.deinit();
-    const writer = &writer_alloc.writer;
-
-    try writer.print("turns:{d}\n", .{keep_through_turn_index});
-    for (trace.turns.items) |turn| {
-        if (turn.turn_index > keep_through_turn_index) continue;
-        try writer.print(
-            "{d}|{s}|{s}|",
-            .{ turn.turn_index, turn.turn_id, @tagName(turn.status) },
-        );
-        if (turn.user_message) |value| try writeTraceContentDigest(writer, value);
-        try writer.writeByte('|');
-        if (turn.final_answer) |value| try writeTraceContentDigest(writer, value);
-        try writer.writeByte('\n');
-        for (trace.tools.items) |tool| {
-            if (tool.turn_index == null or
-                tool.turn_index.? != turn.turn_index)
-            {
-                continue;
-            }
-            try writeToolTraceDigest(writer, tool);
-        }
-    }
-    const canonical = try writer_alloc.toOwnedSlice();
-    defer allocator.free(canonical);
-    return sha256Prefixed(allocator, canonical);
-}
-
-fn writeToolTraceDigest(writer: anytype, tool: ToolLifecycleRecord) !void {
-    try writer.writeAll("tool|");
-    if (tool.call_id) |value| try writer.writeAll(value);
-    try writer.writeByte('|');
-    if (tool.tool_name) |value| try writer.writeAll(value);
-    try writer.writeByte('|');
-    try writer.writeAll(@tagName(tool.lifecycle_status));
-    const content = [_]?[]const u8{
-        tool.arguments_json,
-        tool.input_text,
-        tool.output_text,
-        tool.command_text,
-        tool.cwd,
-        tool.patch_changes_json,
-        tool.web_query,
-        tool.web_url,
-        tool.image_prompt,
-    };
-    for (content) |item| {
-        try writer.writeByte('|');
-        if (item) |value| try writeTraceContentDigest(writer, value);
-    }
-    try writer.writeByte('|');
-    if (tool.exit_code) |value| try writer.print("{d}", .{value});
-    if (tool.output_parts_json) |value| {
-        try writer.writeAll("|output_parts:");
-        try writeTraceContentDigest(writer, value);
-    }
-    try writer.writeByte('\n');
-}
-
-fn writeTraceContentDigest(writer: anytype, text: []const u8) !void {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    try writer.writeAll(hex[0..]);
-}
-
-fn sha256Prefixed(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    return allocator.print("sha256:{s}", .{hex});
-}
-
-test "retained trace digest changes with observed tool payload" {
-    var trace = CanonicalSessionTrace{
-        .session = try SessionRecord.init(
-            std.testing.allocator,
-            "rollout.jsonl",
-        ),
-    };
-    defer trace.deinit(std.testing.allocator);
-    try trace.turns.append(std.testing.allocator, .{
-        .path = try std.testing.allocator.dupe(u8, "rollout.jsonl"),
-        .turn_id = try std.testing.allocator.dupe(u8, "turn-1"),
-        .turn_index = 1,
-        .status = .complete,
-    });
-    try trace.tools.append(std.testing.allocator, .{
-        .path = try std.testing.allocator.dupe(u8, "rollout.jsonl"),
-        .turn_index = 1,
-        .call_id = try std.testing.allocator.dupe(u8, "call-1"),
-        .tool_name = try std.testing.allocator.dupe(u8, "exec_command"),
-        .arguments_json = try std.testing.allocator.dupe(
-            u8,
-            "{\"cmd\":\"zig build test\"}",
-        ),
-        .lifecycle_status = .completed,
-    });
-
-    const before = try completeTraceDigest(std.testing.allocator, trace);
-    defer std.testing.allocator.free(before);
-    std.testing.allocator.free(trace.tools.items[0].arguments_json.?);
-    trace.tools.items[0].arguments_json = try std.testing.allocator.dupe(
-        u8,
-        "{\"cmd\":\"zig build lint\"}",
-    );
-    const after = try completeTraceDigest(std.testing.allocator, trace);
-    defer std.testing.allocator.free(after);
-    try std.testing.expect(!std.mem.eql(u8, before, after));
-    try replaceOpt(std.testing.allocator, &trace.tools.items[0].output_parts_json, "[]");
-    const with_parts = try completeTraceDigest(std.testing.allocator, trace);
-    defer std.testing.allocator.free(with_parts);
-    try std.testing.expect(!std.mem.eql(u8, after, with_parts));
-}
-
 test "message text-part projection preserves ordered source boundaries" {
     const split =
         "{\"type\":\"message\",\"role\":\"user\",\"content\":[" ++
@@ -5160,6 +4948,37 @@ test "message text-part projection preserves ordered source boundaries" {
     try std.testing.expectEqualStrings("b", split_parts[1].text);
     try std.testing.expectEqual(@as(usize, 1), joined_parts.len);
     try std.testing.expectEqualStrings("ab", joined_parts[0].text);
+}
+
+test "joined message owns only the public text and preserves empty source blocks in parts" {
+    const allocator = std.testing.allocator;
+    const input =
+        \\{"content":[null,{"type":"input_text","text":"a\n"},{"type":"text","text":""},
+        \\{"type":"thinking","text":"private"},{"type":"toolCall","text":"arguments"},
+        \\{"text":"missing type"},{"type":"text","text":false},{"type":"output_text"},
+        \\{"type":"output_text","text":"b"},{"type":"text","text":" c"}]}
+    ;
+    const parts = try messageTextPartsFromPayloadAlloc(allocator, input);
+    defer freeMessageTextParts(allocator, parts);
+    try std.testing.expectEqual(4, parts.len);
+    for (parts, [_][]const u8{ "a\n", "", "b", " c" }) |part, expected| {
+        try std.testing.expectEqualStrings(expected, part.text);
+    }
+    var counted = std.testing.FailingAllocator.init(allocator, .{ .resize_fail_index = 0 });
+    const joined = blk: {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, input, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectError(error.OutOfMemory, messageTextAlloc(
+            std.testing.failing_allocator,
+            obj,
+        ));
+        break :blk try messageTextAlloc(counted.allocator(), obj);
+    };
+    defer counted.allocator().free(joined);
+    try std.testing.expectEqualStrings("a\nb c", joined);
+    try std.testing.expectEqual(1, counted.alloc_index);
+    try std.testing.expectEqual(joined.len, counted.allocated_bytes);
 }
 
 pub fn previewAlloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
@@ -6430,6 +6249,25 @@ fn piTestSummary(
         0,
         options,
     );
+}
+
+test "Pi keeps the joined prompt verbatim and trims only previews and excerpts" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\{"type":"session","version":3,"id":"joined"}
+        \\{"type":"message","id":"u","parentId":null,"message":{"role":"user","content":[{"type":"text","text":" ask "},{"type":"thinking","text":"private"},{"type":"text","text":"me\n"}]}}
+        \\{"type":"message","id":"t","parentId":"u","message":{"role":"toolResult","toolCallId":"call","content":"old"}}
+        \\{"type":"message","id":"r","parentId":"t","message":{"role":"toolResult","toolCallId":"call","content":[{"type":"text","text":"one\n"},{"type":"text","text":" two"}]}}
+    ;
+    var trace = try parseSessionTraceBytes(std.testing.io, allocator, "pi.jsonl", source, 0, .{});
+    defer trace.deinit(allocator);
+    var summary = try piTestSummary(allocator, source, .{});
+    defer summary.deinit(allocator);
+    try std.testing.expectEqualStrings(" ask me\n", trace.turns.items[0].user_message.?);
+    try std.testing.expectEqualStrings("ask me", trace.turns.items[0].user_preview.?);
+    try std.testing.expectEqualStrings("ask me", trace.session.first_user_prompt.?);
+    try std.testing.expectEqualStrings("ask me", summary.session.last_user_prompt.?);
+    try std.testing.expectEqualStrings("one\n two", trace.tools.items[0].output_text.?);
 }
 
 test "Pi trees retain all branches and map assistant replies and tools to their ancestors" {

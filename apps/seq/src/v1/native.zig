@@ -1,4 +1,5 @@
 const std = @import("std");
+const app_meta = @import("app_meta");
 const definition_core = @import("definition_core");
 const trace_core = @import("trace_core");
 const antigravity_native = @import("antigravity_native.zig");
@@ -14,6 +15,7 @@ const structured = @import("structured.zig");
 const trace_adapter = @import("trace_adapter.zig");
 
 const query_output_bytes_max: usize = 16 * 1024 * 1024;
+const opencode_input_bytes_max: usize = 256 * 1024 * 1024;
 const native_output_bytes_max: usize = 16 * 1024 * 1024;
 const native_output_rows_max: usize = 100_000;
 const session_candidate_max: usize = 1_000_000;
@@ -269,7 +271,7 @@ pub const Options = struct {
     antigravity_summary_cache: ?*trace_core.antigravity_discovery.SummaryDbCache = null,
     repo_matcher: ?*const trace_core.git_repo.RepoMatcher = null,
     session_index: ?*SessionIndexContext = null,
-    seq_version: []const u8 = std.mem.trim(u8, @embedFile("VERSION"), " \t\r\n"),
+    seq_version: []const u8 = app_meta.version,
 
     pub fn excludesPath(self: Options, io: std.Io, dir: std.Io.Dir, path: []const u8) !bool {
         if (!self.exclude_current) return false;
@@ -328,34 +330,9 @@ pub fn run(
     dir: std.Io.Dir,
     diagnostic: ?*SourceDiagnostic,
 ) !u8 {
-    return runWithVersion(
-        allocator,
-        environment,
-        command,
-        argv,
-        writer,
-        io,
-        dir,
-        diagnostic,
-        (Options{}).seq_version,
-    );
-}
-
-pub fn runWithVersion(
-    allocator: std.mem.Allocator,
-    environment: *const std.process.Environ.Map,
-    command: Command,
-    argv: []const []const u8,
-    writer: *std.Io.Writer,
-    io: std.Io,
-    dir: std.Io.Dir,
-    diagnostic: ?*SourceDiagnostic,
-    seq_version: []const u8,
-) !u8 {
     var options = try parseOptions(command, argv, io);
     options.environment = environment;
     options.diagnostic = diagnostic;
-    options.seq_version = seq_version;
     options.excluded_pi_path = try excludedPiPathAlloc(allocator, options, io, dir);
     defer if (options.excluded_pi_path) |path| allocator.free(path);
     var summary_cache = trace_core.antigravity_discovery.SummaryDbCache{ .allocator = allocator };
@@ -1288,15 +1265,14 @@ fn writeOpenCodeTailRows(
         query_output_bytes_max,
     );
     defer runner.deinit();
-    const metrics = try opencode_adapter.feedFileSelected(
+    const metrics = try opencode_adapter.feedFile(
         io,
         dir,
         allocator,
         &compilation.program,
         &runner,
         path,
-        256 * 1024 * 1024,
-        .{},
+        .{ .max_input_bytes = opencode_input_bytes_max },
     );
     try rejectSourceWarnings(
         options,
@@ -1920,7 +1896,7 @@ fn feedOpenCodeQueryPath(
         &compilation.program,
         runner,
         path,
-        256 * 1024 * 1024,
+        .{ .max_input_bytes = opencode_input_bytes_max },
     );
     try rejectSourceWarnings(
         options,
@@ -2431,20 +2407,22 @@ fn writeOpenCodeRelationRows(
         query_output_bytes_max,
     );
     defer runner.deinit();
-    const metrics = try opencode_adapter.feedFileSelected(
+    const metrics = try opencode_adapter.feedFile(
         io,
         dir,
         allocator,
         &compilation.program,
         &runner,
         path,
-        256 * 1024 * 1024,
         .{
-            .status = if (relation == .turns) options.status else null,
-            .contains = if (relation == .turns or relation == .sessions)
-                options.contains
-            else
-                null,
+            .max_input_bytes = opencode_input_bytes_max,
+            .selection = .{
+                .status = if (relation == .turns) options.status else null,
+                .contains = if (relation == .turns or relation == .sessions)
+                    options.contains
+                else
+                    null,
+            },
         },
     );
     try rejectSourceWarnings(
@@ -5197,6 +5175,38 @@ test "OpenCode native surfaces reject malformed source records" {
             true,
         ),
     );
+}
+
+test "OpenCode native scans reject late warnings before writing limited output" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = "prompt-history.jsonl";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = path,
+        .data = "{\"input\":\"ok\"}\n{\"input\":\"later\"}\n{bad\n{}",
+    });
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    const query = "{\"dataset\":\"turns\",\"select\":[\"turn_id\"],\"limit\":1}";
+    const cases = [_]struct { Command, []const []const u8 }{
+        .{ .turns, &.{ "--path", path, "--limit", "1" } },
+        .{ .tail, &.{ "--path", path, "--limit", "1", "--once" } },
+        .{ .query, &.{ "--path", path, "--spec", query } },
+    };
+    for (cases) |case| {
+        var diagnostic = SourceDiagnostic{ .allocator = allocator };
+        defer diagnostic.deinit();
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try std.testing.expectError(
+            error.PhysicalSourceWarningsPresent,
+            run(allocator, &env, case[0], case[1], &out.writer, io, tmp.dir, &diagnostic),
+        );
+        try std.testing.expectEqual(2, diagnostic.warning_count);
+        try std.testing.expectEqual(0, out.written().len);
+    }
 }
 
 fn expectOpenCodeSessionSurfaces(root: []const u8) !void {

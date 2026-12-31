@@ -135,15 +135,6 @@ pub fn execute(
     return result;
 }
 
-pub fn loadManifest(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-    definition: []const u8,
-) !std.json.Parsed(Manifest) {
-    return loadManifestObserved(allocator, io, path, definition, null);
-}
-
 pub fn loadManifestObserved(
     allocator: std.mem.Allocator,
     io: std.Io,

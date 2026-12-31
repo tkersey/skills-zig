@@ -77,7 +77,7 @@ fn run(
         if (read_only) .read_only else .create,
     );
     defer store.deinit();
-    var http = try siwc.transport.Http.init(allocator, init.io);
+    var http = try commandHttp(&store);
     defer http.deinit();
     var manager: siwc.Manager = .{
         .allocator = allocator,
@@ -88,6 +88,13 @@ fn run(
     return dispatch(init, &manager, options, stdout, stderr) catch |err| {
         try report(stderr, err, manager.last_http_status);
         return 1;
+    };
+}
+
+fn commandHttp(store: *const siwc.Store) !siwc.transport.Http {
+    return switch (store.mode) {
+        .read_only => .{},
+        .create => siwc.transport.Http.init(store.allocator, store.io),
     };
 }
 
@@ -112,7 +119,7 @@ fn dispatch(
     switch (options.command) {
         .login => try login(manager, options, stdout, stderr),
         .accounts => try accounts(manager, stdout, options.json),
-        .status => try accountStatus(manager, options.account.?, stdout, options.json),
+        .status => _ = try accountStatus(manager, options.account.?, stdout, options.json),
         .models => {
             var catalogue = try manager.models(options.account.?);
             defer catalogue.deinit();
@@ -175,12 +182,19 @@ fn login(
     var callback = try listener.wait(&session.secrets.state, session.record.value.client_id);
     defer callback.deinit();
     try session.complete(callback);
-    try accountStatus(manager, label, stdout, false);
-    var record = try manager.store.load(label);
-    defer record.deinit();
-    if (!siwc.oauth.hasPlanScope(record.value.tokens.?.scope)) {
+    try reportLogin(manager, label, stdout, stderr);
+}
+
+fn reportLogin(
+    manager: *siwc.Manager,
+    label: []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    const phase = try accountStatus(manager, label, stdout, false);
+    if (phase == .plan_usage_disabled) {
         try stderr.print("Plan usage was not enabled. Run: siwc login --app {s} " ++
-            "--account {s} --enable-plan\n", .{ options.app, label });
+            "--account {s} --enable-plan\n", .{ manager.store.app, label });
     }
 }
 
@@ -208,12 +222,12 @@ fn accountStatus(
     label: []const u8,
     stdout: *std.Io.Writer,
     json: bool,
-) !void {
+) !siwc.manager.Phase {
     var record = try manager.store.load(label);
     defer record.deinit();
     const value = siwc.manager.status(record.value, try manager.clock.now(manager.io));
-    if (json) return writeJson(stdout, value);
-    try printStatus(stdout, value);
+    if (json) try writeJson(stdout, value) else try printStatus(stdout, value);
+    return value.phase;
 }
 
 fn printStatus(stdout: *std.Io.Writer, value: siwc.Status) !void {
@@ -288,4 +302,114 @@ test "status and help outputs exclude token-bearing record fields" {
     );
     try std.testing.expect(std.mem.indexOf(u8, help.help_text, "--new-account") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.help_text, "long-running") != null);
+}
+
+test "read-only reports need no HTTP session and login reports use one saved record" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(parent);
+    const path = try std.fs.path.join(allocator, &.{ parent, "private" });
+    defer allocator.free(path);
+    var memory = std.testing.FailingAllocator.init(allocator, .{});
+    var store = try siwc.Store.open(io, memory.allocator(), path, "example", .create);
+    defer store.deinit();
+    var local = try siwc.Store.open(io, memory.allocator(), path, "example", .read_only);
+    defer local.deinit();
+    memory.fail_index = memory.alloc_index;
+    var http = try commandHttp(&local);
+    defer http.deinit();
+    try std.testing.expect(http.session == null);
+    try std.testing.expectError(error.OutOfMemory, commandHttp(&store));
+    memory.fail_index = std.math.maxInt(usize);
+
+    const Clock = struct {
+        fn now(context: ?*anyopaque, _: std.Io) i64 {
+            const counted: *std.testing.FailingAllocator = @ptrCast(@alignCast(context.?));
+            counted.fail_index = counted.alloc_index;
+            return 42;
+        }
+    };
+    var manager: siwc.Manager = .{
+        .allocator = memory.allocator(),
+        .io = io,
+        .store = &store,
+        .transport = http.transport(),
+        .clock = .{ .context = &memory, .now_fn = Clock.now },
+    };
+    var output: [128]u8 = undefined;
+    var hint: [128]u8 = undefined;
+    var stdout = std.Io.Writer.fixed(&output);
+    var stderr = std.Io.Writer.fixed(&hint);
+    try std.testing.expectError(error.FileNotFound, reportLogin(&manager, "a", &stdout, &stderr));
+    try std.testing.expect(stdout.end == 0 and stderr.end == 0);
+    var account = try store.lock("a");
+    defer account.deinit();
+    try account.reserveNew();
+    for ([_]bool{ true, false }) |consented| {
+        for ([_]i64{ 41, 42, 43 }) |expiry| {
+            defer memory.fail_index = std.math.maxInt(usize);
+            try checkLoginReport(&manager, &account, consented, expiry);
+        }
+        var blocked = std.Io.Writer.fixed(&.{});
+        try std.testing.expectError(
+            error.WriteFailed,
+            reportLogin(&manager, "a", &blocked, &stderr),
+        );
+        try std.testing.expect(stderr.end == 0);
+        memory.fail_index = std.math.maxInt(usize);
+        if (!consented) {
+            defer memory.fail_index = std.math.maxInt(usize);
+            try std.testing.expectError(
+                error.WriteFailed,
+                reportLogin(&manager, "a", &stdout, &blocked),
+            );
+            try std.testing.expectEqualStrings(
+                "example/a\tplan_usage_disabled\t-\n",
+                stdout.buffered(),
+            );
+        }
+    }
+}
+
+fn checkLoginReport(
+    manager: *siwc.Manager,
+    account: *siwc.store.Account,
+    consented: bool,
+    expiry: i64,
+) !void {
+    try account.save(.{
+        .app = "example",
+        .label = "a",
+        .client_id = "oaiapp_test",
+        .subject = "subject",
+        .tokens = .{
+            .access_token = "synthetic-access",
+            .refresh_token = if (consented) "synthetic-refresh" else null,
+            .id_token = "synthetic-identity",
+            .scope = if (consented) siwc.oauth.scopes else "openid",
+            .expires_at = expiry,
+        },
+    });
+    var output: [128]u8 = undefined;
+    var hint: [128]u8 = undefined;
+    var stdout = std.Io.Writer.fixed(&output);
+    var stderr = std.Io.Writer.fixed(&hint);
+    try reportLogin(manager, "a", &stdout, &stderr);
+    try std.testing.expectEqualStrings(
+        if (!consented)
+            "example/a\tplan_usage_disabled\t-\n"
+        else if (expiry > 42)
+            "example/a\tready\t-\n"
+        else
+            "example/a\trefresh_required\t-\n",
+        stdout.buffered(),
+    );
+    try std.testing.expectEqualStrings(
+        if (consented) "" else "Plan usage was not enabled. Run: siwc login --app example " ++
+            "--account a --enable-plan\n",
+        stderr.buffered(),
+    );
 }

@@ -74,25 +74,6 @@ pub fn trees(
     return listTrees(allocator, io, environment, selected, null, null, null, legacy.worktrees_max);
 }
 
-pub fn treesObserved(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    environment: *const std.process.Environ.Map,
-    selected: []const u8,
-    diagnostic: ?*Diagnostic,
-) !Trees {
-    return listTrees(
-        allocator,
-        io,
-        environment,
-        selected,
-        null,
-        diagnostic,
-        null,
-        legacy.worktrees_max,
-    );
-}
-
 pub fn treesWithDiagnostics(
     allocator: std.mem.Allocator,
     io: std.Io,

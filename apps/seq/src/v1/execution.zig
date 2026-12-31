@@ -872,19 +872,6 @@ pub const Runner = struct {
         return runner;
     }
 
-    pub fn initOwnedAlloc(
-        allocator: std.mem.Allocator,
-        program: *const Program,
-        output: []Value,
-    ) !Runner {
-        return initOwnedAllocBounded(
-            allocator,
-            program,
-            output,
-            std.math.maxInt(usize),
-        );
-    }
-
     pub fn initOwnedAllocBounded(
         allocator: std.mem.Allocator,
         program: *const Program,

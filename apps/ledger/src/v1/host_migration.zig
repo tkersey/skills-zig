@@ -128,15 +128,6 @@ fn jsonValue(allocator: std.mem.Allocator, value: anytype) !std.json.Value {
     );
 }
 
-fn readValue(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-    limit: usize,
-) !std.json.Value {
-    return readValueObserved(allocator, io, path, limit, null);
-}
-
 fn readValueObserved(
     allocator: std.mem.Allocator,
     io: std.Io,

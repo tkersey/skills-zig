@@ -257,27 +257,6 @@ pub fn registerRootDiagnostic(
     );
 }
 
-pub fn registerRootObserved(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    environment: *const std.process.Environ.Map,
-    options: Options,
-    root: []const u8,
-    id: []const u8,
-    cataloged: *bool,
-) !Context {
-    return registerRootObservedDiagnostic(
-        allocator,
-        io,
-        environment,
-        options,
-        root,
-        id,
-        cataloged,
-        null,
-    );
-}
-
 pub fn registerRootObservedDiagnostic(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -321,31 +300,6 @@ pub fn registerRootObservedDiagnostic(
         associations.git_common_dir,
         changed,
         true,
-    );
-}
-
-pub fn associateRootLocked(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    lock: *const catalog.Lock,
-    associations: *const workspace.Associations,
-    home: []const u8,
-    root: []const u8,
-    id: []const u8,
-    control: std.Io.Dir,
-    cataloged: *bool,
-) !bool {
-    return associateRootLockedObserved(
-        allocator,
-        io,
-        lock,
-        associations,
-        home,
-        root,
-        id,
-        control,
-        cataloged,
-        null,
     );
 }
 
@@ -436,16 +390,6 @@ pub fn attachObserved(
     );
 }
 
-pub fn readRegistration(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-) !std.json.Parsed(
-    Registration,
-) {
-    return readRegistrationObserved(allocator, io, path, null);
-}
-
 pub fn readRegistrationObserved(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -473,16 +417,6 @@ pub fn readRegistrationObserved(
         return catalog.failPath(diagnostic, path, error.StorageRootNotAbsolute);
     }
     return registration;
-}
-
-pub fn importRegistration(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    environment: *const std.process.Environ.Map,
-    options: Options,
-    path: []const u8,
-) !Context {
-    return importRegistrationObserved(allocator, io, environment, options, path, null);
 }
 
 pub fn importRegistrationObserved(
@@ -663,16 +597,6 @@ const WorkspaceHistory = struct {
     }
 };
 
-pub fn initializeChecked(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    environment: *const std.process.Environ.Map,
-    options: Options,
-    history: anytype,
-) !Context {
-    return initializeCheckedObserved(allocator, io, environment, options, history, null);
-}
-
 pub fn initializeCheckedObserved(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -756,16 +680,6 @@ fn admitInitialization(
 ) !void {
     try history.check(allocator, io, environment, associations, options.legacy_paths);
     try admitAllocationObserved(allocator, io, options, associations, lock, diagnostic);
-}
-
-pub fn admitAllocation(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    options: Options,
-    associations: *const workspace.Associations,
-    lock: *const catalog.Lock,
-) !void {
-    return admitAllocationObserved(allocator, io, options, associations, lock, null);
 }
 
 pub fn admitAllocationObserved(

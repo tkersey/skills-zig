@@ -4,7 +4,7 @@ const definition_core = @import("definition_core");
 const seq = @import("seq_v1_core");
 const durable_store = @import("durable_store");
 
-const Version = std.mem.trim(u8, app_meta.version, " \t\r\n");
+const Version = app_meta.version;
 const source_adapter_version = "seq-source-adapter-set/v5";
 const max_output_cells: usize = 4_000_000;
 const ongoing_threshold_secs: i64 = 60;
@@ -329,7 +329,7 @@ fn runSubcommand(
         var stdout_writer = std.Io.File.stdout().writer(io, &.{});
         var diagnostic: seq.native.SourceDiagnostic = .{ .allocator = allocator };
         defer diagnostic.deinit();
-        return seq.native.runWithVersion(
+        return seq.native.run(
             allocator,
             environment,
             command,
@@ -338,7 +338,6 @@ fn runSubcommand(
             io,
             dir,
             &diagnostic,
-            Version,
         ) catch |err| {
             if (diagnostic.path == null) return err;
             try emitSourceError(io, allocator, err, &diagnostic);
@@ -3537,6 +3536,7 @@ fn feedOpenCodeFile(
         bounds.max_input_bytes - metrics.corpus_bytes
     else
         return error.ObservationInputByteBoundExceeded;
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     const observed = try seq.opencode_adapter.feedFile(
         io,
         dir,
@@ -3544,7 +3544,7 @@ fn feedOpenCodeFile(
         program,
         runner,
         path,
-        remaining_bytes,
+        .{ .max_input_bytes = remaining_bytes, .hasher = &hasher },
     );
     try metrics.admitVote(seq.opencode_adapter.adapter_id, false);
     metrics.opened += 1;
@@ -3556,7 +3556,8 @@ fn feedOpenCodeFile(
     );
     metrics.files += 1;
     metrics.sessions += 1;
-    digest_set.add(path, &observed.digest);
+    const digest = "sha256:".* ++ std.fmt.bytesToHex(hasher.finalResult(), .lower);
+    digest_set.add(path, &digest);
     return if (runner.stopped) .stop else .continue_scanning;
 }
 
@@ -4641,6 +4642,9 @@ fn isHostSequenceOperand(raw: []const u8) bool {
 
 test "native cache version matches the shipped seq version" {
     try std.testing.expectEqualStrings(Version, (seq.native.Options{}).seq_version);
+    const current = seq.session_index.indexCacheKey((seq.native.Options{}).seq_version, "/", null);
+    const other = seq.session_index.indexCacheKey(Version ++ "-other", "/", null);
+    try std.testing.expect(!std.mem.eql(u8, &current, &other));
 }
 
 test "final command surface contains no skill or artifact commands" {
@@ -5991,6 +5995,10 @@ test "an excluded explicit OpenCode prompt history is never opened" {
     defer env.deinit();
     var buffer: [64]u8 = undefined;
     const id = try seq.opencode_adapter.sessionId(&buffer, path);
+    var hash: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(history, &hash, .{});
+    var corpus = CorpusSetHasher{};
+    corpus.add(path, &("sha256:".* ++ std.fmt.bytesToHex(hash, .lower)));
     var plans = try loadDefinition(io, tmp.dir, allocator, &env, "def.json", .{});
     defer plans.deinit(allocator);
     var program = try seq.execution.compile(
@@ -6021,12 +6029,8 @@ test "an excluded explicit OpenCode prompt history is never opened" {
                 .environment = &env,
                 .exclude_current = exclude_current,
             };
-            selectors.excluded_pi_path = try seq.native.excludedPiPathAlloc(
-                allocator,
-                selectors,
-                io,
-                tmp.dir,
-            );
+            const exclude = seq.native.excludedPiPathAlloc;
+            selectors.excluded_pi_path = try exclude(allocator, selectors, io, tmp.dir);
             defer if (selectors.excluded_pi_path) |excluded| allocator.free(excluded);
             const has_path = selectors.excluded_pi_path != null;
             try std.testing.expectEqual(exclude_current and index < 2, has_path);
@@ -6036,7 +6040,8 @@ test "an excluded explicit OpenCode prompt history is never opened" {
             const expected: usize = if (exclude_current) 0 else 1;
             try std.testing.expectEqual(expected, exec.files_opened);
             try std.testing.expectEqual(expected, exec.corpus_sessions);
-            try std.testing.expectEqual(exclude_current, exec.bytes_read == 0);
+            try std.testing.expectEqual(expected * history.len, exec.bytes_read);
+            if (!exclude_current) try std.testing.expectEqual(corpus.digest(), exec.corpus_digest);
             try std.testing.expectEqual(exclude_current, exec.result.row_count == 0);
             try std.testing.expectEqual(@as(usize, 0), exec.discovery_bytes_read);
             if (!exclude_current) continue;

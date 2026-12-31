@@ -1,35 +1,10 @@
 const std = @import("std");
 const build_support = @import("../apps/seq/build_support.zig");
 
-pub const BuildContext = struct {
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.lang.Optimize,
-    test_support: *std.Build.Module,
-
-    pub fn module(
-        self: BuildContext,
-        path: []const u8,
-        imports: []const std.Build.Module.Import,
-    ) *std.Build.Module {
-        const result = self.b.createModule(.{
-            .root_source_file = self.b.path(path),
-            .target = self.target,
-            .optimize = self.optimize,
-            .imports = imports,
-        });
-        result.addImport("test_support", self.test_support);
-        return result;
-    }
-
-    pub fn fast(self: BuildContext) BuildContext {
-        var result = self;
-        result.optimize = .fast;
-        return result;
-    }
-};
+pub const BuildContext = build_support.BuildContext;
 
 pub const SharedModules = struct {
+    seq_libs: build_support.SeqLibraries,
     calendar: *std.Build.Module,
     json: *std.Build.Module,
     io: *std.Build.Module,
@@ -42,7 +17,6 @@ pub const SharedModules = struct {
     perf_contract: *std.Build.Module,
     jsonl: *std.Build.Module,
     durable: *std.Build.Module,
-    compat: *std.Build.Module,
     definitions: *std.Build.Module,
     trace: *std.Build.Module,
     jsonl_fast: *std.Build.Module,
@@ -50,61 +24,37 @@ pub const SharedModules = struct {
     canonical_fast: *std.Build.Module,
 
     pub fn init(ctx: BuildContext) SharedModules {
-        const core_calendar = ctx.module("libs/core/src/calendar.zig", &.{});
+        const libs = build_support.SeqLibraries.init(ctx, "libs");
         const core_json = ctx.module("libs/core/src/json_helpers.zig", &.{});
-        const core_io = ctx.module("libs/core/src/io_helpers.zig", &.{});
-        const core_invariant = ctx.module("libs/core/src/invariant.zig", &.{});
         const core_path = ctx.module("libs/core/src/path_helpers.zig", &.{});
         const core_cli = ctx.module("libs/core/src/cli_helpers.zig", &.{});
         const core_process = ctx.module("libs/core/src/process_helpers.zig", &.{});
-        const core_selection = ctx.module("libs/core/src/selection.zig", &.{});
         const core_perf = ctx.module("libs/core/src/perf_helpers.zig", &.{});
         const core_perf_contract = ctx.module("tools/perf_contract.zig", &.{});
-        const jsonl_core = ctx.module("libs/jsonl_core/src/lib.zig", &.{});
-        const durable_store = ctx.module("libs/durable_store/src/lib.zig", &.{
-            .{ .name = "core_io", .module = core_io },
-            .{ .name = "core_invariant", .module = core_invariant },
-            .{ .name = "jsonl_core", .module = jsonl_core },
-        });
-        const definition_compat = ctx.module("libs/definition_compat/src/root.zig", &.{});
-        const definition_core = ctx.module("libs/definition_core/src/root.zig", &.{
-            .{ .name = "definition_compat", .module = definition_compat },
-            .{ .name = "durable_store", .module = durable_store },
-        });
-        const trace_core = ctx.module("libs/trace_core/src/root.zig", &.{
-            .{ .name = "jsonl_core", .module = jsonl_core },
-        });
-        const jsonl_fast = ctx.fast().module("libs/jsonl_core/src/lib.zig", &.{});
-        const core_io_fast = ctx.fast().module("libs/core/src/io_helpers.zig", &.{});
-        const core_invariant_fast = ctx.fast().module("libs/core/src/invariant.zig", &.{});
-        const durable_fast = ctx.fast().module("libs/durable_store/src/lib.zig", &.{
-            .{ .name = "core_io", .module = core_io_fast },
-            .{ .name = "core_invariant", .module = core_invariant_fast },
-            .{ .name = "jsonl_core", .module = jsonl_fast },
-        });
+        const fast = build_support.StoreModules.init(ctx.fast(), "libs");
         const canonical_fast = ctx.fast().module(
             "libs/definition_core/src/canonical_json.zig",
             &.{},
         );
         return .{
-            .jsonl_fast = jsonl_fast,
-            .durable_fast = durable_fast,
+            .seq_libs = libs,
+            .jsonl_fast = fast.jsonl,
+            .durable_fast = fast.durable,
             .canonical_fast = canonical_fast,
-            .calendar = core_calendar,
+            .calendar = libs.calendar,
             .json = core_json,
-            .io = core_io,
-            .invariant = core_invariant,
+            .io = libs.store.io,
+            .invariant = libs.store.invariant,
             .path = core_path,
             .cli = core_cli,
             .process = core_process,
-            .selection = core_selection,
+            .selection = libs.selection,
             .perf = core_perf,
             .perf_contract = core_perf_contract,
-            .jsonl = jsonl_core,
-            .durable = durable_store,
-            .compat = definition_compat,
-            .definitions = definition_core,
-            .trace = trace_core,
+            .jsonl = libs.store.jsonl,
+            .durable = libs.store.durable,
+            .definitions = libs.definitions,
+            .trace = libs.trace,
         };
     }
 };
@@ -258,8 +208,4 @@ pub fn addTestStepWithOptions(
     return run_tests;
 }
 
-pub fn addVersionModule(b: *std.Build, raw_version: []const u8) *std.Build.Module {
-    const options = b.addOptions();
-    options.addOption([]const u8, "version", std.mem.trim(u8, raw_version, " \t\r\n"));
-    return options.createModule();
-}
+pub const addVersionModule = build_support.addVersionModule;

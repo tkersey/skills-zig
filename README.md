@@ -101,6 +101,11 @@ PERF_EXPECT_CANDIDATE_SHA=<candidate-revision> \
   zig build perf-report-local
 ```
 
+The selected cases determine which binaries to build in each source checkout.
+For example, `--target ledger-validate` needs only the Ledger pair. A mixed
+selection builds Seq and Ledger together when they share a checkout. Only deep
+cases request a driver. Each run still measures both sides afresh.
+
 Content-addressed performance capsules live under the ignored
 `.perf-local/<machine-id>/capsules/` root. A successful paired comparison
 atomically updates `reports/current-capsule.json`, the non-authoritative
