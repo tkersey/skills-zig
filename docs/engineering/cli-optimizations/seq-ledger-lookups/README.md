@@ -18,10 +18,14 @@ Their relative frequency in user traffic is unknown.
   The boundary control puts IDs only on turn boundaries. The mixed case exercises
   synthetic, unknown and duplicate IDs. The tool-heavy control has six calls per turn.
 - **Ledger validation.** Two disjoint arrays of 4,096 IDs used to require
-  16,777,216 comparisons. After a full array's worth of probes, Ledger can use
-  a temporary string table for the remaining comparisons. Equality checks both
-  directions. Reversed arrays make late matches common. The 16-by-16,384 control
-  always matches the first element, so it never builds the table.
+  16,777,216 comparisons. Ledger compares directly first,
+  discounting the first four probes of each lookup. Once the extra probes total
+  eight times the right array length, it tries one index if the right array and
+  the remaining left suffix each contain at least 16 items. A mixed right array
+  or allocation failure keeps direct comparison. With a string index, membership
+  checks stop at the first decisive left item. Equality checks both directions.
+  Reversed arrays make late matches common. The 16-by-16,384 control always
+  matches the first element.
 
 ## Results
 
@@ -31,44 +35,68 @@ before rounding. A negative value means the candidate used more time or memory.
 
 | Workload | Median time (ms) | Time saved | Median peak RSS (MiB) | RSS saved |
 | --- | ---: | ---: | ---: | ---: |
-| `payload-metadata-8` | 5.08 → 4.60 | 9.4% | 3.64 → 3.23 | 11.2% |
-| `payload-requested-8` | 5.97 → 5.59 | 6.4% | 4.50 → 4.52 | -0.3% |
-| `payload-metadata-256` | 20.86 → 15.15 | 27.3% | 17.25 → 5.09 | 70.5% |
-| `payload-metadata-1024` | 59.39 → 38.15 | 35.8% | 54.83 → 6.58 | 88.0% |
-| `seq-explicit-32` | 4.69 → 4.86 | -3.6% | 3.34 → 3.31 | 0.9% |
-| `seq-explicit-512` | 8.72 → 8.01 | 8.1% | 5.19 → 5.17 | 0.3% |
-| `seq-explicit-2048` | 40.45 → 20.46 | 49.4% | 12.22 → 12.06 | 1.3% |
-| `seq-explicit-8192` | 359.92 → 58.09 | 83.9% | 29.95 → 30.80 | -2.8% |
-| `seq-boundary-8192` | 57.63 → 54.09 | 6.1% | 29.73 → 30.27 | -1.8% |
-| `seq-mixed-ids` | 4.16 → 4.30 | -3.4% | 2.50 → 2.50 | 0.0% |
-| `seq-tool-heavy-512` | 20.97 → 23.75 | -13.3% | 6.20 → 6.22 | -0.3% |
-| `disjoint-32` | 4.56 → 3.69 | 19.0% | 2.52 → 2.55 | -1.2% |
-| `set-equality-32` | 4.34 → 3.83 | 11.6% | 2.52 → 2.55 | -1.2% |
-| `disjoint-512` | 5.31 → 3.86 | 27.4% | 2.66 → 2.72 | -2.4% |
-| `set-equality-512` | 4.82 → 4.29 | 11.0% | 2.66 → 2.72 | -2.4% |
-| `disjoint-2048` | 24.71 → 4.33 | 82.5% | 2.92 → 3.03 | -3.7% |
-| `set-equality-2048` | 25.46 → 4.87 | 80.9% | 2.92 → 3.03 | -3.7% |
-| `disjoint-4096` | 87.60 → 4.19 | 95.2% | 3.28 → 3.45 | -5.2% |
-| `set-equality-4096` | 81.21 → 5.02 | 93.8% | 3.28 → 3.45 | -5.2% |
-| `subset-2048-of-4096` | 36.67 → 4.88 | 86.7% | 3.05 → 3.22 | -5.6% |
-| `superset-4096-of-2048` | 35.53 → 4.72 | 86.7% | 3.14 → 3.31 | -5.5% |
-| `equal-duplicates` | 4.46 → 4.88 | -9.3% | 2.52 → 2.56 | -1.9% |
-| `disjoint-empty` | 4.08 → 4.49 | -9.9% | 2.48 → 2.48 | 0.0% |
-| `equal-mixed` | 4.34 → 4.56 | -5.0% | 2.59 → 2.61 | -0.6% |
-| `disjoint-mixed` | 4.88 → 4.62 | 5.3% | 2.58 → 2.59 | -0.6% |
-| `subset-16-first-of-16384` | 5.23 → 5.15 | 1.6% | 4.03 → 4.03 | 0.0% |
+| `payload-metadata-8` | 3.09 → 2.94 | 5.0% | 3.64 → 3.22 | 11.6% |
+| `payload-requested-8` | 3.82 → 3.76 | 1.5% | 4.47 → 4.45 | 0.3% |
+| `payload-metadata-256` | 14.21 → 9.60 | 32.4% | 17.14 → 4.95 | 71.1% |
+| `payload-metadata-1024` | 48.01 → 28.82 | 40.0% | 54.58 → 6.47 | 88.1% |
+| `seq-explicit-32` | 3.12 → 3.16 | -1.3% | 3.33 → 3.30 | 0.9% |
+| `seq-explicit-512` | 6.18 → 5.33 | 13.7% | 5.17 → 5.11 | 1.2% |
+| `seq-explicit-2048` | 29.11 → 13.44 | 53.8% | 11.30 → 12.14 | -7.5% |
+| `seq-explicit-8192` | 291.25 → 42.02 | 85.6% | 29.44 → 29.48 | -0.2% |
+| `seq-boundary-8192` | 40.96 → 40.94 | 0.1% | 29.34 → 29.30 | 0.2% |
+| `seq-mixed-ids` | 2.62 → 2.51 | 4.1% | 2.50 → 2.50 | 0.0% |
+| `seq-tool-heavy-512` | 14.42 → 14.53 | -0.8% | 6.19 → 6.14 | 0.8% |
+| `disjoint-32` | 2.79 → 2.58 | 7.7% | 2.50 → 2.52 | -0.6% |
+| `set-equality-32` | 2.38 → 2.38 | -0.3% | 2.50 → 2.52 | -0.6% |
+| `disjoint-512` | 3.43 → 2.40 | 29.9% | 2.66 → 2.72 | -2.4% |
+| `set-equality-512` | 3.48 → 2.50 | 27.9% | 2.66 → 2.72 | -2.4% |
+| `disjoint-2048` | 19.51 → 2.85 | 85.4% | 2.92 → 3.02 | -3.2% |
+| `set-equality-2048` | 19.78 → 3.00 | 84.8% | 2.92 → 3.02 | -3.2% |
+| `disjoint-4096` | 70.32 → 3.20 | 95.4% | 3.28 → 3.44 | -4.8% |
+| `set-equality-4096` | 70.21 → 3.59 | 94.9% | 3.28 → 3.44 | -4.8% |
+| `subset-2048-of-4096` | 28.21 → 3.07 | 89.1% | 3.05 → 3.20 | -5.1% |
+| `superset-4096-of-2048` | 28.04 → 3.02 | 89.2% | 3.14 → 3.30 | -5.0% |
+| `equal-duplicates` | 2.60 → 2.59 | 0.4% | 2.52 → 2.55 | -1.2% |
+| `disjoint-empty` | 2.34 → 2.34 | 0.2% | 2.48 → 2.47 | 0.6% |
+| `equal-mixed` | 2.45 → 2.41 | 1.8% | 2.59 → 2.61 | -0.6% |
+| `disjoint-mixed` | 2.41 → 2.41 | 0.2% | 2.58 → 2.59 | -0.6% |
+| `subset-16-first-of-16384` | 2.76 → 2.73 | 1.1% | 4.03 → 4.03 | 0.0% |
 
-Nine workload medians cleared 50% on time or peak RSS. In all 21 pairs,
-`payload-metadata-1024` saved 86.3–89.2% of peak RSS, `seq-explicit-8192` saved
-68.7–86.2% of elapsed time, and `disjoint-4096` saved 63.0–95.9% of elapsed time.
-The explicit-ID search used 0.84 MiB more median peak RSS. Ledger's 4,096-ID
-disjoint and equality checks used 0.17 MiB more each.
+Ten workload medians cleared 50% on time or peak RSS. Across the 21 pairs,
+`payload-metadata-1024` saved 86.8–89.0% of peak RSS, `seq-explicit-8192` saved
+83.6–86.6% of elapsed time, and `disjoint-4096` saved 82.6–96.0% of elapsed time.
+Median peak RSS increased by 0.84 MiB for 2,048 explicit IDs and 0.05 MiB for
+8,192 IDs. Both 4,096-ID Ledger checks used 0.16 MiB more.
 
-The tool-heavy control was 13.3% slower in the suite. In a separate
-[61-pair follow-up](control.json) with the same executables it took 20.82 → 20.66 ms
-and used 6.22 → 6.20 MiB. The slowdown did not repeat. Small Ledger controls
-also varied, with median increases of up to 0.42 ms. Treat small differences
-on this shared host as inconclusive.
+The tool-heavy control was 0.8% slower in the suite. A separate
+[61-pair follow-up](control.json) with the same binaries measured 14.61 → 14.60 ms
+and 6.19 → 6.14 MiB. Short commands varied on this shared host.
+
+## Ledger early exits
+
+The first optimization could allocate a table for one lookup or inspect the
+entire left array before rejecting the second item. The [raw samples](skew.json)
+compare the base, that first version (`screen`, commit `c4eeed07`) and the
+revision here. Savings in this table are relative to that first version.
+
+| Workload | Base ms | First → revised ms | Time saved | Base MiB | First → revised MiB | RSS saved |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `subset-14` | 18.85 | 28.07 → 18.99 | 32.3% | 51.30 | 68.36 → 51.30 | 25.0% |
+| `subset-0` | 19.03 | 27.44 → 18.82 | 31.4% | 51.30 | 68.36 → 51.30 | 25.0% |
+| `disjoint-1` | 17.67 | 27.32 → 17.74 | 35.1% | 59.23 | 59.25 → 59.20 | 0.1% |
+| `disjoint-12` | 17.80 | 26.83 → 17.89 | 33.3% | 59.23 | 59.25 → 59.23 | 0.0% |
+
+Use the runner's set definitions with 524,288 IDs formatted as `record-%08d`
+starting at zero, a 524,288-record limit and 16 MiB input limits. For `subset-i`,
+the right array holds all IDs. The left contains 16 copies of the first ID,
+with the last ID substituted at zero-based position i. For `disjoint-i`, all IDs
+are on the left. Each of 24 rules compares `/include` to `/exclude/j`, where
+array j contains ID i followed by 15 absent strings `no-j-1` through `no-j-15`.
+Allow 24 diagnostics and 65,536 output bytes. Verify matching normalized output
+and stderr on each build, expecting exit 0 for subset and 2 for disjoint.
+Run each case 15 times using the same timing and RSS method below, rotating
+the first build each round. These cases test a heuristic. A late shift from
+deep to cheap searches can still leave the table underused.
 
 ## Method
 

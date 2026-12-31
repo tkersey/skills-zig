@@ -8838,10 +8838,11 @@ fn compareSets(
     if (left_items.len > max_records or right_items.len > max_records) {
         return false;
     }
-    // Build an index only once the scans have done a full array's worth of
-    // comparisons. Repeated hits near the front can be cheaper without one.
-    var budget: ?usize = if (left_items.len >= 16 and right_items.len >= 16)
-        right_items.len
+    const min_index_items = 16;
+    const direct_probes = 4;
+    const index_build_scans = 8;
+    var budget: ?usize = if (right_items.len >= min_index_items)
+        right_items.len * index_build_scans
     else
         null;
     for (left_items, 0..) |item, index| {
@@ -8856,9 +8857,9 @@ fn compareSets(
         }
         if (found != (relation == .subset)) return false;
         if (budget) |*remaining| {
-            remaining.* -|= probes;
-            if (remaining.* == 0 and index + 1 < left_items.len) {
-                const rest = left_items[index + 1 ..];
+            remaining.* -|= probes -| direct_probes;
+            const rest = left_items[index + 1 ..];
+            if (remaining.* == 0 and rest.len >= min_index_items) {
                 if (compareStringSets(allocator, relation, rest, right_items)) |result| {
                     return result;
                 }
@@ -8875,9 +8876,6 @@ fn compareStringSets(
     left: []const std.json.Value,
     right: []const std.json.Value,
 ) ?bool {
-    for (left) |item| {
-        if (item != .string) return null;
-    }
     for (right) |item| {
         if (item != .string) return null;
     }
@@ -8889,7 +8887,8 @@ fn compareStringSets(
     members.ensureTotalCapacity(alloc, @intCast(right.len)) catch return null;
     for (right) |item| _ = members.getOrPutAssumeCapacity(item.string);
     for (left) |item| {
-        if (members.contains(item.string) != (relation == .subset)) return false;
+        const found = item == .string and members.contains(item.string);
+        if (found != (relation == .subset)) return false;
     }
     return true;
 }
@@ -8921,6 +8920,53 @@ test "set comparisons preserve duplicate membership, bounds and exact fallback" 
     try std.testing.expect(!try compareValues(alloc, .subset, left, right, 256));
     right.array.items[254] = .{ .number_string = "1.0" };
     try std.testing.expect(try compareValues(alloc, .set_equality, left, right, 256));
+}
+
+test "set comparisons skip the index for isolated deep probes and short tails" {
+    const alloc = std.testing.allocator;
+    var left: std.json.Value = .{ .array = std.json.Array.init(alloc) };
+    defer left.array.deinit();
+    var right: std.json.Value = .{ .array = std.json.Array.init(alloc) };
+    defer right.array.deinit();
+    for (0..256) |_| {
+        try left.array.append(.{ .string = "first" });
+        try right.array.append(.{ .string = "first" });
+    }
+    right.array.items[255] = .{ .string = "last" };
+    for ([_]usize{ 0, 1, 14, 127, 254, 255 }) |index| {
+        left.array.items[index] = right.array.items[255];
+        defer left.array.items[index] = right.array.items[0];
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        try std.testing.expect(try compareValues(failing.allocator(), .subset, left, right, 256));
+        try std.testing.expect(try compareValues(failing.allocator(), .superset, right, left, 256));
+        try std.testing.expect(!failing.has_induced_failure);
+    }
+    for (1..16) |remaining| {
+        @memset(left.array.items, right.array.items[0]);
+        @memset(left.array.items[256 - remaining - 9 .. 256 - remaining], right.array.items[255]);
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        try std.testing.expect(try compareValues(failing.allocator(), .subset, left, right, 256));
+        try std.testing.expect(!failing.has_induced_failure);
+    }
+}
+
+test "indexed membership decides at the first mismatch even with mixed tails" {
+    const alloc = std.testing.allocator;
+    const member = std.json.Value{ .string = "a" };
+    const other = std.json.Value{ .string = "b" };
+    const number = std.json.Value{ .integer = 1 };
+    const right: [16]std.json.Value = @splat(member);
+    for (0..32) |index| {
+        var left: [33]std.json.Value = @splat(other);
+        left[index] = member;
+        left[index + 1] = number;
+        try std.testing.expectEqual(false, compareStringSets(alloc, .disjoint, &left, &right));
+        @memset(&left, member);
+        left[index] = number;
+        try std.testing.expectEqual(false, compareStringSets(alloc, .subset, &left, &right));
+        @memset(&left, number);
+        try std.testing.expectEqual(true, compareStringSets(alloc, .disjoint, &left, &right));
+    }
 }
 
 fn valueMemberOf(
