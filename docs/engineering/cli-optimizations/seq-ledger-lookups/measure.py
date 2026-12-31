@@ -8,11 +8,30 @@ import os
 from pathlib import Path
 import platform
 import runpy
-import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
+
+BINARY_LIMIT = 64 << 20
+FIXTURE_LIMIT = 1 << 20
+
+
+def read_input(path, limit):
+    def opener(name, flags):
+        return os.open(name, flags | os.O_NONBLOCK)
+
+    with open(path, "rb", opener=opener) as src:
+        before = os.fstat(src.fileno())
+        if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= limit:
+            raise ValueError(f"expected regular file of 1 to {limit} bytes: {path}")
+        data = src.read(before.st_size + 1)
+        after = os.fstat(src.fileno())
+        if (len(data) != before.st_size or before.st_mtime_ns != after.st_mtime_ns
+                or before.st_ctime_ns != after.st_ctime_ns or not os.path.samestat(before, path.stat())):
+            raise ValueError(f"file changed during read: {path}")
+        return data
 
 
 def compact(value):
@@ -49,7 +68,7 @@ def payload_trace(path, count):
 
 def payload_cases(root, fixtures):
     # Retain the shared scan, distinct and left join to exercise graph execution.
-    source = (fixtures / "shared-filter.json").read_text()
+    source = read_input(fixtures / "shared-filter.json", FIXTURE_LIMIT).decode()
     template = source.replace('"messages"', '"source_events"').replace("role", "event_type")
     template = template.replace('"text"', '"session_id"').replace('"user"', '"function_call_output"')
     definitions = []
@@ -96,7 +115,8 @@ def write_events(path, events):
 
 
 def turn_cases(root, fixtures, write_trace):
-    definition = fixtures / "message-observation.json"
+    definition = root / "message-observation.json"
+    definition.write_bytes(read_input(fixtures / definition.name, FIXTURE_LIMIT))
     for n in (32, 512, 2048, 8192):
         path = root / f"explicit-ids-{n}.jsonl"
         write_events(path, turns(n, True))
@@ -158,7 +178,21 @@ def set_cases(root):
     yield case("subset", "subset-16-first-of-16384", [ids[0]] * 16, ids)
 
 
-def check_case(name, argv, roots, bins, env, common, warm):
+def check_versions(roots, bins, timeout):
+    versions = {}
+    for side, path in bins.items():
+        versions[side] = {}
+        for app in ("seq", "ledger"):
+            expected = read_input(roots[side] / "apps" / app / "VERSION", 128).decode().strip()
+            result = subprocess.run([path / app, "--version"], capture_output=True,
+                                    timeout=timeout, check=True)
+            if not expected or result.stdout.decode().strip() != expected:
+                raise ValueError(f"{side} {app} version mismatch, expected {expected}")
+            versions[side][app] = expected
+    return versions
+
+
+def check_case(name, argv, versions, bins, env, common, warm):
     pair = []
     for side, path in bins.items():
         result = subprocess.run([path / argv[0], *argv[1:]], env=env[side], capture_output=True,
@@ -169,12 +203,11 @@ def check_case(name, argv, roots, bins, env, common, warm):
             if stats["cache_write_failed"] or (warm and not stats["cache_hit"]):
                 raise ValueError(f"{name} {side} cache warmup failed")
         if argv[1] == "observe":
-            version = (roots[side] / "apps/seq/VERSION").read_text().strip()
             expected = 1
             if name.startswith("payload-"):
                 count = int(name.split("-")[-1])
                 expected += 2 * count + 4 * (count // 8)
-            if body["seq_version"] != version or len(body["data"]["rows"]) != expected:
+            if body["seq_version"] != versions[side]["seq"] or len(body["data"]["rows"]) != expected:
                 raise ValueError(f"{name} wrong Seq version or row count")
         if argv[1] == "validate" and not body["valid"]:
             raise ValueError(f"{name} rejected input")
@@ -197,7 +230,7 @@ def main():
     signal.signal(signal.SIGALRM, common["deadline"])
 
     def hashes(bins):
-        return {side: {app: hashlib.sha256((path / app).read_bytes()).hexdigest()
+        return {side: {app: hashlib.sha256(read_input(path / app, BINARY_LIMIT)).hexdigest()
                        for app in ("seq", "ledger")} for side, path in bins.items()}
 
     report = dict(macOS=platform.mac_ver()[0], arch=platform.machine(), rounds=args.rounds,
@@ -208,9 +241,11 @@ def main():
         for side, path in bins.items():
             path.mkdir(parents=True)
             for app in report["binaries_sha256"][side]:
-                shutil.copy(sources[side] / app, path / app)
+                (path / app).write_bytes(read_input(sources[side] / app, BINARY_LIMIT))
+                (path / app).chmod(0o500)
         if hashes(bins) != report["binaries_sha256"]:
             raise ValueError("binaries changed during copy")
+        versions = check_versions(roots, bins, common["TIMEOUT"])
         fixtures = roots["baseline"] / "apps/seq/src/v1/fixtures"
         env = {side: dict(os.environ, SEQ_CACHE_DIR=str(work / side / "seq"),
                           LEDGER_CACHE_DIR=str(work / side / "ledger")) for side in bins}
@@ -219,7 +254,7 @@ def main():
         samples = {name: [] for name, _ in cases}
         for name, argv in cases:
             for warm in (False, True) if argv[1] in ("observe", "validate") else (None,):
-                check_case(name, argv, roots, bins, env, common, warm)
+                check_case(name, argv, versions, bins, env, common, warm)
         for i in range(args.rounds):
             order = list(bins)[::-1] if i % 2 else list(bins)
             for name, argv in cases:

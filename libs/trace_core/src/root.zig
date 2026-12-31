@@ -2657,6 +2657,10 @@ const TraceParser = struct {
     tool_lookup: ToolLookup,
     turn_ids: std.StringHashMapUnmanaged(usize) = .empty,
     indexed_turns: usize = 0,
+    searched_once: usize = 0,
+    searched_twice: usize = 0,
+
+    const indexed_id_bytes_max = 128;
 
     /// Index the append-only prefix on demand, borrowing the turns' owned IDs.
     /// A duplicate, including a synthetic ID, still names its first occurrence.
@@ -2668,17 +2672,28 @@ const TraceParser = struct {
 
     fn findTurnWithLimit(self: *TraceParser, id: []const u8, comptime limit: usize) !?usize {
         const turns = self.trace.turns.items;
-        const end = @min(turns.len, limit);
-        for (turns[self.indexed_turns..end]) |turn| {
-            const entry = try self.turn_ids.getOrPut(self.allocator, turn.turn_id);
-            if (!entry.found_existing) entry.value_ptr.* = self.indexed_turns;
-            self.indexed_turns += 1;
+        if (id.len > indexed_id_bytes_max) {
+            for (turns, 0..) |turn, index| {
+                if (std.mem.eql(u8, turn.turn_id, id)) return index;
+            }
+            return null;
         }
         if (self.turn_ids.get(id)) |index| return index;
-        for (turns[end..], end..) |turn, index| {
-            if (std.mem.eql(u8, turn.turn_id, id)) return index;
-        }
-        return null;
+        const offset = self.indexed_turns;
+        const match: ?usize = for (turns[offset..], offset..) |turn, index| {
+            if (index < self.searched_twice) {
+                if (turn.turn_id.len <= indexed_id_bytes_max) {
+                    const entry = try self.turn_ids.getOrPut(self.allocator, turn.turn_id);
+                    if (!entry.found_existing) entry.value_ptr.* = index;
+                }
+                self.indexed_turns = index + 1;
+            }
+            if (std.mem.eql(u8, turn.turn_id, id)) break index;
+        } else null;
+        const end = @min(limit, if (match) |i| i + 1 else turns.len);
+        self.searched_twice = @max(self.searched_twice, @min(self.searched_once, end));
+        self.searched_once = @max(self.searched_once, end);
+        return match;
     }
 
     fn turnIndex(self: *const TraceParser) ?usize {
@@ -7200,11 +7215,15 @@ test "Codex turn lookup preserves first matches across the indexed prefix" {
     defer parser.tool_lookup.deinit(alloc);
     const ids = [_][]const u8{ "first", "boundary", "tail", "boundary", "tail", "last" };
     const queries = [_][]const u8{ "first", "boundary", "tail", "last", "unknown" };
-    const prefix_lengths = [_]usize{ 1, 2, 2, 2, 2, 2 };
-    for (ids, prefix_lengths, 0..) |id, indexed, i| {
+    const prefix_lengths = [_][5]usize{
+        .{ 0, 0, 1, 1, 1 },
+        .{ 1, 1, 1, 2, 2 },
+        .{ 2, 2, 2, 2, 2 },
+    };
+    for (ids, 0..) |id, i| {
         const cursor = &parser.current_turn_index;
         _ = try startTurn(alloc, &trace, trace.session.path, cursor, id, null);
-        for (queries) |query| {
+        for (queries, prefix_lengths[@min(i, 2)]) |query, indexed| {
             const expected: ?usize = for (ids[0 .. i + 1], 0..) |seen, index| {
                 if (std.mem.eql(u8, seen, query)) break index;
             } else null;
@@ -7212,6 +7231,42 @@ test "Codex turn lookup preserves first matches across the indexed prefix" {
             try std.testing.expectEqual(indexed, parser.indexed_turns);
             try std.testing.expectEqual(@as(?usize, i), cursor.*);
         }
+    }
+}
+
+test "Codex turn lookup skips unsearched suffixes and hashes only short IDs" {
+    const alloc = std.testing.allocator;
+    var trace = CanonicalSessionTrace{ .session = try SessionRecord.init(alloc, "s.jsonl") };
+    defer trace.deinit(alloc);
+    var parser = TraceParser{
+        .allocator = alloc,
+        .trace = &trace,
+        .options = .{},
+        .seen_messages = MessageDigestMap.init(alloc),
+        .tool_lookup = .{ .enabled = false },
+    };
+    defer parser.seen_messages.deinit();
+    defer parser.turn_ids.deinit(alloc);
+    defer parser.tool_lookup.deinit(alloc);
+    const bytes: [129]u8 = @splat('x');
+    const id: []const u8 = &bytes;
+    const ids = [_][]const u8{ id, "first", id[0..127], id[0..128], id, "last" };
+    for (ids) |key| {
+        _ = try startTurn(alloc, &trace, trace.session.path, &parser.current_turn_index, key, null);
+    }
+    for (0..2) |_| {
+        try std.testing.expectEqual(5, try parser.findTurn("last"));
+        try std.testing.expectEqual(0, parser.turn_ids.count());
+    }
+    for (0..4) |_| {
+        try std.testing.expectEqual(1, try parser.findTurn("first"));
+        try std.testing.expectEqual(2, parser.indexed_turns);
+        try std.testing.expectEqual(1, parser.turn_ids.count());
+    }
+    try std.testing.expectEqual(null, try parser.findTurn("unknown"));
+    try std.testing.expectEqual(4, parser.turn_ids.count());
+    for (ids, [_]usize{ 0, 1, 2, 3, 0, 5 }) |key, expected| {
+        try std.testing.expectEqual(expected, try parser.findTurn(key));
     }
 }
 
