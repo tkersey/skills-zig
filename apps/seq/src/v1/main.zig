@@ -2098,6 +2098,10 @@ const StreamingPartitioner = struct {
     graph: *const GraphObservationContext,
     schedule: seq.relation_graph.StreamingLineagePlan,
 
+    fn partitionScan(self: *const StreamingPartitioner) seq.plan.Scan {
+        return self.graph.plans.native_plan.stages[self.schedule.scan_stage].operation.scan;
+    }
+
     /// Runs the stages that need only this transcript. Touches no shared state.
     fn run(
         self: *const StreamingPartitioner,
@@ -2105,7 +2109,7 @@ const StreamingPartitioner = struct {
         trace: *const seq.trace_core.CanonicalSessionTrace,
     ) !StreamingPartition {
         const graph = self.graph;
-        const scan = graph.plans.native_plan.stages[self.schedule.scan_stage].operation.scan;
+        const scan = self.partitionScan();
         var arena: std.heap.ArenaAllocator = .init(allocator);
         errdefer arena.deinit();
         var interner: seq.trace_adapter.ValueInterner = .{};
@@ -2184,6 +2188,14 @@ const StreamingParseTask = struct {
     ) !seq.trace_adapter.SelectedParse {
         var options = self.options;
         options.max_input_bytes = limit;
+        var fields: [1]seq.trace_adapter.ScanFields = undefined;
+        if (self.partitioner) |partitioner| {
+            const scan = partitioner.partitionScan();
+            if (scan.relation == .source_events) {
+                fields[0] = .{ .relation = scan.relation, .fields = scan.field_indices };
+                options.scan_fields = &fields;
+            }
+        }
         return seq.trace_adapter.parseRelationsFileSelected(
             self.io,
             self.dir,
@@ -5066,6 +5078,39 @@ fn streamingPlainTask(dir: std.Io.Dir, path: []const u8) StreamingParseTask {
         .reserved_bytes = 4096,
         .repo = null,
     };
+}
+
+test "streaming source event parses retain only requested payload and raw JSON" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const record =
+        \\{"type":"session_meta","payload":{"id":"s"}}
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "s.jsonl", .data = record });
+    var task = streamingPlainTask(tmp.dir, "s.jsonl");
+    task.relation = .source_events;
+    var stages: [1]seq.plan.Stage = undefined;
+    var plans: seq.compiled_plan.PlanSet = undefined;
+    plans.native_plan.stages = &stages;
+    var graph: GraphObservationContext = undefined;
+    graph.plans = &plans;
+    var schedule: seq.relation_graph.StreamingLineagePlan = undefined;
+    schedule.scan_stage = 0;
+    var indices = [_]u16{ 0, 1, 11, 7, 8 };
+    for ([_]usize{ 3, 4, 5, 0 }) |count| {
+        stages[0].operation = .{ .scan = .{
+            .relation = task.relation,
+            .field_indices = indices[0..count],
+        } };
+        task.partitioner = if (count == 0) null else .{ .graph = &graph, .schedule = schedule };
+        var selected = try task.parse(allocator, task.options.max_input_bytes);
+        defer discardSelected(allocator, &selected);
+        const rows = selected.parsed.?.trace.occurrences.items;
+        try std.testing.expectEqual(1, rows.len);
+        try std.testing.expectEqual(count != 3, rows[0].payload_json != null);
+        try std.testing.expectEqual(count == 0 or count == 5, rows[0].raw_json != null);
+    }
 }
 
 test "failed first parse joins and releases prefetched successful results" {

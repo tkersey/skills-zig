@@ -1171,7 +1171,7 @@ pub fn relationParseOptions(
         if (readsEveryOccurrence(relation)) break false;
     } else true;
     result.include_occurrence_payloads = for (relations) |relation| {
-        if (relation == .source_events or
+        if ((relation == .source_events and options.demands(relation, 7)) or
             relation == .messages or
             relation == .structured_documents or
             relation == .structured_values) break true;
@@ -1203,6 +1203,24 @@ test "relation parsing builds only what the declared scan fields read" {
     } });
     try std.testing.expect(repeated.include_occurrences and repeated.include_tool_output_parts);
     try std.testing.expect(repeated.include_message_bodies);
+}
+
+test "source event scans retain payloads only when a consumer needs them" {
+    const raw = Options{ .scan_fields = &.{
+        .{ .relation = .source_events, .fields = &.{ 0, 8 } },
+    } };
+    const narrow = relationParseOptions(&.{.source_events}, raw);
+    try std.testing.expect(narrow.include_occurrences and !narrow.sparse_occurrences);
+    try std.testing.expect(narrow.include_raw and !narrow.include_occurrence_payloads);
+    const repeated = relationParseOptions(&.{.source_events}, .{ .scan_fields = &.{
+        raw.scan_fields[0],
+        .{ .relation = .source_events, .fields = &.{7} },
+    } });
+    try std.testing.expect(repeated.include_occurrence_payloads);
+    const all = relationParseOptions(&.{.source_events}, .{});
+    try std.testing.expect(all.include_occurrence_payloads);
+    const mixed = relationParseOptions(&.{ .source_events, .structured_documents }, raw);
+    try std.testing.expect(mixed.include_occurrence_payloads);
 }
 
 test "tool retention considers every physical consumer, including structured documents" {
