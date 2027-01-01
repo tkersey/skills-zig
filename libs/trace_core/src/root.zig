@@ -2667,7 +2667,8 @@ const TraceParser = struct {
     fn findTurn(self: *TraceParser, turn_id: ?[]const u8) !?usize {
         const id = turn_id orelse return null;
         // Leave room for the hash map's load factor and power-of-two u32 capacity.
-        return self.findTurnWithLimit(id, 1 << 30);
+        const indexed_turns_max = 1 << 30;
+        return self.findTurnWithLimit(id, indexed_turns_max);
     }
 
     fn findTurnWithLimit(self: *TraceParser, id: []const u8, comptime limit: usize) !?usize {

@@ -8839,10 +8839,10 @@ fn compareSets(
     if (left_items.len > max_records or right_items.len > max_records) {
         return false;
     }
-    const min_index_items = 16;
+    const index_items_min = 16;
     const direct_probes = 4;
     const index_build_scans = 8;
-    var budget: ?usize = if (right_items.len >= min_index_items)
+    var budget: ?usize = if (right_items.len >= index_items_min)
         right_items.len * index_build_scans
     else
         null;
@@ -8860,7 +8860,7 @@ fn compareSets(
         if (budget) |*remaining| {
             remaining.* -|= probes -| direct_probes;
             const rest = left_items[index + 1 ..];
-            if (remaining.* == 0 and rest.len >= min_index_items) {
+            if (remaining.* == 0 and rest.len >= index_items_min) {
                 if (compareStringSets(allocator, relation, rest, right_items)) |result| {
                     return result;
                 }
