@@ -8883,7 +8883,7 @@ fn compareStringSets(
         if (item.string.len > indexed_string_bytes_max) long_count += 1;
     }
     if (long_count == right.len) return null;
-    var scratch: [4096]u8 = undefined;
+    var scratch: [4096]u8 align(@alignOf([]const u8)) = undefined;
     var fallback: std.heap.BufferFirstAllocator = .init(&scratch, allocator);
     const alloc = fallback.allocator();
     var members: std.StringHashMapUnmanaged(void) = .empty;
